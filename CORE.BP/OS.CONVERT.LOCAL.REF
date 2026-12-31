@@ -1,0 +1,440 @@
+*-----------------------------------------------------------------------------
+* <Rating>735</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE OS.CONVERT.LOCAL.REF(THE.MSG)
+*-----------------------------------------------------------------------------
+!** OS.CONVERT.LOCAL.REF
+* @author vtan@temenos.com
+* @stereotype subroutine
+* @package infra.eb
+*!
+*-----------------------------------------------------------------------------
+* Takes any local ref fields and converts them from VM to SM in the request.
+* Converts the expansion history to correct expected format.
+* Specifically written to work with Client Side expansion for Local Refs.
+* Changed fields must be checked also due to OFS
+*-----------------------------------------------------------------------------
+* Modification History:
+*
+* 14/08/08 - EN_10003789 (SAR-2007-12-10-0011)
+*            Client Side MV expansion for Local Ref
+*
+* 13/01/09 - CI_10060024(HD0833754)
+*           Values of multivalue fields are stored incorrectly, if the fieldname is a substring of a local reference field name.
+*
+* 03/02/09 - CI_10060385(HD0902638)
+*            Local ref fields gets multivalued during validation,if the names of local ref fields are partially matching to each other.
+*
+* 19/02/08 - CI_10060742(HD0903489)
+*            Validation routine not triggered for local reference fields
+*
+* 30/03/09 - CI_10062409
+*            Deleted local ref field reappear when user validates a record
+*
+* 24/07/09 - CI_10064792
+*            To fetch the Local.Ref field number in case it gets nullified
+*
+* 12/08/09 - BG_100024871(TTS0908756)
+*            INDEX function causes performance issue
+*
+* 20/08/09 - GLOBUS_CI_10065495 (HD0931250)
+*            Fix to subvalue numbers to be correct when out of sequence
+*
+* 05/09/09 - CI_10065879
+*            To fetch the Local.Ref field number when session gets killed
+*
+* 09/09/09 - CI_10065959
+*           The local reference field is aligned properly even expand it more than 9 times.
+*
+* 23/10/09 - CI_10067022
+*            The field value is moving into right side on validation.
+*
+* 05/12/09 - CI_10068051(HD0945560)
+*            Local reference text field gets multivalued number of times
+*
+* 29/12/09 - BG_100026419
+*            Values for local reference field is getting mapped to some
+*            other field when field name contains spaces.
+*
+* 29/01/10 - 17147(Defect : 16874)
+*            Core field gets multi-valued as many times as the local reference 
+*            field position.
+*
+* 12/02/10 - Task : 19101
+*            Local ref which is not MV is not working for Neo
+*
+* 15/02/10 - Task :22423, Defect : 21674
+*			 Re-writing of routine OS.EXPAND.HIDDEN.VALUE since many real time scenarios not catered to in old version.
+*
+* 16/04/10 - Task:41102 (Defect:38948)
+*            Local reference field values are collapsed on validate in AA. Performance change done on OFS.SESSION.MANAGER
+*            is removed and instead here check the local reference array populated by EB.LOCREF.SETUP is not null. 
+*            If LOCAL.REF.ARRAY is null then return don’t reframe the request.
+*
+* 03/06/10 - Task 52197
+*            Single value local reference field value getting cleared.
+*
+* 16/07/10 - Task 68132 (Defect 66136)
+*            Validation routine attached to sinlge value local reference field is not triggered.
+*
+*-----------------------------------------------------------------------------
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_GTS.COMMON
+    $INSERT I_BROWSER.TAGS
+    $INSERT I_PresentationServicesCommon
+*-----------------------------------------------------------------------------
+    GOSUB INITIALISE
+    
+    IF DO.NOTHING THEN  ;* no local fields in this application
+       RETURN          ;*no need of reframing the request just return
+    END  
+    CALL OS.GET.TAG.VALUE( THE.MSG, C$MESSAGE.TAG, MSG.XML )
+    NUMBER.OF.FIELDS = COUNT(MSG.XML, C$REQUEST.FIELD.TAG)
+
+    FOR FIELD.CNT = 1 TO NUMBER.OF.FIELDS
+        GOSUB GET.UNCONVERTED.STRING
+        GOSUB GET.FIELD.NAME
+        GOSUB CHECK.LOCAL.REF
+        GOSUB REPLACE.MV.SV
+    NEXT FIELD.CNT
+
+    GOSUB UPDATE.EXPANSION.HISTORY
+    GOSUB UPDATE.CHANGED.FIELDS
+
+* build back the request
+    THE.MSG = MSG.HEADER:MSG.BODY:MSG.FOOTER
+
+    RETURN
+*-----------------------------------------------------------------------------
+INITIALISE:
+    C$VALUE.TAG = "<value>"
+    C$VALUE.TAG.C = "</value>"
+
+    FIELD.ARRAY = ""
+    FM.ARRAY = ""
+    MAPPED.LOCAL.REF.ARRAY = ""
+    CHANGED.FIELDS.ARRAY = ""
+    TEMP.LOC.REF.FIELD.NAMES = ""       ;* It's a array holds the temporary local reference fieldnames
+    LOCAL.FLD.NAME = ''
+
+    CALL OS.GET.TAG.VALUE (THE.MSG, C$APPLICATION.TAG, THE.APPLICATION)
+    CALL OS.GET.TAG.VALUE (THE.MSG, C$OFS.OPERATION.TAG, THE.OPERATION)
+    CALL OS.GET.TAG.VALUE(THE.MSG, C$EXPANSION.HISTORY,THE.EXPANSION)
+
+    MSG.START.POS = INDEX(THE.MSG, C$MESSAGE.TAG,1) + LEN(C$MESSAGE.TAG)
+    MSG.END.POS = INDEX(THE.MSG, C$MESSAGE.TAG.C,1)
+    MSG.HEADER = THE.MSG[1,MSG.START.POS]
+    MSG.FOOTER = THE.MSG[MSG.END.POS,LEN(THE.MSG)]
+
+    IF c$iAmNeo THEN
+        * an extra "<" appears in Neo due to different XML
+        MSG.HEADER = THE.MSG[1,MSG.START.POS-1]
+    END
+
+    MSG.BODY = ""
+
+* work out position counter to place local refs
+    CALL CACHE.READ('F.STANDARD.SELECTION',THE.APPLICATION,R.SS,ERRID)
+    FIELD.COUNT = DCOUNT(R.SS<1>,VM)
+* To fetch the Local.Ref field number in case nullified
+    CALL FIELD.NAMES.TO.NUMBERS("LOCAL.REF",R.SS,"",LOCAL.REF.FIELD,"","","",ERR)
+
+    CLIENT.LOCAL.REF.FIELD.START.POS = FIELD.COUNT+1
+
+* work out local ref fields in this application
+    CALL EB.LOCREF.SETUP(THE.APPLICATION, LOCAL.REF.ARRAY)
+    IF LOCAL.REF.ARRAY = '' THEN        ;*no local reference fields
+       DO.NOTHING = 1        ;*set the flag
+       RETURN
+    END
+
+* temp array holds only the local reference fields names
+* to avoid incorrect identification of local reference field.(Eg.incase of any core field checkfile is attached to local reference)
+    LOC.REF.FLD.COUNT = DCOUNT(LOCAL.REF.ARRAY,FM)
+    FOR LRFCNT = 1 TO LOC.REF.FLD.COUNT
+        TEMP.LOC.REF.FIELD.NAMES<-1> = LOCAL.REF.ARRAY<LRFCNT,9>
+    NEXT LRFCNT
+
+* now we should map the field numbers to the local refs...
+    GOSUB MAP.LOCAL.REF.TO.FIELD.NUMBERS
+
+    RETURN
+*----------------------------------------------------------
+GET.UNCONVERTED.STRING:
+* Use FIELD function to get unconverted string
+    FIRST.STRING = FIELD(MSG.XML,C$REQUEST.FIELD.TAG,FIELD.CNT+1)
+    UNCONVERTED.STRING = FIELD(FIRST.STRING,C$REQUEST.FIELD.TAG.C,1)
+
+    RETURN
+*----------------------------------------------------------
+GET.FIELD.NAME:
+* easily get the name of the field...
+    CALL OS.GET.TAG.VALUE(UNCONVERTED.STRING, C$FIELD.NAME.REQ.TAG, FIELD.NAME)
+    RETURN
+*-----------------------------------------------------------------------------
+CHECK.LOCAL.REF:
+    IS.LOCAL.REF = 0
+    THIS.FM = ""
+    SINGLE.LOCAL.REF = 0 ;*single value local reference field
+* see if this field is a local ref field
+    LOCATE FIELD.NAME IN TEMP.LOC.REF.FIELD.NAMES SETTING THIS.FM THEN          ;*Replace FIND to LOCATE for a exact field name in the array.
+* check to see if it is an MV or associated MV field
+        MV.TYPE = LOCAL.REF.ARRAY<THIS.FM,1>[1,2]
+
+        * Neo handles local ref fields slightly differently. It does not send down the MV tag but we still want to process it
+        * if it is a local ref field
+        IF MV.TYPE = "XX" OR c$iAmNeo THEN
+            IS.LOCAL.REF = 1
+            FIELD.ARRAY<-1> = FIELD.NAME
+            FM.ARRAY<-1> = THIS.FM
+        END  ELSE
+           SINGLE.LOCAL.REF = 1 ;*set the variable
+        END
+    END ELSE
+        THIS.FM = ''          ;*reset the variable when not able to find the field it might have dot in place of space
+    END
+
+    IF NOT(THIS.FM) THEN
+* try again without the period
+        CONVERT "." TO " " IN FIELD.NAME
+        LOCATE FIELD.NAME IN TEMP.LOC.REF.FIELD.NAMES SETTING THIS.FM THEN       ;*Replace FINDSTR to FIND search for a relevant field name in the array.
+* check to see if it is an MV or associated MV field
+            MV.TYPE = LOCAL.REF.ARRAY<THIS.FM,1>[1,2]
+            IF MV.TYPE = "XX" OR c$iAmNeo THEN
+                IS.LOCAL.REF = 1
+                FIELD.ARRAY<-1> = FIELD.NAME
+                FM.ARRAY<-1> = THIS.FM
+            END ELSE
+                SINGLE.LOCAL.REF = 1 ;*set the variable
+            END
+        END ELSE
+           THIS.FM = ''          ;*reset the variable when not able to find the field it might have dot in place of space
+        END
+    END
+
+    RETURN
+*-----------------------------------------------------------------------------
+REPLACE.MV.SV:
+* convert this string as it is a local ref
+
+    IF IS.LOCAL.REF THEN
+
+        FIELD.COUNTER = ''    ;* To find the exact match of the field name. ;* GLOBUS_CI_10060385 S
+        LRF.CNT = DCOUNT(FIELD.ARRAY,FM)
+        FOR J = 1 TO LRF.CNT
+            IF FIELD.NAME MATCHES FIELD.ARRAY<J> THEN
+                FIELD.COUNTER+=1
+            END
+        NEXT J      ;* GLOBUS_CI_10060385 E
+
+*TO find Local reference text field
+
+        TOTAL.LRF.CNT = DCOUNT(LOCAL.REF.ARRAY,FM)          ;* Local reference field count
+
+        FOR LRF.CNT = 1 TO TOTAL.LRF.CNT          ;* Do for each local reference field.
+            FIELD.TYPE = LOCAL.REF.ARRAY<LRF.CNT,3>         ;* Get the local reference field type.
+            IF FIELD.TYPE = "TEXT" THEN ;* Check for the "TEXT" field type.
+                LOCAL.FLD.NAME<-1> = LOCAL.REF.ARRAY<LRF.CNT,9>       ;* Add the local reference field for the type "TEXT" in a separate array.
+            END
+
+        NEXT LRF.CNT
+
+        CALL OS.GET.TAG.VALUE (UNCONVERTED.STRING, C$FIELD.NAME.REQ.TAG, LOCAL.FIELD.NAME)
+        CALL OS.GET.TAG.VALUE (UNCONVERTED.STRING, C$MULTI.VALUE.NUMBER.TAG, MV.DATA)
+        CALL OS.GET.TAG.VALUE (UNCONVERTED.STRING, C$SUB.VALUE.NUMBER.TAG, SV.DATA)
+        CALL OS.GET.TAG.VALUE (UNCONVERTED.STRING, C$VALUE.TAG, VALUE.DATA)
+
+* check for sub value, if it's there we need to change it
+
+        IF NOT( SV.DATA) THEN
+            LOCATE FIELD.NAME IN LOCAL.FLD.NAME<1> SETTING THE.FM.POS ELSE
+                FIELD.COUNTER = MV.DATA ;* Check before to assign the multivalue number to subvalue, if it's local reference TEXT field or not.
+            END
+
+        END ELSE
+            FIELD.COUNTER = MV.DATA - THIS.FM + SV.DATA
+        END
+
+        IF MV.DATA = '' THEN
+            * For Neo the mv tag is missing when a local ref field is not multivalued (svalue is always 1)
+            * Manually set the SV value so that it is stored correctly.
+            FIELD.COUNTER = 1
+        END
+
+        CONVERTED.STRING = C$FIELD.NAME.REQ.TAG: LOCAL.FIELD.NAME :C$FIELD.NAME.REQ.TAG.C
+        CONVERTED.STRING := C$MULTI.VALUE.NUMBER.TAG: THIS.FM :C$MULTI.VALUE.NUMBER.TAG.C
+        CONVERTED.STRING := C$SUB.VALUE.NUMBER.TAG: FIELD.COUNTER :C$SUB.VALUE.NUMBER.TAG.C
+        CONVERTED.STRING := C$VALUE.TAG: VALUE.DATA :C$VALUE.TAG.C
+
+        CHANGED.FIELDS.ARRAY<-1> = FIELD.NAME:":":THIS.FM:":":FIELD.COUNTER:VM:FIELD.NAME:":":FIELD.COUNTER
+    END
+     IF SINGLE.LOCAL.REF THEN ;*single value local ref field
+     	CALL OS.GET.TAG.VALUE (UNCONVERTED.STRING, C$FIELD.NAME.REQ.TAG, LOCAL.FIELD.NAME) ;*get the field name
+     	CALL OS.GET.TAG.VALUE (UNCONVERTED.STRING, C$MULTI.VALUE.NUMBER.TAG, MV.DATA) ;*multi value number
+     	CALL OS.GET.TAG.VALUE (UNCONVERTED.STRING, C$VALUE.TAG, VALUE.DATA) ;*actual value
+     	CONVERTED.STRING = C$FIELD.NAME.REQ.TAG: LOCAL.FIELD.NAME :C$FIELD.NAME.REQ.TAG.C
+     	CONVERTED.STRING := C$MULTI.VALUE.NUMBER.TAG: THIS.FM :C$MULTI.VALUE.NUMBER.TAG.C
+     	CONVERTED.STRING := C$VALUE.TAG: VALUE.DATA :C$VALUE.TAG.C
+     	CHANGED.FIELDS.ARRAY<-1> = FIELD.NAME:":":THIS.FM:VM:FIELD.NAME ;*add the loc ref position
+ 	END
+    IF IS.LOCAL.REF OR SINGLE.LOCAL.REF THEN
+* add converted string
+        MSG.BODY := C$REQUEST.FIELD.TAG : CONVERTED.STRING : C$REQUEST.FIELD.TAG.C
+    END ELSE
+        MSG.BODY := C$REQUEST.FIELD.TAG : UNCONVERTED.STRING : C$REQUEST.FIELD.TAG.C
+    END
+
+    RETURN
+*-----------------------------------------------------------------------------
+UPDATE.EXPANSION.HISTORY:
+* change the expansion history - very important so that T24 can keep track of expansion or
+* deletion in the later subroutines..
+
+    NEW.EXPANSION.STRING = ""
+    NUMBER.OF.HISTORY.EXPANSIONS = DCOUNT(THE.EXPANSION, "__")
+    FOR EXPANSION.HISTORY.COUNT = 1 TO NUMBER.OF.HISTORY.EXPANSIONS
+    	ALREADY.VALIDATED = ''
+        EXPANSION.HISTORY.ITEM = FIELD(THE.EXPANSION, "__", EXPANSION.HISTORY.COUNT)
+        EXPANSION.TYPE = FIELD(EXPANSION.HISTORY.ITEM,"_",2)
+
+        BEGIN CASE
+        CASE EXPANSION.TYPE = "EXPAND"
+            GOSUB HISTORY.EXPAND
+        CASE EXPANSION.TYPE = "DELETE"
+            GOSUB HISTORY.DELETE
+        CASE OTHERWISE
+        END CASE
+
+        GOSUB SET.NEW.EXPANSION.STRING
+
+    NEXT EXPANSION.HISTORY.COUNT
+
+    EXPAND1 = C$EXPANSION.HISTORY : THE.EXPANSION : C$EXPANSION.HISTORY.C
+    EXPAND2 = C$EXPANSION.HISTORY : NEW.EXPANSION.STRING : C$EXPANSION.HISTORY.C
+
+    CHANGE EXPAND1 TO EXPAND2 IN MSG.HEADER
+
+    RETURN
+*-----------------------------------------------------------------------------
+HISTORY.EXPAND:
+* note the underscores in the expansion...
+    FIELD.NUMBER.START = FIELD(EXPANSION.HISTORY.ITEM,"_",4)
+    IF INDEX(EXPANSION.HISTORY.ITEM,'*',1) > 0 THEN ;*Remove the "*" while convert the expansion history.
+    	ALREADY.VALIDATED = 1
+    	EXPANSION.HISTORY.ITEM = EXPANSION.HISTORY.ITEM[1,LEN(EXPANSION.HISTORY.ITEM)-1]
+	END
+    FIELD.NUMBER.END = FIELD(EXPANSION.HISTORY.ITEM,"_",5)
+    CHANGED.EXPANSION = "ARC_EXPAND_S_"
+
+    RETURN
+*-----------------------------------------------------------------------------
+HISTORY.DELETE:
+* deletion uses colons....
+    FIELD.NUMBER.START = FIELD(EXPANSION.HISTORY.ITEM,":",2)
+    IF INDEX(EXPANSION.HISTORY.ITEM,'*',1) > 0 THEN ;* Remove the "*" while convert the expansion history.
+    	ALREADY.VALIDATED = 1
+    	EXPANSION.HISTORY.ITEM = EXPANSION.HISTORY.ITEM[1,LEN(EXPANSION.HISTORY.ITEM)-1]
+	END
+    FIELD.NUMBER.END = FIELD(EXPANSION.HISTORY.ITEM,":",3)
+    CHANGED.EXPANSION = "ARC_DELETE_S:"
+
+    RETURN
+*-----------------------------------------------------------------------------
+SET.NEW.EXPANSION.STRING:
+    FIELD.POSITION = FIELD(FIELD.NUMBER.START,".",1)
+    SV.POSITION = FIELD(FIELD.NUMBER.START,".",2)
+    END.ASSOCIATION = FIELD.NUMBER.END - FIELD.NUMBER.START
+    IF FIELD.POSITION LT CLIENT.LOCAL.REF.FIELD.START.POS THEN
+* not a local ref field do not change expansion history
+		IF ALREADY.VALIDATED THEN
+    		EXPANSION.HISTORY.ITEM := '*' ;*Append the "*" with new expansion history for core field expansion.
+		END
+        IF EXPANSION.HISTORY.COUNT LT NUMBER.OF.HISTORY.EXPANSIONS THEN
+            NEW.EXPANSION.STRING := EXPANSION.HISTORY.ITEM:"__"
+        END ELSE
+            NEW.EXPANSION.STRING := EXPANSION.HISTORY.ITEM
+        END
+    END ELSE
+        LOCAL.REF.FIELD.POSITION = FIELD.POSITION - CLIENT.LOCAL.REF.FIELD.START.POS + 1
+
+        FINDSTR FIELD.POSITION IN MAPPED.LOCAL.REF.ARRAY SETTING THE.FM.POS THEN
+            LOCAL.REF.FIELD.NAME = MAPPED.LOCAL.REF.ARRAY<THE.FM.POS,1>
+            LOCATE LOCAL.REF.FIELD.NAME IN TEMP.LOC.REF.FIELD.NAMES SETTING THE.FM.POS THEN
+            END
+        END
+
+        IF EXPANSION.TYPE = "EXPAND" THEN
+            CHANGED.EXPANSION := LOCAL.REF.FIELD:".":THE.FM.POS:".":SV.POSITION:"_":LOCAL.REF.FIELD:".":THE.FM.POS+END.ASSOCIATION:".":SV.POSITION
+        END ELSE
+* Deletion
+            CHANGED.EXPANSION := LOCAL.REF.FIELD:".":THE.FM.POS:".":SV.POSITION:":":LOCAL.REF.FIELD:".":THE.FM.POS+END.ASSOCIATION:".":SV.POSITION
+        END
+        
+        IF ALREADY.VALIDATED THEN
+    		CHANGED.EXPANSION := '*' ;*Append the "*" with new expansion history for LRF expansion.
+		END
+
+        IF EXPANSION.HISTORY.COUNT LT NUMBER.OF.HISTORY.EXPANSIONS THEN
+            NEW.EXPANSION.STRING := CHANGED.EXPANSION:"__"
+        END ELSE
+* this is the last one...
+            NEW.EXPANSION.STRING := CHANGED.EXPANSION
+        END
+    END
+
+    RETURN
+*-----------------------------------------------------------------------------
+UPDATE.CHANGED.FIELDS:
+* routine to update changed fields. Used for field level validation
+* loop through all the changed fields, checking for local references
+* if we find one then convert it from mv to sv
+* we've already built up an array of changed fields to check from
+* e.g convert "fieldName:TEST:4:1" to "fieldName:TEST.1:1"
+    TEMP.OFS.CHANGED.FIELDS = ""
+    CONVERT " " TO "." IN CHANGED.FIELDS.ARRAY
+
+    NUMBER.OF.CHANGED.FIELDS = DCOUNT(OFS$CHANGED.FIELDS, " ")
+    FOR CHANGED.FIELD.COUNT = 1 TO NUMBER.OF.CHANGED.FIELDS
+
+        WHOLE.FIELD.NAME = FIELD(OFS$CHANGED.FIELDS," ",CHANGED.FIELD.COUNT)
+
+        CONVERTED.FIELD.NAME = FIELD(WHOLE.FIELD.NAME,":",2)
+        MV.COUNTER = FIELD(WHOLE.FIELD.NAME,":",3)
+
+        IF MV.COUNTER = '' AND c$iAmNeo THEN
+            * For Neo the mv tag is missing when a local ref field is not multivalued.
+            MV.COUNTER = 1
+        END
+        
+        IF MV.COUNTER NE '' THEN                                       ;*Single value local ref field won't have MV number
+            CONVERTED.FIELD.NAME = CONVERTED.FIELD.NAME:":":MV.COUNTER
+        END    
+* ok for each changed field, check if it is a local ref field
+        FIND CONVERTED.FIELD.NAME IN CHANGED.FIELDS.ARRAY SETTING THE.FM.POS THEN         ;*Replace FINDSTR to FIND search for a relevant field name in the array.
+            IF CHANGED.FIELD.COUNT LE NUMBER.OF.CHANGED.FIELDS THEN
+                WHOLE.FIELD.NAME = "fieldName:":CHANGED.FIELDS.ARRAY<THE.FM.POS,1>:" "
+            END
+        END
+        TEMP.OFS.CHANGED.FIELDS := WHOLE.FIELD.NAME:" "
+
+    NEXT CHANGED.FIELD.COUNT
+
+    OFS$CHANGED.FIELDS = TEMP.OFS.CHANGED.FIELDS
+    RETURN
+*-----------------------------------------------------------------------------
+MAP.LOCAL.REF.TO.FIELD.NUMBERS:
+
+    LOCAL.REF.TOTAL = DCOUNT(LOCAL.REF.ARRAY,FM)
+
+    FOR LOCAL.REF.CNT = 1 TO LOCAL.REF.TOTAL
+        MV.TYPE = LOCAL.REF.ARRAY<LOCAL.REF.CNT,1>
+        IF MV.TYPE[1,3] = "XX<" OR MV.TYPE[1,3] = "XX." THEN
+            CLIENT.FIELD.NUMBER = CLIENT.LOCAL.REF.FIELD.START.POS + LOCAL.REF.CNT - 1    ;* CI_10062409
+* store the field name and client field number
+            MAPPED.LOCAL.REF.ARRAY<-1> = LOCAL.REF.ARRAY<LOCAL.REF.CNT,9>:VM:CLIENT.FIELD.NUMBER
+        END
+    NEXT LOCAL.REF.CNT
+
+    RETURN
+END

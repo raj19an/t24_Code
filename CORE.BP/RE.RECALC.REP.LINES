@@ -1,0 +1,694 @@
+* Version 11 02/06/00  GLOBUS Release No. G13.2.00 03/03/03
+*-----------------------------------------------------------------------------
+* <Rating>1789</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE RE.RECALC.REP.LINES
+*
+*************************************************************************
+*
+* This subroutine is used to re-calculate asset consolidation keys
+* used in report lines
+*
+* 03/03/92 - HY9200669
+*            Replace READLIST with call to EB.READLIST
+*
+* 04/05/92 - GB9200414
+*            Incorporate some of the CDK performance changes. This
+*            includes calling new routines RE.UPDATE.REP.LINE.WORK
+*            and RE.UPDT.PRFT.LINE.WORK to actually do the recalc.
+*            These do not write directly to RE.STAT.LINE.CONT, but to
+*            work files (RE.STAT.LINE.(AL or PL).WORK). At the end
+*            RE.STAT.LINE.CONT is rebuilt from these.
+*            A new common block I_RE.COMMON is used to hold the reports
+*            which are being recalculated. Only these reports should now
+*            be checked.
+*
+* 24/07/92 - GB9200720
+*            When rebuilding CONSOLIDATE.PRFT.LOSS the CCY and SIGN
+*            fields can become corrupt
+*
+* 05/10/01 - GLOBUS_BG_100000120
+*            In jbase,FILELOCK gives an error,which disappears
+*            when we initialise jchmod +N .
+*            To avoid this a new subroutine named EB.LOCK.FILE
+*            is been programmed.
+*
+* 24/03/03 - EN_10001832
+*            Multi book - clear files via EB.CLEAR.FILE
+*            Company code in Keys
+*
+* 23/06/06 - CI_10038996
+*            RE.REP.LINE.CALCULATE record ids suffixed with CO.CODE
+*
+* 02/03/07 - EN_10003230
+*            Modified to call DAS to select data.
+*
+* 26/10/07 - CI_10052119
+*            RE.RECALC.REP.LINES is taking long time to finish
+*
+* 27/05/10 - DEFECT 52337 / TASK 52521
+*            RE.REP.LINE.CALCULATE should be deleted once recalculation is done.
+*************************************************************************
+*
+* INSERT routines
+*
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.COMPANY       ;* GLOBUS_BG_100000120   S/E
+    $INSERT I_RE.COMMON
+    $INSERT I_F.RE.STAT.LINE.CONT
+    $INSERT I_F.CONSOLIDATE.ASST.LIAB
+    $INSERT I_F.CONSOLIDATE.PRFT.LOSS
+    $INSERT I_DAS.COMMON
+    $INSERT I_DAS.RE.STAT.LINE.PL.WORK
+    $INSERT I_DAS.RE.STAT.LINE.AL.WORK
+*
+************************************************************************
+*
+MAIN.PARA:
+**********
+*
+* Initialise indicators used in the program
+*
+    GOSUB INITIALISE.VARIABLES
+    IF DICT.ERROR THEN        ;* Dictionary must be Okay
+        TEXT = DICT.ERROR
+        IF RUNNING.UNDER.BATCH THEN
+            GOTO FATAL.ERROR
+        END ELSE
+            CALL REM
+            GOTO MAIN.PARA.EXIT
+        END
+    END
+    BATCH.DETAILS<1> = 3
+*
+* Check required line calculations (ASSET OR PROFIT)
+*
+    GOSUB CHECK.REP.LINE.CALC
+*
+** If running on-line then lock the entire RE.STAT.REP.LINE
+** file so that lines are not updated during the job.
+*
+    IF NOT(RUNNING.UNDER.BATCH) THEN
+        CALL EB.LOCK.FILE('RE.STAT.REP.LINE','RE.RECALC.REP.LINES',RESULT)      ;* GLOBUS_BG_100000120  S
+        IF RESULT THEN
+            TEXT = 'RE.STAT.REP.LINE HAS BEEN LOCKED ALREADY, TRY LATTER'
+            CALL REM
+            RETURN
+        END         ;* GLOBUS_BG_100000120  E
+    END
+*
+* When line calculations required, clear existing consol.keys
+* stored against each report line first
+*
+    IF Y.LINE.CALC.REQD THEN
+        IF RUNNING.UNDER.BATCH THEN
+            CRT
+            CRT "Clearing REP.LINES ":OCONV(TIME(),"MTS")
+        END ELSE
+            CRT @(8,22):"Clearing REP.LINES ":@(-4):
+        END
+        GOSUB CLEAR.REP.LINE.KEYS
+    END
+    IF Y.LINE.CALC.YTD.REQD THEN
+        GOSUB CLEAR.YTD.RECORDS
+    END
+*
+* when asset line calculations are required,select all consol.keys
+* present in CONSOLIDATE.ASST.LIAB file,calculate rep. lines
+* and update RE.STAT.LINE.CONT file
+*
+    IF Y.ASSET.CALC.REQD THEN
+        IF RUNNING.UNDER.BATCH THEN
+            CRT
+            CRT "Recalculating assets ":OCONV(TIME(),"MTS")
+        END
+        GOSUB LIST.ASSET.CONSOL.KEYS
+        GOSUB UPDATE.ASSET.LINES
+        GOSUB REBUILD.STAT.LINE.AL.CONT
+    END
+*
+* when profit line calculations are required,select all consol.keys
+* present in CONSOLIDATE.PRFT.LOSS file,calculate rep. lines
+* and update RE.STAT.LINE.CONT file
+*
+    IF Y.PROFIT.CALC.REQD THEN
+        IF RUNNING.UNDER.BATCH THEN
+            CRT
+            CRT "Recalculating Profit and Loss ":OCONV(TIME(),"MTS")
+        END
+        GOSUB LIST.PROFIT.CONSOL.KEYS
+        GOSUB UPDATE.PROFIT.LINES
+        GOSUB REBUILD.STAT.LINE.PL.CONT
+    END
+*
+MAIN.PARA.EXIT:
+***************
+** Ensure that RE.STAT.REP.LINE is released
+*
+    IF NOT(RUNNING.UNDER.BATCH) THEN
+        DELETE F.LOCKING,'F':R.COMPANY(EB.COM.MNEMONIC):'.LOCKFILE.RE.STAT.REP.LINE'      ;* GLOBUS_BG_100000120  S/E
+    END
+*
+** GB9200947 Clear the RE.COMMON variables so that in a multi company
+** set up all reports are recalculated for subsequent companies
+*
+    C$REPORT.LIST = "" ; C$REPORT.COUNT = ""
+    C$ASSET.OPEN = "" ; C$PROFIT.OPEN = ""
+*
+    BATCH.DETAILS<1> = 2
+    RETURN
+*
+************************************************************************
+******************      END OF MAIN ROUTINE      ***********************
+************************************************************************
+*
+INITIALISE.VARIABLES:
+*********************
+*
+    Y.LINE.CALC.REQD = ""
+    Y.LINE.CALC.YTD.REQD = ""
+    Y.ASSET.CALC.REQD = 1
+    Y.PROFIT.CALC.REQD = 1
+    Y.PROFIT.YTD.REQD = 1
+    TEXT = ""
+    DICT.ERROR = "" ;* Abort if set
+*
+** Check INTERCO PARAMETER to see if we are running in a multi company
+** environment. If we are not we can delete the RE.REP.LINE.CALCULATE
+** records. HY9200777
+*
+    IF R.INTERCO.PARAMETER THEN
+        SINGLE.COMPANY.SETUP = ""
+    END ELSE
+        SINGLE.COMPANY.SETUP = 1
+    END
+*
+    F.RE.STAT.LINE.AL.WORK = ""
+    YF.RE.STAT.LINE.AL.WORK = "F.RE.STAT.LINE.AL.WORK"
+    CALL OPF(YF.RE.STAT.LINE.AL.WORK,F.RE.STAT.LINE.AL.WORK)
+*
+    F.RE.STAT.LINE.PL.WORK = ""
+    YF.RE.STAT.LINE.PL.WORK = "F.RE.STAT.LINE.PL.WORK"
+    CALL OPF(YF.RE.STAT.LINE.PL.WORK,F.RE.STAT.LINE.PL.WORK)
+*
+    F.RE.STAT.LINE.CONT = ""
+    CALL OPF("F.RE.STAT.LINE.CONT",F.RE.STAT.LINE.CONT)
+*
+    F.RE.STAT.REP.LINE = ""
+    CALL OPF("F.RE.STAT.REP.LINE", F.RE.STAT.REP.LINE)
+*
+    DIM YR.SLC(RE.SLC.PROFIT.SIGN)
+*
+** GB9200414
+** Check the dictionaries of RE.STAT.LINE.AL.WORK and
+** RE.STAT.LINE.PL.WORK. The following items should exist
+** REPORT.LINE (BOTH), CON.KEY (BOTH), ASSET.TYPE, PL.CCY
+** All items must be LEFT justified. The dictionary items should
+** be all I-Descriptors as follows:-
+**  REPORT.LINE = FIELD(@ID,"*",1)
+**  CON.KEY = FIELD(@ID,"*",2)
+**  ASSET.TYPE = FIELD(@ID,"*",3) (A&L only)
+**  PL.CCY = FIELD(@ID,"*",3) (P&L only)
+** It is important that these items are present and left justified
+** as the rebuild of STAT.LINE.CONT at the end depends on this
+*
+    YDICT.KEYS = "REPORT.LINE":FM:"CON.KEY":FM:"ASSET.TYPE"
+    YDICT.FILE.ID = "F.RE.STAT.LINE.AL.WORK"
+    GOSUB CHECK.DICTIONARY.ITEM
+    IF DICT.ERROR THEN RETURN ;* No point in carrying on
+    YDICT.KEYS = "REPORT.LINE":FM:"CON.KEY":FM:"PL.CCY"
+    YDICT.FILE.ID = "F.RE.STAT.LINE.PL.WORK"
+    GOSUB CHECK.DICTIONARY.ITEM
+    SEL.CRITERIA = ""         ;* EN_10001832
+*
+INIT.END:
+    RETURN
+*
+***********************************************************************
+*
+CHECK.DICTIONARY.ITEM:
+*********************
+*
+    OPEN "DICT",YDICT.FILE.ID TO YDICT.FILE THEN
+        LOOP
+            REMOVE YDICT.KEY FROM YDICT.KEYS SETTING YY
+        WHILE YDICT.KEY
+            READ YDICT.REC FROM YDICT.FILE,YDICT.KEY THEN
+                IF YDICT.REC<5>[1] NE "L" THEN    ;* Must be left justified
+                    DICT.ERROR = "FIELD '":YDICT.KEY:"' IS NOT LEFT JUSTIFIED IN DICT OF ":YDICT.FILE.ID
+                    YDICT.KEYS = ""
+                END
+            END ELSE
+                DICT.ERROR = "MISSING DICT ITEM '":YDICT.KEY:"' IN ":YDICT.FILE.ID
+                YDICT.KEYS = ""
+            END
+        REPEAT
+    END ELSE
+        DICT.ERROR = "CANNOT OPEN DICTIONARY FOR ":YDICT.FILE.ID
+    END
+*
+    RETURN
+*
+*
+*************************************************************************
+*
+CHECK.REP.LINE.CALC:
+********************
+*
+    Y.REP.CALC.FILE = "F.RE.REP.LINE.CALCULATE"
+    F.RE.REP.LINE.CALCULATE = ""
+    CALL OPF(Y.REP.CALC.FILE,F.RE.REP.LINE.CALCULATE)
+*
+    ASSET.ID = "ASSET":"-":ID.COMPANY
+    READ YREC FROM F.RE.REP.LINE.CALCULATE,ASSET.ID ELSE
+        Y.ASSET.CALC.REQD = ""
+        YREC = ""
+    END
+    Y.ASSET.RPTS.REQD = YREC<1>
+*
+    PROFIT.ID = "PROFIT":"-":ID.COMPANY
+    READ YREC FROM F.RE.REP.LINE.CALCULATE,PROFIT.ID ELSE
+        Y.PROFIT.CALC.REQD = ""
+        YREC = ""
+    END
+    Y.PROFIT.RPTS.REQD = YREC<1>
+*
+    PROFIT.YTD.ID = "PROFIT.YTD":"-":ID.COMPANY
+    READ YREC FROM F.RE.REP.LINE.CALCULATE,PROFIT.YTD.ID ELSE
+        Y.PROFIT.YTD.REQD = ""
+        YREC = ""
+    END
+    Y.YTD.RPTS.REQD = YREC<1>
+*
+    LINKED.BOOKS = ''
+    CALL EB.GET.BRANCH.LIST(R.COMPANY(EB.COM.FINANCIAL.COM), LINKED.BOOKS) ;* Get all the book company id
+    LINKED.BOOKS<-1> = R.COMPANY(EB.COM.FINANCIAL.COM) ;* Include lead company id
+    
+    * Delete the lead company id and its book company id in the work file. 
+    LOOP
+        REMOVE BOOK.COMPANY.ID FROM LINKED.BOOKS SETTING BK.POS
+    WHILE BOOK.COMPANY.ID
+        ASSET.ID = "ASSET":"-":BOOK.COMPANY.ID
+        DELETE F.RE.REP.LINE.CALCULATE,ASSET.ID
+        PROFIT.ID = "PROFIT":"-":BOOK.COMPANY.ID
+        DELETE F.RE.REP.LINE.CALCULATE,PROFIT.ID
+        PROFIT.YTD.ID = "PROFIT.YTD":"-":BOOK.COMPANY.ID
+        DELETE F.RE.REP.LINE.CALCULATE,PROFIT.YTD.ID
+    REPEAT
+
+    IF Y.PROFIT.YTD.REQD THEN
+        Y.LINE.CALC.YTD.REQD = 1
+    END
+    IF Y.ASSET.CALC.REQD OR Y.PROFIT.CALC.REQD THEN
+        Y.LINE.CALC.REQD = 1
+    END
+*
+    RETURN
+*
+*************************************************************************
+*
+CLEAR.REP.LINE.KEYS:
+********************
+*
+    Y.LINE.CONT.FILE = "F.RE.STAT.LINE.CONT"
+    F.RE.STAT.LINE.CONT = ""
+    CALL OPF(Y.LINE.CONT.FILE,F.RE.STAT.LINE.CONT)
+*
+    YCONT.KEYS   = dasAllIds
+    THE.ARGS     = ''
+    TABLE.SUFFIX = ''
+    CALL DAS ('RE.STAT.LINE.CONT', YCONT.KEYS, THE.ARGS, TABLE.SUFFIX)
+
+*
+    REP.LIST = ''
+
+    LOOP
+        REMOVE YID FROM YCONT.KEYS SETTING YDELIM
+*
+        YID.RPT = FIELD(YID,'.',1)
+        Y.SLC.READ = 0
+        IF Y.ASSET.CALC.REQD THEN
+            LOCATE YID.RPT IN Y.ASSET.RPTS.REQD<1,1> SETTING YID.POS THEN
+                LOCATE YID.RPT IN REP.LIST<1> SETTING POS ELSE
+                    REP.LIST := @FM:YID.RPT
+                END
+            END ELSE
+                YID.POS = ""
+            END
+            IF Y.ASSET.RPTS.REQD = "" THEN
+                LOCATE YID.RPT IN REP.LIST<1> SETTING POS ELSE
+                    REP.LIST := @FM:YID.RPT
+                END
+                YID.POS = 1
+            END
+            IF YID.POS <> "" THEN
+                READU Y.LINE.CONT.REC FROM F.RE.STAT.LINE.CONT,YID ELSE NULL
+                Y.SLC.READ = 1
+                Y.LINE.CONT.REC<RE.SLC.ASST.CONSOL.KEY> = ""
+                Y.LINE.CONT.REC<RE.SLC.ASSET.TYPE> = ""
+                Y.LINE.CONT.REC<RE.SLC.MAT.RANGE> = ""
+            END
+        END
+*
+        IF Y.PROFIT.CALC.REQD THEN
+            LOCATE YID.RPT IN Y.PROFIT.RPTS.REQD<1,1> SETTING YID.POS THEN
+                LOCATE YID.RPT IN REP.LIST<1> SETTING POS ELSE
+                    REP.LIST := @FM:YID.RPT
+                END
+            END ELSE
+                YID.POS = ""
+            END
+            IF Y.PROFIT.RPTS.REQD = "" THEN
+                LOCATE YID.RPT IN REP.LIST<1> SETTING POS ELSE
+                    REP.LIST := @FM:YID.RPT
+                END
+                YID.POS = 1
+            END
+
+            IF YID.POS <> "" THEN
+                IF NOT(Y.SLC.READ) THEN
+                    READU Y.LINE.CONT.REC FROM F.RE.STAT.LINE.CONT,YID ELSE NULL
+                    Y.SLC.READ = 1
+                END
+                Y.LINE.CONT.REC<RE.SLC.PRFT.CONSOL.KEY> = ""
+                Y.LINE.CONT.REC<RE.SLC.PROFIT.CCY> = ""
+                Y.LINE.CONT.REC<RE.SLC.PROFIT.SIGN> = ""
+            END
+        END
+*
+        IF Y.SLC.READ THEN
+            WRITE Y.LINE.CONT.REC ON F.RE.STAT.LINE.CONT,YID
+        END
+    UNTIL YDELIM = 0
+    REPEAT
+
+    DEL REP.LIST<1>
+
+    LOOP
+        REMOVE REP.NAME FROM REP.LIST SETTING POS
+    WHILE REP.NAME
+
+        IF Y.ASSET.CALC.REQD THEN
+            FN.CLEAR = YF.RE.STAT.LINE.AL.WORK
+            F.CLEAR = F.RE.STAT.LINE.AL.WORK
+            SEL.CRITERIA = ' WITH @ID LIKE "':"'":REP.NAME:"'":'..."'
+            GOSUB CLEAR.FILE
+        END
+        IF Y.PROFIT.CALC.REQD THEN
+            FN.CLEAR = YF.RE.STAT.LINE.PL.WORK
+            F.CLEAR = F.RE.STAT.LINE.PL.WORK
+            SEL.CRITERIA = ' WITH @ID LIKE "':"'":REP.NAME:"'":'..."'
+            GOSUB CLEAR.FILE
+        END
+    REPEAT
+
+    RETURN
+*
+*************************************************************************
+*
+CLEAR.YTD.RECORDS:
+********************
+*
+    Y.YTD.FILE = "F.RE.PL.YTD.HOLD"
+    F.RE.PL.YTD.HOLD = ""
+    CALL OPF(Y.YTD.FILE,F.RE.PL.YTD.HOLD)
+
+    YYTD.KEYS      =  dasAllIds
+    THE.ARGS       = ''
+    CALL DAS('RE.PL.YTD.HOLD',YYTD.KEYS,THE.ARGS,'')
+
+
+    LOOP
+        REMOVE YID FROM YYTD.KEYS SETTING YDELIM
+*
+        YID.RPT = FIELD(YID,'.',1)
+        LOCATE YID.RPT IN Y.YTD.RPTS.REQD<1,1> SETTING YID.POS ELSE
+            YID.POS = ""
+        END
+        IF YID.POS <> "" THEN
+            DELETE F.RE.PL.YTD.HOLD,YID
+        END
+*
+    UNTIL YDELIM = 0
+    REPEAT
+    RETURN
+*
+LIST.ASSET.CONSOL.KEYS:
+***********************
+*
+    Y.ASST.CON.FILE = "F.CONSOLIDATE.ASST.LIAB"
+    F.CONSOLIDATE.ASST.LIAB = ""
+    CALL OPF(Y.ASST.CON.FILE,F.CONSOLIDATE.ASST.LIAB)
+
+    YCON.KEYS = dasAllIds
+    THE.ARGS = ''
+    TABLE.SUFFIX = ''
+    CALL DAS('CONSOLIDATE.ASST.LIAB', YCON.KEYS,THE.ARGS,TABLE.SUFFIX)
+    NO.AL.SEL = DCOUNT(YCON.KEYS,FM)
+    RETURN
+*
+*************************************************************************
+*
+UPDATE.ASSET.LINES:
+*******************
+*
+** Set up common variables for RECALC
+*
+    C$ASSET.OPEN = ""
+    C$REPORT.COUNT = COUNT(Y.ASSET.RPTS.REQD<1>,VM) + (Y.ASSET.RPTS.REQD<1> NE "")
+    C$REPORT.LIST = Y.ASSET.RPTS.REQD<1>
+*
+    IF RUNNING.UNDER.BATCH THEN
+        CRT NO.AL.SEL:" Consolidate Asset and Liability Selected"
+    END ELSE
+        CRT @(55,22):NO.AL.SEL:" A&L selected":
+    END
+    YCNT = ""
+    LOOP
+        REMOVE YID FROM YCON.KEYS SETTING YDELIM
+        YCNT += 1
+        IF RUNNING.UNDER.BATCH THEN
+            IF MOD(YCNT,100) = 0 THEN
+                CRT "PROCESSED ":YCNT:" ASST&LIAB"
+            END
+        END ELSE
+            IF MOD(YCNT,20) = 0 THEN
+                CRT @(8,22):"Processed ":YCNT:" ASST&LIAB":
+            END
+        END
+*
+        READ Y.ASST.CON.REC FROM F.CONSOLIDATE.ASST.LIAB,YID ELSE NULL
+***!         CALL RE.UPDT.REP.LINE.CONT(YID,Y.ASST.CON.REC<RE.ASL.TYPE>,'A',Y.ASSET.RPTS.REQD)
+        CALL RE.UPDT.REP.LINE.WORK(F.RE.STAT.LINE.AL.WORK, YID, Y.ASST.CON.REC<RE.ASL.TYPE>, "A", Y.ASSET.RPTS.REQD)
+    UNTIL YDELIM = 0
+    REPEAT
+    RETURN
+*
+*************************************************************************
+*
+LIST.PROFIT.CONSOL.KEYS:
+************************
+*
+    Y.PRFT.CON.FILE = "F.CONSOLIDATE.PRFT.LOSS"
+    F.CONSOLIDATE.PRFT.LOSS = ""
+    CALL OPF(Y.PRFT.CON.FILE,F.CONSOLIDATE.PRFT.LOSS)
+
+    YCON.KEYS     = dasAllIds
+    THE.ARGS      = ''
+    TABLE.SUFFIX  = ''
+    CALL DAS('CONSOLIDATE.PRFT.LOSS',YCON.KEYS,THE.ARGS,TABLE.SUFFIX)
+    NO.PL.SEL = DCOUNT(YCON.KEYS,FM)
+
+*
+    RETURN
+*
+*************************************************************************
+*
+UPDATE.PROFIT.LINES:
+********************
+*
+    C$PROFIT.OPEN = ""
+    C$REPORT.COUNT = COUNT(Y.PROFIT.RPTS.REQD<1>,VM) + (Y.PROFIT.RPTS.REQD<1> NE "")
+    C$REPORT.LIST = Y.PROFIT.RPTS.REQD<1>
+*
+    IF RUNNING.UNDER.BATCH THEN
+        CRT NO.PL.SEL:" Consolidate Profit and Loss Selected"
+    END ELSE
+        CRT @(55,22):NO.PL.SEL:" P&L selected":
+    END
+    YCNT = ""
+    LOOP
+        REMOVE YID FROM YCON.KEYS SETTING YDELIM
+        YCNT += 1
+        IF RUNNING.UNDER.BATCH THEN
+            IF MOD(YCNT,100) = 0 THEN
+                CRT "PROCESSED ":YCNT:" ASST&LIAB"
+            END
+        END ELSE
+            IF MOD(YCNT,20) = 0 THEN
+                CRT @(8,22):"Processed ":YCNT:" PRFT&LOSS":
+            END
+        END
+*
+        READ Y.PRFT.CON.REC FROM F.CONSOLIDATE.PRFT.LOSS,YID ELSE NULL
+        YCOUNT = COUNT(Y.PRFT.CON.REC<RE.PTL.CURRENCY>,VM)+1
+        FOR YV = 1 TO YCOUNT
+***!            CALL RE.UPDT.PRFT.LINE.CONT(YID,Y.PRFT.CON.REC<RE.PTL.CURRENCY,YV>,Y.PROFIT.RPTS.REQD)
+            CALL RE.UPDT.PRFT.LINE.WORK(F.RE.STAT.LINE.PL.WORK, YID, Y.PRFT.CON.REC<RE.PTL.CURRENCY,YV>,Y.PROFIT.RPTS.REQD)
+        NEXT
+    UNTIL YDELIM = 0
+    REPEAT
+    RETURN
+*
+*************************************************************************
+REBUILD.STAT.LINE.AL.CONT:
+**************************
+*
+* This routine will rebuild the RE.STAT.LINE.CONT file from the AL
+* WORK file
+*
+    IF RUNNING.UNDER.BATCH THEN
+        CRT "Rebuilding STAT.LINE.CONT for ASSET&LIAB"
+    END ELSE
+        CRT @(8,22):"Rebuilding STAT.LINE.CONT for ASSET&LIAB":@(-4):
+    END
+*
+
+    YAL.IDS     = dasReStatLineAlWorkByReportLineByConKeyByAssetType
+    THE.ARGS     = ''
+    TABLE.SUFFIX = ''
+    CALL DAS('RE.STAT.LINE.AL.WORK',YAL.IDS,THE.ARGS,TABLE.SUFFIX)
+*
+    IF YAL.IDS NE '' THEN
+*
+        YCNT = ""
+        YLAST.REP.LINE = ""
+        YLAST.CON.KEY = ""
+        LOOP
+            REMOVE YID FROM YAL.IDS SETTING YD
+            YCNT += 1
+            IF MOD(YCNT,250) = 0 THEN
+                IF RUNNING.UNDER.BATCH THEN
+                    CRT "Processed ":YCNT
+                END ELSE
+                    CRT @(55,22):"Processed ":YCNT
+                END
+            END
+            YREP.LINE = FIELD(YID,"*",1)
+            YCON.KEY = FIELD(YID,"*",2)
+            YTYPE = FIELD(YID,"*",3,1)
+            YMAT = FIELD(YID,"*",4,1)
+*
+            BEGIN CASE
+            CASE YREP.LINE NE YLAST.REP.LINE      ;* Write the record
+                IF YLAST.REP.LINE NE "" THEN
+                    MATWRITE YR.SLC TO F.RE.STAT.LINE.CONT, YLAST.REP.LINE
+                END
+                MATREADU YR.SLC FROM F.RE.STAT.LINE.CONT, YREP.LINE ELSE MAT YR.SLC = ""
+                YLAST.REP.LINE = YREP.LINE
+                YLAST.CON.KEY = YCON.KEY
+                YR.SLC(RE.SLC.ASST.CONSOL.KEY) = YCON.KEY
+                YR.SLC(RE.SLC.ASSET.TYPE) = YTYPE
+                YR.SLC(RE.SLC.MAT.RANGE) = YMAT
+*
+            CASE YLAST.CON.KEY NE YCON.KEY        ;* Add a new Type
+                YLAST.CON.KEY = YCON.KEY
+                YR.SLC(RE.SLC.ASST.CONSOL.KEY) := VM:YCON.KEY
+                YR.SLC(RE.SLC.ASSET.TYPE) := VM:YTYPE
+                YR.SLC(RE.SLC.MAT.RANGE) := VM:YMAT
+*
+            CASE 1
+                YR.SLC(RE.SLC.ASSET.TYPE) := SM:YTYPE
+                YR.SLC(RE.SLC.MAT.RANGE) := SM:YMAT
+            END CASE
+*
+        UNTIL YID = ""
+        REPEAT
+    END ELSE NULL
+*
+
+    RETURN
+*
+************************************************************************
+REBUILD.STAT.LINE.PL.CONT:
+**************************
+*
+* This routine will rebuild the RE.STAT.LINE.CONT file from the AL
+* WORK file
+*
+    IF RUNNING.UNDER.BATCH THEN
+        CRT "Rebuilding STAT.LINE.CONT for PROFIT&LOSS"
+    END ELSE
+        CRT @(8,22):"Rebuilding STAT.LINE.CONT for PROFIT&LOSS":@(-4):
+    END
+*
+    YPL.IDS      = dasReStatLinePlWorkByReportLineByConKeyByPlCcy
+    THE.ARGS     = ''
+    TABLE.SUFFIX = ''
+    CALL DAS('RE.STAT.LINE.PL.WORK', YPL.IDS,THE.ARGS,TABLE.SUFFIX)
+
+    IF YPL.IDS NE '' THEN
+*
+        YLAST.REP.LINE = ""
+        YLAST.CON.KEY = ""
+        YCNT = ""
+        LOOP
+            REMOVE YID FROM YPL.IDS SETTING YD
+            YCNT += 1
+            IF MOD(YCNT,250) = 0 THEN
+                IF RUNNING.UNDER.BATCH THEN
+                    CRT "Processed ":YCNT
+                END ELSE
+                    CRT @(55,22):"Processed ":YCNT
+                END
+            END
+            YREP.LINE = FIELD(YID,"*",1)
+            YCON.KEY = FIELD(YID,"*",2)
+            YCCY = FIELD(YID,"*",3)
+            YREP.SIGN = FIELD(YID,"*",4)
+*
+            BEGIN CASE
+            CASE YREP.LINE NE YLAST.REP.LINE      ;* Write the record
+                IF YLAST.REP.LINE NE "" THEN
+                    MATWRITE YR.SLC TO F.RE.STAT.LINE.CONT, YLAST.REP.LINE
+                END
+                MATREADU YR.SLC FROM F.RE.STAT.LINE.CONT, YREP.LINE ELSE MAT YR.SLC = ""
+                YLAST.REP.LINE = YREP.LINE
+                YLAST.CON.KEY = YCON.KEY
+                YR.SLC(RE.SLC.PRFT.CONSOL.KEY) = YCON.KEY
+                YR.SLC(RE.SLC.PROFIT.CCY) = YCCY
+                YR.SLC(RE.SLC.PROFIT.SIGN) = YREP.SIGN
+*
+            CASE YLAST.CON.KEY NE YCON.KEY        ;* Add a new type
+                YLAST.CON.KEY = YCON.KEY
+                YR.SLC(RE.SLC.PRFT.CONSOL.KEY) := VM:YCON.KEY
+                YR.SLC(RE.SLC.PROFIT.CCY) := VM:YCCY
+                YR.SLC(RE.SLC.PROFIT.SIGN) := VM:YREP.SIGN
+*
+            CASE 1
+                YR.SLC(RE.SLC.PROFIT.CCY) := SM:YCCY
+                YR.SLC(RE.SLC.PROFIT.SIGN) := SM:YREP.SIGN
+            END CASE
+*
+        UNTIL YID = ""
+        REPEAT
+    END ELSE NULL
+*
+    RETURN
+*
+*************************************************************************
+CLEAR.FILE:
+*==========
+*
+    CALL EB.CLEAR.FILE(FN.CLEAR:FM:SEL.CRITERIA,F.CLEAR)
+    RETURN
+*
+FATAL.ERROR:
+************
+*
+    CALL FATAL.ERROR("RE.RECALC.REP.LINES")
+*
+*************************************************************************
+*
+END

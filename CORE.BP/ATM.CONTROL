@@ -1,0 +1,525 @@
+* Version 3 07/06/01  GLOBUS Release No. 200511 21/10/05
+*-----------------------------------------------------------------------------
+* <Rating>3819</Rating>
+*-----------------------------------------------------------------------------
+      SUBROUTINE ATM.CONTROL
+*=================================================================================================
+*
+* Routine invoked from EB.PHANTOM to control communication & transaction processing to an ATM
+* switch.
+* This is a generic ATM Controller hanling management of communications
+* and the EB.PHANTOM record. The following routines are soft and are defined
+* in the EB.PHANTOM record with these values:
+*   ATM.START.EXE     - Command to be executed at start
+*   ATM.STOP.EXE      - Command to be executed at shutdown
+*   ATM.HANDLER.RTN   - Name of message handler routine - must be defined
+*   ATM.OPEN.RTN      - Name of routine called at communication opening
+*   ATM.VERIFY.RTN    - Name of routine to verify parameters and intialise any local common
+*   ATM.LOG           - Name of the ATM LOG file to be updated
+*   ATM.LOG.LEVEL     - Can be set to ALL to log all communication rather than exceptions
+*   ATM.ATE.DEV       - Name of asynchronous device (not used currently)
+*
+*=================================================================================================
+*MODIFICATIONS
+**************
+* 11/09/02 - GLOBUS_EN_10001099
+*          Conversion Of all Error Messages to Error Codes
+*
+* 16/06/03 - EN_10001845
+*            Replace read of SPF with EB.READ.SPF
+*************************************************************************************************
+$INSERT I_COMMON
+$INSERT I_EQUATE
+$INSERT I_F.EB.PHANTOM
+$INSERT I_F.ACCOUNT.CLASS
+$INSERT I_ATM.COMMON
+$INSERT I_F.USER
+$INSERT I_F.SPF
+*
+*================================================================================================
+*
+      GOSUB INITIALISATION
+      GOSUB START.COMMUNICATION
+*
+      LOOP
+         GOSUB TEST.ABORT
+      UNTIL ABORT.PROCESS
+         ATM.MESSAGE = ""
+         GOSUB CHECK.BALANCE.UPDATE
+         GOSUB READ.MESSAGE
+         IF ATM.MESSAGE THEN
+***!            PRINT "*** Message Received"
+***!            PRINT ATM.MESSAGE
+***!            PRINT
+            GOSUB PROCESS.MESSAGE
+***!            PRINT "*** Message Returned"
+***!            PRINT ATM.MESSAGE
+***!            PRINT
+***!            PRINT 'ETEXT ' :ETEXT
+***!            PRINT
+            GOSUB WRITE.MESSAGE
+         END
+      REPEAT
+*
+      GOSUB RUN.BALANCE.UPDATE           ; * Just before closing run balance upd
+      GOSUB CLOSE.COMMUNICATION
+*
+      RETURN
+*==============================================================================================
+INITIALISATION:
+* Extract details from the EB.PHANTOM record.
+* Update it with the last message processed and any error message
+* causing a shutdown
+*
+      CALL OPF("F.ACCOUNT", F.ACCOUNT)
+      CALL OPF("F.CARD.ISSUE", F.CARD.ISSUE)
+      CALL OPF("F.CARD.ISSUE.ACCOUNT", F.CARD.ISSUE.ACCOUNT)
+      CALL OPF("F.CUSTOMER", F.CUSTOMER)
+      CALL OPF("F.LIMIT", F.LIMIT)
+      CALL OPF("F.ACCOUNT.STATEMENT", F.ACCOUNT.STATEMENT)
+      CALL OPF("F.CHEQUE.ISSUE", F.CHEQUE.ISSUE)
+      CALL OPF("F.TRANSACTION", F.TRANSACTION)
+      CALL OPF("F.ACCOUNT.CLASS", F.ACCOUNT.CLASS)
+      CALL OPF('F.CATEG.INT.ACCT', F.CATEG.INT.ACCT)
+      CALL OPF("F.EB.PHANTOM", F.EB.PHANTOM)
+*
+      EB.PHANTOM.ID = ID.NEW
+      MATREADU R.NEW FROM F.EB.PHANTOM, EB.PHANTOM.ID ELSE
+         TEXT = "Cannot read EB.PHANTOM record &":@FM:EB.PHANTOM.ID
+         GOTO FATAL.ERROR
+      END
+*
+      LOCATE "ATM.LOG" IN R.NEW(GTS.RUN.PARAM)<1,1> SETTING LPOS THEN
+         IF R.NEW(GTS.RUN.VALUE)<1,LPOS> THEN
+            ATM.LOG.NAME = R.NEW(GTS.RUN.VALUE)<1,LPOS>
+            UPDATE.LOG = 1
+            OPENSEQ "&UFD&", ATM.LOG.NAME TO ATM.LOG.FILE ELSE
+               WEOFSEQ ATM.LOG.FILE      ; * Create file
+            END
+            SEEK ATM.LOG.FILE,0,2 ELSE NULL        ; * Move to end of file
+            WRITESEQ 'Started at ':TIMEDATE() TO ATM.LOG.FILE ELSE NULL
+         END
+*
+         LOCATE "ATM.LOG.LEVEL" IN R.NEW(GTS.RUN.PARAM)<1,1> SETTING POS THEN
+            LOG.LEVEL = R.NEW(GTS.RUN.PARAM)<1,POS>
+         END ELSE
+            LOG.LEVEL = ''
+         END
+      END
+*
+** Look for optional start and stop commands to execute
+*
+      LOCATE "ATM.START.EXE" IN R.NEW(GTS.RUN.PARAM)<1,1> SETTING POS THEN
+         START.EXE = R.NEW(GTS.RUN.VALUE)<1,POS>
+      END ELSE
+         START.EXE = ''
+      END
+*
+      LOCATE "ATM.STOP.EXE" IN R.NEW(GTS.RUN.PARAM)<1,1> SETTING POS THEN
+         END.EXE = R.NEW(GTS.RUN.VALUE)<1,POS>
+      END ELSE
+         END.EXE = ""
+      END
+*
+      LOCATE "ATM.ATE.DEV" IN R.NEW(GTS.RUN.PARAM)<1,1> SETTING POS THEN
+         ATM.DEV = R.NEW(GTS.RUN.VALUE)<1,POS>     ; * Device for Asynch connection
+      END ELSE
+         ATM.DEV = ''
+      END
+*
+      LOCATE "ATM.HANDLER.RTN" IN R.NEW(GTS.RUN.PARAM)<1,1> SETTING POS THEN
+         HANDLER.RTN = R.NEW(GTS.RUN.VALUE)<1,POS>
+      END ELSE                           ; * Can't do much without the handler routine so quit
+         TEXT = "No Handler routine specified"
+         GOTO FATAL.ERROR
+         HANDLER.RTN = ''
+      END
+*
+      LOCATE "ATM.VERIFY.RTN" IN R.NEW(GTS.RUN.PARAM)<1,1> SETTING POS THEN
+         VERIFY.RTN = R.NEW(GTS.RUN.VALUE)<1,POS>
+      END ELSE
+         VERIFY.RTN = ''
+      END
+*
+      LOCATE "ATM.OPEN.RTN" IN R.NEW(GTS.RUN.PARAM)<1,1> SETTING POS THEN
+         OPEN.RTN = R.NEW(GTS.RUN.VALUE)<1,POS>
+      END ELSE
+         OPEN.RTN = ''
+      END
+*
+      LOCATE "ATM.CLOSE.RTN" IN R.NEW(GTS.RUN.PARAM)<1,1> SETTING POS THEN
+         CLOSE.RTN = R.NEW(GTS.RUN.VALUE)<1,POS>
+      END ELSE
+         CLOSE.RTN = ''
+      END
+*
+      VERIFIED.PARAMS = ''               ; * Set to 1 once parameters have been checked
+      PREVIOUS.TIME = ""                 ; * Used to see if we've changed date
+      ERR.OUT.PIPE = ''                  ; * Communication out
+      ERR.IN.PIPE = ''                   ; * In pipe
+*
+      IN.PIPE = R.NEW(GTS.GLOBUS.IN.PIPE)
+      OUT.PIPE = R.NEW(GTS.GLOBUS.OUT.PIPE)
+      POLL.TIME = R.NEW(GTS.SLEEP.SECS)  ; * Time to wait on pipe before checking abort
+      TIMEOUT.SECS = R.NEW(GTS.TIMEOUT.SECS)
+      ABORT.PROCESS = ""
+      ETEXT = ""
+*
+** Write back to EB.PHANTOM to show the correct status
+*
+      RUN.MODE = R.NEW(GTS.RUN.MODE)
+      R.NEW(GTS.STATUS) = "ACTIVE"
+      MATWRITE R.NEW TO F.EB.PHANTOM, EB.PHANTOM.ID
+*
+***!      IF UPDATE.LOG THEN
+***!         EXECUTE "COMO ON ":EB.PHANTOM.ID
+***!      END
+*
+      RETURN
+*==============================================================================================
+START.COMMUNICATION:
+* Open the pipes and establish a connection with the switch
+* Execute optional starting procedure
+*
+      IF ATM.DEV THEN                    ; * Asynchronous communications
+*
+         OPENSEQ ATM.DEV TO F.IN.PIPE ELSE
+            ERR.IN.PIPE = 1 ; ERR.OUT.PIPE = 1
+            TEXT = "Cannot open device & for processing":FM:ATM.DEV
+            GOTO FATAL.ERROR
+         END
+*
+         F.OUT.PIPE = F.IN.PIPE          ; * Output through this device
+*
+      END ELSE
+*
+         OPENSEQ IN.PIPE TO F.IN.PIPE ELSE
+            ERR.IN.PIPE = 1
+            TEXT = "Cannot open in pipe &":@FM:IN.PIPE
+            GOTO FATAL.ERROR
+         END
+*
+         OPENSEQ OUT.PIPE TO F.OUT.PIPE ELSE
+            ERR.OUT.PIPE = 1
+            TEXT = "Cannot open out pipe &":@FM:OUT.PIPE
+            GOTO FATAL.ERROR
+         END
+*
+      END
+*
+** Flush the in pipe
+*
+      FLUSHED = ""
+      TIMEOUT F.IN.PIPE,1
+      LOOP UNTIL FLUSHED
+         READSEQ FLUSHIT FROM F.IN.PIPE ELSE FLUSHED = 1
+      REPEAT
+*
+      IF OPEN.RTN THEN
+         V$ERROR = ''
+         CALL @OPEN.RTN(F.IN.PIPE, F.OUT.PIPE, V$ERROR)
+         IF V$ERROR THEN
+            ETEXT = V$ERROR
+         END
+      END
+*
+      IF START.EXE THEN
+         EXECUTE START.EXE
+      END
+*
+      RETURN
+*
+*=======================================================================
+CLOSE.COMMUNICATION:
+*
+      IF CLOSE.RTN THEN
+         V$ERROR = ''
+         CALL @CLOSE.RTN(F.IN.PIPE, F.OUT.PIPE, V$ERROR)
+         IF V$ERROR THEN
+            ETEXT = V$ERROR
+         END
+      END
+      IF NOT(ERR.IN.PIPE) THEN
+         CLOSESEQ F.IN.PIPE
+         IF NOT(ERR.OUT.PIPE) THEN CLOSESEQ F.OUT.PIPE
+      END
+*
+      IF END.EXE THEN
+         EXECUTE END.EXE
+      END
+*
+      IF UPDATE.LOG THEN
+         WRITESEQ "Stopped at ":TIMEDATE() TO ATM.LOG.FILE ELSE NULL
+         WRITESEQ STR('-',80) TO ATM.LOG.FILE ELSE NULL
+         WRITESEQ CHARX(12) TO ATM.LOG.FILE ELSE NULL
+         CLOSESEQ ATM.LOG.FILE
+***!         EXECUTE "COMO OFF"
+      END
+*
+      RETURN
+*========================================================================
+TEST.ABORT:
+* Check to see if the EB.PHANTOM record has been set to 'stop' - used
+* when the program is running in background mode.
+*
+      READU R.EB.PHANTOM FROM F.EB.PHANTOM, EB.PHANTOM.ID ELSE
+         TEXT = "Cannot read EB.PHANTOM record &":@FM:EB.PHANTOM.ID
+         GOTO FATAL.ERROR
+      END
+*
+      CALL EB.READ.SPF
+*
+      IF R.EB.PHANTOM<GTS.PHANT.STOP.REQ>[1,1]= "S" OR R.SPF.SYSTEM<SPF.OP.MODE> = 'B' THEN          ; * User has stopped us
+         ABORT.PROCESS = 1               ; * Signal stop
+         R.EB.PHANTOM<GTS.RUN.STATUS> = 'MANUAL SHUTDOWN'
+         R.EB.PHANTOM<GTS.STATUS> = 'CLOSED'
+         WRITE R.EB.PHANTOM TO F.EB.PHANTOM, EB.PHANTOM.ID
+      END ELSE
+*
+         RELEASE F.EB.PHANTOM, EB.PHANTOM.ID
+*
+         ETEXT = ''
+         IF NOT(VERIFIED.PARAMS) THEN
+            GOSUB CHECK.ACCOUNTING.PARAMS
+            VERIFIED.PARAMS = 1
+         END
+*
+** If an error iis returned in ETEXT, for example the ATM account
+** cannot be opened, shutdown and record the reason why
+*
+         IF ETEXT THEN
+            ABORT.PROCESS = 1
+            YTXT = ETEXT
+            GOSUB UPDATE.EB.PHANTOM.ERROR
+         END
+*
+         IF RUN.MODE = 'INTERACTIVE' THEN
+***!         ABORT.YN = ''
+***!         CALL TXTINP('ABORT Y/NO', '8', '22', '3', '':FM:'Y_NO')
+***!         IF COMI = 'Y' THEN
+***!            ABORT.PROCESS = 1
+***!            R.EB.PHANTOM<GTS.RUN.STATUS> = 'MANUAL SHUTDOWN'
+***!            R.EB.PHANTOM<GTS.STATUS> = 'CLOSED'
+***!            WRITE R.EB.PHANTOM TO F.EB.PHANTOM, EB.PHANTOM.ID
+***!         END
+         END
+*
+      END
+*
+      RETURN
+*========================================================================
+READ.MESSAGE:
+* Read a message from the pipe
+*
+*
+      ATM.MESSAGE = ""
+***!      READBLK ATM.MESSAGE FROM F.IN.PIPE, MSG.SIZE ELSE      ; * ATM Message must be fixed length
+      TIMEOUT F.IN.PIPE, POLL.TIME
+      READSEQ ATM.MESSAGE FROM F.IN.PIPE ELSE
+         ATM.MESSAGE = ""
+      END
+*
+      RETURN
+*========================================================================
+PROCESS.MESSAGE:
+* Send the message to the message handler for processing
+*
+      IN.MESSAGE = ATM.MESSAGE           ; * Store for reporting etc
+      EXCEPTION = ''                     ; *  Returned set if exception log to be raised
+      LOG.MESSAGE = ''                   ; * Returned set if the message is to be logged
+      CALL @HANDLER.RTN(ATM.MESSAGE, EXCEPTION, LOG.MESSAGE)
+*
+      BEGIN CASE
+         CASE LOG.MESSAGE AND NOT(EXCEPTION)
+            GOSUB UPDATE.LOG
+         CASE EXCEPTION
+            GOSUB UPDATE.EXCEPTION.LOG
+            GOSUB UPDATE.LOG
+         CASE LOG.LEVEL = 'ALL'          ; * Log everything
+            GOSUB UPDATE.LOG
+      END CASE
+*
+      READU PHANT.REC FROM F.EB.PHANTOM, EB.PHANTOM.ID ELSE
+         TEXT = "Cannot read EB.PHANTOM record &":@FM:EB.PHANTOM.ID
+         GOTO FATAL.ERROR
+      END
+      PHANT.REC<GTS.RUN.STATUS> = R.EB.PHANTOM<GTS.RUN.STATUS>         ; * Put the latest back
+      WRITE PHANT.REC TO F.EB.PHANTOM, EB.PHANTOM.ID
+*
+      RETURN
+*
+*========================================================================
+CHECK.BALANCE.UPDATE:
+*===================
+** See if we need to start a balance update
+** Reset the times if we've gone into the next day, as the previous
+** days processing will have deleted them
+*
+      CURRENT.TIME = TIME()
+      IF PREVIOUS.TIME GT CURRENT.TIME THEN        ; * Gone into next day
+         REFRESH.TIMES = STORE.REFRESH.TIMES
+      END
+      PREVIOUS.TIME = CURRENT.TIME
+      IF REFRESH.TIMES THEN
+         IF CURRENT.TIME GT REFRESH.TIMES<1> THEN
+            DEL REFRESH.TIMES<1>         ; * Make sure we don't run again
+            GOSUB RUN.BALANCE.UPDATE
+         END
+      END
+*
+      RETURN
+*
+*=======================================================================
+WRITE.MESSAGE:
+* Write the message back to the switch
+*
+      WRITESEQ ATM.MESSAGE ON F.OUT.PIPE THEN
+         FLUSH F.OUT.PIPE ELSE NULL      ; * Ensure message is sent
+      END ELSE
+         TEXT = "Cannot write to outward pipe &":@FM:OUT.PIPE
+         GOTO FATAL.ERROR
+      END
+*
+      RETURN
+*
+*========================================================================
+CHECK.ACCOUNTING.PARAMS:
+*======================
+** Also that the record U-ATM is defined for the other side of the txns
+** in ACCOUNT.CLASS and that there is an account defined for that category
+** The ATM account category is a user defined ACCOUNT.CLASS record
+** U-ATM and also that an account has been opened
+*
+      READ ATM.ACCT.CLASS FROM F.ACCOUNT.CLASS, 'U-ATM' ELSE
+         ETEXT ='AT.RTN.CANT.READ.ACCOUNT.CLASS.UATM'
+         GOTO CHECK.EXIT
+      END
+*
+      ATM.ACCT.CAT = ATM.ACCT.CLASS<AC.CLS.CATEGORY>
+      READ CATEG.ACCT FROM F.CATEG.INT.ACCT, ATM.ACCT.CAT ELSE
+         ETEXT ='AT.RTN.CANT.FIND.AN.AC.CAT':FM:ATM.ACCT.CAT
+         GOTO CHECK.EXIT
+      END
+*
+** Build an array of run times. If the system time exceeds the run time then
+** start the balance update, then remove it from the list to prevent it
+** running every time
+*
+      LOCATE "ATM.BAL.REFRESH" IN R.EB.PHANTOM<GTS.RUN.PARAM,1> SETTING POS THEN
+         REFRESH.TIMES = TRIM(R.EB.PHANTOM<GTS.RUN.VALUE,POS>)
+         CONVERT " " TO FM IN REFRESH.TIMES
+         IF REFRESH.TIMES THEN
+            REFRESH.TIMES = ICONVS(REFRESH.TIMES,"MT")
+            IF STATUS() NE 0 THEN
+               ETEXT ="AT.RTN.INVALID.TIME.SPECIFIED"
+               GOTO CHECK.EXIT
+            END ELSE
+               READ BAL.REC FROM F.EB.PHANTOM, "ATM.BALANCE.UPLOAD" ELSE
+                  REFRESH.TIMES = ""
+               END
+            END
+         END
+      END ELSE
+         REFRESH.TIMES = ""
+      END
+      STORE.REFRESH.TIMES = REFRESH.TIMES          ; * Used to reset if we run over midnight
+*
+** Perform interface specific validation such as transaction codes
+** accounts etc. This is defined in the VERIFY.RTN
+*
+      IF VERIFY.RTN THEN
+         V$ERROR = ''
+         CALL @VERIFY.RTN(V$ERROR)
+         IF V$ERROR THEN ETEXT = V$ERROR ; GOTO CHECK.EXIT
+      END
+*
+CHECK.EXIT:
+      RETURN
+*
+*========================================================================
+UPDATE.EXCEPTION.LOG:
+*====================
+** Create a record in exception log if the message is rejected from
+** Globus
+*
+      EXP.TEXT = ''
+      IF ETEXT NE '' THEN
+         EXP.TEXT = ETEXT
+      END ELSE
+         EXP.TEXT = TEXT
+      END
+      IF INDEX(EXP.TEXT,"&",1) THEN CALL TXT(EXP.TEXT)
+      ATM.NAME = EXCEPTION<1>
+      CALL EXCEPTION.LOG("U", "ATM", "ATM.CONTROL", "ATM INTERFACE", EXCEPTION<2>, EXP.TEXT, ATM.NAME, LOG.MESSAGE, "","Rejected ATM message",R.USER<EB.USE.DEPARTMENT.CODE>)
+*
+      RETURN
+*
+*
+*========================================================================
+UPDATE.LOG:
+*=========
+* Only record message content before and after where the message is
+* rejected by Globus. Or a reversal by Switchware
+*
+      IF UPDATE.LOG THEN
+         WRITESEQ 'MESSAGE ':LOG.MESSAGE TO ATM.LOG.FILE ELSE NULL
+         WRITESEQ 'Original Messge' TO ATM.LOG.FILE ELSE NULL
+         WRITESEQ IN.MESSAGE TO ATM.LOG.FILE ELSE NULL
+         WRITESEQ 'Returned Message' TO ATM.LOG.FILE ELSE NULL
+         WRITESEQ ATM.MESSAGE TO ATM.LOG.FILE ELSE NULL
+         WRITESEQ "Globus Error / Override " TO ATM.LOG.FILE ELSE NULL
+         IF ETEXT THEN
+            YTXT = ETEXT
+            IF INDEX(YTXT,'&',1) THEN CALL TXT(YTXT)
+            WRITESEQ YTXT TO ATM.LOG.FILE ELSE NULL
+         END ELSE
+            YTXT = TEXT
+            IF INDEX(YTXT,'&',1) THEN CALL TXT(YTXT)
+            IF YTXT THEN WRITESEQ YTXT TO ATM.LOG.FILE ELSE NULL
+         END
+         WRITESEQ '*** End of Message ***' TO ATM.LOG.FILE ELSE NULL
+         WRITESEQ CHARX(12) TO ATM.LOG.FILE ELSE NULL
+         FLUSH ATM.LOG.FILE ELSE NULL
+      END
+*
+      RETURN
+*
+*========================================================================
+RUN.BALANCE.UPDATE:
+*===================
+** Run balance upload when ATM phantom is comming down.
+*
+      EXECUTE "PHANTOM EX EB.PHANTOM.PH ":OPERATOR:" ATM.BALANCE.UPLOAD"
+      IF UPDATE.LOG THEN                 ; * Log Balance update
+         WRITESEQ "Balance Upload initiated at ":TIMEDATE() TO ATM.LOG.FILE ELSE NULL
+         WRITESEQ "" TO ATM.LOG.FILE ELSE NULL
+         FLUSH ATM.LOG.FILE ELSE NULL
+      END
+*
+      RETURN
+*
+*=======================================================================
+UPDATE.EB.PHANTOM.ERROR:
+*=======================
+** Make sure EB.PHANTOM is tidied up when there are errors
+*
+      CALL TXT(YTXT)                     ; * Translate error
+      IF NOT(R.EB.PHANTOM) THEN MATBUILD R.EB.PHANTOM FROM R.NEW
+      R.EB.PHANTOM<GTS.RUN.STATUS> = "SHUTDOWN ERROR - ":YTXT
+      R.EB.PHANTOM<GTS.STATUS> = 'CLOSED'
+      WRITE R.EB.PHANTOM TO F.EB.PHANTOM,EB.PHANTOM.ID
+*
+      RETURN
+*
+*========================================================================
+FATAL.ERROR:
+* Close pipes, signal phantom closed and log error
+*
+      GOSUB CLOSE.COMMUNICATION
+      YTXT = TEXT ; SAVE.TXT = TEXT
+      GOSUB UPDATE.EB.PHANTOM.ERROR
+      TEXT = SAVE.TXT
+      CALL FATAL.ERROR("ATM.CONTROL.USW")
+*
+*========================================================================
+   END

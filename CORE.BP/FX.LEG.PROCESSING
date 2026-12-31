@@ -1,0 +1,654 @@
+* Version 26 15/05/01  GLOBUS Release No. G12.0.00 29/06/01
+*-----------------------------------------------------------------------------
+* <Rating>-17</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE FX.LEG.PROCESSING(I.LIST,A.LIST,SWAP.LIMITS.UPDATED,RETURN.CODE)
+*
+*                     SUBROUTINE TO HANDLE LEG PROCESSING
+*                     CALLED FROM MAIN INPUT MODULE
+*                     FOREIGN.EXCHANGE
+*
+*                     SPEC REF :-    FX00113
+*
+*          Routine revamped on 28/06/87
+*
+********************************************************************
+* Program Changes
+*
+* 31/10/97 - GB9701275
+*            Allow for Unauthorised Swap contracts to be amended
+*            under a Zero aurhoriser Version.
+*
+* 09/07/98 - GB9800836
+*            Cater for new reval type SF.
+*
+* 03/22/01 - GB0100805
+*            Replace all MATCHES "3A9N" within any GLOBUS
+*            routine with a call to INT.ACC to test whether it is an
+*            internal account in multibook or non-multibook.
+*
+* 17/07/02  - CI_10002712
+*             Correction CD for CI_10002271
+*
+* 23/09/02 - GLOBUS_EN_10001203
+*          Conversion Of all Error Messages to Error Codes
+*
+* 19/06/03 - CI_10010045
+*            Field TREASURY.CUSTOMER not defaulting
+*            to 2nd LEG from 1st LEG.
+*
+* 31/12/04 - CI_10025994
+*            FX-Swap,revaluation type IN accrual entries problem.
+*
+* 08/01/05 - EN_10002374
+*            Browser Problem - Not able to input forex swap second leg.
+*
+* 16/03/05 - CI_10028332
+*            unable to place and commit the forex swap records on hold
+*            through browser.
+*
+* 19/07/05 - CI_10032428
+*            System does not allow to amend the second leg when in 'INAU'
+*
+* 10/05/06 - BG_100011213
+*            Even though value in the audit field RECORD.STATUS is changed, it is
+*            not getting reflected when passed from browser. As a result the system
+*            fatals out when trying to commit the second leg of the FX-Swap record
+*            through browser.
+*
+* 15/08/07 - GLOBUS_BG_100014919
+*            Mark the request as successful if the first leg has
+*            been written to the static cache file.  Otherwise
+*            OFS.BULK.MANAGER will roll-back the request believing it
+*            to have failed.  This causes the second leg commit to
+*            fail because the first leg is not on disk.
+*
+* 16/10/07 - BG_100015478
+*            Editing a FX Swap record does not display the contents of
+*            Second Leg correctly.
+*
+* 06/02/08 - BG_100017002
+*            FX-SW opens 2ndleg with non inputtable value date fields when inputted 
+*            through version.
+*
+* 16/09/10 - Defect 84442 / Task-87290
+*            Unable to commit the second leg when retrieved from HOLD, system raises the error msg
+*            cannot precede first leg for value dates.
+*            When amendments are made to first after retrieving from HOLD, the recalculated amounts
+*            were not reflected in second leg.
+*  
+********************************************************************
+*
+    $INSERT I_COMMON
+    $INSERT I_FX.COMMON
+*$INSERT I_F.FOREIGN.EXCHANGE
+    $INSERT I_F.FOREX
+    $INSERT I_LEG.WORK.AREA
+    $INSERT I_EQUATE
+    $INSERT I_F.VERSION
+    $INSERT I_GTS.COMMON      ;* EN_10002374 S
+    $INSERT I_F.OFS.SOURCE    ;* EN_10002374 E
+*
+    GOSUB INITIALISE
+    IF TO.BE.AMENDED THEN
+        IF PGM.VERSION # "" AND R.VERSION(EB.VER.NO.OF.AUTH) = 0 THEN
+        END ELSE
+            CALL FX.AMEND.LEG(I.LIST,A.LIST,SWAP.LIMITS.UPDATED,RETURN.CODE)
+            GOSUB RETURN.TO.CALLER
+            RETURN
+        END
+    END
+    GOSUB MAIN.PROCESS
+
+    RETURN
+
+**********************
+MAIN.PROCESS:
+**********************
+*
+*     possibly new input - needs more legs
+*
+    RETURN.CODE = 99
+    IF GTS.SESSION AND NOT(LEG.1.ON.HOLD) THEN    ;* CI_10028332 S/E
+        SWAP.LEG.ID = R.NEW(FX.SWAP.REF.NO)<1,1>  ;* EN_10002374 S/E
+    END
+*    SWAP.LEG.ID contains IDs of the legs processed so far
+    NO.OF.LEGS = COUNT(SWAP.LEG.ID,VM)+(SWAP.LEG.ID#"")
+
+    IF GTS.SESSION AND REC.STATUS.INAU AND R.NEW(FX.SWAP.REF.NO)<1,1> EQ ID.NEW THEN
+        LEG.NO = NO.OF.LEGS
+    END ELSE
+* A. For normal input of both the legs, increase LEG.NO to +1
+* B. Input in INAU, increase LEG.NO TO +1, for processing during the second leg ONLY.
+        LEG.NO = NO.OF.LEGS + 1
+    END
+    BEGIN CASE
+*    Decide which leg is being processed
+*
+    CASE LEG.NO = 1
+        GOSUB FIRST.LEG
+
+    CASE OTHERWISE
+        GOSUB SEC.AND.SUB.SW
+
+    END CASE
+
+    IF RETURN.MODE = 1 THEN
+        RETURN
+    END
+
+RETURN.TO.CALLER:
+*
+*       Go back to calling routine
+*
+    IF TEXT='NO' THEN         ;* override condition refused during 'FX.END.LEG.PROCESSING'
+        IF NOT(TO.BE.AMENDED) THEN      ;* overries from 'FX.AMEND.LEG' handled seperately
+            GOSUB OVERRIDES.REFUSED     ;* special conditions apply if accounting overrides etc are refused
+        END
+    END ELSE
+        IF RETURN.CODE AND RETURN.CODE # 99 THEN
+*    Restore TOTALS in case of error
+            TOTALS<1> = TOTALS<1> - R.NEW(FX.AMOUNT.BOUGHT)
+            TOTALS<2> = TOTALS<2> - R.NEW(FX.AMOUNT.SOLD)
+        END
+    END
+    RETURN.MODE = 1
+
+    RETURN
+
+**********************
+ACCRUAL.DATA:
+**********************
+*
+* GB9800836
+* Store the Swap p&l temporarily in field TOTAL.INT.BOUGHT
+* so that fx.accruals can work out the accrual data.
+* DR = profit; CR = loss
+*
+    BEGIN CASE
+    CASE R.NEW(FX.REVALUATION.TYPE) NE 'SF'
+        NULL
+    CASE R.NEW(FX.SWAP.BASE.CCY) EQ R.NEW(FX.CURRENCY.SOLD)
+        R.NEW(FX.TOTAL.INT.BOUGHT) = MAT.LEG(1,FX.AMOUNT.SOLD) - R.NEW(FX.AMOUNT.BOUGHT)
+    CASE R.NEW(FX.SWAP.BASE.CCY) EQ R.NEW(FX.CURRENCY.BOUGHT)
+* Pass the swap p&l to fx.accruals
+        R.NEW(FX.TOTAL.INT.BOUGHT) = R.NEW(FX.AMOUNT.SOLD) - MAT.LEG(1,FX.AMOUNT.BOUGHT)
+    END CASE
+*
+    CALL FX.ACCRUALS(RETURN.CODE)
+
+    RETURN
+*************************
+END.LEG.PROCESS:
+*************************
+
+    RETURN.CODE = 0
+    CALL FX.END.LEG.PROCESSING(I.LIST,A.LIST,SWAP.LIMITS.UPDATED,RETURN.CODE)
+
+    RETURN
+*
+*-----OVERRIDES REFUSED--------------------------------------------------
+*
+*****************************
+OVERRIDES.REFUSED:
+*****************************
+
+    LOCATE ID.NEW IN SWAP.LEG.ID<1,1> SETTING VMC ELSE
+        VMC=0
+    END
+
+    BEGIN CASE
+    CASE VMC=LEG.NO ;* override applies to current leg
+        SWAP.LEG.ID=DELETE(SWAP.LEG.ID,1,VMC,0)   ;* restores (input) conditions prior to re-validation
+        R.NEW(FX.SWAP.REF.NO)=SWAP.LEG.ID
+    CASE VMC        ;* override applies to a previous leg
+        FOR I=VMC TO LEG.NO
+            SWAP.LEG.ID=DELETE(SWAP.LEG.ID,1,VMC,0)
+            MAT.ID(I)=''
+            FOR FLD.NO=1 TO V ; MAT.LEG(I,FLD.NO)='' ; NEXT FLD.NO
+        NEXT I
+        R.NEW(FX.SWAP.REF.NO)=SWAP.LEG.ID
+        SWAP.LEG.NO=VMC
+    END CASE
+    IF VMC > 1 THEN ;* override on forward leg (restore totals)
+        TOTALS=''
+        FOR I=2 TO VMC
+            IF I=VMC THEN
+                TOTALS<1>=TOTALS<1>+R.NEW(FX.AMOUNT.BOUGHT)
+                TOTALS<2>=TOTALS<2>+R.NEW(FX.AMOUNT.SOLD)
+            END ELSE
+                TOTALS<1>=TOTALS<1>+MAT.LEG(I,FX.AMOUNT.BOUGHT)
+                TOTALS<2>=TOTALS<2>+MAT.LEG(I,FX.AMOUNT.SOLD)
+            END
+        NEXT I
+    END ELSE        ;* clear totals
+        TOTALS=''
+    END
+
+    RETURN
+
+*****************************
+GET.LAST.RECORD:
+*****************************
+    REC.ID=SWAP.LEG.ID<1,NO.OF.LEGS>
+    IF REC.ID # MAT.ID(NO.OF.LEGS) THEN
+        RETURN.CODE = 2
+        E ="FX.RTN.LEG.NOT.STORED":FM: REC.ID
+        CALL ERR
+        RETURN
+    END
+    IF R.NEW(FX.CURRENCY.MARKET) # MAT.LEG(NO.OF.LEGS,FX.CURRENCY.MARKET) OR R.NEW(FX.POSITION.TYPE.BUY) # MAT.LEG(NO.OF.LEGS,FX.POSITION.TYPE.BUY) THEN
+*
+*    Currency market and/or pos type
+*    have changed   -   error
+*
+        E ="FX.RTN.POS.TYPE.AND/OR.CCY.MKTS.DIFFER.BETWEEN.LEGS"
+        RETURN.CODE = 3
+    END
+
+    RETURN
+
+*******************
+STORE.LEG:
+********************
+*     Store the current leg and obtain next leg id
+*
+    FOR FLD.NO = 1 TO V
+        MAT.LEG(LEG.NO,FLD.NO) = R.NEW(FLD.NO)
+    NEXT FLD.NO
+    MAT.ID(LEG.NO) = ID.NEW
+    SWAP.LEG.ID<1,LEG.NO> = ID.NEW
+    IF ADD.LEG THEN
+        R.NEW(FX.SWAP.REF.NO) = SWAP.LEG.ID
+        MAT.LEG(LEG.NO,FX.SWAP.REF.NO) = SWAP.LEG.ID
+        CALL FX.GENERATE.REF.NO
+    END ELSE
+        ID.NEW = R.NEW(FX.SWAP.REF.NO)<1,LEG.NO+1>
+        IF NOT(ID.NEW) AND ON.HOLD THEN
+            IF LEG.NO = 5 THEN
+                ETEXT ="FX.RTN.MAX.5.LEGS.ALLOWED"
+            END ELSE
+                ADD.LEG = 1
+                CALL FX.GENERATE.REF.NO
+            END
+        END ELSE
+            ID.NEW.LAST = ID.NEW
+            MAT R.NEW = ''
+            CALL F.MATREAD('F.FOREX$NAU', ID.NEW, MAT R.NEW, V, F.FILE$NAU, ETEXT)
+            MAT R.NEW.LAST = MAT R.NEW
+        END
+    END
+    IF ETEXT # "" THEN
+        E = ETEXT
+        CALL ERR
+        RETURN.CODE = 4
+        RETURN
+    END
+    RESERVE8 = LEG.NO + 1
+
+    BEGIN CASE
+    CASE RESERVE8 = 2
+        RESERVE8 = RESERVE8:"ND LEG"
+    CASE RESERVE8 = 3
+        RESERVE8 = RESERVE8:"RD LEG"
+    CASE OTHERWISE
+        RESERVE8 = RESERVE8:"TH LEG"
+    END CASE
+
+    RETURN
+*
+*****************************
+BLANK.OUT.FIELDS:
+*****************************
+
+    R.NEW(FX.CONFIRMD.BY.BROKER) = ''
+    R.NEW(FX.BROKERAGE.CCY)=""
+    R.NEW(FX.BROKERAGE.AMOUNT)=""
+    R.NEW(FX.MKTG.EXCH.PROFIT) = ''
+    R.NEW(FX.MKTG.EXCH.ADJ) = ''
+    R.NEW(FX.ACCOUNT.TO.CHARGE)=''
+    R.NEW(FX.COMMISSION.TAKEN) = ''
+    R.NEW(FX.CHARGE.CODE) = ''
+    R.NEW(FX.CHARGE.AMOUNT) = ''
+    R.NEW(FX.TAX.CODE) = ''
+    R.NEW(FX.TAX.AMOUNT) = ''
+****************** 30/7/87  **************************
+    R.NEW(FX.TREASURY.CUSTOMER) = MAT.LEG(1,FX.TREASURY.CUSTOMER)     ;* CI_10010045 S/E
+    R.NEW(FX.TREASURY.RATE) = ''
+****************** END ******************************
+    RETURN
+
+***************
+FIRST.LEG:
+***************
+*
+*     First leg processing - set up second leg
+*
+    IF ADD.LEG OR ON.HOLD THEN
+        T(FX.FORWARD.RATE)<3> = "NOCHANGE"
+    END
+    T(FX.SWAP.BASE.CCY)<3> = "NOINPUT"
+    T(FX.BASE.CCY)<3>="NOINPUT"
+    T(FX.CURRENCY.SOLD)<3>="NOINPUT"
+    T(FX.CURRENCY.BOUGHT)<3>="NOINPUT"
+    T(FX.DEAL.TYPE)<3>="NOINPUT"
+    T(FX.DEAL.SUB.TYPE)<3>="NOINPUT"
+    T(FX.DEAL.DATE)<3>="NOINPUT"
+    GOSUB STORE.LEG
+* EN_10002374 S
+******* STORING MAT.LEG AND MAT.ID IN THE CACHE AND THE COMMON VARIABLE RESPECTIVELY FOR BROWSER *******
+    IF GTS.SESSION THEN
+        THE.DATA = ''
+        MATBUILD THE.DATA FROM MAT.LEG
+        OFS$STATIC.ID = MAT.ID(1)
+        STATIC.TYPE = 'FOREX'
+        ACTION = 'WRITE'
+        CALL OS.USE.STATIC(STATIC.TYPE, ACTION, THE.DATA)
+        CALL txnSuccess       ;* GLOBUS_BG_100014919
+    END
+* EN_10002374 E
+    IF (RETURN.CODE) AND (RETURN.CODE # 99) THEN
+        GOSUB RETURN.TO.CALLER
+        RETURN
+    END
+
+    IF ADD.LEG THEN
+*   Reverse buy and sell ccy
+        GOSUB ADD.NEXT.LEG
+    END ELSE
+        IF ON.HOLD THEN
+            AAF=FX.VALUE.DATE.BUY
+            AAV = ''
+* Default the recalculated amounts and rate in second leg when first leg is amended after retrieved from hold.            
+             IF R.NEW(FX.SWAP.BASE.CCY) = MAT.LEG(1,FX.CURRENCY.BOUGHT) THEN
+                 R.NEW(FX.AMOUNT.SOLD) = MAT.LEG(1,FX.AMOUNT.BOUGHT)
+                 R.NEW(FX.AMOUNT.BOUGHT) = ''
+             END ELSE
+                 R.NEW(FX.AMOUNT.BOUGHT) = MAT.LEG(1,FX.AMOUNT.SOLD)
+                 R.NEW(FX.AMOUNT.SOLD) = ''
+             END
+             R.NEW(FX.SPOT.RATE) = MAT.LEG(1,FX.SPOT.RATE)
+             R.NEW(FX.DEL.AMOUNT.BUY) = ''
+             R.NEW(FX.DEL.AMOUNT.SELL) = ''            
+        END ELSE
+            AAF = FX.OUR.ACCOUNT.PAY
+            AAV = 1
+        END
+    END   ;* ADD.LEG
+    P+=1
+    CALL FX.SET.SEQU(AAF,AAV)
+    INPUT.BUFFER = ID.NEW
+* CI_10028332 S
+    IF GTS.SESSION AND R.NEW(FX.RECORD.STATUS) EQ 'IHLD' THEN
+        R.NEW(FX.RECORD.STATUS) = ''
+    END
+* CI_10028332 E
+    IF RETURN.CODE AND RETURN.CODE # 99 THEN
+        GOSUB RETURN.TO.CALLER
+    END
+
+    RETURN
+
+*********************
+ADD.NEXT.LEG:
+*********************
+    R.NEW(FX.CURRENCY.SOLD) = MAT.LEG(1,FX.CURRENCY.BOUGHT)
+    R.NEW(FX.CURRENCY.BOUGHT) = MAT.LEG(1,FX.CURRENCY.SOLD)
+*
+*   Set up second leg amounts
+*
+    R.NEW(FX.FORWARD.RATE)=""
+    R.NEW(FX.INT.RATE.SELL)=""
+    R.NEW(FX.INT.RATE.BUY) =""
+    IF R.NEW(FX.SWAP.BASE.CCY) = MAT.LEG(1,FX.CURRENCY.BOUGHT) THEN
+        R.NEW(FX.AMOUNT.SOLD) = R.NEW(FX.AMOUNT.BOUGHT)
+        R.NEW(FX.AMOUNT.BOUGHT) = ''
+    END ELSE
+        R.NEW(FX.AMOUNT.BOUGHT) = R.NEW(FX.AMOUNT.SOLD)
+        R.NEW(FX.AMOUNT.SOLD) = ''
+    END
+    R.NEW(FX.SPOT.DATE) = R.NEW(FX.VALUE.DATE.BUY)          ;**CI_10002712S/E- CI_10025994 S/E
+* 09/04/87 limit reference generated de novo in second leg
+    R.NEW(FX.LIMIT.REFERENCE.NO)=''
+*
+*          Set all charges etc to null
+*
+    GOSUB BLANK.OUT.FIELDS
+*
+*     Reverse delivery instructions
+*
+    TEMP.NOST = R.NEW(FX.OUR.ACCOUNT.PAY)<1,1>
+    R.NEW(FX.DEL.AMOUNT.BUY) = ''
+    R.NEW(FX.DEL.DATE.BUY) = ''
+    R.NEW(FX.DEL.DATE.SELL) = ""
+    R.NEW(FX.OUR.ACCOUNT.PAY) = R.NEW(FX.OUR.ACCOUNT.REC)<1,1>
+    R.NEW(FX.OUR.ACCOUNT.REC) = TEMP.NOST
+*
+*     ....but not if suspense accounts (category should be different for
+*     pay & receive)!
+*     08/04/87
+* GB0100805 /S
+    YINT.ACC = ""
+    CALL INT.ACC(R.NEW(FX.OUR.ACCOUNT.PAY),YINT.ACC)
+    IF YINT.ACC THEN
+        R.NEW(FX.OUR.ACCOUNT.PAY)=''
+    END
+
+    YINT.ACC = ""
+    CALL INT.ACC(R.NEW(FX.OUR.ACCOUNT.REC),YINT.ACC)
+    IF YINT.ACC THEN
+        R.NEW(FX.OUR.ACCOUNT.REC)=''
+    END
+* GB0100805 /E
+*     08/04/87
+    R.NEW(FX.DEL.AMOUNT.SELL) = ''
+    FOR DEL.X = FX.BENEFICIARY.NO TO FX.REC.ADV.NARR
+        R.NEW(DEL.X)=''
+    NEXT DEL.X
+    AAF=FX.VALUE.DATE.BUY
+    AAV = ''
+    IF FX.NEXT.DATE THEN
+        C.CODE=""
+        C.CODE<1>=R.NEW(FX.CURRENCY.BOUGHT)[1,2]
+        C.CODE<2>=R.NEW(FX.CURRENCY.SOLD)[1,2]
+        RET.CODE=""
+        OUT.DATE=""
+        CALL WORKING.DAY("",TODAY,"",FX.NEXT.DATE,"",C.CODE,"",OUT.DATE,RET.CODE,"")
+        R.NEW(FX.VALUE.DATE.BUY)=OUT.DATE
+        R.NEW(FX.VALUE.DATE.SELL)=R.NEW(FX.VALUE.DATE.BUY)
+        TEMP.DATE=""
+        CALL DIETER.DATE(OUT.DATE,TEMP.DATE,"")
+        IF TEMP.DATE <= ST.PRIME.SPOT.DATE THEN
+            DATE.IS.SPOT = 1
+        END ELSE
+            DATE.IS.SPOT = 0
+        END
+        T(FX.FORWARD.RATE)<3>="NOCHANGE" ; T(FX.SPOT.RATE)<3>="NOINPUT"
+        AAF=FX.FORWARD.RATE
+        AAV = ''
+    END
+
+    RETURN
+
+****************
+INITIALISE:
+****************
+
+    INPUT.BUFFER = ""
+    RETURN.CODE = ""
+    RETURN.MODE = 0
+    GTS.SESSION = (GTSACTIVE AND OFS$SOURCE.REC<OFS.SRC.SOURCE.TYPE> EQ 'SESSION')
+    LEG.2.ON.HOLD = (ID.NEW EQ R.NEW(FX.SWAP.REF.NO)<1,2> AND R.NEW(FX.RECORD.STATUS) = 'IHLD')
+    LEG.1.ON.HOLD = (ID.NEW EQ R.NEW(FX.SWAP.REF.NO)<1,1> AND R.NEW(FX.RECORD.STATUS) = 'IHLD')
+    YCURR.NO=COUNT(R.NEW(V-9),VM)+(R.NEW(V-9)#"")
+    IF YCURR.NO>0 THEN
+        YCURR.NO+=1
+    END
+*
+
+    ADD.LEG = 0
+    REC.STATUS.INAU = (R.NEW(FX.RECORD.STATUS)[2,2] EQ 'NA')
+    LOCATE ID.NEW IN R.NEW(FX.SWAP.REF.NO)<1,1> SETTING TO.BE.AMENDED ELSE
+        TO.BE.AMENDED=0
+        ADD.LEG = 1
+    END
+    IF GTS.SESSION AND NOT(R.OLD(1))  AND NOT(LEG.1.ON.HOLD) AND NOT(REC.STATUS.INAU)  THEN         ;* CI_10028332 S/E
+* Dont set ADD.LEG while editing both the legs from INAU
+        IF ID.NEW EQ R.NEW(FX.SWAP.REF.NO)<1,1> OR ID.NEW EQ R.NEW(FX.SWAP.REF.NO)<1,2> THEN
+            ADD.LEG = 1
+            TO.BE.AMENDED = 0
+        END
+    END   ;* EN_10002374 E
+*   Handle HOLD and Second level input after First level
+    ON.HOLD = 0
+    IF NOT(ADD.LEG) THEN
+        IF (V$FUNCTION = 'I') AND (R.NEW(FX.RECORD.STATUS)[2,2] = 'NA' OR R.NEW(FX.RECORD.STATUS) = 'IHLD') THEN        ;* CI_10032428 S/E
+            TO.BE.AMENDED = 0
+        END
+* GB9701275
+        IF R.NEW(FX.RECORD.STATUS) = 'IHLD' THEN
+            ON.HOLD = 1
+        END
+    END
+* enrichment tables for deal slip printing
+    LOCATE ID.NEW IN R.NEW(FX.SWAP.REF.NO)<1,1> SETTING VMC ELSE
+        VMC=COUNT(R.NEW(FX.SWAP.REF.NO),VM)+(R.NEW(FX.SWAP.REF.NO)#'')+1        ;* current leg no
+    END
+    IF VMC=1 AND ID.ENRI='' THEN
+        ID.ENRI='1ST LEG'
+    END
+    SWAP.T.ENRI(VMC)=T.ENRI ; SWAP.ID.ENRI(VMC)=ID.ENRI
+    SWAP.T.FIELDNO(VMC)=T.FIELDNO
+
+    RETURN
+
+****************************
+SUB.LEG.ADD.LEG:
+****************************
+
+    IF ADD.LEG AND LEG.NO = 5 THEN
+        RETURN.CODE = 5
+        ETEXT ="FX.RTN.MAX.5.LEGS.ALLOWED"
+        GOSUB RETURN.TO.CALLER
+        RETURN
+    END
+    IF ADD.LEG THEN
+        TEXT="Further leg required "
+        CALL STORE.OVERRIDE(YCURR.NO)
+        IF TEXT="NO" THEN
+            RETURN.CODE=5
+            ETEXT="FX.RTN.AMOUNTS.DO.NOT.BAL"
+            GOSUB RETURN.TO.CALLER
+            RETURN
+        END
+    END
+    GOSUB ACCRUAL.DATA
+    IF RETURN.CODE AND RETURN.CODE # 99 THEN
+        GOSUB RETURN.TO.CALLER
+        RETURN
+    END
+    GOSUB STORE.LEG
+    IF RETURN.CODE AND RETURN.CODE # 99 THEN
+        GOSUB RETURN.TO.CALLER
+        RETURN
+    END
+    IF ADD.LEG THEN
+        R.NEW(FX.AMOUNT.SOLD) = MAT.LEG(1,FX.AMOUNT.BOUGHT) - TOTALS<2>
+        R.NEW(FX.AMOUNT.BOUGHT) = MAT.LEG(1,FX.AMOUNT.SOLD) - TOTALS<1>
+        R.NEW(FX.DEL.AMOUNT.SELL) = R.NEW(FX.AMOUNT.SOLD)
+        R.NEW(FX.DEL.AMOUNT.BUY) = R.NEW(FX.AMOUNT.BOUGHT)
+        R.NEW(FX.DEL.DATE.BUY) = ""
+        R.NEW(FX.DEL.DATE.SELL) = ""
+        R.NEW(SUB2) = ''
+        R.NEW(FX.INT.RATE.SELL) = ""
+        R.NEW(FX.INT.RATE.BUY) = ""
+        R.NEW(SUB3) = ""
+        R.NEW(FX.FORWARD.RATE)=""
+        FOR X = FX.BENEFICIARY.NO TO FX.CONF.BY.CPARTY
+            R.NEW(X) = ""
+        NEXT X
+        GOSUB BLANK.OUT.FIELDS
+    END
+    AAF = FX.VALUE.DATE.BUY
+    AAV = ""
+    CALL FX.SET.SEQU(AAF,AAV)
+    INPUT.BUFFER = ID.NEW
+
+    RETURN
+
+*****************************
+SEC.AND.SUB.SW:
+*****************************
+*
+*     Deal with 2nd and subsequent
+*     swap type legs
+*
+* EN_10002374 S
+******* RETRIVING THE STATIC.DATA FROM THE CACHE FOR BROWSER *******
+    IF GTS.SESSION THEN
+        OFS$STATIC.ID = R.NEW(FX.SWAP.REF.NO)<1,1>
+        THE.DATA = ''
+        ACTION = 'READ'
+        STATIC.TYPE = 'FOREX'
+        CALL OS.USE.STATIC(STATIC.TYPE,ACTION,THE.DATA)
+        IF THE.DATA THEN
+            MATPARSE MAT.LEG FROM THE.DATA
+            MAT.ID(1) = OFS$STATIC.ID
+        END
+    END
+* EN_10002374 E
+    TOTALS<1> = TOTALS<1> + R.NEW(FX.AMOUNT.BOUGHT)
+    TOTALS<2> = TOTALS<2> + R.NEW(FX.AMOUNT.SOLD)
+    IF SWAP.LEG.ID<1,1> # MAT.ID(1) THEN
+        E ="FX.RTN.FATAL.ERROR:FIRST.LEG.NOT.ON.FILE"
+        CALL ERR
+        RETURN.CODE = 10
+        GOSUB RETURN.TO.CALLER
+        RETURN
+    END
+    BEGIN CASE
+    CASE R.NEW(FX.SWAP.BASE.CCY) = R.NEW(FX.CURRENCY.BOUGHT)
+        SUB1 = 1
+        SUB2 = FX.AMOUNT.SOLD
+        SUB3 = FX.DEL.AMOUNT.SELL
+    CASE R.NEW(FX.SWAP.BASE.CCY) = R.NEW(FX.CURRENCY.SOLD)
+        SUB1 = 2
+        SUB2 = FX.AMOUNT.BOUGHT
+        SUB3 = FX.DEL.AMOUNT.BUY
+    CASE OTHERWISE
+        ETEXT="FX.RTN.SWAP.BASE":FM:R.NEW(FX.SWAP.BASE.CCY)
+        RETURN.CODE = 5
+        AF = FX.AMOUNT.SOLD
+        GOSUB RETURN.TO.CALLER
+        RETURN
+    END CASE
+    TOTALS<SUB1>=MAT.LEG(1,SUB2)        ;* block further legs after 2nd
+    BEGIN CASE
+    CASE MAT.ID(LEG.NO)#''
+        GOSUB END.LEG.PROCESS
+    CASE TOTALS<SUB1> < MAT.LEG(1,SUB2)
+        GOSUB SUB.LEG.ADD.LEG
+        IF RETURN.MODE =1 THEN
+            RETURN
+        END
+    CASE TOTALS<SUB1> = MAT.LEG(1,SUB2)
+        GOSUB ACCRUAL.DATA
+        IF RETURN.CODE AND RETURN.CODE # 99 THEN
+            GOSUB RETURN.TO.CALLER
+            RETURN
+        END
+        GOSUB END.LEG.PROCESS
+        IF RETURN.CODE AND RETURN.CODE # 99 THEN
+            GOSUB RETURN.TO.CALLER
+            RETURN
+        END
+    CASE TOTALS<SUB1> > MAT.LEG(1,SUB2)
+        ETEXT="FX.RTN.TOTAL.1ST.AMT":FM:TOTALS<SUB1>:VM:MAT.LEG(1,SUB2)
+        RETURN.CODE = 5
+        AF=IF R.NEW(FX.SWAP.BASE.CCY)=R.NEW(FX.CURRENCY.BOUGHT) THEN FX.AMOUNT.BOUGHT ELSE FX.AMOUNT.SOLD
+    END CASE
+
+    RETURN
+*****************************
+END
+**********************************************************

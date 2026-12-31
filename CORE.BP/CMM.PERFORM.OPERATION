@@ -1,0 +1,246 @@
+* Version 4 09/11/00  GLOBUS Release No. G15.0.01 31/08/04
+*-----------------------------------------------------------------------------
+* <Rating>1081</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE CMM.PERFORM.OPERATION
+*-----------------------------------------------------------------------------
+* 04/03/03    BG_100003692
+*             Change on change is not recognised if status is FWD to INI
+*             in REPO without any change to either MM or SCTR
+*
+* 09/04/03    BG_100004051
+*             When repo status moves from if status is FWD to other status
+*             just by changing DAYS.DELIVERY, the change is not recognised
+*             and child application is not called at ERRORS and OVERRIDES operation
+*
+* 14/04/03 - BG_100004051
+*            Problem with reversal in MAI status, CUR - MAI status change,
+*            change on change deletion etc.
+*
+* 16/11/04 - GLOBUS_EN_10002363
+*            Override problems with Browser, you need to set to null before
+*            calling the child app otherwise you get no overrides from that
+*            application
+*
+* 07/01/04 - GLOBUS_BG_100007876
+*            Enrichments for REPO replaced by those from SECURITY.TRANSFER when
+*            the validate button is used more than once.
+*
+* 16/03/06 - GLOBUS_BG_100010630
+*            Local reference names lost in browser. Need to back up application
+*            local reference details before calling the child apps as they'll
+*            CLEAR the information out.
+*
+* 10/04/06 - GLOBUS_BG_100010911
+*            Record locks retained in child applications for the keys used in
+*            error and override operations. transaction.abort does not clear
+*            the record.lock file, needs to be done explicitlity.
+*
+* 10/05/06 - GLOBUS_BG_100011216
+*            Locks left in child application when repo entered through browser.
+*
+* 25/02/08 - GLOBUS_CI_10053857 - dgearing@temenos.com
+*            locks released incorrectly when calling transaction.abort, set
+*            dummy cmm$parent.id so only write cache gets cleared.
+*
+* 23/04/09 - GLOBUS_CI_10062384 - dgearing@temenos.com
+*            Override class not captured from local override because the common
+*            variable t.ov.class had got set to null as it got inherited from
+*            the child applications. It should be retained.
+*
+* 30/04/09 - GLOBUS_BG_100023471 - dgearing@temenos.com
+*            Write of repo contract put on hold after saying NO to security.transfer
+*            override fails as journal.bypass remains set to 1 so the commit is
+*            bypassed in the call the unauth.record.write. Ensure it is set to
+*            null when all the child contracts have been processed.
+*-----------------------------------------------------------------------------
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_CMM.COMMON
+    $INSERT I_S.COMMON
+    $INSERT I_F.REPO          ;* BG_100003692
+    $INSERT I_GTS.COMMON      ;* EN_10002363
+    $INSERT I_F.OFS.SOURCE    ;* BG_100011216
+*
+    BROWSER.SESSION = (OFS$SOURCE.REC<OFS.SRC.SOURCE.TYPE> = 'SESSION')         ;* BG_100011216
+    CONTINUE.PROCESSING = 1
+    CMM$LINK.FILE.POINTER = 0
+    SAVE.OFS.ENRI = OFS$ENRI  ;* BG_100007876
+    SAVE.T.LOCREF = T.LOCREF  ;* BG_100010630
+    SAVE.LOCAL.REF.FIELD = LOCAL.REF.FIELD        ;* BG_100010630
+    * save override class record for the parent application so
+    * that it does not get overwritten by that from the child application(s).
+    SAVE.T.OV.CLASS = T.OV.CLASS
+*
+    LOOP
+        CMM$LINK.FILE.POINTER += 1
+    WHILE CMM$LINK.FILES<CMM$LINK.FILE.POINTER> AND CONTINUE.PROCESSING = 1
+*
+* If we are no forced to process the file, then check if a change has been made..
+        CALL.THIS.CHILD.APP = 1
+        IF CMM$LINK.FILES<CMM$LINK.FILE.POINTER,2> = '' THEN
+            GOSUB CMM.CHECK.CHANGED.FIELDS
+        END
+        IF CALL.THIS.CHILD.APP THEN
+            CHILD.APP = CMM$LINK.FILES<CMM$LINK.FILE.POINTER,1>
+*
+* Use the version if set.
+            IF PGM.VERSION THEN
+                CHILD.APP := PGM.VERSION
+            END
+*
+* Call the CMM for each id in the module. These may be blank....indicates next id.
+            CMM$MULTI.ID.POINTER = 0
+            LIST.OF.CHILD.IDS = CMM$LINK.IDS<CMM$LINK.FILE.POINTER>
+            CONVERT VM TO FM IN LIST.OF.CHILD.IDS
+            NO.OF.CHILD.IDS = DCOUNT(LIST.OF.CHILD.IDS, FM)
+            LOOP
+                CMM$MULTI.ID.POINTER +=1
+            WHILE CMM$MULTI.ID.POINTER <= NO.OF.CHILD.IDS AND NOT(END.ERROR)
+*
+* May not want to call the CMM for all the contracts in multi value, say...
+                CHILD.ID = LIST.OF.CHILD.IDS<CMM$MULTI.ID.POINTER>
+                IF CHILD.ID THEN
+                    OPERATION = V$FUNCTION        ;* Copy is changed to Input.....
+                    IF CMM$OPERATION = 'OVERRIDES' THEN     ;* EN_10002363 s
+* If we are not in 'replay' mode ('YES' in array) then back up the parent application overrides
+* before calling the child app and set to null
+                        CMM$STORE.OVERRIDES = ''
+                        LOCATE 'YES' IN OFS$OVERRIDES<2,1> SETTING YPOS ELSE
+                            CMM$STORE.OVERRIDES = OFS$OVERRIDES
+                            OFS$OVERRIDES = ''
+                        END
+                    END       ;* EN_10002363 e
+                    CALL COMPOSITE.MODULE.MANAGER("REPO", OPERATION, CHILD.APP, CHILD.ID)
+                    IF CMM$OPERATION = 'OVERRIDES' AND OFS$OVERRIDES<1> NE '' THEN        ;* EN_10002363 s
+* now add the child overrides to the parent overrides
+                        CMM$STORE.OVERRIDES<1,-1> = OFS$OVERRIDES<1>
+                        CMM$STORE.OVERRIDES<2,-1> = OFS$OVERRIDES<2>
+                    END       ;* EN_10002363 e
+*
+* Process the response here
+                    BEGIN CASE
+                        CASE CMM$OPERATION = 'ERRORS'
+                            GOSUB UNLOCK.CHILD.RECORD       ;* BG_100010911
+                            IF END.ERROR THEN
+                                CONTINUE.PROCESSING = 0
+                                V$ERROR = 1
+                                MESSAGE = 'ERROR'
+                            END
+
+                        CASE CMM$OPERATION = 'OVERRIDES'
+                            GOSUB UNLOCK.CHILD.RECORD       ;* BG_100010911
+                            IF TEXT[1,1] <> 'Y' THEN
+                                CONTINUE.PROCESSING = 0
+                                V$ERROR = 1
+                                MESSAGE = 'ERROR'
+                            END
+
+                        CASE OTHERWISE
+                            UNLOCK.CHILD.ID = 0   ;* BG_100011216 s
+                            IF BROWSER.SESSION THEN
+* we're in browser, so if we are showing the overrides for acceptance
+* then we should release this lock as the key will be thrown away as
+* the record was thrown away.
+                                LOCATE 'NO' IN OFS$OVERRIDES<2,1> SETTING NPOS ELSE
+                                    NPOS = 0
+                                END
+                                IF NPOS THEN
+                                    UNLOCK.CHILD.ID = 1
+                                END
+                            END
+                            IF UNLOCK.CHILD.ID THEN
+                                GOSUB UNLOCK.CHILD.RECORD
+                            END         ;* BG_100011216 e
+                            CMM$LINK.IDS<CMM$LINK.FILE.POINTER, CMM$MULTI.ID.POINTER> = CHILD.ID
+
+                    END CASE
+                    IF CMM$OPERATION = 'OVERRIDES' THEN     ;* EN_10002363 s
+* now put all the overrides back into the array for Browser to process
+                        OFS$OVERRIDES = CMM$STORE.OVERRIDES
+                    END       ;* EN_10002363 e
+                END
+            REPEAT
+        END
+    REPEAT
+*
+* Get rid of any updates when we are not writing...
+*
+    IF CMM$OPERATION <> 'WRITE' THEN
+        CMM$PARENT.ID = 'RETAIN.LOCKS'  ;* CI_10053857
+        C$SILENT.RUNNING = 2
+        CALL TRANSACTION.ABORT
+        CMM$PARENT.ID = ''    ;* CI_10053857
+        C$SILENT.RUNNING = 0
+    END
+    OFS$ENRI = SAVE.OFS.ENRI  ;* BG_100007876
+    T.LOCREF = SAVE.T.LOCREF  ;* BG_100010630
+    LOCAL.REF.FIELD = SAVE.LOCAL.REF.FIELD        ;* BG_100010630
+    * re-instate override class record for the parent application
+    T.OV.CLASS = SAVE.T.OV.CLASS
+
+* reset journal.bypass so that whatever has happened in the child contracts
+* and no matter how bad the code is in the child application then the normal
+* setting is resumed.
+    JOURNAL.BYPASS = ''
+
+    RETURN
+*
+*-----------------------------------------------------------------------------
+CMM.CHECK.CHANGED.FIELDS:
+
+    IF V$FUNCTION = 'I' THEN
+        CALL.THIS.CHILD.APP = ''
+*
+* If the current number is not set then go for it...
+        IF R.NEW(V - 7) = '' THEN
+            CALL.THIS.CHILD.APP = 1
+        END
+*
+* Check that the field in the parent contract have changed before calling
+* the child app - otherwise a no change message is produced....
+        FIELD.POINT = 0
+        LOOP
+            FIELD.POINT += 1
+        WHILE CALL.THIS.CHILD.APP = "" AND FIELD.POINT <= V
+            IF CMM$LINK.FIELDS(FIELD.POINT)<CMM$LINK.FILE.POINTER> THEN
+                IF R.NEW.LAST(V - 6) THEN
+                    IF R.NEW(FIELD.POINT) <> R.NEW.LAST(FIELD.POINT) THEN
+                        CALL.THIS.CHILD.APP = 1
+                    END
+                END ELSE
+                    IF R.NEW(FIELD.POINT) <> R.OLD(FIELD.POINT) THEN
+                        CALL.THIS.CHILD.APP = 1
+                    END
+                END
+            END
+        REPEAT
+    END
+
+* BG_100003692 +
+*     CMM needs to run slightly differently for a REPO than any other application. When the status
+*     moves from FWD to INI (change on change etc) the CMM does not recognise the change and
+*    is not producing SCTRs. Hence this change.
+    IF NOT(CALL.THIS.CHILD.APP) THEN
+        IF APPLICATION = 'REPO' AND CMM$LINK.FILES<CMM$LINK.FILE.POINTER,1> EQ 'SECURITY.TRANSFER' THEN
+            IF R.NEW(RP.CONTRACT.STATUS) NE 'FWD' OR (R.NEW(RP.CONTRACT.STATUS) EQ 'FWD' AND CMM$LINK.IDS<CMM$LINK.FILE.POINTER>) THEN      ;* BG_100004051
+                CALL.THIS.CHILD.APP = 1
+            END
+        END
+    END
+* BG_100003692 +
+    RETURN
+*
+*-----------------------------------------------------------------------------
+UNLOCK.CHILD.RECORD:
+* unlock the child record, use core API to do this
+* BG_100010911 new subr
+
+* set the $nau file for the child application, removing any version names
+* before we do so.
+    FN.CHILD.APP = 'F.':FIELD(CHILD.APP,',',1):'$NAU' ; F.CHILD.APP = ''
+    CALL EB.RECORD.LOCK("UNLOCK",FN.CHILD.APP,F.CHILD.APP,CHILD.ID)
+
+    RETURN
+
+END

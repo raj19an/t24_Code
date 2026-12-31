@@ -1,0 +1,909 @@
+*-----------------------------------------------------------------------------
+* <Rating>-37</Rating>
+*-----------------------------------------------------------------------------
+* Version 5 20/06/01  GLOBUS Release No. G15.0.04 29/11/04
+    SUBROUTINE IC.COB.ACTION
+*
+* This routine will work out which actions are required for a particular processing date
+* It will update 2 tables
+* IC.COB.MAIN keyed on COB date
+*    this table stores the data to enable the IC.COB.FILTER rotuine to ensure that all accounts
+*    required for any IC.COB activity are retained in the multithread list, those not required
+*    are not written to the list
+* IC.COB.DETAIL keyed on process date
+*    This table stores details pertinent to particular IC.COB activities for a particular processing date
+*    The activities are those related to -
+*       account interest correction / TABLE.CAPITALIS.CORR  keyed on date
+*       account interim capitalisation / ACCT.INTERIM.CAP   keyed on date
+*       Transaction charge rebuild  / TRANSACTION.CHARGE.REBUILD keyed on "SYSTEM"
+*       Interest charge capitalisation
+*       Interest capitalisation
+*       Generic charge capitalisation (phase 2)
+*       Premium Interest processing (phase2)
+*       Interest Accruals
+* IC.COB.DETAIL will be used by the main IC.COB multi thread routine to work out which jobs are required for an account
+* for each processing date, An account will only be processed once by the IC.COB
+*
+*
+* filter parameters stored in F.IC.COB.MAIN, COB.DATE and in common and built via select routine
+* Checks in following order
+* internal - ignore
+* all accounts -
+* account set for closure
+* account set for acct cap
+* account set for ic charge cap
+* all accounts in group
+* all accounts for group.ccy  - premium interest / ic charge processing
+* all accounts for catgeory and currency type - used by accrual processing
+* account is in account list - should be small taken from table.capitalis.corr, acct.interim.cap, transaction.charge.rebuild
+* The IC.COB.DETAIL table will store pointers to the above tables by process date if relevant
+* it will also store details relating to the various types of cap and charge processing for each process date
+**********************************************************************
+*
+* 25/07/05 - EN_10002530
+*            Group Accrual performance
+*
+* 26/05/05 - CI_10030581
+*            ACCOUNTS not set from correct field variable for acct interim cap
+*
+* 20/06/05 - EN_10002461
+*            ADD generic charges processing
+*
+* 04/01/06 - BG_100009965 / REF:TTS0502937
+*            Monthly accrual is not happening as per ACCOUNT.ACCRUAL definition.
+*
+* 27/01/06 - BG_100010118 / REF:TTS0603213
+*            ACCOUNT.ACCRUAL does not take place when the default or the group frequencies
+*            are defined differently for local and foreign currencies.
+*
+*
+* 03/01/07 - BG_100012692
+*            When we attach more than one IC.CHARGE.PRODUCT to an IC.CHARGE defined for group,
+*            only the first product's charge get posted but not for the others.
+*            Fix done to resolve this.
+*
+* 22/05/07 - EN_10003366
+*            Rewrite of SA.PREMIUM.INTEREST.SELECT.
+*
+* 23/11/07 - CI_10052601
+*            group and currency for generic charges delimiter is - not _
+*
+* 20/02/08 - CI_10053769
+*            Corr at cap date does not work
+*
+* 17/03/09 - CI_10061293
+*            For txn charges rebuild check to see if can just clear the data
+*            i.e no more daily charges
+*
+* 23/04/09 - CI_10062182(CSS REF:HD0912786)
+*            IC.CHARGE frequency is not cycled correctly for group level setup.
+*
+* 12/10/09 - CI_10066722
+*            Because of the wrongly arrived IF condition system does accrual
+*            though DEFLT.ACCR.FQU in ACCOUNT.ACCRUAL is set to "NONE.
+*
+* 04/11/10 - TASK 105622 // DEFECT 86387)
+*            Bug fix for task 91747.
+*
+************************************************************************
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.DATES
+    $INSERT I_F.REBUILD.TRAN.CHARGES
+    $INSERT I_F.ACCT.INTERIM.CAP
+    $INSERT I_F.ACCT.INTERIM.CHG
+    $INSERT I_F.ACCT.GROUP.CONDITION
+    $INSERT I_F.TABLE.CAPITALIS.CORR
+    $INSERT I_F.GROUP.CAPITALISATION
+    $INSERT I_F.GROUP.ACCRUAL.PARAM
+    $INSERT I_F.ACCOUNT.ACCRUAL
+    $INSERT I_F.ACCOUNT.PARAMETER
+    $INSERT I_F.COMPANY
+    $INSERT I_F.IC.CHARGE
+    $INSERT I_F.IC.COB.MAIN
+    $INSERT I_F.IC.COB.DETAIL
+    $INSERT I_IC.COB.COMMON
+    $INSERT I_DAS.COMMON
+    $INSERT I_DAS.SAVINGS.PREMIUM
+    $INSERT I_DAS.ACCT.GROUP.CONDITION
+    $INSERT I_F.SAVINGS.PREMIUM
+
+    GOSUB INITIALISE
+
+    GOSUB CHECK.MONTH.END     ;* Accruals definite charges possible
+
+
+*  IC.COB.MAIN has a key of TODAY id in EOD or last period end + 1 in SOD
+*  IC.COB.ACTION has a key for each date in ICD.DATES
+
+* now check to see if there is a transaction charge rebuild
+
+    GOSUB CHECK.TXN.CHARGES
+
+* now check for corrections
+
+    GOSUB CHECK.CORRECTION
+
+* now check for interim caps
+
+    GOSUB CHECK.INTERIM.CAP
+
+* now check for group capitalisations
+
+    GOSUB CHECK.GROUP.CAP
+
+* now check for accruals
+
+    GOSUB CHECK.ACCRUALS
+
+* now check for IC.CHARGE.CAPS   (phase 2?)
+
+    GOSUB CHECK.IC.CHARGE
+
+* now check for premium interest (phase 2?)
+    GOSUB CHECK.PREMIUM.INTEREST
+*
+    GOSUB WRITE.RECORDS
+
+    RETURN
+******************************************************************************
+INITIALISE:
+*
+* work out the processing dates, from today to the period end date (last day of month if split month end)
+*
+    CACHE.OFF = ""
+    MONTH.END = IC.MONTH.END  ;* From Load routine
+    MONTH = MONTH.END[5,2]
+
+
+    DIM ICD.RECS(ICD.DAYS) ; MAT ICD.RECS = ""
+    R.IC.COB.MAIN = ""
+
+    GROUP.LIST = ""
+    GROUP.CCY.LIST = ""
+    CATEG.LIST = ""
+    CCY.TYPE.LIST = ""
+    ACCOUNT.LIST = ""
+    GROUP.CCY = ""
+    
+    ALL.TRANS.CHG.REBUILD = 0 ;*Flag used to indicate transaction charge rebuild is set for all accounts.
+    ALL.CORRECTION = 0
+    ALL.CHARGES = 0
+    
+
+    RETURN
+
+*******************************************************************************
+CHECK.MONTH.END:
+****************
+
+    IF IC.COB.EOD = "" THEN
+        RETURN
+    END
+    
+    IF IC.END.OF.MONTH THEN   ;* all accounts accrued at month end
+        GOSUB CHECK.CHARGES
+    END
+    IF ALL.CHARGES THEN       ;* update the month end detail record
+        R.IC.COB.MAIN<ICM.ALL.ACCOUNTS> = "YES"   ;* All accounts required
+        R.IC.COB.DETAIL = ICD.RECS(ICD.DAYS)      ;* Last one
+        R.IC.COB.DETAIL<ICD.CHARGES> = "YES"
+        ICD.RECS(ICD.DAYS) = R.IC.COB.DETAIL
+    END
+
+    RETURN
+************************************************************************
+CHECK.CHARGES:
+**************
+
+    BEGIN CASE
+    CASE R.COMPANY(EB.COM.CHARGE.CALCULATION)='Y'
+        BEGIN CASE
+        CASE MONTH='12'
+            ALL.CHARGES=1
+        END CASE
+    CASE R.COMPANY(EB.COM.CHARGE.CALCULATION)='S'
+        BEGIN CASE
+        CASE MONTH='06'
+            ALL.CHARGES=1
+        CASE MONTH='12'
+            ALL.CHARGES=1
+        END CASE
+    CASE R.COMPANY(EB.COM.CHARGE.CALCULATION)='Q'
+        BEGIN CASE
+        CASE MONTH='03'
+            ALL.CHARGES=1
+        CASE MONTH='06'
+            ALL.CHARGES=1
+        CASE MONTH='09'
+            ALL.CHARGES=1
+        CASE MONTH='12'
+            ALL.CHARGES=1
+        END CASE
+    CASE OTHERWISE
+        ALL.CHARGES=1
+    END CASE
+
+    RETURN
+
+****************************************************************************
+CHECK.TXN.CHARGES:  * all, groups and/or accounts
+******************
+* Only 1 record so store details in the IC.COB.DETAIL record for today
+
+    IF IC.COB.EOD = "" THEN
+        RETURN
+    END
+
+    CALL CACHE.READ("F.REBUILD.TRAN.CHARGES","SYSTEM",R.TXN,ER)
+    IF R.TXN THEN   ;* we have a rebuild
+        CALL BUILD.GEN.CHARGE.KEYS(GEN.CHARGE.KEYS,TXN.CHARGE.KEYS)   ;* Check to see if they have been cleared
+        IF GEN.CHARGE.KEYS = "NONE" THEN          ;* no daily transaction charges
+            CALL OPF("F.ACCR.ACCT.TRAN.CH",F.ACCR.ACCT.TRAN.CH)
+            CLEARFILE F.ACCR.ACCT.TRAN.CH
+            CALL F.DELETE("F.REBUILD.TRAN.CHARGES","SYSTEM")
+        END ELSE
+            GOSUB TXN.CHARGE.DETAIL
+        END
+    END
+
+    RETURN
+
+****************************************************************************
+TXN.CHARGE.DETAIL:
+******************
+
+    R.IC.COB.DETAIL = ICD.RECS(1)       ;* Always the first one
+    R.IC.COB.DETAIL<ICD.TXN.CHG.BUILD> = "SYSTEM"
+    IF R.TXN<IC.RETC.ALL.ACCOUNTS> THEN
+        R.IC.COB.MAIN<ICM.ALL.ACCOUNTS> = "YES"
+        ALL.TRANS.CHG.REBUILD = 1
+    END ELSE
+        IF R.TXN<IC.RETC.GROUP> THEN
+            GROUPS = R.TXN<IC.RETC.GROUP>
+            GOSUB UPDATE.GROUPS
+        END
+        IF R.TXN<IC.RETC.ACCOUNT> THEN
+            ACCOUNTS = R.TXN<IC.RETC.ACCOUNT>
+            GOSUB UPDATE.ACCOUNTS
+        END
+    END
+    ICD.RECS(1) = R.IC.COB.DETAIL       ;* Put it back
+
+    RETURN
+
+*****************************************************************************
+CHECK.CORRECTION:   * all, groups and/or accounts
+*****************
+
+* could be record for each process date
+* If there are corrections build a list of corr.at.cap.dates
+
+    CORR = ""
+    FOR I = 1 TO ICD.DAYS
+        CORR.ID = ICD.DATES<I>
+        CALL CACHE.READ("F.TABLE.CAPITALIS.CORR",CORR.ID,R.CORR,ER)
+        IF R.CORR THEN
+            GOSUB CHECK.CORR
+        END
+    NEXT I
+    F.ACCT.GROUP.CONDITION = ""
+    CALL OPF("F.ACCT.GROUP.CONDITION",F.ACCT.GROUP.CONDITION)
+    SELECT F.ACCT.GROUP.CONDITION
+    LOOP
+        READNEXT AG.ID ELSE
+            AG.ID = ""
+        END
+    WHILE AG.ID NE ''
+        CALL CACHE.READ("F.ACCT.GROUP.CONDITION",AG.ID,R.AG,ER)
+        IF R.AG<ACCT.GRP.CORR.AT.CAP.DATE> = "YES" THEN
+            R.IC.COB.MAIN<ICM.CORR.AT.CAP.DATE,-1> = AG.ID
+        END
+    REPEAT
+
+    RETURN
+*************************************************************************************************
+CHECK.CORR:
+***********
+
+    CORR = 1
+    R.IC.COB.DETAIL = ICD.RECS(I)
+    R.IC.COB.DETAIL<ICD.CORRECTION> = CORR.ID
+    ICD.RECS(I) = R.IC.COB.DETAIL
+    IF R.CORR<IC.TCC.ALL.ACCOUNTS.SINCE> THEN
+        R.IC.COB.MAIN<ICM.ALL.ACCOUNTS> = "YES"
+        ALL.CORRECTION = 1
+    END ELSE
+        IF R.CORR<IC.TCC.GROUP> THEN
+            GROUPS = R.CORR<IC.TCC.GROUP>
+            GOSUB UPDATE.GROUPS
+        END
+        IF R.CORR<IC.TCC.ACCOUNT> THEN
+            ACCOUNTS = R.CORR<IC.TCC.ACCOUNT>
+            GOSUB UPDATE.ACCOUNTS
+        END
+    END
+
+    RETURN
+
+**************************************************************************************************
+CHECK.INTERIM.CAP:  * accounts only
+******************
+* could be record for each process date
+
+    FOR I = 1 TO ICD.DAYS
+        INT.ID = ICD.DATES<I>
+        CALL CACHE.READ("F.ACCT.INTERIM.CAP",INT.ID,R.INT,ER)
+        IF R.INT THEN
+            R.IC.COB.DETAIL = ICD.RECS(I)
+            R.IC.COB.DETAIL<ICD.ACCT.INTERIM.CAP> = INT.ID
+            ICD.RECS(I) = R.IC.COB.DETAIL
+            IF R.INT<IC.INCAP.ACCOUNT.NUMBER> THEN
+                ACCOUNTS = R.INT<IC.INCAP.ACCOUNT.NUMBER>
+                GOSUB UPDATE.ACCOUNTS
+            END
+        END
+    NEXT I
+
+    RETURN
+
+**************************************************************************************************
+CHECK.GROUP.CAP:    * group capitalisations due for each day of this period
+****************
+
+    FN.GROUP.CAPITALISATION = "F.GROUP.CAPITALISATION" ; F.GROUP.CAPITALISATION = "" ; GC.IDS = ""
+    CALL GIT(FN.GROUP.CAPITALISATION,F.GROUP.CAPITALISATION,GC.IDS)   ;* Get it from cache
+    LOOP
+        REMOVE GC.ID FROM GC.IDS SETTING POS
+    WHILE GC.ID:POS
+        CALL F.READU(FN.GROUP.CAPITALISATION,GC.ID,R.GCAP,F.GROUP.CAPITALISATION,ER,"")   ;* we could update so do a proper read
+        WRITE.GROUP = ""
+        IF R.GCAP THEN
+            GOSUB CHECK.GCAP
+        END
+        IF WRITE.GROUP = "Y" THEN
+            CALL F.WRITE(FN.GROUP.CAPITALISATION,GC.ID,R.GCAP)        ;* Frequency cycled
+        END ELSE
+            CALL F.RELEASE(FN.GROUP.CAPITALISATION,GC.ID,F.GROUP.CAPITALISATION)          ;* nothing to do
+        END
+    REPEAT
+
+    RETURN
+
+*************************************************************************************************
+CHECK.GCAP:
+***********
+
+    IF IC.COB.EOD OR R.GCAP<IC.GCP.START.OF.DAY.CAP> = "Y" THEN
+        FOR I = 1 TO ICD.DAYS
+            CAP.DATE = ICD.DATES<I>
+            GOSUB GROUP.YCALC
+            IF YCALC NE "NNNNNS" THEN   ;* Something to capitalise
+                R.IC.GROUP.DETAIL = ICD.RECS(I)
+                R.IC.GROUP.DETAIL<ICD.CAP.GROUPS,-1> = GC.ID
+                R.IC.GROUP.DETAIL<ICD.CAP.ACTION,-1> = YCALC
+                ICD.RECS(I) = R.IC.GROUP.DETAIL
+                GROUPS = GC.ID
+                GOSUB UPDATE.GROUPS     ;* update the main record
+                WRITE.GROUP = "Y"
+            END
+        NEXT I
+    END
+
+    RETURN
+
+**************************************************************************************************
+GROUP.YCALC:        * set up ycalc for the proccess date
+************
+
+    YCALC = "NNNNNS"
+    IF R.GCAP<IC.GCP.DR.CAP.FREQUENCY>[1,8] = CAP.DATE THEN
+        YCALC[4,1] = "Y"
+* Default DR2 and CR
+        IF R.GCAP<IC.GCP.DR2.CAP.FREQUENCY> = "" THEN
+            YCALC[5,1] = "Y"
+        END
+        IF R.GCAP<IC.GCP.CR.CAP.FREQUENCY> = "" THEN
+            YCALC[2,1] = "Y" ; YCALC[3,1] = "Y"
+        END
+        COMI = R.GCAP<IC.GCP.DR.CAP.FREQUENCY> ; CALL CFQ ; R.GCAP<IC.GCP.DR.CAP.FREQUENCY> = COMI
+    END
+    IF R.GCAP<IC.GCP.DR2.CAP.FREQUENCY>[1,8] = CAP.DATE THEN
+        YCALC[5,1] = "Y"
+        COMI = R.GCAP<IC.GCP.DR2.CAP.FREQUENCY> ; CALL CFQ ; R.GCAP<IC.GCP.DR2.CAP.FREQUENCY> = COMI
+    END
+
+    IF R.GCAP<IC.GCP.CR.CAP.FREQUENCY>[1,8] = CAP.DATE THEN
+        YCALC[2,1] = "Y" ; CR.POP = 1
+* Default CR2
+        IF R.GCAP<IC.GCP.CR2.CAP.FREQUENCY> = "" THEN
+            YCALC[3,1] = "Y"
+        END
+        COMI = R.GCAP<IC.GCP.CR.CAP.FREQUENCY> ; CALL CFQ ; R.GCAP<IC.GCP.CR.CAP.FREQUENCY> = COMI
+    END
+    IF R.GCAP<IC.GCP.CR2.CAP.FREQUENCY>[1,8] = CAP.DATE THEN
+        YCALC[3,1] = "Y"
+        COMI = R.GCAP<IC.GCP.CR2.CAP.FREQUENCY> ; CALL CFQ ; R.GCAP<IC.GCP.CR2.CAP.FREQUENCY> = COMI
+    END
+
+
+    RETURN
+
+**************************************************************************************************
+CHECK.ACCRUALS:     * any accruals due will be up to the period end date
+***************
+
+* It is now possible to set up the system so that no accruals are performed even at month end
+* AC.ACR.DEFLT.ACCR.TYPE must be set to BOTH, and frequency to NONE with accrual categories and groups blank
+*
+
+    IF IC.COB.EOD = "" THEN
+        RETURN      ;* Don't accrue in SOD
+    END
+
+    CALL CACHE.READ("F.ACCOUNT.ACCRUAL",ID.COMPANY,R.ACCR,ER)         ;* may need eb parameter after rewriting it
+    IF R.ACCR = "" THEN
+        RETURN      ;* should never happen
+    END
+    CALL CACHE.READ("F.GROUP.ACCRUAL.PARAM","AC", R.GPARAM,ER)
+    IF R.GPARAM THEN          ;* except the categories defined in group accrual
+        R.IC.COB.MAIN<ICM.EXCL.CATEG> = R.GPARAM<GA.PAR.PRODUCT.CATEG>
+    END
+*
+* check for group accrual rebuild
+*
+    CLEAR.REBUILD.FIELDS = ""
+    IF R.GPARAM<GA.PAR.REBUILD.ALL> = "YES" THEN  ;* Find out what to rebuild
+        R.IC.COB.MAIN<ICM.GROUP.ACCR.CATEG> = R.GPARAM<GA.PAR.PRODUCT.CATEG>
+        R.IC.COB.MAIN<ICM.GROUP.ACCR.TYPE> = R.GPARAM<GA.PAR.ACCR.ALL.TYPE>
+        CLEAR.REBUILD.FIELDS = 1
+    END ELSE
+        IF R.GPARAM<GA.PAR.REBUILD.CATEG> THEN
+            GOSUB CHECK.GROUP.REBUILD
+        END
+    END
+    IF CLEAR.REBUILD.FIELDS THEN
+        R.GPARAM<GA.PAR.REBUILD.ALL> = ""
+        R.GPARAM<GA.PAR.REBUILD.CATEG> = ""
+        CALL F.WRITE("F.GROUP.ACCRUAL.PARAM","AC", R.GPARAM)
+    END
+
+*
+* system defaults
+*
+    FQU1 = R.ACCR<AC.ACR.DEFLT.ACCR.FQU,1>
+    FQU2 = R.ACCR<AC.ACR.DEFLT.ACCR.FQU,2>
+    TYP1 = R.ACCR<AC.ACR.DEFLT.ACCR.TYPE,1>
+
+    IF TYP1 = "BOTH" OR FQU1 = FQU2 THEN          ;* both frequencies the same
+        IF FQU1 NE "NONE" AND (FQU1 = "DAILY" OR IC.END.OF.MONTH) THEN  ;* everything
+            R.IC.COB.MAIN<ICM.ACCRUE.ALL> = "BOTH"
+            R.IC.COB.MAIN<ICM.ALL.ACCOUNTS> = "YES"
+        END
+    END ELSE        ;* Local and foreign set and different frequencies
+        IF IC.END.OF.MONTH AND FQU1 NE "NONE" AND FQU2 NE "NONE" THEN ;* end of month and both set for accrual
+            R.IC.COB.MAIN<ICM.ACCRUE.ALL> = "BOTH"
+        END ELSE    ;* either local or foreign set for no accruals
+            FOR I = 1 TO 2
+                GOSUB CHECK.FQU
+            NEXT I
+        END
+    END
+
+* check if groups or categories defined should be mutually exclusive
+
+    IF R.ACCR<AC.ACR.ACCRUAL.GRP> NE  ""  THEN    ;* groups defined
+        AC.FLD = AC.ACR.ACCRUAL.GRP
+        AC.FQU = AC.ACR.GRP.ACCR.FQU
+        AC.TYP = AC.ACR.GRP.ACCR.TYP
+        ICM.FLD = ICM.ACCR.GROUP
+        ICM.TYP = ICM.ACCR.GTYPE
+        ICM.EXCL = ICM.EXCL.GROUP
+        GOSUB CHECK.GROUP.OR.CATEG
+    END
+
+    IF R.ACCR<AC.ACR.ACCRUAL.CAT> NE "" THEN      ;* categories defined
+        AC.FLD = AC.ACR.ACCRUAL.CAT
+        AC.FQU = AC.ACR.CAT.ACCR.FQU
+        AC.TYP = AC.ACR.CATEG.TYPE
+        ICM.FLD = ICM.ACCR.CATEG
+        ICM.TYP = ICM.ACCR.CTYPE
+        ICM.EXCL = ICM.EXCL.CATEG
+        GOSUB CHECK.GROUP.OR.CATEG
+    END
+
+END.ACCRUALS:
+    RETURN
+
+***********************************************************************************************
+CHECK.GROUP.REBUILD:
+********************
+
+    R.IC.COB.MAIN<ICM.GROUP.ACCR.CATEG> = R.GPARAM<GA.PAR.REBUILD.CATEG>
+    NO.CATS = DCOUNT(R.IC.COB.MAIN<ICM.GROUP.ACCR.CATEG>,VM)
+    FOR X = 1 TO NO.CATS
+        CATEG = R.IC.COB.MAIN<ICM.GROUP.ACCR.CATEG,X>
+        LOCATE CATEG IN R.GPARAM<GA.PAR.PRODUCT.CATEG,1> SETTING POS THEN
+            R.IC.COB.MAIN<ICM.GROUP.ACCR.TYPE,X> = R.GPARAM<GA.PAR.ACCR.ALL.TYPE,POS>
+        END
+    NEXT X
+    CLEAR.REBUILD.FIELDS = 1
+
+    RETURN
+
+***********************************************************************************************
+CHECK.FQU:
+**********
+
+    IF R.ACCR<AC.ACR.DEFLT.ACCR.FQU,I> NE "NONE" THEN       ;* something
+        IF R.ACCR<AC.ACR.DEFLT.ACCR.TYPE,I> = "LOCAL" THEN
+            IF R.ACCR<AC.ACR.DEFLT.ACCR.FQU,I> = "DAILY" OR IC.END.OF.MONTH THEN
+                R.IC.COB.MAIN<ICM.ACCRUE.ALL> = "LOCAL"
+            END
+        END ELSE    ;* Foreign
+            IF R.ACCR<AC.ACR.DEFLT.ACCR.FQU,I> = "DAILY" OR IC.END.OF.MONTH THEN
+                R.IC.COB.MAIN<ICM.ACCRUE.ALL> = "FOREIGN"
+            END
+        END
+    END
+
+    RETURN
+
+**********************************************************************************************
+CHECK.GROUP.OR.CATEG:
+*********************
+
+    GRPS = DCOUNT(R.ACCR<AC.FLD>,VM)
+    FOR I = 1 TO GRPS
+        GRP = R.ACCR<AC.FLD,I>
+        FQU1 = R.ACCR<AC.FQU,I,1>
+        TYP1 = R.ACCR<AC.TYP,I,1>
+        FQU2 = R.ACCR<AC.FQU,I,2>
+        TYP2 = R.ACCR<AC.TYP,I,2>
+        IF TYP1 = "BOTH" OR FQU1 = FQU2 THEN      ;* same frequncy to check
+            GOSUB CHECK.GRP.FQU.BOTH
+        END  ELSE   ;* Local or foreign set and different freqencies
+            IF IC.END.OF.MONTH AND FQU1 NE "NONE" AND FQU2 NE "NONE" THEN       ;* end of month and both set for accrual
+                R.IC.COB.MAIN<ICM.FLD,-1> = GRP
+                R.IC.COB.MAIN<ICM.TYP,-1> = "BOTH"
+            END ELSE          ;* one of the groups is set to none
+                GOSUB CHECK.GRP.FQU.NONE
+            END
+        END
+    NEXT I
+
+    RETURN
+
+*********************************************************************************************
+CHECK.GRP.FQU.BOTH:
+*******************
+
+    IF FQU1 NE "NONE" THEN    ;* something
+        IF FQU1 = "DAILY" OR IC.END.OF.MONTH THEN ;* everything
+            R.IC.COB.MAIN<ICM.FLD,-1> = GRP
+            R.IC.COB.MAIN<ICM.TYP,-1> = "BOTH"
+            IF AC.FLD = AC.ACR.ACCRUAL.GRP THEN
+                GROUPS = GRP
+                GOSUB UPDATE.GROUPS     ;* update the main group list
+            END
+        END ELSE    ;* not daily or not end of month
+            IF R.IC.COB.MAIN<ICM.ACCRUE.ALL> NE '' THEN     ;* selecting all
+                R.IC.COB.MAIN<ICM.EXCL,-1> = GRP  ;* exclude this group
+            END
+        END
+    END ELSE
+        IF R.IC.COB.MAIN<ICM.ACCRUE.ALL> NE '' THEN         ;* selecting all
+            R.IC.COB.MAIN<ICM.EXCL,-1> = GRP      ;* exclude this group
+        END
+    END
+
+    RETURN
+********************************************************************************************
+CHECK.GRP.FQU.NONE:
+*******************
+
+    SET.FOR.ACCRUAL = 0
+    FOR X = 1 TO 2
+        TYP = R.ACCR<AC.TYP,I,X>
+        FQU = R.ACCR<AC.FQU,I,X>
+        IF FQU NE "NONE" THEN ;* something to accrue
+            IF FQU = "DAILY" OR IC.END.OF.MONTH THEN
+                R.IC.COB.MAIN<ICM.FLD,-1> = GRP
+                IF TYP = "LOCAL" THEN
+                    R.IC.COB.MAIN<ICM.TYP,-1> = "LOCAL"
+                END ELSE
+                    R.IC.COB.MAIN<ICM.TYP,-1> = "FOREIGN"
+                END
+                SET.FOR.ACCRUAL = 1     ;* we are accruing this group today
+            END
+        END
+    NEXT X
+    IF SET.FOR.ACCRUAL = 0 THEN         ;* none of the types are set for accrual today
+        R.IC.COB.MAIN<ICM.EXCL,-1> = GRP
+    END
+
+    RETURN
+
+**********************************************************************************************
+CHECK.IC.CHARGE:
+* could be several ic charge records due
+
+    IF NOT(IC.COB.EOD) THEN
+        RETURN
+    END
+
+    IF R.ACCOUNT.PARAMETER<AC.PAR.GENERIC.CHARGES> THEN
+        FN.IC.CHARGE = "F.IC.CHARGE" ; F.IC.CHARGE = ""
+        CALL OPF(FN.IC.CHARGE,F.IC.CHARGE)
+        SELECT F.IC.CHARGE
+        LOOP
+            READNEXT IC.CHARGE.ID ELSE
+                IC.CHARGE.ID = ""
+            END
+        WHILE IC.CHARGE.ID NE ""
+            IF IC.CHARGE.ID[1,1] = 'G' THEN
+                GOSUB CHECK.IC.CHARGE.GROUP
+            END
+        REPEAT
+        GOSUB CHECK.INTERIM.CHG
+    END
+
+    RETURN
+
+******************************************************************************************
+CHECK.IC.CHARGE.GROUP:
+**********************
+
+    CALL F.READU(FN.IC.CHARGE,IC.CHARGE.ID,R.IC.CHARGE,F.IC.CHARGE,ER,"")
+    IF R.IC.CHARGE THEN
+        CONDITION.GROUP     = FIELD(IC.CHARGE.ID,"-",2)
+        CURRENCY            = FIELD(IC.CHARGE.ID,"-",3)
+        NO.OF.PRODUCTS      = DCOUNT(R.IC.CHARGE<IC.CHG.IC.CHG.PRODUCT>, VM)
+        INCLUDE.GROUP = ""
+        FOR P = 1 TO NO.OF.PRODUCTS
+
+            FOR I = 1 TO ICD.DAYS
+                   NXT.PROD.CAP.DATE  = R.IC.CHARGE<IC.CHG.CHRG.FREQUENCY,P>[1,8]
+                IF NXT.PROD.CAP.DATE = ICD.DATES<I> THEN
+                    R.IC.COB.DETAIL = ICD.RECS(I)
+                    LOCATE IC.CHARGE.ID IN R.IC.COB.DETAIL<ICD.IC.CHARGE,1> SETTING POS ELSE
+                        POS = -1
+                    END
+                    R.IC.COB.DETAIL<ICD.IC.CHARGE,POS> = IC.CHARGE.ID
+                    IC.PROD = R.IC.CHARGE<IC.CHG.IC.CHG.PRODUCT,P>
+                    R.IC.COB.DETAIL<ICD.IC.PRODUCT,POS,-1> = IC.PROD
+                    ICD.RECS(I) = R.IC.COB.DETAIL
+
+                    INCLUDE.GROUP = 1
+                    COMI = R.IC.CHARGE<IC.CHG.CHRG.FREQUENCY,P>       ;* cycle frequency
+                    CALL CFQ ; R.IC.CHARGE<IC.CHG.CHRG.FREQUENCY,P> = COMI
+                END
+            NEXT I
+        NEXT P
+        IF INCLUDE.GROUP THEN
+            IF CURRENCY THEN
+                GROUP.CCY = CONDITION.GROUP:".":CURRENCY
+                GOSUB UPDATE.GROUP.CCYS
+            END ELSE
+                GROUPS = CONDITION.GROUP
+                GOSUB UPDATE.GROUPS
+            END
+            CALL F.WRITE(FN.IC.CHARGE,IC.CHARGE.ID,R.IC.CHARGE)
+        END ELSE
+            CALL F.RELEASE(FN.IC.CHARGE,IC.CHARGE.ID,F.IC.CHARGE)
+        END
+    END ELSE
+        CALL F.RELEASE(FN.IC.CHARGE,IC.CHARGE.ID,F.IC.CHARGE)
+    END
+
+    RETURN
+
+**************************************************************************************************
+CHECK.INTERIM.CHG:  * accounts only
+******************
+
+* could be record for each process date
+    FOR I = 1 TO ICD.DAYS
+        INT.ID = ICD.DATES<I>
+        CALL CACHE.READ("F.ACCT.INTERIM.CHG",INT.ID,R.INT,ER)
+        IF R.INT AND R.INT<AC.INCHG.ACCOUNT.NUMBER> THEN
+            R.IC.COB.DETAIL = ICD.RECS(I)
+            R.IC.COB.DETAIL<ICD.ACCT.INTERIM.CHG> = INT.ID
+            ICD.RECS(I) = R.IC.COB.DETAIL
+            ACCOUNTS = R.INT<AC.INCHG.ACCOUNT.NUMBER>
+            GOSUB UPDATE.ACCOUNTS
+        END
+    NEXT I
+
+    RETURN
+
+**********************************************************************************************
+CHECK.PREMIUM.INTEREST:
+***********************
+
+* Create a list of SAVINGS.PREMIUM records due for capitalisation
+    GOSUB SAVINGS.PREMIUM.CAP.LIST
+
+* If there are any SAVINGS.PREMIUM records due for capitalisation
+    IF SAVINGS.PREMIUM.CAP.LIST THEN
+* Check ACCT.GROUP.CONDITION for premium interest due
+        GOSUB CHECK.ACCT.GROUP.CONDITION.PREMIUM.INTEREST
+    END
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+
+*** <region name= SAVINGS.PREMIUM.CAP.LIST>
+SAVINGS.PREMIUM.CAP.LIST:
+*** <desc>Create a list of SAVINGS.PREMIUM records due for capitalisation.</desc>
+
+    SAVINGS.PREMIUM.CAP.LIST = ""
+
+    SAVINGS.PREMIUM.LIST = dasSavingsPremiumHasPremCapFreq
+    CALL DAS("SAVINGS.PREMIUM", SAVINGS.PREMIUM.LIST, "", "")
+
+    LOOP
+        REMOVE ID.SAVINGS.PREMIUM FROM SAVINGS.PREMIUM.LIST SETTING SAVINGS.PREMIUM.MARK
+    WHILE ID.SAVINGS.PREMIUM : SAVINGS.PREMIUM.MARK DO
+        R.SAVINGS.PREMIUM = ""
+        YERR = ""
+        CALL EB.READ.PARAMETER(FN.SAVINGS.PREMIUM, "N", "", R.SAVINGS.PREMIUM, ID.SAVINGS.PREMIUM, F.SAVINGS.PREMIUM, YERR)
+
+        CAP.DATE = R.SAVINGS.PREMIUM<SA.PRM.PREM.CAP.FREQ>[1,8]
+        IF CAP.DATE LE R.DATES(EB.DAT.PERIOD.END) OR CAP.DATE < R.DATES(EB.DAT.NEXT.WORKING.DAY) THEN
+            SAVINGS.PREMIUM.CAP.LIST<-1> = ID.SAVINGS.PREMIUM
+        END
+    REPEAT
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= CHECK.ACCT.GROUP.CONDITION.PREMIUM.INTEREST>
+CHECK.ACCT.GROUP.CONDITION.PREMIUM.INTEREST:
+*** <desc>Check ACCT.GROUP.CONDITION for premium interest due </desc>
+
+* Premium interest will always use the first IC.COB.DETAIL record
+    R.IC.COB.DETAIL = ICD.RECS(1)
+
+    ACCT.GROUP.CONDITION.LIST = DAS.ACCT.GROUP.CONDITION$HAS.PREMIUM.TYPE
+    CALL DAS("ACCT.GROUP.CONDITION", ACCT.GROUP.CONDITION.LIST, "", "")
+
+    LOOP
+        REMOVE ID.ACCT.GROUP.CONDITION FROM ACCT.GROUP.CONDITION.LIST SETTING ACCT.GROUP.CONDITION.MARK
+    WHILE ID.ACCT.GROUP.CONDITION : ACCT.GROUP.CONDITION.MARK DO
+        CONDITION.GROUP = ID.ACCT.GROUP.CONDITION[1, 1]
+        CURRENCY = ID.ACCT.GROUP.CONDITION[2, 3]
+        GROUP.CCY = CONDITION.GROUP : "." : CURRENCY
+
+        R.ACCT.GROUP.CONDITION = ""
+        YERR = ""
+        CALL CACHE.READ(FN.ACCT.GROUP.CONDITION, ID.ACCT.GROUP.CONDITION, R.ACCT.GROUP.CONDITION, YERR)
+
+        SAVINGS.PREMIUM.CAP.LIST = SAVINGS.PREMIUM.CAP.LIST
+        LOOP
+            REMOVE ID.SAVINGS.PREMIUM FROM SAVINGS.PREMIUM.CAP.LIST SETTING SAVINGS.PREMIUM.MARK
+        WHILE ID.SAVINGS.PREMIUM : SAVINGS.PREMIUM.MARK DO
+            LOCATE ID.SAVINGS.PREMIUM IN R.ACCT.GROUP.CONDITION<ACCT.GRP.PREMIUM.TYPE, 1> SETTING SAVINGS.PREMIUM.POS THEN
+* Update IC.COB records with premium interest processing details
+                GOSUB UPDATE.IC.COB.RECORDS
+            END
+        REPEAT
+    REPEAT
+
+* Update the first IC.COB.DETAIL record.
+    ICD.RECS(1) = R.IC.COB.DETAIL
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= UPDATE.IC.COB.RECORDS>
+UPDATE.IC.COB.RECORDS:
+*** <desc>Update IC.COB records with premium interest processing details </desc>
+
+    LOCATE CONDITION.GROUP IN R.IC.COB.MAIN<ICM.GROUPS, 1> SETTING CONDITION.GROUP.POS ELSE
+        LOCATE GROUP.CCY IN R.IC.COB.MAIN<ICM.GROUP.CCY, 1> SETTING GROUP.CCY.POS ELSE
+            GOSUB UPDATE.GROUP.CCYS
+        END
+    END
+    LOCATE GROUP.CCY IN R.IC.COB.DETAIL<ICD.P.INT.GRPCCY, 1> SETTING ID.ACCT.GROUP.CONDITION.POS ELSE
+        INS GROUP.CCY BEFORE R.IC.COB.DETAIL<ICD.P.INT.GRPCCY, ID.ACCT.GROUP.CONDITION.POS>
+        INS "" BEFORE R.IC.COB.DETAIL<ICD.P.INT.PREMIUM, ID.ACCT.GROUP.CONDITION.POS>
+    END
+    LOCATE ID.SAVINGS.PREMIUM IN R.IC.COB.DETAIL<ICD.P.INT.PREMIUM, ID.ACCT.GROUP.CONDITION.POS, 1> SETTING ID.SAVINGS.PREMIUM.POS ELSE
+        INS ID.SAVINGS.PREMIUM BEFORE R.IC.COB.DETAIL<ICD.P.INT.PREMIUM, ID.ACCT.GROUP.CONDITION.POS, ID.SAVINGS.PREMIUM.POS>
+    END
+
+    RETURN
+*** </region>
+
+**********************************************************************************************
+UPDATE.GROUPS:
+    IF GROUP.LIST = "" THEN
+        GROUP.LIST = RAISE(GROUPS)      ;* vm Seperators  might be quicker to raise and lower?
+    END ELSE
+        LOOP
+            REMOVE GRP FROM GROUPS SETTING POS
+        WHILE GRP:POS
+            LOCATE GRP IN GROUP.LIST<1> SETTING GPOS ELSE
+                GROUP.LIST<-1> = GRP
+            END
+        REPEAT
+    END
+
+    RETURN
+**********************************************************************************************
+UPDATE.GROUP.CCYS:
+    IF GROUP.CCY.LIST = "" THEN
+        GROUP.CCY.LIST = RAISE(GROUP.CCY)         ;* vm Seperators  might be quicker to raise and lower?
+    END ELSE
+        LOOP
+            REMOVE GRP.CCY FROM GROUP.CCY SETTING POS
+        WHILE GRP.CCY:POS
+            LOCATE GRP.CCY IN GROUP.CCY.LIST<1> SETTING GPOS ELSE
+                GROUP.CCY.LIST<-1> = GRP.CCY
+            END
+        REPEAT
+    END
+
+    RETURN
+**********************************************************************************************
+UPDATE.ACCOUNTS:
+    IF ACCOUNT.LIST = "" THEN
+        ACCOUNT.LIST = RAISE(ACCOUNTS)  ;* vm Seperators  might be quicker to raise and lower?
+    END ELSE
+        LOOP
+            REMOVE ACCT FROM ACCOUNTS SETTING POS
+        WHILE ACCT:POS
+            LOCATE ACCT IN ACCOUNT.LIST<1> SETTING GPOS ELSE
+                ACCOUNT.LIST<-1> = ACCT
+            END
+        REPEAT
+    END
+
+    RETURN
+***********************************************************************************************
+WRITE.RECORDS:
+    IF GROUP.LIST THEN
+        R.IC.COB.MAIN<ICM.GROUPS> = LOWER(GROUP.LIST)
+    END
+    IF GROUP.CCY.LIST THEN
+        R.IC.COB.MAIN<ICM.GROUP.CCY> = LOWER(GROUP.CCY.LIST)
+    END
+    IF ACCOUNT.LIST THEN
+        R.IC.COB.MAIN<ICM.ACCOUNTS> = LOWER(ACCOUNT.LIST)
+    END
+
+    IF R.IC.COB.MAIN THEN
+    
+        GOSUB SET.ICM.ALL.ACCOUNTS
+    
+        CALL F.WRITE("F.IC.COB.MAIN",IC.PERIOD.START,R.IC.COB.MAIN)
+        FOR I = 1 TO ICD.DAYS
+            IF ICD.RECS(I) THEN
+                R.IC.COB.DETAIL = ICD.RECS(I)
+                ICD.KEY = IC.PERIOD.START:".":ICD.DATES<I>
+                CALL F.WRITE("F.IC.COB.DETAIL",ICD.KEY,R.IC.COB.DETAIL)
+            END
+        NEXT I
+    END
+
+    RETURN
+***********************************************************************************************    
+ SET.ICM.ALL.ACCOUNTS:
+
+    BEGIN CASE
+    CASE ALL.CHARGES OR ALL.TRANS.CHG.REBUILD OR ALL.CORRECTION
+        NULL
+    CASE (R.IC.COB.MAIN<ICM.ALL.ACCOUNTS> = "YES") AND (R.IC.COB.MAIN<ICM.EXCL.GROUP,1> OR R.IC.COB.MAIN<ICM.EXCL.CATEG,1>)
+        R.IC.COB.MAIN<ICM.ALL.ACCOUNTS> = ''
+    END CASE
+
+    RETURN
+***********************************************************************************************
+
+END

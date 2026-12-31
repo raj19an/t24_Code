@@ -1,0 +1,453 @@
+*-----------------------------------------------------------------------------
+* <Rating>-181</Rating>
+*-----------------------------------------------------------------------------
+* Version 9 15/05/01  GLOBUS Release No. G12.0.00 29/06/01
+*
+    SUBROUTINE PD.DISTRIBUTE.REPAYMENT
+*
+*************************************************************************
+*                                                                       *
+*  Routine        :  PD.DISTRIBUTE.REPAYMENT  (16 Oct 1995).            *
+*                                                                       *
+*************************************************************************
+*                                                                       *
+*  Description    :  This routine distributes PD repayments received.   *
+*                    It uses the REPAY.DEFAULT field on the PD contract *
+*                    to identify which fields have been input manually. *
+*                    using this information and the repayment order     *
+*                    defined in the valid PD.PARAMETER record the       *
+*                    relevant amounts are calculated and assigned to    *
+*                    R.NEW. Must call REBUILD.SCREEN after this program *
+*                    has been used.                                     *
+*                                                                       *
+*************************************************************************
+*                                                                       *
+*  Modifications  :                                                     *
+*                                                                       *
+* 21/03/00 - GB0000502
+*            Tax code being set incorrectly (was adding to it, rather
+*            than just setting it)
+*
+* 03/04/02 - GLOBUS_CI_10001491
+*            Changes made for TOT.REP.AMT LT CHG.AMT
+*
+* 03/07/02 - CI_10002529
+*            Different amounts in STMT.ENTRY when PE in foreign CCY
+*            attached with TAX component
+* 31/07/02 - EN_10000880
+*            Input PD via OFS.
+*
+* 18/09/02 - EN_10001168
+*            Conversion of error messages to error codes.
+*
+* 18/05/04 - EN_10002267
+*            PD Provision Enhancement
+*
+* 19/06/05 - BG_100006721
+*            Take the default repayment order when FWOF.RPY.ORDER
+*            is not specified.
+*
+* 21/02/06 - EN_10002821
+*            Changes done to include ROUNDING.RULE
+*            Also changes done to replace some Nested conditions.
+*
+* 27/07/06 - EN_10003022
+*            Waving option for Grace period penalty interest and spread
+*
+* 04/09/08 - CI_10043803
+*            RD.AMT field updated is incorrectly when user entered value
+*            in REPAY.AMT field.
+*
+* 06/06/07 - CI_10050199
+*            Move TAX calculation and recalculation code to PD.TAX.CALCULATION routine
+*
+* 01/11/07 - CI_10052193
+*            Rounding off difference in the tax recalculation addressed using values
+*            available in PD record
+*
+* 13/12/07 - CI_10052940
+*            PD repayment allocated amount is wrong after changing default
+*            when the number of balances are more than two
+*
+* 06/12/08 - BG_100017495
+*            PD repayment allocated amount is wrong for manual allocation
+*            of PR & IN  for different payment dates
+*
+* 28/05/08 - BG_100018584
+*            reduce compiler ratings
+*
+*************************************************************************
+*
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.ACCOUNT
+    $INSERT I_F.LIMIT.REFERENCE
+    $INSERT I_F.PD.PAYMENT.DUE
+    $INSERT I_F.PD.BALANCES
+    $INSERT I_F.PD.PARAMETER
+    $INSERT I_F.PD.AMOUNT.TYPE
+    $INSERT I_PD.COMMON
+    $INSERT I_F.COMPANY
+    $INSERT I_GTS.COMMON      ;* EN_10000880 S/E
+*
+*************************************************************************
+*
+* Initialisation
+*
+    E = ''
+    SAVE.AV = AV
+*
+    DIM R.PD.SAVE(PD.AUDIT.DATE.TIME)
+    MAT R.PD.SAVE = MAT R.NEW
+*
+*=======================================================================
+* Incase of REPAYMENT in FWOF, the repayment order is taken from the
+* FWOF.RPY.ORDER field and not REPAYMENT.ORDER field.
+*=======================================================================
+
+    IF R.NEW(PD.STATUS) EQ "FWOF" AND R.NEW(PD.OPERATION) = "REPAYMENT" THEN    ;* EN_10002267-S
+        REPAYMENT.ORDER = R$PD.PARAMETER<PD.PAR.FWOF.RPY.ORDER>
+
+* FWOF.RPY.ORDER is not a Mandatory field. If nothing is specified in that field
+* then take the order from the default repayment order field
+
+        IF NOT(REPAYMENT.ORDER) THEN    ;* BG_100006721-S
+            REPAYMENT.ORDER = R$PD.PARAMETER<PD.PAR.REPAYMENT.ORDER>
+        END         ;* BG_100006721-E
+    END ELSE
+        REPAYMENT.ORDER = R$PD.PARAMETER<PD.PAR.REPAYMENT.ORDER>
+    END   ;*EN_10002267-E
+
+    NEW.REPAY.ORDER = ''
+    TAX.AMT.DUE.FOR.TYPE = ''
+    CASH.POOL = R.NEW(PD.TOT.AFTER.DEDUCT)
+    IF CASH.POOL = 0 OR CASH.POOL = '' THEN       ;* Zero used to clear all data on repayment
+        GOSUB CLEAR.ALL.FIELDS
+        GOSUB V$END
+        RETURN
+    END
+*
+* Section to clear out defaulted fields (if any)
+*
+    NUM.REPAYMENTS = DCOUNT(R.NEW(PD.REPAY.TYPE),VM)
+    FOR AV = 1 TO NUM.REPAYMENTS STEP 1 ;* For each repayment made (default & manual)
+        IF R.NEW(PD.REPAY.DEFAULT)<1,AV> = 'Y' OR R.NEW(PD.REPAY.DEFAULT)<1,AV> = '' THEN ;* Default Amount
+            MV.START = PD.REPAY.TYPE
+            MV.END = PD.RD.TAX.LCY
+            FOR IDX = MV.START TO MV.END STEP 1
+                GOSUB RECOVER.TAX.ALLOC
+                DEL R.NEW(IDX)<1,AV>
+            NEXT IDX
+            AV -= 1 ; NUM.REPAYMENTS -= 1         ;* Adjust count
+        END ELSE
+            NEW.REPAY.ORDER<1,-1> = R.NEW(PD.REPAY.TYPE)<1,AV>
+            IF R.NEW(PD.REPAY.TAX.AMT)<1,AV> GT 0 THEN      ;* If any tax has been paid on previous amount
+                CASH.POOL += R.NEW(PD.REPAY.TAX.AMT)<1,AV>  ;* Clear the tax fields and replace amounts back in Pool
+                R.NEW(PD.TOT.AFTER.DEDUCT) += R.NEW(PD.REPAY.TAX.AMT)<1,AV>
+                MV.START = PD.CHARGE.TAX.AMT
+                MV.END = PD.CHARGE.TAX.XRTE
+                GOSUB NULLIFY.FIELD
+            END
+        END
+    NEXT AV
+*
+* Change the order if there are any non-defaulted amounts
+*
+    REPAYMENT.ORDER = REPAYMENT.ORDER   ;* Reset remove pointer again
+    IF NEW.REPAY.ORDER NE '' THEN
+        NO.NEW.TYPES = DCOUNT(NEW.REPAY.ORDER,VM)
+        FOR CNT = NO.NEW.TYPES TO 1 STEP -1
+            LOCATE NEW.REPAY.ORDER<1,CNT> IN REPAYMENT.ORDER<1,1> SETTING POS THEN
+                DEL REPAYMENT.ORDER<1,POS>
+                INS NEW.REPAY.ORDER<1,CNT> BEFORE REPAYMENT.ORDER<1,1>
+            END
+        NEXT CNT
+    END
+*
+* Section to distribute payment according to the defined repayment order.
+*
+* GB9801155
+* Allow repayments to take place by repayment order within date, as well
+* as by repayment order irrespective of order.
+*
+    BEGIN CASE
+    CASE R$PD.PARAMETER<PD.PAR.REPAYMENT.METHOD> < '2'
+        GOSUB REPAY.BY.TYPE
+    CASE R$PD.PARAMETER<PD.PAR.REPAYMENT.METHOD> = '2'
+        GOSUB REPAY.BY.DATE
+    CASE R$PD.PARAMETER<PD.PAR.REPAYMENT.METHOD> = '3'
+        GOSUB REPAY.BY.DATE
+    END CASE
+*
+* CI_10001491 - S
+*      IF CASH.POOL NE 0 AND CASH.POOL NE '' THEN
+*         FMT.CASH.POOL = CASH.POOL
+*         CALL EB.ROUND.AMOUNT(R.NEW(PD.CURRENCY),FMT.CASH.POOL,'1','')
+*         E = 'REMAINING AMT EXCEEDS O/S BY &':FM:FMT.CASH.POOL
+*         GOTO  V$END
+*      END
+* CI_10001491 - E
+    V$END:
+*
+    AV = SAVE.AV
+    IF E NE '' THEN
+        MAT R.NEW = MAT R.PD.SAVE
+    END
+*
+    RETURN
+*
+*************************************************************************
+RECOVER.TAX.ALLOC:
+
+    IF IDX = PD.REPAY.TAX.AMT THEN      ;* Tax paid on type ?
+        IF R.NEW(IDX)<1,AV> NE '' THEN
+            CASH.POOL += R.NEW(IDX)<1,AV>
+            R.NEW(PD.TOT.AFTER.DEDUCT) += R.NEW(IDX)<1,AV>  ;* Recover tax allocation
+        END
+    END
+    RETURN
+*************************************************************************
+NULLIFY.FIELD:
+    FOR IDX = MV.END TO MV.START STEP -1
+        R.NEW(IDX)<1,AV> = ''
+    NEXT IDX
+    RETURN
+*************************************************************************
+REPAY.BY.TYPE:
+*
+    LOOP
+*
+        REMOVE PAY.TYPE FROM REPAYMENT.ORDER SETTING Y
+    WHILE PAY.TYPE DO
+*
+* Determine if tax calculation is required for type
+*
+        AMT.DUE.FOR.TYPE = ''
+        TAX.AMT.DUE.FOR.TYPE = ''       ;* Initialise for each component
+        LOCATE PAY.TYPE IN R.NEW(PD.REPAY.TYPE)<1,1> SETTING POS THEN
+            AMT.DUE.FOR.TYPE = R.NEW(PD.REPAY.AMT)<1,POS>
+        END ELSE
+            LOCATE PAY.TYPE IN C$REPAYMENT.DATA<1,1> SETTING POS THEN
+                AMT.DUE.FOR.TYPE = C$REPAYMENT.DATA<2,POS>
+                TAX.AMT.DUE.FOR.TYPE = C$REPAYMENT.DATA<3,POS>        ;* Tax amount updated in the PD record
+            END
+        END
+*
+        GOSUB AMT.DUE.PROCESSING
+*
+    REPEAT
+*
+    RETURN
+*
+*************************************************************************
+REPAY.BY.DATE:
+*
+* we need to allocate the user input amounts first by date, then start again
+* using the remaining types to allocate what is left over, by type by date.
+* so two arrays :-
+* 1 array of types where user has allocated amount
+* 2 = array of types to default
+*
+    NUM.DATES = DCOUNT(R.NEW(PD.PAYMENT.DTE.DUE), VM)
+    REPAYMENT.ORDER = R$PD.PARAMETER<PD.PAR.REPAYMENT.ORDER>
+    NUM.REPAYMENTS = DCOUNT(R.NEW(PD.REPAY.TYPE),VM)
+    USER.TYPES = ""
+    USER.CASH.POOL = ""       ;* BG_100017495 S/E
+    NI = 0
+    USER.CASH.POOL = 0
+    FOR I = 1 TO NUM.REPAYMENTS
+        IF R.NEW(PD.REPAY.DEFAULT)<1,I> = "N" THEN
+            NI += 1
+            USER.TYPES<NI> = R.NEW(PD.REPAY.TYPE)<1,I>
+            USER.CASH.POOL<NI> = R.NEW(PD.REPAY.AMT)<1,I>   ;* BG_100017495 S/E User allocated amount for each type
+            LOCATE USER.TYPES<NI> IN REPAYMENT.ORDER<1,1> SETTING POS THEN
+                DEL REPAYMENT.ORDER<1,POS>
+            END
+        END
+    NEXT I
+    SAVE.CASH.POOL = CASH.POOL
+
+    IF USER.TYPES THEN        ;* process the total amount allocated by the user
+        SAVE.CASH.POOL = CASH.POOL - SUM(USER.CASH.POOL)    ;* BG_100017495 S
+        FOR USER.TYPES.CNT = 1 TO NI    ;* for each user allocated component
+            PAY.TYPE = USER.TYPES<USER.TYPES.CNT> ;* get payment type
+            CASH.POOL = USER.CASH.POOL<USER.TYPES.CNT>      ;* manually allocated amount
+            FOR I = NUM.DATES TO 1 STEP -1        ;* start with the oldest overdue payment
+                AMT.DUE.FOR.TYPE = ''
+                PAY.TYPES.BY.DATE = R.NEW(PD.PAY.TYPE)<1,I> ;* Amount types for each payment due date
+                GOSUB LOC.PAY.TYPE      ;* BG_100018584 S/E
+                GOSUB AMT.DUE.PROCESSING
+            NEXT I
+        NEXT USER.TYPES.CNT   ;* BG_100017495
+    END
+*
+    CASH.POOL = SAVE.CASH.POOL
+    IF SAVE.CASH.POOL THEN    ;* process the remainder which is to be allocated by default
+        FOR I = NUM.DATES TO 1 STEP -1  ;* start with the oldest overdue payment
+            REPAYMENT.ORDER = REPAYMENT.ORDER     ;* reset repayment array
+            LOOP
+*
+                REMOVE PAY.TYPE FROM REPAYMENT.ORDER SETTING Y
+            WHILE PAY.TYPE DO
+*
+* Determine if tax calculation is required for type
+*
+                AMT.DUE.FOR.TYPE = ''
+
+                GOSUB NO.AMT.DUE.FOR.TYPE         ;* BG_100018584 S/E
+*
+                GOSUB AMT.DUE.PROCESSING
+*
+            REPEAT
+*
+        NEXT I
+    END
+*
+    RETURN
+*
+*************************************************************************
+NO.AMT.DUE.FOR.TYPE:
+
+    IF NOT(AMT.DUE.FOR.TYPE) THEN
+        LOCATE PAY.TYPE IN R.NEW(PD.PAY.TYPE)<1,I,1> SETTING POS THEN
+            AMT.DUE.FOR.TYPE = R.NEW(PD.PAY.AMT.OUTS)<1,I,POS>        ;* amount by date
+            IF R.NEW(PD.REPAID.STATUS)<1,I> EQ 'GRA' AND ((PAY.TYPE EQ 'PE' AND R.NEW(PD.WAIVE.GRA.PE) EQ 'YES') OR (PAY.TYPE EQ 'PS' AND R.NEW(PD.WAIVE.GRA.PS) EQ 'YES')) THEN    ;* EN_10003022 S
+                AMT.DUE.FOR.TYPE = ''
+            END     ;* EN_10003022 E
+        END
+    END
+    RETURN
+*************************************************************************
+LOC.PAY.TYPE:
+
+    LOCATE PAY.TYPE IN PAY.TYPES.BY.DATE<1,1,1> SETTING POS THEN      ;* CI_10043803 S
+        AMT.DUE.FOR.TYPE = R.NEW(PD.PAY.AMT.OUTS)<1,I,POS>  ;* outstanding amount of specified type
+    END
+
+    RETURN
+*************************************************************************
+AMT.DUE.PROCESSING:
+    IF AMT.DUE.FOR.TYPE THEN
+        TAX.DUE.ON.TYPE = 0
+        AMT.TYPE.REC = ""
+        CALL PD.GET.AMOUNT.TYPE(PAY.TYPE, AMT.TYPE.REC)
+        IF ETEXT THEN
+            E ='PD.RTN.CANT.READ.TAX.CODE.REPAY.TYPE':FM:PAY.TYPE
+            GOSUB V$END       ;* BG_100018584 S
+            RETURN  ;* BG_100018584 E
+        END
+        AMT.TAX.CODE = AMT.TYPE.REC<PD.AMT.TYP.TAX.CODE>
+*
+        IF AMT.TAX.CODE NE '' THEN
+            CALL.TYPE = 1     ;* for first time calculate the tax
+            GOSUB CALCULATE.TAX
+            IF R$PD.PARAMETER<PD.PAR.REPAYMENT.METHOD> < '2' AND AMT.DUE.FOR.TYPE LE CASH.POOL AND TAX.AMT.DUE.FOR.TYPE THEN      ;* only for full repayment
+                TAX.DUE.ON.TYPE = TAX.AMT.DUE.FOR.TYPE      ;* updated from pd record
+                LOCAL.TAX.EQUIV = TAX.DUE.ON.TYPE * TAX.X.RATE        ;* change LCY equal amount also
+                CALL EB.ROUND.AMOUNT(LCCY,LOCAL.TAX.EQUIV,'','')
+            END
+        END         ;* Decision on Tax Calculation
+*
+        TOTAL.DUE.FOR.TYPE = AMT.DUE.FOR.TYPE + TAX.DUE.ON.TYPE
+*
+        IF TOTAL.DUE.FOR.TYPE LE CASH.POOL THEN
+            GOSUB ALLOCATE.PAYMENT.TO.TYPE
+        END ELSE
+            TOTAL.DUE.FOR.TYPE = CASH.POOL
+            IF TAX.DUE.ON.TYPE THEN
+                AMT.DUE.FOR.TYPE = CASH.POOL      ;* passing available amount
+                CALL.TYPE = 2
+                GOSUB CALCULATE.TAX     ;* for recalculate the tax (apportion the available amount)
+            END ELSE
+                AMT.DUE.FOR.TYPE = CASH.POOL
+            END
+            GOSUB ALLOCATE.PAYMENT.TO.TYPE
+        END
+*
+    END
+    RETURN
+*
+*************************************************************************
+CALCULATE.TAX:
+*
+    Y.CUST = R.NEW(PD.CUSTOMER)
+    Y.CCY = R.NEW(PD.CURRENCY)
+    Y.CCY.MKT = R.NEW(PD.CURRENCY.MARKET)
+    Y.REP.DATE =     R.NEW(PD.REPAYMENT.DATE)
+    CALL PD.TAX.CALCULATION(Y.CUST,Y.CCY,Y.CCY.MKT,Y.REP.DATE,AMT.TAX.CODE,TAX.CALC.RATE, AMT.DUE.FOR.TYPE,TAX.DUE.ON.TYPE,LOCAL.TAX.EQUIV,TAX.X.RATE, CALL.TYPE)
+    RETURN
+*
+*************************************************************************
+*
+ALLOCATE.PAYMENT.TO.TYPE:
+*
+    LOCATE PAY.TYPE IN R.NEW(PD.REPAY.TYPE)<1,1> SETTING POS3 ELSE
+        R.NEW(PD.REPAY.TYPE)<1,-1> = PAY.TYPE
+        LOCATE PAY.TYPE IN R.NEW(PD.REPAY.TYPE)<1,1> SETTING POS3 ELSE
+            E ='PD.RTN.ERROR.LOCATION.DUE.AMT.ON.TYPE'
+            GOSUB V$END       ;* BG_100018584 S
+            RETURN  ;* BG_100018584 E
+        END
+    END
+    IF R.NEW(PD.REPAY.DEFAULT)<1,POS3> NE 'N' THEN
+        R.NEW(PD.REPAY.DEFAULT)<1,POS3> = 'Y'
+    END
+    IF R$PD.PARAMETER<PD.PAR.REPAYMENT.METHOD> < '2' THEN
+        R.NEW(PD.REPAY.AMT)<1,POS3> = AMT.DUE.FOR.TYPE
+        IF AMT.TAX.CODE THEN
+            R.NEW(PD.REPAY.TAX.CODE)<1,POS3> = AMT.TAX.CODE
+            R.NEW(PD.REPAY.TAX.AMT)<1,POS3> = TAX.DUE.ON.TYPE
+            R.NEW(PD.REPAY.TAX.LCY)<1,POS3> = LOCAL.TAX.EQUIV
+            IF R.NEW(PD.CURRENCY) = LCCY THEN
+                R.NEW(PD.REPAY.TAX.XRATE)<1,POS3> = ''
+            END ELSE
+                R.NEW(PD.REPAY.TAX.XRATE)<1,POS3> = TAX.X.RATE
+            END
+            R.NEW(PD.TOT.AFTER.DEDUCT) -= TAX.DUE.ON.TYPE
+        END
+    END ELSE        ;* allocating by date so accumulate amounts
+        IF R.NEW(PD.REPAY.DEFAULT)<1,POS3> NE 'N' THEN
+            R.NEW(PD.REPAY.AMT)<1,POS3> += AMT.DUE.FOR.TYPE
+        END
+        R.NEW(PD.REPAY.DATE)<1,POS3,I> = R.NEW(PD.PAYMENT.DTE.DUE)<1,I>
+        R.NEW(PD.RD.AMT)<1,POS3,I> = AMT.DUE.FOR.TYPE
+        IF AMT.TAX.CODE THEN
+            R.NEW(PD.REPAY.TAX.CODE)<1,POS3> = AMT.TAX.CODE ;* GB0000502 S/E
+            R.NEW(PD.REPAY.TAX.AMT)<1,POS3> += TAX.DUE.ON.TYPE
+            R.NEW(PD.REPAY.TAX.LCY)<1,POS3> += LOCAL.TAX.EQUIV
+            IF R.NEW(PD.CURRENCY) = LCCY THEN
+                R.NEW(PD.REPAY.TAX.XRATE)<1,POS3> = ''
+            END ELSE
+                R.NEW(PD.REPAY.TAX.XRATE)<1,POS3> = TAX.X.RATE
+            END
+            R.NEW(PD.RD.TAX)<1,POS3,I> = TAX.DUE.ON.TYPE
+            R.NEW(PD.RD.TAX.LCY)<1,POS3,I> = LOCAL.TAX.EQUIV
+            R.NEW(PD.TOT.AFTER.DEDUCT) -= TAX.DUE.ON.TYPE
+        END
+    END
+    CASH.POOL -= TOTAL.DUE.FOR.TYPE
+*
+    RETURN
+*
+CLEAR.ALL.FIELDS:
+*
+    NUM.REPAYMENTS = DCOUNT(R.NEW(PD.REPAY.TYPE),VM)
+    PD.START = PD.REPAY.TYPE
+    PD.END = PD.RD.TAX.LCY
+*
+    FOR NAV = NUM.REPAYMENTS TO 1 STEP -1         ;* Easier to work backwards down set
+        FOR IDX = PD.START TO PD.END STEP 1
+            DEL R.NEW(IDX)<1,NAV>
+        NEXT IDX
+    NEXT NAV
+*
+    IF NOT(GTSACTIVE) THEN    ;* EN_10000880 S
+        R.NEW(PD.TOT.REPAY.AMT) = ''
+        R.NEW(PD.TOT.AFTER.DEDUCT) = ''
+    END   ;* EN_10000880 E
+*
+    RETURN
+*
+*************************************************************************
+*
+END

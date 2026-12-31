@@ -1,0 +1,537 @@
+* Version 8 01/06/01  GLOBUS Release No. G12.1.01 11/12/01
+*-----------------------------------------------------------------------------
+* <Rating>1865</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE ORDER.BY.CUST.GEN
+*-----------------------------------------------------------------------------
+* M O D I F I C A T I O N S
+*-----------------------------------------------------------------------------
+* 14/09/1994 - GB9401012
+*              Pass trade time to created SEC.OPEN.ORDER
+*
+* 11/05/2000 - GB0001214
+*              New fields defined in ORDER.BY.CUST mapped here.
+*
+* 12/09/2001 - GLOBUS_EN_10000051 - Adding Cash to SEC.TRADE's
+*              Added cash order enhancements so that they are copied across into
+*              SEC.OPEN.ORDER records
+*              Removed <-1> from dynamic array building code as null values were not being populated correclty.
+*
+* 14/12/2001 - GLOBUS_CI_10000496
+*              The program was sending multiple orders for the same custodian.
+*
+* 14/12/2001 - GLOBUS_EN_10000316 - Atomic Clock changes
+*              Change TIME fields to display seconds.
+*
+* 20/12/2001 - GLOBUS_EN_10000275 - Net cash Sales
+*              Make modifications to fix bugs in cash orders.
+*
+* 16/10/2002 - GLOBUS_BG_100002380
+*              Replace Locate function with Locate statement.
+*
+* 27/02/03 - GLOBUS_BG_100003650
+*            Remove update of AMT.TO.BROKER field in SEC.OPEN.ORDER as this prevents
+*            the authorisation of the SOO unless the BROKER is known, which it may not be.
+*
+* 27/03/03 - CI_10007734
+*            Can't create SOO for Bulk orders through ORDER.BY.CUST
+*            Changing LOCATE func to LOCATE stmt
+*
+* 29/09/03 - EN_10002037
+*            Update US WHT Values
+*
+* 23/10/03 - BG_100005394
+*            Hard coding of ORDER TYPE should be removed when SEC.OPEN.ORDER
+*            is created.Instead,it should pick up the order type from
+*            OBC.CASH.ORD.TYPE field in SC.PARAMETER.
+*
+* 21/09/04 - BG_100007258
+*            Check for a value in the error variable rather than the error.
+*
+* 19/05/05 - CI_10030384
+*            Incorrect updation of CU.WHT.TAX in SEC.OPEN.ORDER.
+*
+* 21/06/05 - GLOBUS_CI_10031453
+*            Incorrect SOO generated when order = portfolio
+*
+* 27/09/05 - GLOBUS_CI_10034669
+*            ORDER.NOMINAL not populated in SOO
+*
+* 26/04/06 - GLOBUS_EN_10002900
+*            SC Parameter records to be read using EB.READ.PARAMETER
+*
+* 01/03/07 - GLOBUS_BG_100013179
+*            use std routine to get key for sec.open.order
+*
+* 30/07/07 - EN_10003435
+*            New ORDER.TYPE's catered for
+*
+* 08/10/07 - GLOBUS_EN_10003532
+*            Switch Orders
+*
+* 29/01/08 - CI_10053467
+*            Changes to allow AUTO.SELECT as 'YES' for n*n Switch Orders
+*
+* 20/02/08 - BG_100017209
+*            The SOO record created from OBC with 3 customers expands the broker MV field 3 times also.
+*
+* 04/06/08 - CI_10055876
+*            CURR.PRICE field to be defaulted in SOO only for CASH orders.
+*
+* 06/06/08 - CI_10055904
+*            Order containing extra value marker to be removed
+*
+* 16/06/08 - BG_100018760
+*            Changes due to field length exceeding maximum allowed size
+*
+* 17/10/08 - GLOBUS_CI_10058326
+*            When a bulk Target order is placed, instead of SELL transaction system
+*            generates a SEC.OPEN.ORDER with Buy as the transaction type due
+*            to the incorrect subvalue reference of the SC.ORD.TRANS.TYPE field.
+*
+* 22/10/08 - GLOBUS_CI_10058417 cgraf@temenos.com
+*            When a portfolio is encountered more than once in the build of the SOO,
+*            write the SOO away as it is and start with a new SOO.
+*            Also tidy the routine up as much of it is redundant code
+*
+* 03/12/08 - GLOBUS_CI_10059263
+*            On authorisation of ORDER.BY.CUST - SWITCH order type, SEC.OPEN.ORDER(Buy)
+*            record is getting created has a duplicate customer multi-value set.
+*
+* 12/01/09 - GLOBUS_CI_10060016
+*            SETTLEMENT.CCY is not populated properly in Sec Open Order.
+*
+* 28/07/09 - CI_10064873
+*            When DEAL.STATUS is set to 'NULL' in ORDER.BY.CUST and authorised,
+*            the system creates SEC.OPEN.ORDER with DEAL.STATUS as NULL which is incorrect.
+*
+* 02/02/11 - DEFECT - 114332 TASK - 140779
+*            Third Party Custody
+*-----------------------------------------------------------------------------
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.DATES
+    $INSERT I_F.ORDER.BY.CUST
+    $INSERT I_F.SECURITY.MASTER
+    $INSERT I_F.SEC.OPEN.ORDER
+    $INSERT I_F.USER
+    $INSERT I_SCREEN.VARIABLES
+    $INSERT I_F.SC.PARAMETER  ;* BG_100005394 S/E
+*-----------------------------------------------------------------------------
+
+    GOSUB INITIALIZE
+    GOSUB CHECK.DB.CR
+
+    IF CREATION.PASSES = 1 THEN
+        GOSUB CREATE.ORDERS
+    END ELSE
+        FOR YY = 1 TO CREATION.PASSES   ;* EN_10003435
+            GOSUB CREATE.ORDERS
+        NEXT YY     ;* EN_10003435
+    END
+
+    GOSUB SCREEN.DISPLAY
+    GOSUB ORDER.DISPLAY
+    GOSUB REINIT.COMMON
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+* S U B R O U T I N E S
+*-----------------------------------------------------------------------------
+INITIALIZE:
+
+    DIM HOLD.R.NEW(C$SYSDIM)  ;* CI_10031453
+    MAT HOLD.R.NEW = MAT R.NEW
+    NEW.REC = ''
+    HOLD.REC = ''
+    ORDER.LIST = ''
+    YY = 1
+    TARGET.2.FLAG = @FALSE    ;* EN_10003435
+*
+* BG_100005394 S
+    R.SC.PARAM = '' ; PAR.ERR = ''
+    OBC.CASH.ORD.TYPE = ''
+    CALL EB.READ.PARAMETER('F.SC.PARAMETER','N','',R.SC.PARAM,'',F.SC.PARAMETER,PAR.ERR)  ;* CI_10031453
+    OBC.CASH.ORD.TYPE = R.SC.PARAM<SC.PARAM.OBC.CASH.ORD.TYPE>
+* BG_100005394 E
+
+    FMNEM.ORDER = 'F.SEC.OPEN.ORDER'
+    F.LIVE.ORDER = ''
+    CALL OPF(FMNEM.ORDER,F.LIVE.ORDER)
+    F.FILE.VAR = ''
+    CALL OPF('F.SEC.OPEN.ORDER$NAU',F.FILE.VAR)
+    F.FILE.HIS = ''
+    CALL OPF('F.SEC.OPEN.ORDER$HIS',F.FILE.HIS)
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+SCREEN.DISPLAY:
+* Sort out screen display
+
+    PRINT @(10,22):S.CLEAR.EOL:
+    YTEXT = ' CREATING OPEN ORDER(S) : '
+    CALL TXT(YTEXT)
+    RTN = ",   PRESS <CR> "
+    CALL TXT(RTN)
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+ORDER.DISPLAY:
+* Sort out list of orders for display purposes
+
+    XMAX = DCOUNT(ORDER.LIST,@FM)
+    ORDER.TXT = ORDER.LIST<1>
+    SLOT = 1
+    FOR ZZZ = 2 TO XMAX
+        IF ORDER.LIST<ZZZ>[12,5] = (ORDER.LIST<ZZZ-1>[12,5] + 1 ) THEN
+            ORDER.TXT<SLOT,2> = ORDER.LIST<ZZZ>[12,5]
+        END ELSE
+            SLOT += 1
+            ORDER.TXT<SLOT> = ORDER.LIST<ZZZ>
+        END
+    NEXT ZZZ
+    ORDER.TXT = CHANGE(ORDER.TXT,VM,'..')
+    ORDER.TXT = CHANGE(ORDER.TXT,@FM,' ')
+    IF LEN(ORDER.TXT) > 39 THEN
+        ORDER.TXT = XMAX:' ORDERS GENERATED '
+    END
+    YTEXT := ORDER.TXT
+    YTEXT := RTN
+    YC = 9 ; YL = 22 ; YN = '1'
+    YT = ''
+    CALL TXTINP(YTEXT,YC,YL,YN,YT)
+    PRINT @(10,22):S.CLEAR.EOL:
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+REINIT.COMMON:
+* Re-Initialise COMMON Variables
+
+    FULL.NAME = YFULL.FNAME
+    V$FUNCTION = YFUNCTION
+    COMI = YCOMI
+    PGM.TYPE = YPGM.TYPE
+    ID.N = YID.N ; ID.T = YID.T
+    MAT R.NEW = MAT HOLD.R.NEW
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+CREATE.ORDERS:
+
+    X = OCONV(DATE(),'D-')
+    TIME.STAMP = TIMEDATE()
+    DATE.TIME = X[9,2]:X[1,2]:X[4,2]:TIME.STAMP[1,2]:TIME.STAMP[4,2]
+    RECORD.WRITTEN = 0
+
+* Save COMMON Variables
+    YCOMI = COMI
+    YID.N = ID.N ; YID.T = ID.T
+    COMI = '' ; YBASEID = '' ; YFUNCTION = V$FUNCTION
+    YFULL.FNAME = FULL.FNAME ; FULL.FNAME = FMNEM.ORDER
+    V$FUNCTION = 'I'
+
+    ID.N = '16' ; ID.T = 'S' ; YPGM.TYPE = PGM.TYPE
+    PGM.TYPE = '.IDA' ; YTYPE = 'F'
+    JUL.PROCESSDATE = R.DATES(EB.DAT.JULIAN.DATE)[3,5]
+
+* One order per depository
+* CI_10007734 S
+    IF R.NEW(SC.ORD.ORDER.TYPE)[1,8] EQ 'PURCHASE' OR R.NEW(SC.ORD.ORDER.TYPE)[1,4] EQ 'SELL' THEN  ;* GLOBUS_CI_10000496 S ; * EN_10003435
+        * CI_10007734 E
+        NEW.REC = ''
+        COUNT.SEC = DCOUNT(R.NEW(SC.ORD.SEC.ACC.NO)<1,YY>,SM)
+        FOR XXX = 1 TO COUNT.SEC
+            DEPO = R.NEW(SC.ORD.DEPOSITORY)<1,YY,XXX>
+            FOUND = 1
+            LOCATE DEPO IN NEW.REC<SC.ORD.DEPOSITORY,YY,1> SETTING POSN ELSE
+                FOUND = 0
+            END
+            FOR Z = SC.ORD.SEC.ACC.NO TO SC.ORD.CASH.BALANCE
+                INS R.NEW(Z)<1,YY,XXX> BEFORE NEW.REC<Z,YY,POSN>
+            NEXT Z
+        NEXT XXX
+        FOR XXX = 1 TO COUNT.SEC
+            FOR Y = SC.ORD.SEC.ACC.NO TO SC.ORD.CASH.BALANCE
+                R.NEW(Y) = NEW.REC<Y>
+            NEXT Y
+        NEXT XXX
+        NEW.REC = ''
+    END   ;* GLOBUS_CI_10000496 E
+*
+    IF YY = 2 AND R.NEW(SC.ORD.ORDER.TYPE) EQ 'TARGET' THEN
+        COUNT.SEC.ACC = DCOUNT(R.NEW(SC.ORD.SEC.ACC.NO)<1,1>,SM)
+        TRANSACTION.TYPE = SC.ORD.TRANS.TYPE.CR
+    END ELSE
+        COUNT.SEC.ACC = DCOUNT(R.NEW(SC.ORD.SEC.ACC.NO)<1,YY>,SM)
+    END
+    R.UNAUTH.RECORD = ''
+    GOSUB GET.NEXT.KEY
+    PREV.DEPO = 'DUMMYSTARTIDDDDD'
+
+    SEC.POS = 0     ;* GLOBUS_EN_10000051 S
+    TRADE.CCY = ''
+    TRADE.TYPE = '@@@'        ;* GLOBUS_EN_10000051 E
+    FOR BBB = 1 TO COUNT.SEC.ACC
+        OK.TO.CONTINUE = @TRUE
+        BEGIN CASE  ;* EN_10003435 S
+            CASE R.NEW(SC.ORD.ORDER.TYPE) = 'TARGET' AND YY = 1
+                * IF ITS NOT A SELL THEN CONTINUE
+                IF R.NEW(SC.ORD.TRANS.TYPE)<1,YY,BBB> NE R.NEW(SC.ORD.TRANS.TYPE.DB) THEN
+                    OK.TO.CONTINUE = @FALSE
+                END
+            CASE R.NEW(SC.ORD.ORDER.TYPE) = 'TARGET' AND YY = 2
+                * IF ITS NOT A BUY THEN CONTINUE
+                IF R.NEW(SC.ORD.TRANS.TYPE)<1,1,BBB> NE R.NEW(SC.ORD.TRANS.TYPE.CR) THEN
+                    OK.TO.CONTINUE = @FALSE
+                END ELSE
+                    TARGET.2.FLAG = @TRUE
+                    YY = 1
+                END
+            CASE 1
+        END CASE    ;* EN_10003435
+
+        IF OK.TO.CONTINUE AND R.NEW(SC.ORD.NOMINAL)<1,YY,BBB> THEN
+            SEC.POS += 1
+            DUPLICATE.SAM = @FALSE
+            LOCATE R.NEW(SC.ORD.SEC.ACC.NO)<1,YY,BBB> IN R.UNAUTH.RECORD<SC.SOO.SECURITY.ACCNT,1> SETTING DUP.SAC.ACC THEN
+                DUPLICATE.SAM = @TRUE
+            END
+            IF DUPLICATE.SAM OR R.NEW(SC.ORD.DEPOSITORY)<1,YY,BBB> # PREV.DEPO THEN
+                IF R.UNAUTH.RECORD # '' THEN
+                    CREATING.NEW.SOO = @TRUE
+                    GOSUB SEC.GEN.ORD
+                    GOSUB GET.NEXT.KEY
+                    SEC.POS = 1
+                END
+                PREV.DEPO = R.NEW(SC.ORD.DEPOSITORY)<1,YY,BBB>
+            END
+            *           If the transaction is cash & the transaction type changes get the Trade CCY
+            IF R.NEW(SC.ORD.CASH.AMOUNT) # '' AND TRADE.TYPE # R.NEW(SC.ORD.TRANS.TYPE)<1,YY,BBB> THEN        ;* GLOBUS_EN_10000051 S
+                CALL DBR('SECURITY.MASTER':FM:SC.SCM.SECURITY.CURRENCY:FM:'L',R.NEW(SC.ORD.SECURITY.NO)<1,YY>,TRADE.CCY)
+                R.UNAUTH.RECORD<SC.SOO.TRADE.CCY> = TRADE.CCY
+                TRADE.TYPE = R.NEW(SC.ORD.TRANS.TYPE)<1,YY,BBB>
+            END     ;* GLOBUS_EN_10000051 E
+            * Field assignments
+            R.UNAUTH.RECORD<SC.SOO.CUST.NUMBER,SEC.POS> = FIELD(R.NEW(SC.ORD.SEC.ACC.NO)<1,YY,BBB>,'-',1)
+            R.UNAUTH.RECORD<SC.SOO.SECURITY.ACCNT,SEC.POS> = R.NEW(SC.ORD.SEC.ACC.NO)<1,YY,BBB>
+            R.UNAUTH.RECORD<SC.SOO.NO.NOMINAL,SEC.POS> = R.NEW(SC.ORD.NOMINAL)<1,YY,BBB>
+            R.UNAUTH.RECORD<SC.SOO.ORDER.NOMINAL> += R.NEW(SC.ORD.NOMINAL)<1,YY,BBB>      ;* CI_10034669 S/E
+            R.UNAUTH.RECORD<SC.SOO.CU.CASH.AMOUNT,SEC.POS> = R.NEW(SC.ORD.CU.CASH.AMT)<1,YY,BBB>
+            * EN_10002037 S
+            R.UNAUTH.RECORD<SC.SOO.WHT.TAX.CODE> = R.NEW(SC.ORD.WHT.TAX.CODE)<1,YY>
+            R.UNAUTH.RECORD<SC.SOO.CU.WHT.PERC,SEC.POS> = R.NEW(SC.ORD.CU.WHT.PERC)<1,YY>
+            R.UNAUTH.RECORD<SC.SOO.CU.WHT.TAX,SEC.POS> = R.NEW(SC.ORD.CU.WHT.TAX)<1,YY,BBB>         ;* CI_10030384 S/E
+            R.UNAUTH.RECORD<SC.SOO.SUB.ACCOUNT,SEC.POS> = R.NEW(SC.ORD.EXT.CUSTODIAN)<1,YY,BBB>
+            R.UNAUTH.RECORD<SC.SOO.EXT.CUSTODIAN,SEC.POS> = R.NEW(SC.ORD.EXT.CUSTODIAN)<1,YY,BBB>
+            * EN_10002037 E
+            TRANS.TYPE = R.NEW(SC.ORD.TRANS.TYPE)<1,YY,BBB>
+            CRED.DEB = ''
+            ERR = ''
+            CALL SC.GET.TRANS.TYPE(TRANS.TYPE, CRED.DEB, ERR)
+            IF NOT(ERR) THEN
+                IF CRED.DEB = 'CREDIT' THEN
+                    PRICE.FIELD = SC.ORD.MARKET.PRICE.CR
+                    SETT.CCY.FIELD = SC.ORD.SETTLE.CCY.CR
+                    BROKER.NO.FIELD = SC.ORD.BROKER.NO.CR
+                    STK.EXCH.FIELD = SC.ORD.STOCK.EXCH.CR
+                    LIMIT.PRICE.FIELD = SC.ORD.LIMIT.PRICE.CR
+                    LIMIT.EXP.DATE.FIELD = SC.ORD.EXPIRY.DATE.CR
+                END ELSE
+                    PRICE.FIELD = SC.ORD.MARKET.PRICE
+                    SETT.CCY.FIELD = SC.ORD.SETTLE.CCY.DB
+                    BROKER.NO.FIELD = SC.ORD.BROKER.NO.DB
+                    STK.EXCH.FIELD = SC.ORD.STOCK.EXCH.DB
+                    LIMIT.PRICE.FIELD = SC.ORD.LIMIT.PRICE.DB
+                    LIMIT.EXP.DATE.FIELD = SC.ORD.EXPIRY.DATE.DB
+                END
+                IF R.NEW(SC.ORD.CU.CASH.AMT)<1,YY,BBB> # '' THEN
+                    R.UNAUTH.RECORD<SC.SOO.CURR.PRICE,SEC.POS> = R.NEW(PRICE.FIELD)
+                END
+            END
+            R.UNAUTH.RECORD<SC.SOO.SETTLEMENT.CCY,SEC.POS> = R.NEW(SETT.CCY.FIELD)<1,YY>
+            R.UNAUTH.RECORD<SC.SOO.ORDER.TYPE> = R.NEW(SC.ORD.SOO.ORDER.TYPE)
+            R.UNAUTH.RECORD<SC.SOO.TRADER.CODE> = R.NEW(SC.ORD.TRADER.CODE)
+            R.UNAUTH.RECORD<SC.SOO.TRADER.DESC> = R.NEW(SC.ORD.TRADER.DESC)
+            IF R.NEW(SC.ORD.DEAL.STATUS) NE 'NULL' THEN
+                R.UNAUTH.RECORD<SC.SOO.DEAL.STATUS> = R.NEW(SC.ORD.DEAL.STATUS)
+            END
+
+            IF R.NEW(SC.ORD.CU.CASH.AMT)<1,YY,BBB> # '' THEN          ;* GLOBUS_EN_10000051 S
+                R.UNAUTH.RECORD<SC.SOO.ORDER.TYPE> = OBC.CASH.ORD.TYPE          ;* BG_100005394 S/E
+            END     ;* GLOBUS_EN_10000051 E
+            R.UNAUTH.RECORD<SC.SOO.CALC.CHRGS,SEC.POS> = R.NEW(SC.ORD.CALC.CHRGS)<1,YY,BBB>
+            R.UNAUTH.RECORD<SC.SOO.CASH.CHRGS,SEC.POS> = R.NEW(SC.ORD.CASH.CHRGS)<1,YY,BBB>
+            R.UNAUTH.RECORD<SC.SOO.CASH.ROUNDING,SEC.POS> = R.NEW(SC.ORD.CASH.ROUNDING)
+            R.UNAUTH.RECORD<SC.SOO.ADJUST.COMM,SEC.POS> = R.NEW(SC.ORD.ADJUST.COMMISSION)
+            R.UNAUTH.RECORD<SC.SOO.CU.BRKR.COMM,SEC.POS> = R.NEW(SC.ORD.CU.BRKR.COMM)<1,YY,BBB>     ;* GLOBUS_EN_10000051 S
+            R.UNAUTH.RECORD<SC.SOO.CU.FOREIGN.FEE,SEC.POS> = R.NEW(SC.ORD.CU.FOR.FEE)<1,YY,BBB>
+            IF R.NEW(SC.ORD.SPLIT.CHRGS)<1,YY,BBB> # '' THEN
+                NEW.COMM = R.NEW(SC.ORD.CU.COMM)<1,YY,BBB> * (R.NEW(SC.ORD.SPLIT.CHRGS)<1,YY,BBB> / 100)
+                *              Calculate new Commission Tax
+                CHARGE.INPUT = ''
+                CHARGE.INPUT<1> = R.NEW(SC.ORD.SEC.ACC.NO)<1,YY,BBB>
+                CHARGE.INPUT<2> = R.NEW(SC.ORD.SECURITY.NO)<1,YY>
+                CHARGE.INPUT<3> = NEW.COMM
+                CHARGE.INPUT<4> = TRADE.CCY
+                CHARGE.INPUT<6> = 'TRADE'
+                CHARGE.INPUT<7> = R.NEW(TRANSACTION.TYPE)
+                CHARGE.INPUT<11> = R.NEW(SC.ORD.COM.TAX.CODE)<1,YY,BBB>
+                CHARGE.DATA = ''
+                CHARGE.TYPE = 'TAX'
+                ERR = ''
+
+                CALL SC.CUSTOMER.CHGE.CALC(CHARGE.INPUT, CHARGE.DATA, CHARGE.TYPE, ERR)
+
+                IF NOT(ERR) AND CHARGE.DATA THEN  ;* GLOBUS_EN_10000051 S/E
+                    POS = ''
+                    LOCATE 'TAX' IN CHARGE.DATA<1> SETTING POS ELSE
+                        POS = 0         ;* BG_100002380 S
+                    END
+                    IF POS THEN         ;* BG_100002380 E
+                        R.UNAUTH.RECORD<SC.SOO.CU.COMMISSION,SEC.POS> = CHARGE.DATA<2,POS>
+                        R.UNAUTH.RECORD<SC.SOO.CU.COMM.TAX,SEC.POS> = CHARGE.DATA<8,POS>
+                        R.UNAUTH.RECORD<SC.SOO.COMM.CODE,SEC.POS> = CHARGE.DATA<6,POS>
+                        R.UNAUTH.RECORD<SC.SOO.COMM.PERCENT,SEC.POS> = CHARGE.DATA<11,POS>
+                        R.UNAUTH.RECORD<SC.SOO.COM.TAX.CODE,SEC.POS> = CHARGE.DATA<10,POS>
+                        R.UNAUTH.RECORD<SC.SOO.COM.TAX.BCUR,SEC.POS> = CHARGE.DATA<9,POS>
+                        R.UNAUTH.RECORD<SC.SOO.COM.TAX.XRTE,SEC.POS> = CHARGE.DATA<7,POS>
+                    END
+                END ELSE      ;* GLOBUS_EN_10000275 S
+                    CALL EB.ROUND.AMOUNT(TRADE.CCY, NEW.COMM, '', '')
+                    R.UNAUTH.RECORD<SC.SOO.CU.COMMISSION,SEC.POS> = NEW.COMM
+                END ;* GLOBUS_EN_10000275 E
+            END ELSE
+                R.UNAUTH.RECORD<SC.SOO.CU.COMMISSION,SEC.POS> = R.NEW(SC.ORD.CU.COMM)<1,YY,BBB>
+                R.UNAUTH.RECORD<SC.SOO.CU.COMM.TAX,SEC.POS> = R.NEW(SC.ORD.CU.COMM.TAX)<1,YY,BBB>
+                R.UNAUTH.RECORD<SC.SOO.COMM.CODE,SEC.POS> = R.NEW(SC.ORD.COMM.CODE)<1,YY,BBB>
+                R.UNAUTH.RECORD<SC.SOO.COMM.PERCENT,SEC.POS> = R.NEW(SC.ORD.COMM.PERCENT)<1,YY,BBB>
+                R.UNAUTH.RECORD<SC.SOO.COM.TAX.CODE,SEC.POS> = R.NEW(SC.ORD.COM.TAX.CODE)<1,YY,BBB>
+                R.UNAUTH.RECORD<SC.SOO.COM.TAX.BCUR,SEC.POS> = R.NEW(SC.ORD.COM.TAX.BCUR)<1,YY,BBB>
+                R.UNAUTH.RECORD<SC.SOO.COM.TAX.XRTE,SEC.POS> = R.NEW(SC.ORD.COM.TAX.XRTE)<1,YY,BBB>
+            END
+            R.UNAUTH.RECORD<SC.SOO.SPLIT.CHRGS,SEC.POS> = R.NEW(SC.ORD.SPLIT.CHRGS)<1,YY,BBB>
+            R.UNAUTH.RECORD<SC.SOO.CU.STAMP.TAX,SEC.POS> = R.NEW(SC.ORD.CU.STAMP.TAX)<1,YY,BBB>
+            R.UNAUTH.RECORD<SC.SOO.CU.EBV.FEES,SEC.POS> = R.NEW(SC.ORD.CU.EBV.FEES)<1,YY,BBB>
+            R.UNAUTH.RECORD<SC.SOO.CU.FEES.MISC,SEC.POS> = R.NEW(SC.ORD.CU.FEES.MISC)<1,YY,BBB>
+            R.UNAUTH.RECORD<SC.SOO.CU.DISC.PCENT,SEC.POS> = R.NEW(SC.ORD.CU.DISC.PCNT)<1,YY,BBB>
+            R.UNAUTH.RECORD<SC.SOO.CU.DISC.AMT,SEC.POS> = R.NEW(SC.ORD.CU.DISC.AMT)<1,YY,BBB>       ;* GLOBUS_EN_10000051 E
+            IF NOT(R.NEW(SC.ORD.ORDER.DATE)) THEN ;* GB0001214 S
+                R.UNAUTH.RECORD<SC.SOO.ORDER.DATE> = R.DATES(EB.DAT.TODAY)
+            END ELSE
+                R.UNAUTH.RECORD<SC.SOO.ORDER.DATE> = R.NEW(SC.ORD.ORDER.DATE)
+            END
+            IF NOT(R.NEW(SC.ORD.ORDER.TIME)) THEN
+                R.UNAUTH.RECORD<SC.SOO.ORDER.TIME> = OCONV(TIME(),'MTS')        ;* EN_10000316 Format of TIME changed to include seconds
+            END ELSE
+                R.UNAUTH.RECORD<SC.SOO.ORDER.TIME> = R.NEW(SC.ORD.ORDER.TIME)
+            END
+            R.UNAUTH.RECORD<SC.SOO.STOCK.EXCHANGE> = R.NEW(SC.ORD.STOCK.EXCHANGE)         ;* GB0001214 E
+            R.UNAUTH.RECORD<SC.SOO.SECURITY.NO> = R.NEW(SC.ORD.SECURITY.NO)<1,YY>
+            R.UNAUTH.RECORD<SC.SOO.TRADE.CCY> = TRADE.CCY
+            R.UNAUTH.RECORD<SC.SOO.TYPE.OF.TRADE> = 'SEC.TRADE'
+            IF R.NEW(SC.ORD.TRANS.TYPE)<1,YY,BBB> = R.NEW(SC.ORD.TRANS.TYPE.CR) THEN
+                *              This sorts out purch side of switch order
+                R.UNAUTH.RECORD<SC.SOO.TRANSACTION.CODE> = R.NEW(SC.ORD.TRANS.TYPE)<1,YY,BBB>
+                SEC.NO = SC.ORD.SECURITY.NO.CR
+            END ELSE
+                R.UNAUTH.RECORD<SC.SOO.TRANSACTION.CODE> = R.NEW(TRANSACTION.TYPE)
+                SEC.NO = SC.ORD.SECURITY.NO.DB
+            END
+
+
+            SECURITY.NO.DB.CR = R.NEW(SEC.NO)
+            SEC.NO.POS = ''
+            LOCATE R.UNAUTH.RECORD<SC.SOO.SECURITY.NO> IN SECURITY.NO.DB.CR<1,1> SETTING SEC.NO.POS THEN
+                IF R.NEW(BROKER.NO.FIELD)<1,SEC.NO.POS> THEN
+                    R.UNAUTH.RECORD<SC.SOO.BROKER> = R.NEW(BROKER.NO.FIELD)<1,SEC.NO.POS>
+                END
+                R.UNAUTH.RECORD<SC.SOO.STOCK.EXCHANGE> = R.NEW(STK.EXCH.FIELD)<1,SEC.NO.POS>
+                IF R.NEW(LIMIT.PRICE.FIELD)<1,SEC.NO.POS> NE '' THEN
+                    R.UNAUTH.RECORD<SC.SOO.LIMIT.PRICE> = R.NEW(LIMIT.PRICE.FIELD)<1,SEC.NO.POS>
+                    R.UNAUTH.RECORD<SC.SOO.LIMIT.EXP.DATE> = R.NEW(LIMIT.EXP.DATE.FIELD)<1,SEC.NO.POS>
+                END
+            END
+
+            R.UNAUTH.RECORD<SC.SOO.DEPOSITORY> = R.NEW(SC.ORD.DEPOSITORY)<1,YY,BBB>
+            R.UNAUTH.RECORD<SC.SOO.CURR.NO> = '1'
+            R.UNAUTH.RECORD<SC.SOO.INPUTTER> = TNO:'_':OPERATOR
+            R.UNAUTH.RECORD<SC.SOO.DATE.TIME> = DATE.TIME
+            R.UNAUTH.RECORD<SC.SOO.CO.CODE> = ID.COMPANY
+            R.UNAUTH.RECORD<SC.SOO.DEPT.CODE> = R.USER<EB.USE.DEPARTMENT.CODE>
+        END
+        IF TARGET.2.FLAG THEN
+            YY = 2
+        END
+    NEXT BBB
+
+*-----------------------------------------------------------------------------
+SEC.GEN.ORD:
+
+    IF R.UNAUTH.RECORD<SC.SOO.CUST.NUMBER,1> = '' THEN
+        RETURN
+    END
+
+    R.UNAUTH.RECORD<SC.SOO.RECORD.STATUS> ='IHLD'
+    CALL F.WRITE('F.SEC.OPEN.ORDER$NAU',K.UNAUTH.RECORD,R.UNAUTH.RECORD)
+    HOLD.R.NEW(SC.ORD.SEC.ORDER.KEY)<1,-1> = K.UNAUTH.RECORD
+
+    RECORD.WRITTEN = '1'
+    ORDER.LIST<-1> = K.UNAUTH.RECORD
+    R.UNAUTH.RECORD = ''
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+GET.NEXT.KEY:
+
+    YAPPLICATION = 'SEC.OPEN.ORDER'     ;* BG_100013179
+    CALL SC.GET.NEXT.APPL.ID(YAPPLICATION,K.UNAUTH.RECORD)  ;* BG_100013179
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+CHECK.DB.CR:
+* check order type to define fields for processing
+
+    BEGIN CASE
+        CASE R.NEW(SC.ORD.ORDER.TYPE)[1,8] EQ 'PURCHASE'        ;* EN_10003435
+            SC.ORD.SETTLE.CCY = SC.ORD.SETTLE.CCY.CR
+            TRANSACTION.TYPE = SC.ORD.TRANS.TYPE.CR
+            CREATION.PASSES = 1
+        CASE R.NEW(SC.ORD.ORDER.TYPE)[1,4] EQ 'SELL'  ;* EN_10003435
+            SC.ORD.SETTLE.CCY = SC.ORD.SETTLE.CCY.DB
+            TRANSACTION.TYPE = SC.ORD.TRANS.TYPE.DB
+            CREATION.PASSES = 1
+        CASE R.NEW(SC.ORD.ORDER.TYPE) EQ 'SWITCH'
+            *           This is only valid for one side of the SWITCH order
+            SC.ORD.SETTLE.CCY = SC.ORD.SETTLE.CCY.DB
+            TRANSACTION.TYPE = SC.ORD.TRANS.TYPE.DB
+            TOTAL.SEC.DB = DCOUNT(R.NEW(SC.ORD.SECURITY.NO.DB),VM)
+            TOTAL.SEC.CR = DCOUNT(R.NEW(SC.ORD.SECURITY.NO.CR),VM)
+            CREATION.PASSES = TOTAL.SEC.DB + TOTAL.SEC.CR
+            *           Could be > 2 if diff depositories on sale side
+        CASE R.NEW(SC.ORD.ORDER.TYPE) EQ 'TARGET'     ;* EN_10003435 S
+            *           This is only valid for one side of the TARGET order
+            SC.ORD.SETTLE.CCY = SC.ORD.SETTLE.CCY.CR
+            TRANSACTION.TYPE = SC.ORD.TRANS.TYPE.DB
+            CREATION.PASSES = 2
+        CASE R.NEW(SC.ORD.ORDER.TYPE) EQ 'CASH'
+            SC.ORD.SETTLE.CCY = SC.ORD.SETTLE.CCY.DB
+            TRANSACTION.TYPE = SC.ORD.TRANS.TYPE.DB
+            CREATION.PASSES = DCOUNT(R.NEW(SC.ORD.SECURITY.NO),VM)
+        CASE 1
+            CREATION.PASSES = 0
+            * nothing.
+
+    END CASE
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+    END
+

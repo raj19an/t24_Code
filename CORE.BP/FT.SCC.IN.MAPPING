@@ -1,0 +1,687 @@
+*-----------------------------------------------------------------------------
+* <Rating>1909</Rating>
+*-----------------------------------------------------------------------------
+* Version 12 29/05/01  GLOBUS Release No. 200511 31/10/05
+
+      SUBROUTINE FT.SCC.IN.MAPPING(TAPE.SEQ.NUMBER, TAPE.NAME)
+
+****************************************************************************
+**
+** This routine will extract information from the SCC tape and generate the
+** Funds Transfers from it. The transactions will be fully processed and
+** automatically authorised wherever possible. All others will be placed in
+** the unauthorised FT file with a status of 'IHLD'. This will include those
+** transactions with wrong account numbers and missing information.
+** The amount of the transaction will be checked against the value in field
+** AUTO.PROCESS.LIMIT on FT.APPL.DEFAULT, and if greater than this value it
+** will also be placed on 'HLD'. Also if the field BK.TO.BK.INFO is present
+** it will also be placed on 'HLD' since it requires special attention by
+** the bank.
+** It is intended that this routine is run on-line by the operator from the
+** FT.TAPES routine in 'UPDATE' mode.
+**
+****************************************************************************
+************************************************************************
+*
+* 21/04/97 - GB9700339
+*            EB.ACCOUNTING must be called instead of ACCOUNTING
+*
+* 24/07/97 - GB9700841
+*            Date check to ensure century compliance
+*
+* 20/09/02 - GLOBUS_EN_10001180
+*          Conversion Of all Error Messages to Error Codes
+*************************************************************************
+
+$INSERT I_COMMON
+$INSERT I_EQUATE
+$INSERT I_F.USER
+$INSERT I_F.ACCOUNT
+$INSERT I_F.FUNDS.TRANSFER
+$INSERT I_F.FT.TAPE.REFERENCE
+$INSERT I_F.FT.LOCAL.CLEARING
+$INSERT I_F.FT.BC.PARAMETER
+$INSERT I_F.BC.SORT.CODE
+$INSERT I_F.CUSTOMER.CHARGE
+$INSERT I_FT.LOCAL.COMMON
+$INSERT I_F.FT.LOCAL.TXN.CODES
+$INSERT I_F.FT.SCC.TAPE.DATA
+$INSERT I_F.CUSTOMER
+$INSERT I_F.FT.APPL.DEFAULT
+$INSERT I_F.FT.GROUP.CONDITION
+$INSERT I_F.FT.TXN.TYPE.CONDITION
+$INSERT I_F.AGENCY
+$INSERT I_F.FT.COMMISSION.TYPE
+$INSERT I_F.FT.CHARGE.TYPE
+$INSERT I_F.FTCOM
+
+      GOSUB OPEN.FILES
+*
+      GOSUB INITIALISE
+*
+      IF EXIT.PGM THEN GOTO PGM.EXIT
+*
+      GOSUB PROCESS.RECORDS
+*
+      CALL F.DELETE('F.LOCKING',TAPE.REC.ID)
+      CALL JOURNAL.UPDATE(ID.NEW)
+*
+PGM.EXIT:
+*
+
+      RETURN
+
+****************************************************************************
+OPEN.FILES:
+****************************************************************************
+
+      F.FUNDS.TRANSFER = ""
+      CALL OPF("F.FUNDS.TRANSFER",F.FUNDS.TRANSFER)
+*
+      F.FUNDS.TRANSFER$NAU = ""
+      CALL OPF("F.FUNDS.TRANSFER$NAU",F.FUNDS.TRANSFER$NAU)
+*
+      F.FT.TAPE.REFERENCE = ""
+      CALL OPF("F.FT.TAPE.REFERENCE",F.FT.TAPE.REFERENCE)
+*
+      F.FT.LOCAL.TXN.CODES = ""
+      CALL OPF("F.FT.LOCAL.TXN.CODES",F.FT.LOCAL.TXN.CODES)
+*
+      F.FT.SCC.TAPE.DATA = ""
+      CALL OPF("F.FT.SCC.TAPE.DATA",F.FT.SCC.TAPE.DATA)
+*
+      F.ACCOUNT = ""
+      CALL OPF("F.ACCOUNT",F.ACCOUNT)
+*
+      F.LIMIT = ""
+      CALL OPF("F.LIMIT",F.LIMIT)
+
+      RETURN
+
+****************************************************************************
+INITIALISE:
+****************************************************************************
+
+      APP.IND = 'BGC'                    ; * For generation of FT ID
+      V = FT.AUDIT.DATE.TIME
+      TEXT = '' ; ETEXT = ''
+      TAPE.REC.ID = TAPE.NAME:'.':TAPE.SEQ.NUMBER
+      LOCKING.COUNT = ''                 ; * Counter for recovery
+      EXIT.PGM = ''                      ; * Set if FATAL type error
+      RECORD.COUNT = ''                  ; * Count of records on the tape
+*
+** Open the FT.IN.TAPE for reading. It is assumed that the tape data
+** will reside in the record TAPE.NAME .SEQ.NR (passed from FT.TAPES)
+*
+      FT.TAPE.FILE = 'FT.IN.TAPE'
+      OPENSEQ FT.TAPE.FILE, TAPE.REC.ID TO TAPE.FILE ELSE
+         ETEXT ='FT.RTN.MISS.DIRECTORY':FM:FT.TAPE.FILE:VM:TAPE.REC.ID
+         EXIT.PGM = 1
+         RETURN
+      END
+*
+** Obtain the tape date for the report
+*
+      READ YTAPE.REF FROM F.FT.TAPE.REFERENCE, TAPE.NAME ELSE YTAPE.REF = ""
+      LOCATE TAPE.SEQ.NUMBER IN YTAPE.REF<FT.TR.TAPE.SEQ.NR,1> SETTING YPOS THEN
+         TAPE.DATE = YTAPE.REF<FT.TR.TAPE.DATE,YPOS>
+         TAPE.NUMBER = YTAPE.REF<FT.TR.TAPE.NUMBER,YPOS>
+      END ELSE TAPE.DATE = ""
+*
+** Read the LOCKING.COUNT record from LOCKING if present the system has
+** been restored during a tape.
+*
+      CALL F.READ("F.LOCKING",TAPE.REC.ID,LOCKING.COUNT,F.LOCKING,"")
+
+      RETURN
+
+****************************************************************************
+PROCESS.RECORDS:
+****************************************************************************
+** Each record is read block by block and split into data so that a
+** Funds Transfer can be generated. The FT record will be validated by
+** FT.COMPLETE.XVALIDATION.
+*
+** Get the positions of the local reference elements
+*
+      GOSUB GET.LOCAL.REF.POSITIONS
+*
+      LOOP
+         YREC = ''
+         READSEQ YREC FROM TAPE.FILE ELSE YREC = ''
+      UNTIL YREC = ''
+*
+         GOSUB INIT.ELEMENTS
+*
+         GOSUB INIT.FT.DATA
+*
+         RECORD.COUNT += 1
+*
+         PRINT @(8,22):'PROCESSING RECORD ':RECORD.COUNT:@(-4)
+*
+         GOSUB BREAK.DOWN.TAPE           ; * Break up the tape record into indiv. elements
+*
+         IF GENERATE.FT = 'YES' THEN
+            GOSUB BUILD.FT.RECORD        ; * Try to generate the FT record
+         END
+*
+         IF REPORT.TXN = 'YES' THEN
+            GOSUB UPDATE.TAPE.JOURNAL
+         END
+*
+      REPEAT
+*
+      PRINT @(8,22):SPACE(50)
+
+      RETURN
+
+*************************************************************************
+GET.LOCAL.REF.POSITIONS:
+*************************************************************************
+
+      SCC.TXN.CODE.POS = ''
+      LOCATE 'SCC.TXN.CODE' IN FTLC$LOCAL.CLEARING(FT.LC.REQ.LOCREF.NAME)<1,1> SETTING CODE.POS ELSE CODE.POS = ''
+      IF CODE.POS THEN
+         SCC.TXN.CODE.POS = FTLC$LOCAL.CLEARING(FT.LC.REQ.LOCREF.POS)<1,CODE.POS>
+      END
+*
+      SCC.CONSTANT.POS = ''
+      LOCATE 'SCC.CONSTANT' IN FTLC$LOCAL.CLEARING(FT.LC.REQ.LOCREF.NAME)<1,1> SETTING CONS.POS ELSE CONS.POS = ''
+      IF CONS.POS THEN
+         SCC.CONSTANT.POS = FTLC$LOCAL.CLEARING(FT.LC.REQ.LOCREF.POS)<1,CONS.POS>
+      END
+*
+      SCC.VARIABLE.1.POS = ''
+      LOCATE 'SCC.VARIABLE.1' IN FTLC$LOCAL.CLEARING(FT.LC.REQ.LOCREF.NAME)<1,1> SETTING VAR1.POS ELSE VAR1.POS = ''
+      IF VAR1.POS THEN
+         SCC.VARIABLE.1.POS = FTLC$LOCAL.CLEARING(FT.LC.REQ.LOCREF.POS)<1,VAR1.POS>
+      END
+*
+      SCC.VARIABLE.2.POS = ''
+      LOCATE 'SCC.VARIABLE.2' IN FTLC$LOCAL.CLEARING(FT.LC.REQ.LOCREF.NAME)<1,1> SETTING VAR2.POS ELSE VAR2.POS = ''
+      IF VAR2.POS THEN
+         SCC.VARIABLE.2.POS = FTLC$LOCAL.CLEARING(FT.LC.REQ.LOCREF.POS)<1,VAR2.POS>
+      END
+*
+      SCC.SPECIFIC.1.POS = ''
+      LOCATE 'SCC.SPECIFIC.1' IN FTLC$LOCAL.CLEARING(FT.LC.REQ.LOCREF.NAME)<1,1> SETTING SPEC1.POS ELSE SPEC1.POS = ''
+      IF SPEC1.POS THEN
+         SCC.SPECIFIC.1.POS = FTLC$LOCAL.CLEARING(FT.LC.REQ.LOCREF.POS)<1,SPEC1.POS>
+      END
+*
+      SCC.SPECIFIC.2.POS = ''
+      LOCATE 'SCC.SPECIFIC.2' IN FTLC$LOCAL.CLEARING(FT.LC.REQ.LOCREF.NAME)<1,1> SETTING SPEC2.POS ELSE SPEC2.POS = ''
+      IF SPEC2.POS THEN
+         SCC.SPECIFIC.2.POS = FTLC$LOCAL.CLEARING(FT.LC.REQ.LOCREF.POS)<1,SPEC2.POS>
+      END
+
+      RETURN
+
+****************************************************************************
+INIT.ELEMENTS:
+****************************************************************************
+** Initialise elements to be extracted from the tape.
+** These will also be used to produce a journal of the tape contents.
+*
+      SCC.TXN.CODE = ''                  ; * HD 1
+      SCC.CONSTANT = ''                  ; * EC 13
+      SCC.SPECIFIC.1 = ''                ; * AD 20
+      SCC.SPECIFIC.2 = ''                ; * AK 21
+      SCC.VARIABLE.1 = ''                ; * ZD 22
+      SCC.VARIABLE.2 = ''                ; * ZK 23
+      PROC.DATE = ''                     ; * HD 2
+      CREDIT.ACCT.NO = ''                ; * UK 17 & UK 18
+      CREDIT.ACCT.NAME = ''              ; * UK 19
+      CREDIT.BANK.CODE = ''              ; * HD 5
+      CONTRA.ACCT.NO = ''                ; * UD 14 & UD 15
+      CONTRA.ACCT.NAME = ''              ; * UD 16
+      CONTRA.BANK.CODE = ''              ; * HD 3
+      THIRD.BANK.CODE = ''               ; * HD 7
+      OUR.REF.NO = ''                    ; * HD 6
+      CLEARING.REF.NO = ''               ; * HD 4
+      PRIMARY.DOC.NO = ''                ; * ID 12
+      PRIMARY.DOC.DATE = ''              ; * ID 11
+      TRANSFER.AMOUNT = ''               ; * KC 8
+      TRANSFER.CURRENCY = ''             ; * KC 10
+      SENDER.DETAILS = ''                ; * DI 24
+      PAYMENT.DETAILS = ''               ; * KI 25
+      BANK.TO.BANK.INFO = ''             ; * ZP 26
+      ERROR.MESSAGES = ''
+
+      RETURN
+
+****************************************************************************
+INIT.FT.DATA:
+****************************************************************************
+** Initialise the data required for generating a Funds Transfer
+**
+      GENERATE.FT = 'YES'                ; * Default to YES
+      REPORT.TXN = 'YES'                 ; * Default to YES
+*
+      ETEXT = '' ; TEXT = '' ; END.ERROR = ''
+      HOLD = ''                          ; * Set if transaction is to be put on hold
+      ID.NEW = ''                        ; * Id of the FT
+      MAT R.NEW = ''                     ; * FT record
+*
+      TIME.STAMP=TIMEDATE()              ; * Set date and time
+      V$DATE=OCONV(ICONV(FIELD(TIME.STAMP,' ',2,3),'D'),'D2/E')
+      V$DATE=V$DATE[7,2]:V$DATE[4,2]:V$DATE[1,2]
+      V$TIME=TIME.STAMP[1,2]:TIME.STAMP[4,2]
+      DATE.TIME = V$DATE:V$TIME
+
+      RETURN
+
+****************************************************************************
+BREAK.DOWN.TAPE:
+****************************************************************************
+
+      SCC.TXN.CODE = YREC[1,2]
+*
+      GOSUB CHECK.TXN.CODE
+*
+      IF SCC.TXN.CODE NE '91' THEN
+         IF NOT(LEN(YREC) MATCHES '206':VM:'346':VM:'486':VM:'626') THEN
+            GENERATE.FT = 'NO'
+            ERROR.MESSAGES<1,-1> = 'INCOMING RECORD IS OF AN INVALID LENGTH'
+            RETURN
+         END
+      END
+*
+      PROC.DATE = YREC[3,6]
+* GB9700841
+      CALL EB.CHECK.DATE(PROC.DATE)
+
+      CONTRA.BANK.CODE = TRIM(YREC[9,7])
+      CLEARING.REF.NO = TRIM(YREC[16,6])
+      CREDIT.BANK.CODE = TRIM(YREC[22,7])
+      OUR.REF.NO = TRIM(YREC[29,6])
+      THIRD.BANK.CODE = TRIM(YREC[35,7])
+*
+      IF SCC.TXN.CODE NE '91' THEN       ; * Not a free format sentence
+         SCC.CONSTANT = TRIM(YREC[85,10])
+         SCC.SPECIFIC.1 = TRIM(YREC[167,10])
+         SCC.SPECIFIC.2 = TRIM(YREC[177,10])
+         SCC.VARIABLE.1 = TRIM(YREC[187,10])
+         SCC.VARIABLE.2 = TRIM(YREC[197,10])
+         CREDIT.ACCT.NO = TRIM(YREC[131,6]:YREC[137,10])
+         CREDIT.ACCT.NAME = TRIM(YREC[147,20])
+         CONTRA.ACCT.NO = TRIM(YREC[95,6]:YREC[101,10])
+         CONTRA.ACCT.NAME = TRIM(YREC[111,20])
+         PRIMARY.DOC.NO = TRIM(YREC[72,13])
+         PRIMARY.DOC.DATE = TRIM(YREC[66,6])
+         IF NUM(YREC[42,15]) THEN
+            TRANSFER.AMOUNT = ABS(OCONV(TRIM(YREC[42,15]),'MD2'))
+            CALL EB.ROUND.AMOUNT(LCCY, TRANSFER.AMOUNT, '', '')
+         END
+         TRANSFER.CURRENCY = LCCY
+         IF LEN(YREC) GT 206 THEN
+            SENDER.DETAILS = TRIM(YREC[207,140])
+            IF SENDER.DETAILS NE '' THEN
+               SPLIT.REC = SENDER.DETAILS ; SPLIT.VAR = ''
+               LENGTH = 35 ; MAX.ALLOWED = 4
+               GOSUB SPLIT.DETAILS
+               SENDER.DETAILS = SPLIT.VAR
+            END
+         END
+         IF LEN(YREC) GT 346 THEN
+            PAYMENT.DETAILS = TRIM(YREC[347,140])
+            IF PAYMENT.DETAILS NE '' THEN
+               SPLIT.REC = PAYMENT.DETAILS ; SPLIT.VAR = ''
+               LENGTH = 35 ; MAX.ALLOWED = 4
+               GOSUB SPLIT.DETAILS
+               PAYMENT.DETAILS = SPLIT.VAR
+            END
+         END
+         IF LEN(YREC) GT 486 THEN
+            BANK.TO.BANK.INFO = TRIM(YREC[487,140])
+            IF BANK.TO.BANK.INFO NE '' THEN
+               SPLIT.REC = BANK.TO.BANK.INFO ; SPLIT.VAR = ''
+               LENGTH = 35 ; MAX.ALLOWED = 4
+               GOSUB SPLIT.DETAILS
+               BANK.TO.BANK.INFO = SPLIT.VAR
+            END
+         END
+      END ELSE
+         PAYMENT.DETAILS = TRIM(YREC[42,1750])
+         IF PAYMENT.DETAILS NE '' THEN
+            SPLIT.REC = PAYMENT.DETAILS ; SPLIT.VAR = ''
+            LENGTH = 35 ; MAX.ALLOWED = 50
+            GOSUB SPLIT.DETAILS
+            PAYMENT.DETAILS = SPLIT.VAR
+         END
+      END
+
+      RETURN
+
+****************************************************************************
+CHECK.TXN.CODE:
+****************************************************************************
+
+      LOCAL.TXN.CODE.REC = ''
+      READ.FAILED = ''
+      CALL F.READ('F.FT.LOCAL.TXN.CODES', SCC.TXN.CODE, LOCAL.TXN.CODE.REC, F.FT.LOCAL.TXN.CODES, READ.FAILED)
+      IF READ.FAILED THEN
+         HOLD = 1 ; GENERATE.FT = 'NO'
+         TEXT = 'INVALID LOCAL TXN CODE ':FM:SCC.TXN.CODE
+         CALL TXT(TEXT)
+         ID.NEW = TAPE.REC.ID
+         GOSUB EXCEPTION.MESSAGE
+         ID.NEW = ''
+         RETURN
+      END ELSE
+         IF LOCAL.TXN.CODE.REC<FT.LTX.GENERATE.FT> = 'NO' THEN
+            GENERATE.FT = 'NO'
+         END
+         IF LOCAL.TXN.CODE.REC<FT.LTX.REPORT.TRANSACTION> = 'NO' THEN
+            REPORT.TXN = 'NO'
+         END
+      END
+*
+      IF SCC.TXN.CODE = '91' THEN        ; * Free format senetence
+         GENERATE.FT = 'NO'
+         REPORT.TXN = 'YES'
+      END
+
+      RETURN
+
+****************************************************************************
+SPLIT.DETAILS:
+****************************************************************************
+
+      SPLIT.VAR = SPLIT.REC[1,LENGTH]
+      FOR CNT = 2 TO MAX.ALLOWED
+         NEW.POS = (1 + ((CNT - 1) * LENGTH))
+         IF SPLIT.REC[NEW.POS,LENGTH] NE '' THEN
+            IF SPLIT.VAR NE '' THEN
+               SPLIT.VAR := VM:SPLIT.REC[NEW.POS,LENGTH]
+            END ELSE
+               SPLIT.VAR = SPLIT.REC[NEW.POS,LENGTH]
+            END
+         END
+      NEXT CNT
+
+      RETURN
+
+****************************************************************************
+BUILD.FT.RECORD:
+****************************************************************************
+
+NEXT.ID:
+      IF RECORD.COUNT GT LOCKING.COUNT THEN        ; * If not in recovery
+         CALL FT.GENERATE.ID(APP.IND,ID.NEW)
+         IF ETEXT THEN
+            GOSUB FATAL.ERROR
+         END
+*
+** Read and lock the FUNDS TRANSFER to stop it being used elsewhere
+*
+         YERR = ""
+         CALL F.MATREADU("F.FUNDS.TRANSFER",ID.NEW, MAT R.NEW, FT.AUDIT.DATE.TIME, F.FUNDS.TRANSFER, YERR, "")
+         IF NOT(YERR) THEN               ; * Record already exists abort
+            CALL F.RELEASE("F.FUNDS.TRANSFER",ID.NEW,F.FUNDS.TRANSFER)           ; * Try again
+            GOTO NEXT.ID
+         END ELSE
+            YERR = ""
+            CALL F.MATREADU("F.FUNDS.TRANSFER$NAU",ID.NEW, MAT R.NEW, FT.AUDIT.DATE.TIME, F.FUNDS.TRANSFER$NAU, YERR, "")
+            IF NOT(YERR) THEN            ; * Record already exists abort
+               CALL F.RELEASE("F.FUNDS.TRANSFER",ID.NEW,F.FUNDS.TRANSFER)        ; * Try again
+               CALL F.RELEASE("F.FUNDS.TRANSFER$NAU",ID.NEW,F.FUNDS.TRANSFER$NAU)          ; * Try again
+               GOTO NEXT.ID
+            END
+         END
+         PRINT @(8,22):"PROCESSING FUNDS.TRANSFER ":ID.NEW:@(-4)
+      END
+*
+      GOSUB FT.REC.BASIC                 ; * Basic Defaults
+*
+      LOCATE CREDIT.BANK.CODE IN FTLC$LOCAL.CLEARING(FT.LC.BC.CODE)<1,1> SETTING NOSTRO.POS ELSE NOSTRO.POS = ''
+      IF NOSTRO.POS THEN
+         R.NEW(FT.DEBIT.ACCT.NO) = FTLC$LOCAL.CLEARING(FT.LC.BRNCH.NOSTRO.BI)<1,NOSTRO.POS>
+      END ELSE
+         R.NEW(FT.DEBIT.ACCT.NO) = FTLC$LOCAL.CLEARING(FT.LC.BRNCH.NOSTRO.BI)<1,1>
+      END
+*
+      IF TRANSFER.AMOUNT NE '' THEN
+         R.NEW(FT.CREDIT.AMOUNT) = TRANSFER.AMOUNT
+      END ELSE
+         TEXT = 'NON-NUMERIC AMOUNT ON SCC TAPE RECORD' ; CALL TXT(TEXT)
+         GOSUB EXCEPTION.MESSAGE ; HOLD = 1
+      END
+      R.NEW(FT.CREDIT.VALUE.DATE) = PROC.DATE
+      R.NEW(FT.PAYMENT.DETAILS) = PAYMENT.DETAILS
+      IF SENDER.DETAILS NE '' THEN
+         R.NEW(FT.IN.PAYMENT.DETAILS) = SENDER.DETAILS
+         IF PAYMENT.DETAILS NE '' THEN
+            R.NEW(FT.IN.PAYMENT.DETAILS) = R.NEW(FT.IN.PAYMENT.DETAILS):VM:PAYMENT.DETAILS
+         END
+      END ELSE
+         R.NEW(FT.IN.PAYMENT.DETAILS) = PAYMENT.DETAILS
+      END
+      IF CLEARING.REF.NO THEN
+         R.NEW(FT.DEBIT.THEIR.REF) = CLEARING.REF.NO
+      END
+      IF PRIMARY.DOC.NO THEN
+         R.NEW(FT.CREDIT.THEIR.REF) = PRIMARY.DOC.NO
+      END
+      R.NEW(FT.IN.BK.TO.BK.INFO) = BANK.TO.BANK.INFO
+      IF R.NEW(FT.IN.BK.TO.BK.INFO) NE '' THEN
+         TEXT = 'BK.TO.BK.INFO PRESENT - REQUIRES SPECIAL ATTENTION' ; CALL TXT(TEXT)
+         GOSUB EXCEPTION.MESSAGE ; HOLD = 1
+      END
+*
+      ACCT.FOUND = ''
+      YACCT.NO = CREDIT.ACCT.NO
+      GOSUB CHECK.CREDIT.ACCT.NO
+      IF NOT(ACCT.FOUND) THEN
+         R.NEW(FT.IN.BEN.ACCT.NO) = CREDIT.ACCT.NO
+         TEXT = 'CANNOT OBTAIN ACCOUNT NUMBER FROM SCC TAPE' ; CALL TXT(TEXT)
+         GOSUB EXCEPTION.MESSAGE ; HOLD = 1
+      END ELSE
+         R.NEW(FT.CREDIT.ACCT.NO) = YACCT.NO
+         ID.CREDIT.ACCT = YACCT.NO
+      END
+*
+      IF FTLC$BC.PARAMS(FT.BC.CHECK.SORT.CODE) = 'YES' THEN
+         SORT.CODE = ''
+         CALL DBR('BC.SORT.CODE':FM:EB.BSC.NAME,CONTRA.BANK.CODE,SORT.CODE)
+         IF ETEXT THEN
+            ETEXT = '' ; HOLD = 1
+            TEXT = 'SENDER BANK CODE DOES NOT EXIST ON BC.SORT.CODE' ; CALL TXT(TEXT)
+            GOSUB EXCEPTION.MESSAGE
+         END
+         R.NEW(FT.BC.BANK.SORT.CODE) = CONTRA.BANK.CODE
+      END ELSE
+         R.NEW(FT.BC.BANK.SORT.CODE) = CONTRA.BANK.CODE
+      END
+*
+      IF CONTRA.ACCT.NO NE '' THEN
+         R.NEW(FT.IN.DEBIT.ACCT.NO) = CONTRA.ACCT.NO
+      END
+      IF CONTRA.ACCT.NAME NE '' THEN
+         R.NEW(FT.ORDERING.CUST)<1,-1> = CONTRA.ACCT.NAME
+         R.NEW(FT.IN.ORDERING.CUST)<1,-1> = CONTRA.ACCT.NAME
+      END
+      IF CREDIT.ACCT.NAME NE '' THEN
+         R.NEW(FT.IN.BEN.CUSTOMER)<1,-1> = CREDIT.ACCT.NAME
+      END
+*
+      IF SCC.TXN.CODE.POS THEN
+         R.NEW(FT.LOCAL.REF)<1,SCC.TXN.CODE.POS> = SCC.TXN.CODE
+      END
+      IF SCC.CONSTANT.POS THEN
+         R.NEW(FT.LOCAL.REF)<1,SCC.CONSTANT.POS> = SCC.CONSTANT
+      END
+      IF SCC.VARIABLE.1.POS THEN
+         R.NEW(FT.LOCAL.REF)<1,SCC.VARIABLE.1.POS> = SCC.VARIABLE.1
+      END
+      IF SCC.VARIABLE.2.POS THEN
+         R.NEW(FT.LOCAL.REF)<1,SCC.VARIABLE.2.POS> = SCC.VARIABLE.2
+      END
+      IF SCC.SPECIFIC.1.POS THEN
+         R.NEW(FT.LOCAL.REF)<1,SCC.SPECIFIC.1.POS> = SCC.SPECIFIC.1
+      END
+      IF SCC.SPECIFIC.2.POS THEN
+         R.NEW(FT.LOCAL.REF)<1,SCC.SPECIFIC.2.POS> = SCC.SPECIFIC.2
+      END
+*
+      IF RECORD.COUNT GT LOCKING.COUNT THEN        ; * Not processed before
+*
+         IF R.CREDIT.ACCT(AC.CUSTOMER) THEN
+            R.NEW(FT.PROFIT.CENTRE.CUST) = R.CREDIT.ACCT(AC.CUSTOMER)
+         END
+         R.NEW(FT.INWARD.PAY.TYPE) = TAPE.NAME:'.':SCC.TXN.CODE:'-LCL'
+         R.NEW(FT.DELIVERY.INREF) = TAPE.NAME:'-':TAPE.SEQ.NUMBER:'-':RECORD.COUNT
+         R.NEW(FT.PROCESSING.DATE) = TODAY
+*
+         IF NOT(HOLD) THEN               ; * Validate through FT
+            R.NEW(FT.TRANSACTION.TYPE) = "IC"      ; * Set temporarily
+            CALL FT.COMPLETE.XVALIDATION("","","")
+            R.NEW(FT.TRANSACTION.TYPE) = "BI"      ; * Reset
+            IF END.ERROR OR ETEXT THEN
+               HOLD = 1
+               IF ETEXT THEN
+                  TEXT = ETEXT           ; * Already translated
+               END ELSE
+                  TEXT = "CROSS VALIDATION ERROR IN FUNDS TRANSFER"
+                  CALL TXT(TEXT)
+               END
+               GOSUB EXCEPTION.MESSAGE
+            END
+         END
+         IF NOT(HOLD) THEN               ; * Accounting
+            CALL FT.INPUT.ACCOUNTING("","","")
+            IF ETEXT THEN
+               HOLD = 1 ; TEXT = ETEXT ; CALL TXT(TEXT)
+               GOSUB EXCEPTION.MESSAGE
+            END ELSE
+               IF TEXT THEN
+                  HOLD = 1 ; CALL TXT(TEXT)
+                  GOSUB EXCEPTION.MESSAGE
+               END
+            END
+         END
+*
+         IF NOT(HOLD) THEN               ; * Write to Authorised file
+            R.NEW(FT.CURR.NO) = 1
+            R.NEW(FT.AUTHORISER) = TNO:"_":TAPE.NAME
+*
+** GB9700339
+*
+            CALL EB.ACCOUNTING("FT","AUT","","")
+            CALL FT.DELIVERY
+            CALL F.MATWRITE("F.FUNDS.TRANSFER",ID.NEW,MAT R.NEW,FT.AUDIT.DATE.TIME)
+            CALL F.RELEASE("F.FUNDS.TRANSFER$NAU", ID.NEW, F.FUNDS.TRANSFER$NAU)
+         END ELSE
+            R.NEW(FT.RECORD.STATUS) = "IHLD"
+            CALL F.MATWRITE("F.FUNDS.TRANSFER$NAU",ID.NEW,MAT R.NEW,FT.AUDIT.DATE.TIME)
+            CALL F.RELEASE("F.FUNDS.TRANSFER", ID.NEW, F.FUNDS.TRANSFER)
+            CALL F.RELEASE("F.ACCOUNT","",F.ACCOUNT)
+            CALL F.RELEASE("F.LIMIT","",F.LIMIT)
+         END
+*
+** Write the locking record away updated with the new record count
+*
+         LOCKING.COUNT = RECORD.COUNT
+         CALL F.WRITE("F.LOCKING",TAPE.REC.ID,LOCKING.COUNT)
+         CALL JOURNAL.UPDATE(ID.NEW)
+*
+      END
+
+      RETURN
+
+****************************************************************************
+FT.REC.BASIC:
+****************************************************************************
+** Generate the standard Funds Transfer details
+*
+      MAT R.NEW = ""
+      R.NEW(FT.TRANSACTION.TYPE) = 'BI'
+      R.NEW(FT.CURRENCY.MKT.CR) = 1      ; * Always local
+      R.NEW(FT.CURRENCY.MKT.DR) = 1      ; * Always local
+      R.NEW(FT.CREDIT.CURRENCY) = LCCY   ; * Always SKK
+      R.NEW(FT.DEBIT.CURRENCY) = LCCY
+      R.NEW(FT.INPUTTER) = TNO:"_":TAPE.NAME
+      R.NEW(FT.DATE.TIME) = DATE.TIME
+      R.NEW(FT.CO.CODE) = ID.COMPANY
+      R.NEW(FT.DEPT.CODE) = R.USER<EB.USE.DEPARTMENT.CODE>
+      R.NEW(FT.RETURN.TO.DEPT) = "NO"
+
+      RETURN
+
+****************************************************************************
+UPDATE.TAPE.JOURNAL:
+****************************************************************************
+
+      SCC.TAPE.REP = ''
+      SCC.TAPE.REP.ID = TAPE.NAME:'-':TAPE.SEQ.NUMBER:'-':PROC.DATE:'-':RECORD.COUNT
+*
+      SCC.TAPE.REP<FT.SCT.ACCOUNT.NO> = CREDIT.ACCT.NO
+      SCC.TAPE.REP<FT.SCT.ACCOUNT.NAME> = CREDIT.ACCT.NAME
+      SCC.TAPE.REP<FT.SCT.BANK.SORT.CODE> = CREDIT.BANK.CODE
+      SCC.TAPE.REP<FT.SCT.CONTRA.ACCOUNT.NO> = CONTRA.ACCT.NO
+      SCC.TAPE.REP<FT.SCT.CONTRA.ACCT.NAME> = CONTRA.ACCT.NAME
+      SCC.TAPE.REP<FT.SCT.CONTRA.BNK.SRT.CDE> = CONTRA.BANK.CODE
+      SCC.TAPE.REP<FT.SCT.THIRD.BNK.SRT.CODE> = THIRD.BANK.CODE
+      SCC.TAPE.REP<FT.SCT.SCC.TXN.CODE> = SCC.TXN.CODE
+      SCC.TAPE.REP<FT.SCT.SCC.CONSTANT> = SCC.CONSTANT
+      SCC.TAPE.REP<FT.SCT.SCC.SPECIFIC.1> = SCC.SPECIFIC.1
+      SCC.TAPE.REP<FT.SCT.SCC.SPECIFIC.2> = SCC.SPECIFIC.2
+      SCC.TAPE.REP<FT.SCT.SCC.VARIABLE.1> = SCC.VARIABLE.1
+      SCC.TAPE.REP<FT.SCT.SCC.VARIABLE.2> = SCC.VARIABLE.2
+      SCC.TAPE.REP<FT.SCT.OUR.REF.NO> = OUR.REF.NO
+      SCC.TAPE.REP<FT.SCT.CLEARING.REF.NO> = CLEARING.REF.NO
+      SCC.TAPE.REP<FT.SCT.PRIMARY.DOC.NO> = PRIMARY.DOC.NO
+      IF PRIMARY.DOC.DATE NE '' THEN
+* GB9700841
+         CALL EB.CHECK.DATE(PRIMARY.DOC.DATE)
+      END
+      SCC.TAPE.REP<FT.SCT.PRIMARY.DOC.DATE> = PRIMARY.DOC.DATE
+      SCC.TAPE.REP<FT.SCT.TRANSFER.AMOUNT> = TRANSFER.AMOUNT
+      SCC.TAPE.REP<FT.SCT.TRANSFER.CURRENCY> = TRANSFER.CURRENCY
+      SCC.TAPE.REP<FT.SCT.PAYMENT.DETAILS> = PAYMENT.DETAILS
+      SCC.TAPE.REP<FT.SCT.BK.TO.BK.INFO> = BANK.TO.BANK.INFO
+      SCC.TAPE.REP<FT.SCT.GLOBUS.FT.NO> = ID.NEW
+      SCC.TAPE.REP<FT.SCT.GLOBUS.SYSTEM.DATE> = TODAY
+      SCC.TAPE.REP<FT.SCT.ERROR.MESSAGES> = ERROR.MESSAGES
+*
+      CALL F.WRITE('F.FT.SCC.TAPE.DATA', SCC.TAPE.REP.ID, SCC.TAPE.REP)
+
+      RETURN
+
+****************************************************************************
+CHECK.CREDIT.ACCT.NO:
+****************************************************************************
+
+      COMI = YACCT.NO
+      CALL IN2ACC('16','ACC')
+      IF NOT(ETEXT) THEN
+         YACCT.NO = COMI ; MAT R.CREDIT.ACCT = ''
+         CALL F.MATREAD('F.ACCOUNT', YACCT.NO, MAT R.CREDIT.ACCT, AC.AUDIT.DATE.TIME, F.ACCOUNT, ETEXT)
+         IF NOT(ETEXT) THEN
+            ACCT.FOUND = 1
+         END
+      END
+
+      RETURN
+
+****************************************************************************
+EXCEPTION.MESSAGE:
+****************************************************************************
+
+      R.NEW(FT.OVERRIDE)<1,-1> = TEXT
+      ERROR.MESSAGES<1,-1> = TEXT
+      CALL EXCEPTION.LOG('S','FT','FT.SCC.IN.MAPPING','','920','VALIDATION ERROR IN INWARD SCC PROCESSING','F.FUNDS.TRANSFER',ID.NEW,1,TEXT,R.USER<EB.USE.DEPARTMENT.CODE>)
+
+      RETURN
+
+****************************************************************************
+FATAL.ERROR:
+****************************************************************************
+
+      TEXT = ETEXT
+      CALL FATAL.ERROR('FT.SCC.IN.MAPPING')
+
+      RETURN
+
+***
+   END

@@ -1,0 +1,219 @@
+*-----------------------------------------------------------------------------
+* <Rating>201</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE EB.GET.ACCT.BALANCE(ACCT.ID, ACCT.REC, BALANCE.TYPE, BALANCE.DATE, SYSTEM.DATE, BALANCE, CREDIT.MVMT, DEBIT.MVMT, ERR.MSG)
+*
+** Subroutine to return the balance of an account
+** on a requested date. The balance can include or excluded
+** system adjustments to reflect it's value on a certain system
+** date
+** Arguements
+**  ACCT.ID (In)        - Account Number
+**  ACCT.REC (In)       - Account record
+**  BALANCE.TYPE (in)   - VALUE, TRADE or BOOKING
+**  BALANCE.DATE (in)   - Date balance is required for
+**  SYSTEM.DATE (in)    - OPtional date as of system date
+**  BALANCE (out)       - Returned balance
+**  CREDIT.MVMT (OUT)   - Returned net credit movement for the date
+**  DEBIT.MVMT (out)    - Returned net debit movement for the date
+**  ERR.MSG (out)       - Any error messages
+*
+**********************************************************************
+*
+* 19/05/05 - New Program
+*
+* 15/08/06 - EN_10002998
+*            The ACCT.ID passed which is the key to ACCT.ACCT.ACTIVITY and ACCT.ACTIVITY may contain
+*            the balance type and sub type. Ensure that EB.ACCT.ENTRY.LIST is called with the
+*            correct Account number.
+*
+* 18/01/07-  CI_10046721
+*            Initialise the outward variable BALANCE as zero.
+*
+* 14/05/07 - BG_100013886
+*            Obtaine the account balance from EB.ACCT.ENTRY.LIST (old method)
+*            if the balance date is less than (LT) the BK.BAL.DATE.START of DATES.
+*
+* 10/02/08 - CI_10053657
+*            Get balance by calling EB.ACCT.ENTRY.LIST as BK.BALANCE field
+*            in ACCT.ACTIVITY is updated only in SYSTEM.END.OF.DAY5.
+*
+* 26/04/08 - BG_100018270
+*            Reverse the fix done through CI_10053657.
+*
+* 10/09/08 - EN_10003825
+*            Removal of ACCT.ACCT.ACTIVITY.
+* 21/06/09 - CI_10063794
+*            If ACCT.ACTIVITY has Balances for dates falling on a holiday
+*            Balance picked up should consider these dates.
+*
+* 07/07/09 - BG_100024289
+*            If SYSTEM.DATE is null , SYSTEM.DATE needs to be set as BALANCE.DATE to include TRADE.DATE adjustments
+*            when BALANCE.TYPE is BOOKING.
+*
+* 22/09/09 - BG_100025331
+*            Undo changes made under CI_10063794,  instead REBUILD.AVAIL.FUNDS should be corrected to pass
+*            the correct date to EB.GET.ACCT.BALANCE
+*
+* 20/08/2011 ENHANCEMENT 211022 / TASK 211273
+*            Acct Activity Merger for High Volume Account
+*
+**********************************************************************
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.ACCOUNT
+    $INSERT I_F.ACCT.ACTIVITY
+    $INSERT I_F.DATES
+*
+    GOSUB INITIALISE
+    GOSUB GET.BALANCE
+*
+    RETURN
+*
+*--------------------------------------------------------------------
+INITIALISE:
+*==========
+*
+    IF BALANCE.TYPE = '' THEN
+        BALANCE.TYPE = 'VALUE'
+    END
+
+    BEGIN CASE
+        CASE BALANCE.TYPE = 'VALUE'
+            DAY.FIELD = IC.ACT.DAY.NO
+            BALANCE.FIELD = IC.ACT.BALANCE
+            CR.FIELD = IC.ACT.TURNOVER.CREDIT
+            DR.FIELD = IC.ACT.TURNOVER.DEBIT
+            *
+        CASE BALANCE.TYPE MATCHES "TRADE":VM:"BOOKING"
+            DAY.FIELD = IC.ACT.BK.DAY.NO
+            BALANCE.FIELD = IC.ACT.BK.BALANCE
+            CR.FIELD = IC.ACT.BK.CREDIT.MVMT
+            DR.FIELD = IC.ACT.BK.DEBIT.MVMT
+            *
+    END CASE
+*
+    IF BALANCE.DATE = '' THEN
+        BALANCE.DATE = TODAY  ;* Default is today's value
+    END
+*
+*set SYSTEM.DATE to BALANCE.DATE to include TRADE.DATE adjustments.
+
+    IF BALANCE.TYPE EQ "BOOKING" AND SYSTEM.DATE EQ "" THEN
+        SYSTEM.DATE = BALANCE.DATE
+    END
+
+    BALANCE = '0'   ;* Returned value
+    CREDIT.MVMT = ''          ;* Credit movements for the day
+    DEBIT.MVMT = '' ;* Debit movements for the day
+    ERR.MSG = ''
+    ACCT.STMT = ""  ;* EN_10002998
+*
+    RETURN
+*
+*---------------------------------------------------------------------
+GET.BALANCE:
+*===========
+*
+    IF BALANCE.DATE LT R.DATES(EB.DAT.BK.BAL.DATE.START) AND BALANCE.TYPE NE 'VALUE' THEN
+        *
+        ** We have requested a booking or trade dated balance before we switched on this option
+        ** As we won't have the information in Acct Activity we need to get the balance from the
+        ** entry concat files
+        ** We can't return movement details in this case
+        *
+        DATE.IN = BALANCE.DATE
+        CALL CDT("",DATE.IN,"+1C")      ;* As routine returns the opening balance we need to add 1
+
+        ACCT.STMT = FIELD(ACCT.ID,".",1)          ;* EN_10002998 make sure get the Account only
+
+        CALL EB.ACCT.ENTRY.LIST(ACCT.STMT, DATE.IN, DATE.IN, "", BALANCE, ERR.MSG)
+        *
+    END ELSE
+        *
+        GOSUB CHECK.HVT.ACCOUNT
+        IF YR.ACCOUNT<AC.HVT.FLAG> EQ "YES" THEN
+            AA.REC = ACCT.ACTIVITY.DATES
+        END ELSE
+            CALL GET.ACTIVITY.DATES(ACCT.ID, AA.REC)
+        END
+        *
+        LOCATE BALANCE.DATE[1,6] IN AA.REC<1> BY "AR" SETTING AAPOS ELSE
+            AAPOS -= 1
+        END         ;* Find starting point in AA
+        YEARMONTH = ''
+        BALANCE.FOUND = ''    ;* Set when we've found the balance
+        LOOP
+            ACTIVITY.REC = ''
+            IF AAPOS THEN     ;* There may be no activity
+                YEARMONTH = AA.REC<AAPOS>         ;* Acct Activity record to look at, read it:
+                *
+                ** Now locate the required date in the record and get the appropriate balance
+                *
+                IF YEARMONTH THEN       ;* No yearmonth means no record
+                    GOSUB READ.ACTIVITY
+                    IF YEARMONTH = BALANCE.DATE[1,6] THEN   ;* We're in the current month so look for the date
+                        LOCATE BALANCE.DATE[2] IN ACTIVITY.REC<DAY.FIELD,1> BY "AR" SETTING DCNT ELSE
+                            DCNT -=1
+                        END
+                    END ELSE
+                        DCNT = DCOUNT(ACTIVITY.REC<DAY.FIELD>,VM)
+                    END
+                    IF DCNT THEN
+                        BALANCE = ACTIVITY.REC<BALANCE.FIELD, DCNT>
+                        CREDIT.MVMT = ACTIVITY.REC<CR.FIELD, DCNT>
+                        DEBIT.MVMT = ACTIVITY.REC<DR.FIELD, DCNT>
+                        BALANCE.FOUND = 1
+                    END
+                END
+            END
+        UNTIL BALANCE.FOUND OR AAPOS LE 1         ;* It could be blank so we need to go back
+            AAPOS -=1         ;* Try the previous record
+        REPEAT
+        *
+    END
+*
+    RETURN
+*-----------------------------------------------------------------------------
+*** <region name= CHECK.HVT.ACCOUNT>
+CHECK.HVT.ACCOUNT:
+*** <desc> </desc>
+
+    ACTIVITY.IDS = ''
+    ACTIVITY.RECS = ''
+    CALL F.READ('F.ACCOUNT',ACCT.ID,YR.ACCOUNT,F.ACCOUNT,ER)
+    IF YR.ACCOUNT<AC.HVT.FLAG> EQ "YES" THEN
+        ACTIVITY.DETAILS = ''
+        ACTIVITY.DETAILS<1> = ACCT.ID
+        ACTIVITY.DETAILS<2> = "ENQUIRY-ACCT.ACTIVITY"
+        CALL AC.HVT.MERGE(ACTIVITY.DETAILS)
+        ACTIVITY.IDS = RAISE(ACTIVITY.DETAILS<1>)
+        ACTIVITY.RECS = RAISE(ACTIVITY.DETAILS<2>)
+        ACCT.ACTIVITY.DATES = RAISE(ACTIVITY.DETAILS<3>)
+    END
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= READ.ACTIVITY>
+READ.ACTIVITY:
+*------------
+    IF YR.ACCOUNT<AC.HVT.FLAG> EQ "YES" THEN
+        ACTIV.ID = ACCT.ID:'-':YEARMONTH
+        LOCATE ACTIV.ID IN ACTIVITY.IDS BY 'AL' SETTING READ.POS THEN
+            R.ACCT.ACTIV = RAISE(ACTIVITY.RECS<READ.POS>)
+        END ELSE
+            CALL EB.READ.ACCT.ACTIVITY.RECORD(ACTIV.ID,R.ACCT.ACTIV,"","")
+        END
+        ACTIVITY.REC = R.ACCT.ACTIV
+        CALL EB.GET.ACCT.ACTIVITY(ACCT.ID, "HVT",YEARMONTH, BALANCE.TYPE, SYSTEM.DATE, ACTIVITY.REC)
+    END ELSE
+        CALL EB.GET.ACCT.ACTIVITY(ACCT.ID, ACCT.REC, YEARMONTH, BALANCE.TYPE, SYSTEM.DATE, ACTIVITY.REC)
+    END
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+*
+    END
+

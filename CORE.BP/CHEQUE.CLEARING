@@ -1,0 +1,277 @@
+*-----------------------------------------------------------------------------
+* <Rating>-58</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE CHEQUE.CLEARING(CHQ.ID)
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.CHEQUE.COLLECTION
+    $INSERT I_CHEQUE.PROCESS.COMMON
+    $INSERT I_F.CQ.PARAMETER
+    $INSERT I_F.CHEQUE.CHANGE
+    $INSERT I_OVE.COMMON
+    $INSERT I_F.COMPANY
+    $INSERT I_F.CHEQUE.BATCH
+    $INSERT I_F.ACCOUNT
+    $INSERT I_F.SPF
+**********************************************************
+* This routine process all the selected records and changes
+* the status of the record to CLEARED or RETURNED and
+* appropriate accounting entries are generated according to
+* operation selected.
+*********************************************************************
+*
+* 22/01/03 - EN_10001597
+*            Outward cheque clearing - cheque collection
+*            SAR-2002-06-03-0002
+*
+* 17/03/03 - BG_100003797
+*            When the value/exposure date are equal to today and when
+*            chq.status is equal to deposited the exposure date is
+*            cycled to next working day with an EOD process.
+*            EOD.CHEQUES.DATE.CHANGE.
+*
+* 12/02/04 - BG_100006210
+*            Changes related to transaction manangement.
+*
+* 27/04/04 - CI_10019345
+*      The value of F.FILE assigned with cheque collection file and the
+*            old setting are saved before calling AUTH.AND.HIST.WRITE and
+*            restore the old settings after AUTH.AND.HIST.WRITE.
+*
+* 07/09/04 - BG_100007180
+*            Call the new routine - CHECK.DIRECT.CREDIT, when the CHQ.STATUS
+*            is changed from DEPOSITED to CLEARED in AZ sub account in direct
+*            cheque credit transaction to do additional processing
+*
+* 20/01/05 - CI_10026470
+*      CHEQUE.CHANGE application written with corrupt records after
+*      doing a Verify function is corrected.
+*
+* 16/03/05 - CI_10028340
+*            COB fatals out when AZ is not installed. This is because in
+*            the routine CHECK.DIRECT.CREDIT, OPF of AZ.ACCOUNT is done. Now with
+*            the help of common variable the routine CHECK.DIRECT.CREDIT
+*            is called only when AZ is installed.
+* 09/05/05 - CI_10029886
+*             Suppress all the overrides and accept it by setting OVE$FORCE.OVERRIDES
+*
+* 06/12/05 - CI_10037085
+*            Variable CHEQ.STATUS is initialised. And, changes are made to behave similarly
+*            for both AUTO.CLEAR is 'N' and "" in CQ.PARAMETER
+*
+* 27/12/06 - CI_10046357
+*            F.FILE is not assigned with file pointer of CHEQUE.COLLECTION in PROCESS.UPDATION para
+*            which results in COB crash.
+*
+* 13/03/07  - EN_10003259
+*             CHEQUE.CHANGE is made as a service.
+*             1. Incoming ID is of the format -
+*               CHEQUE.CHANGE ID - CHEQUE COLLECTION ID - OPERATION to be formed.
+*             2. CHEQUE.CHANGE ID & operation will be "" when called from EOD.CHEQUES.DATE.CHANGE job.
+*             3. CHEQUE.CHANGE ID will be "" when called from CHEQUE.PROCESS job
+*             4. CHEQUE.PROCESS.WORK will be updated when the CHEQUE.BATCH should
+*                be updated with new status during auto clearing of batch - EOD.CLEAR.CHEQUES.
+*
+* 26/12/08 - CI_10059707
+*            STATUS.DATE in CHEQUE.COLLECTION is not updated with the
+*            date on which the CHEQUE.STATUS is updated to 'CLEARED' status.
+*
+* 07/01/09 - CI_10059800
+*            Additional balancing entries are raised on customer accounts on the COB
+*            of EXPOSURE.DATE of the direct cheques with AUTO.CLEAR set to Y.
+*
+* 30/01/09 - CI_10060340
+*            Cheques are lodged in various branches(book) and batched in REGIONAL
+*            OFFICE (another book) and sent for clearing. The RETURNED cheques are
+*            processed in the COB(AUTO.CLEAR - 'Y'), but the return suspense entries
+*            are posted in the MAIN company (of the books) where the COB is run.
+*           (refer the job CHEQUE.PROCESS).
+*
+* 23/06/11 - Task : 232652
+*            Defect : 231049
+*            Saving and restoring common variables
+*
+************************************************************************************
+
+    GOSUB INITIALISE
+    GOSUB PROCESS.ACCOUNTING
+
+    IF UPDATE.BATCH THEN
+        GOSUB UPDATE.CHEQUE.PROCESS.WORK
+    END
+    RETURN
+
+PROCESS.ACCOUNTING:
+******************
+
+    CALL F.MATREADU("F.CHEQUE.COLLECTION",CHQ.COLL.ID,MAT R.NEW,CQ.CHG.AUDIT.DATE.TIME,F.CHEQUE.COLLECTION,ER,'')
+* Possible that cheques are already in returned/cleared stage.
+    IF    (CHEQUE.OPERATION = R.NEW(CHQ.COL.CHQ.STATUS)) OR (R.NEW(CHQ.COL.CHQ.STATUS) MATCHES 'CLEARED':VM:'RETURNED') THEN
+        RETURN
+    END
+
+    IF VAL.DAT THEN
+        IF NOT(NUM(VAL.DAT)) THEN
+            YDATE = R.NEW(CHQ.COL.ORIG.VALUE.DATE)
+            CALL CDT('',YDATE,VAL.DAT)
+            R.NEW(CHQ.COL.VALUE.DATE) = YDATE
+        END ELSE
+            R.NEW(CHQ.COL.VALUE.DATE) = VAL.DAT
+        END
+    END
+*
+    IF EXP.DAT THEN
+        IF NOT(NUM(EXP.DAT)) THEN
+            YDATE = R.NEW(CHQ.COL.EXPOSURE.DATE)
+            CALL CDT('',YDATE,EXP.DAT)
+            R.NEW(CHQ.COL.EXPOSURE.DATE) = YDATE
+        END ELSE
+            R.NEW(CHQ.COL.EXPOSURE.DATE) = EXP.DAT
+        END
+    END
+    ID.NEW = CHQ.COLL.ID
+    IF CHEQUE.OPERATION AND (CHEQUE.OPERATION  NE 'DATE.CHANGE')  THEN
+        R.NEW(CHQ.COL.CHQ.STATUS) = CHEQUE.OPERATION
+        R.NEW(CHQ.COL.STATUS.DATE) = TODAY        ;* date to be updated with status
+    END
+    PASS.ENTRY = ""
+    CHQ.COL.REC = ''
+    MATBUILD CHQ.COL.REC FROM R.NEW
+* Take charges from BATCH only when we are performing BATCH operation or
+* CHEQUE.PROCESS job
+*
+    IF  CHQ.COL.REC<CHQ.COL.BATCH.ID>  THEN
+        * Proceed only if we are handling cleared, returned cheques either in CHEQUE.PROCESS Service/job or EOD.CLEAR.CHEQUES.
+        IF (R.CHEQUE.CHANGE<CQ.CHG.OPERATION>  ='BATCH') OR ((R.SPF.SYSTEM<SPF.OP.MODE> ='B')  AND (CHEQUE.BATCH.PROCESS OR (R.CQ.PARAMETER<CQ.PAR.AUTO.CLEAR>[1,1] = 'Y' )) ) THEN
+            GOSUB UPDATE.BATCH.INFO
+        END
+    END
+    APPLICATION = "CHEQUE.COLLECTION"
+    SAVE.OVE$FORCE.OVERRIDES =  OVE$FORCE.OVERRIDES
+    OVE$FORCE.OVERRIDES = 1 ; CALL.FROM.CHEQUE.CLEARING = 1
+    V = CHQ.COL.AUDIT.DATE.TIME
+    IF CB.COMPANY THEN
+        CALL LOAD.COMPANY(CB.COMPANY)   ;* CHEQUE.BATCH company is loaded to form the CQ RETURN entries
+    END
+    CALL CHQ.COLL.ACCOUNTING(CHQ.COL.REC,PASS.ENTRY)
+    CALL.FROM.CHEQUE.CLEARING = ''
+    IF PASS.ENTRY THEN
+        CALL EB.ACCOUNTING("CC","VAL",PASS.ENTRY,"")
+        IF TEXT = "NO" THEN
+            CALL TRANSACTION.ABORT
+            V$ERROR = 1
+            MESSAGE = "ERROR"
+            RETURN
+        END ELSE
+            CALL EB.ACCOUNTING("CC","AUT","","")
+        END         ;*BG_100003797 S/E
+    END
+    CALL EB.ACCOUNTING("CC","AUT","","1")
+    IF CB.COMPANY THEN
+        CALL LOAD.COMPANY(SAVE.ID.COMPANY)        ;* reload ID.COMPANY
+    END
+    OVE$FORCE.OVERRIDES = SAVE.OVE$FORCE.OVERRIDES
+    F.FILE = FV.CHEQUE.COLLECTION ; FULL.FNAME = FN.CHEQUE.COLLECTION
+    LOCATE "AZ" IN R.COMPANY(EB.COM.APPLICATIONS)<1,1> SETTING B.AZ.INSTALLED THEN
+        CALL CHECK.DIRECT.CREDIT(R.NEW(CHQ.COL.CREDIT.ACC.NO))        ;* CI_10028340 - S/E // BG_100007180 S/E
+    END
+    IF CHEQUE.OPERATION = 'DATE.CHANGE' AND R.NEW(CHQ.COL.VALUE.DATE)  THEN     ;* VALUE.DATE to be cleared if DATE.CHANGE done through
+        R.NEW(CHQ.COL.VALUE.DATE) = ''  ;* CHEQUE.CHANGE - this will stop calling CQ.RAISE.STMT.ENTRIES
+    END   ;* and in turn no SEs will be raised for CLEARED direct chqs further.
+
+    CALL COMMON.SAVE
+    SAVE.V.FUNCTION = V$FUNCTION
+    V$FUNCTION = "GET.FIELDS"
+    CALL @APPLICATION
+    CALL AUTH.AND.HIST.WRITE
+    CALL COMMON.RESTORE
+
+    RETURN
+
+INITIALISE:
+**********
+    CB.COMPANY = '' ;* company code where the CHEQUE.BATCH was formed
+    SAVE.ID.COMPANY = ID.COMPANY        ;* save ID.COMPANY to restore after accounting process
+
+    CHEQUE.CHANGE.ID = FIELD(CHQ.ID,'-',1,1)
+    CHQ.COLL.ID = FIELD(CHQ.ID,'-',2,1)
+    CHEQUE.OPERATION = FIELD(CHQ.ID,'-',3,1)
+    CHEQ.STATUS = '' ; VAL.DAT ='' ; EXP.DAT = ''  ; R.CHEQUE.CHANGE = ''; UPDATE.BATCH =''
+
+    IF CHEQUE.CHANGE.ID THEN
+        CALL F.READ(FN.CHEQUE.CHANGE,CHEQUE.CHANGE.ID,R.CHEQUE.CHANGE,FV.CHEQUE.CHANGE,'')
+        CHEQ.STATUS = CHEQUE.OPERATION
+        IF R.CHEQUE.CHANGE<CQ.CHG.VALUE.DATE> THEN
+            VAL.DAT = R.CHEQUE.CHANGE<CQ.CHG.VALUE.DATE>
+        END
+        IF R.CHEQUE.CHANGE<CQ.CHG.EXPOSURE.DATE>  THEN      ;* EN_100001597 S
+            EXP.DAT = R.CHEQUE.CHANGE<CQ.CHG.EXPOSURE.DATE>
+        END         ;*EN_10001597 E
+
+    END
+    RETURN
+
+UPDATE.BATCH.INFO:
+    CALL F.READ(FN.CHEQUE.BATCH,CHQ.COL.REC<CHQ.COL.BATCH.ID>,R.CHEQUE.BATCH,FV.CHEQUE.BATCH,'')
+    LOCATE ID.NEW IN R.CHEQUE.BATCH<CHQ.BAT.CHQ.COLL.ID,1> SETTING XX ELSE
+        RETURN
+    END
+
+* CHEQUES batched in different BOOK and COB is run in MAIN company
+* then we need to pass the CHEQUE.BATCH company to raise the RETURN entries in the
+* CHEQUE.BATCH company
+    IF ID.COMPANY NE R.CHEQUE.BATCH<CHQ.BAT.CO.CODE> THEN
+        CB.COMPANY = R.CHEQUE.BATCH<CHQ.BAT.CO.CODE>
+    END
+
+    IF  R.SPF.SYSTEM<SPF.OP.MODE> ='B' THEN
+        UPDATE.BATCH =1
+    END
+    IF R.CHEQUE.BATCH<CHQ.BAT.VALUE.DATE,XX> AND (R.CHEQUE.BATCH<CHQ.BAT.VALUE.DATE,XX> <> CHQ.COL.REC<CHQ.COL.VALUE.DATE>) THEN
+        CHQ.COL.REC<CHQ.COL.VALUE.DATE> = R.CHEQUE.BATCH<CHQ.BAT.VALUE.DATE,XX>
+    END
+    IF CHQ.COL.REC<CHQ.COL.CHARGE.ACC> = '' THEN
+        CHQ.COL.REC<CHQ.COL.CHARGE.ACC> = CHQ.COL.REC<CHQ.COL.CREDIT.ACC.NO>
+        CALL DBR("ACCOUNT": FM: AC.CURRENCY, CHQ.COL.REC<CHQ.COL.CREDIT.ACC.NO>, CHARGE.CCY)
+        CHQ.COL.REC<CHQ.COL.CHARGE.ACC.CCY> = CHARGE.CCY
+    END
+
+    U.CHG.CTR = 0 ;      CHG.FLAG = 0
+
+    LOOP UNTIL CHG.FLAG = 1
+        U.CHG.CTR += 1
+        IF CHQ.COL.REC<CHQ.COL.CHARGE.TYPE, U.CHG.CTR> EQ '' THEN
+            CHG.FLAG = 1
+            CHQ.COL.REC<CHQ.COL.CHARGE.TYPE, U.CHG.CTR> = R.CHEQUE.BATCH<CHQ.BAT.CHARGE.TYPE>
+        END
+
+        CHGABLE.AMT = R.CHEQUE.BATCH<CHQ.BAT.CHQ.AMOUNT,XX> ;* CI_10014971 - S/E
+        PASS.DATA = CHQ.COL.REC<CHQ.COL.CHARGE.TYPE, U.CHG.CTR>
+        AC.CCY = CHQ.COL.REC<CHQ.COL.CHARGE.ACC.CCY>
+        CCY.MKT = CHQ.COL.REC<CHQ.COL.CCY.MARKET>
+        CALL CALCULATE.CHARGE("",CHGABLE.AMT,AC.CCY,CCY.MKT,"","","",PASS.DATA,"","","")
+        IF PASS.DATA<5,1> THEN
+            CHQ.COL.REC<CHQ.COL.CHARGE.AMT, U.CHG.CTR> = PASS.DATA<5,1>
+        END ELSE
+            CHQ.COL.REC<CHQ.COL.CHARGE.AMT, U.CHG.CTR> = PASS.DATA<4,1>
+        END
+        LOCATE "TAX" IN PASS.DATA<2,1> SETTING POSN THEN
+            CHQ.COL.REC<CHQ.COL.TAX.TYPE, U.CHG.CTR> = PASS.DATA<1,POSN>
+            IF PASS.DATA<5,POSN> THEN
+                CHQ.COL.REC<CHQ.COL.TAX.AMT, U.CHG.CTR> = PASS.DATA<5,POSN>
+            END ELSE
+                CHQ.COL.REC<CHQ.COL.TAX.AMT, U.CHG.CTR> = PASS.DATA<4,POSN>
+            END
+        END
+    REPEAT
+
+    RETURN
+UPDATE.CHEQUE.PROCESS.WORK:
+
+    CPW.ID = 'AUTO.CLEAR.POST':'-':CHQ.COL.REC<CHQ.COL.BATCH.ID>
+    CALL F.READU(FN.CHEQUE.PROCESS.WORK,CPW.ID,R.CPW,FV.CHEQUE.PROCESS.WORK,'','')
+    R.CPW<-1> = CHQ.COLL.ID:'-':CHEQUE.OPERATION
+    CALL F.WRITE(FN.CHEQUE.PROCESS.WORK,CPW.ID,R.CPW)
+    RETURN
+    END
+

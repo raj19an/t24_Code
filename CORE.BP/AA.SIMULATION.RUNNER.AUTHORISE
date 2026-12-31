@@ -1,0 +1,890 @@
+*-----------------------------------------------------------------------------
+* <Rating>-499</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE AA.SIMULATION.RUNNER.AUTHORISE
+*------------------------------------------------------------------------
+** Simple PROCESS template
+* @author sivall@temenos.com
+*
+
+*** <region name= PROGRAM DESCRIPTION>
+*** <desc>Program description</desc>
+*------------------------------------------------------------------------
+* Program Description
+* This will create the OFS Message to trigger AA.ARRANGEMENT.ACTIVITY for Simulation.
+*
+*** </region>
+
+*** <region name= MODIFICATION HISTORY>
+*** <desc>Modification History</desc>
+*------------------------------------------------------------------------
+* Modification History :
+*
+* 29/04/08 - EN_10003646
+*            Ref : SAR-2008-01-31-0014
+*            Simulation Engine - Runner
+*
+* 27/08/08 - BG_100018915
+*            If simulation capture exist get product, currency and customer
+*            from captured record. Else get the details from the arrangement.
+*
+* 17/09/08 - EN_10003850
+*            Ref : SAR-2008-05-22-0045
+*            Read from from capture record when capture referecne is given
+*
+* 30/09/08 - BG_100020220
+*            Ref : TTS0803691
+*            Bug Fix
+*
+* 17/10/08 - BG_100020462
+*            Routine is totally rewritten to cater to the
+*            activity split in runner template and to get the
+*            correct trigger activity details (Runner, activity history, scheduled)
+*            Ref: TTS0802368
+*
+* 17/12/08 - BG_100021356
+*            Unique ID is generated if the simulation runner is called in SIMULATE mode and in EXECUTE mode.
+*            Done as part of DIRECT.EXECUTE for certain activities.
+*
+* 08/01/09 - BG_100021538
+*            Ref : TTS0805009
+*            Get First transction activty alone instead of getting whole set
+*            when more than one transaction activities fall on same date
+*
+* 13/02/09 - BG_100022114
+*            Ref : TTS0905567
+*            New Field OVR.AMOUNT to override the original transaction amount
+*
+* 02/03/09 - BG_100022332
+*            Populate STATUS as Processing here itself. When it is done in Simulation pre process,
+*            the Monitor enquiry does not pick it as that is under transaction boundary.
+*
+* 06/03/09 - BG_100022461
+*            System updates wrong Product id on Scheduled activity if CHANGE.PRODUCT is captured
+*
+* 12/03/09 - BG_100022602
+*            Activity initiation changed to include EOD and SOD
+*
+* 13/11/09 - BG_100025809
+*            Ref : TTS0910495
+*            To handle forward dated conditions add an arrgument to return Property Effective dates
+*            for AA.BUILD.PROPERTY.DETAILS routine.
+*
+* 17/12/09 - CI_10067592
+*            Ref : HD0946799
+*            For scheduled triggered activities, take the details from the arrangement details from the
+*            live file.
+*
+* 09/01/10 - 24016
+*            Ref : 15730
+*            Local Reference field updated in Simulation capture should be updated in
+*            AAA after executing the simulation.
+*
+* 19/07/11 - Task : 246591
+*            Ref : Defect 245118
+*            AA.SIMULATION.RUNNER completes with an error "RECORD.IS LOCKED" while running AA.SIMULATION.SERVICE with multiple agents.
+*
+* 17/08/11 - Task : 262738
+*            Ref: 259866
+*            When simulation is captured and a default condition is deleted, service should be intimated
+*            of a condition that is being deleted. If not, service will again build property records
+*            based on product condition and therefore the deleted condition will also get simulated.
+*
+* 19/09/11 - Task : 278356
+*    Ref : 273324
+*    To handle deletion of forward dated conditions of multiple properties, convert FM to VM for the deleted
+*            dates retrived from AA.CHECK.FORWARD.DATED.CHANGE
+*
+* 25/11/11 - Task: 301973
+*            Ref: 293363
+*            Get the relative option to display enrichment when the simulated arrangement
+*            is executed
+*
+* 15/12/11 - Task : 325975
+*            Defect: 324155
+*            Remove the Duplicate dates from the DELETED.DATES variable.
+*
+*------------------------------------------------------------------------
+*** </region>
+
+*** <region name= INSERTS>
+*** <desc>Inserts</desc>
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.AA.SIMULATION.RUNNER
+    $INSERT I_F.AA.ARRANGEMENT.ACTIVITY
+    $INSERT I_F.AA.ACTIVITY.HISTORY
+    $INSERT I_AA.SIM.COMMON
+    $INSERT I_AA.APP.COMMON
+    $INSERT I_F.AA.ARRANGEMENT
+    $INSERT I_F.AA.PROPERTY
+
+*** </region>
+*------------------------------------------------------------------------
+
+*** <region name= MAIN PROCESS LOGIC>
+*** <desc>Main process logic</desc>
+
+    GOSUB INITIALISE          ;* Initialise all variables here
+
+    GOSUB GET.ARRANGEMENT.RECORD        ;*Get Arrangement record
+
+    GOSUB DETERMINE.TRIGGER.ACTIVITY    ;*Determine the next trigger activity
+
+    IF triggerActivity THEN   ;* Write the list file only when trigger activity is found
+        GOSUB TRIGGER.SIMULATION        ;* Trigger the Simulation Acitivity
+        R.NEW(AA.SIM.STATUS) = "Processing..."    ;* The assumption is service is already running!
+    END
+
+    RETURN
+
+*** </region>
+*------------------------------------------------------------------------
+
+*** <region name= INITIALISE>
+*** <desc>Initialise</desc>
+INITIALISE:
+
+    arrRef = R.NEW(AA.SIM.ARRANGEMENT.REF)
+    arrId = arrRef<1,1>
+    stage = AA$SIMULATION     ;* Intimating Simulation stage
+
+* Simulation service list file
+    FN.AA.SIMULATION.SERVICE.LIST = "F.AA.SIMULATION.SERVICE.LIST"
+    F.AA.SIMULATION.SERVICE.LIST = ""
+    CALL OPF(FN.AA.SIMULATION.SERVICE.LIST,F.AA.SIMULATION.SERVICE.LIST)
+
+* Simulcation capture file
+    FN.AA.SIMULATION.CAPTURE = "F.AA.SIMULATION.CAPTURE"
+    FV.AA.SIMULATION.CAPTURE = ""
+    CALL OPF(FN.AA.SIMULATION.CAPTURE, FV.AA.SIMULATION.CAPTURE)
+
+* Simulation capture variables
+    simCapId = ""
+    rSimulationCapture = ""
+    rActivityHistorySim = ""
+    firstCapActDate = ""
+
+* Simulation runner variables
+    simRunnerDate = ""
+    simRunnerAmount = ""
+
+* Scheduled activity variables
+    nextActivity = ""
+    nextScheduleDate = ""
+    nextDate = ""
+    nextMode = ""
+    nextBatch = ""
+
+* Other variables
+    effDateCount = ""
+    activityCount = ""
+    actInitType = ""
+    triggerActRef = ""
+    productId = ""
+    customerId = ""
+    currencyId = ""
+    triggerAmount = ""
+    localRefValue = ""
+
+    FORWARD.RELATIVE.DATES = ""         ;* Relative Dates
+    FORWARD.DEL.DATES = ""    ;* Deleted dates
+
+
+    RETURN
+
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= GET.ARRANGEMENT.RECORD>
+*** <desc>Get Arrangement record </desc>
+GET.ARRANGEMENT.RECORD:
+
+    CALL AA.GET.ARRANGEMENT(arrRef, liveArrangement, RET.ERROR)       ;* Get the Arrangement record from AA.ARRANGEMENT
+    arrRef<1,2> = "1"         ;* Intimating Simulation mode
+    CALL AA.GET.ARRANGEMENT(arrRef, simArrangement, RET.ERROR)        ;* Get the Arrangement record from AA.ARRANGEMENT.SIM
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+*** <region name= DETERMINE.TRIGGER.ACTIVITY>
+*** <desc>Determine the next trigger activity </desc>
+DETERMINE.TRIGGER.ACTIVITY:
+
+    GOSUB GET.CAPTURED.ACTIVITY.DETAILS ;* Get the trigger activity from AA.SIMULATION.CAPTURE (USER)
+
+    GOSUB GET.SCHEDULED.ACTIVITY.DETAILS          ;* Get the trigger activity from AA.SCHEDULED.ACTIVITY (SCHEDULED)
+
+    GOSUB GET.RUNNER.ACTIVITY.DETAILS   ;* Get the trigger activity given by the user in simulation runner record (TRANSACTION)
+
+    GOSUB GET.TRIGGER.ACT.DETAILS       ;* Compare and get the ACTUAL trigger activity details
+
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= GET.CAPTURED.ACTIVITY.DETAILS>
+*** <desc>Get captured activity details</desc>
+GET.CAPTURED.ACTIVITY.DETAILS:
+
+    IF R.NEW(AA.SIM.SIM.CAPTURE.REF) THEN         ;*if capture reference is given no need to read from history
+        simCapId = R.NEW(AA.SIM.SIM.CAPTURE.REF)<1,1>
+*    END ELSE
+*        GOSUB GET.ACT.HIS.SIM ;* Get AA.ACTIVITY.HISTORY.SIM record for current arrangement ;* Commented at the last moment for NSCU! Hence retaining
+*        simCapId = rActivityHistorySim<AA.AH.ACTIVITY.REF, effDateCount, activityCount>
+    END
+
+    GOSUB GET.SIMULATION.CAPTURE.RECORD
+
+    IF rSimulationCapture AND rSimulationCapture<AA.ARR.ACT.EFFECTIVE.DATE> LE R.NEW(AA.SIM.SIM.END.DATE) THEN          ;* if capturued activity is on or before simulation end date, go ahead
+        firstCapActDate = rSimulationCapture<AA.ARR.ACT.EFFECTIVE.DATE>         ;* first captured activity date
+        captureActivity = rSimulationCapture<AA.ARR.ACT.ACTIVITY>     ;* first captured activity
+        localRefValue = rSimulationCapture<AA.ARR.ACT.LOCAL.REF>      ;* Local ref field value
+    END
+
+    RETURN
+
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= GET.ACT.HIS.SIM>
+*** <desc>Get AA.ACTIVITY.HISTORY.SIM record for current arrangement </desc>
+GET.ACT.HIS.SIM:
+
+    reqdMode = 'SIM'
+    CALL AA.READ.ACTIVITY.HISTORY(arrId, reqdMode, "", rActivityHistorySim)
+
+    EFF.DATE.COUNT = DCOUNT(rActivityHistorySim<AA.AH.EFFECTIVE.DATE>, @VM)
+
+    activityFound = ''
+    FOR EFF.DATE.CNT = EFF.DATE.COUNT TO 1 STEP -1          ;* Loop thru each activity effective dates
+
+        ACTIVITY.COUNT = DCOUNT(rActivityHistorySim<AA.AH.ACTIVITY, EFF.DATE.CNT>, @SM)
+
+        FOR ACT.CNT = ACTIVITY.COUNT TO 1 STEP -1 ;* Loop and get the first authorised activity
+
+            IF rActivityHistorySim<AA.AH.ACT.STATUS, EFF.DATE.CNT, ACT.CNT> EQ "AUTH" THEN          ;* if we have found the first authorised activity, break and exit the loop
+                effDateCount = EFF.DATE.CNT
+                activityCount = ACT.CNT
+                activityFound = '1'
+                BREAK
+            END
+        NEXT ACT.CNT
+
+        IF activityFound THEN
+            BREAK
+        END
+    NEXT EFF.DATE.CNT
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= GET.SIMULATION.CAPTURE.RECORD>
+*** <desc> get simulation capture record</desc>
+GET.SIMULATION.CAPTURE.RECORD:
+
+    CALL F.READ(FN.AA.SIMULATION.CAPTURE, simCapId, rSimulationCapture, FV.AA.SIMULATION.CAPTURE, simCapErr)
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= GET.SCHEDULED.ACTIVITY.DETAILS>
+*** <desc>Get the AA.SCHEDULED.ACTIVITY details </desc>
+GET.SCHEDULED.ACTIVITY.DETAILS:
+
+    startInfo =  R.NEW(AA.SIM.SIM.RUN.DATE)
+    endInfo = R.NEW(AA.SIM.SIM.END.DATE)
+    productLine = liveArrangement<AA.ARR.PRODUCT.LINE>
+
+    IF NOT(productLine) THEN  ;* If not, get it form AA.ARRANGEMENT.SIM
+        productLine = simArrangement<AA.ARR.PRODUCT.LINE>
+    END
+
+* Get the Next Scheduled Activity Details
+    CALL AA.GET.NEXT.SCHEDULED.ACTIVITY(arrId, productLine, startInfo, endInfo, "", "", nextActivity, nextDate, nextMode, nextBatch)
+
+    nextScheduleDate = nextDate<2>
+    nextDate = nextDate<1>
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= GET.RUNNER.ACTIVITY.DETAILS>
+*** <desc>Get transaction based activities given directly in AA.SIMULATION.RUNNER </desc>
+GET.RUNNER.ACTIVITY.DETAILS:
+
+    IF R.NEW(AA.SIM.SIM.T.DATE)<1,1> AND R.NEW(AA.SIM.SIM.T.DATE)<1,1> LE R.NEW(AA.SIM.SIM.END.DATE) THEN     ;* if the first transaction activity is on or before the simulation end date, proceed
+        simRunnerDate = R.NEW(AA.SIM.SIM.T.DATE)<1,1>       ;* TRANSACTION activity first date
+        simRunnerActivity = R.NEW(AA.SIM.T.ACTIVITY)<1, 1, 1>
+        simRunnerAmount = R.NEW(AA.SIM.T.OVR.AMOUNT)<1, 1, 1>
+        IF NOT(simRunnerAmount) THEN    ;*if override amt is not given take the orginal amt
+            simRunnerAmount = R.NEW(AA.SIM.T.AMOUNT)<1, 1, 1>
+        END
+        simRunnerRunActivity = R.NEW(AA.SIM.RUN.T.ACT)<1, 1, 1>
+    END
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= GET.TRIGGER.ACT.DETAILS>
+*** <desc>Get the trigger activity details </desc>
+GET.TRIGGER.ACT.DETAILS:
+
+    GOSUB GET.TRIGGER.ACT.INITIATION.TYPE         ;* find the initiation type of the trigger activity
+
+    GOSUB SET.TRIGGER.ACT.DETAILS       ;* Set the trigger activity details based on the initiation type found
+
+    GOSUB CHECK.AND.CHANGE.PAYOFF.ACTIVITY        ;* Check if the trigger activity is LENDING-CALCULATE-PAYOFF and replace it with LENDING-ISSUE-PAYOFF
+
+    GOSUB GET.TRIGGER.ARRANGEMENT.ID    ;* Get the Trigger Arrangement Id
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= GET.TRIGGER.ACT.INITIATION.TYPE>
+*** <desc>Get the initiation type of the trigger activity</desc>
+GET.TRIGGER.ACT.INITIATION.TYPE:
+
+* Here, the dates of CAPTURE, SCHEDULED and TRANSACTION tirgger activities are compared
+* and finally we get the initiation type of the trigger activity, that is, USER / TRANSACTION / SCHEDULED
+
+    actInitType = ""
+    BEGIN CASE
+
+    CASE R.NEW(AA.SIM.EXECUTE.SIMULATION) EQ 'YES'          ;* if execute mode is on, then take the captured activity as trigger activity
+        actInitType = "USER"
+
+    CASE NOT(nextDate)        ;* when there is no scheduled activity before the end date, compare CAPTURE and TRANSACTION activities
+        GOSUB COMPARE.CAPTURE.TRANS.ACTIVITES
+
+    CASE NOT(firstCapActDate) ;* when there is no captured activity before the end date, compare TRANSACTION and SCHEDULED activities
+        GOSUB COMPARE.TRANS.SCHEDULED.ACTIVITIES
+
+    CASE NOT(simRunnerDate)   ;* when there is no transaction activity given in runner before the end date, compare CAPTURE and SCHEDULED activties
+        GOSUB COMPARE.CAPTURE.SCHEDULED.ACTIVITIES
+
+    CASE nextDate AND firstCapActDate AND simRunnerDate     ;* All three dates are there, first compare CAPTURE and TRANSACTION activities. Next compar
+        GOSUB COMPARE.CAPTURE.TRANS.ACTIVITES     ;* compare user and trans and get the initiation type
+        GOSUB COMPARE.WITH.SCHEDULED.ACTIVITY     ;* again compare the trigger date with scheduled activity date to get the trigger init type
+
+    CASE 1          ;* odd case, no activity to trigger!! return
+
+    END CASE
+
+* If we capture the change product activity from P1 to P3 on the same date of the scheduled change product activity
+* from P1 to P2, get the Arrangement details from the live Arrangement while processing scheduled activity. Otherwise
+* system builds the OFS message for the scheduled activity with the product of user change product activity(P3 instead of P2).
+
+    IF actInitType = 'USER' THEN
+        rArrangement = simArrangement
+    END ELSE
+        rArrangement = liveArrangement
+    END
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= COMPARE.CAPTURE.SCHEDULED.ACTIVITIES>
+*** <desc>Compare captured and scheduled activities</desc>
+COMPARE.CAPTURE.SCHEDULED.ACTIVITIES:
+
+    BEGIN CASE
+    CASE NOT(firstCapActDate) OR (nextDate AND nextDate LT firstCapActDate)     ;* If nextdate(AA.SCHEDULED.ACTIVITY)is less than the First captured Activity Effective date then trigger scheduled activity
+        actInitType = "SCHEDULED"
+
+    CASE nextDate EQ firstCapActDate    ;* If nextdate(AA.SCHEDULED.ACTIVITY)is equal to First captured Activity Effective date, based on nextMode decide the trigger activity
+        IF nextMode EQ "COB-SOD" THEN
+            actInitType = "SCHEDULED"
+        END ELSE
+            actInitType = "USER"
+        END
+
+    CASE NOT(nextDate) OR (firstCapActDate AND firstCapActDate LT nextDate)     ;* If nextdate(AA.SCHEDULED.ACTIVITY)is greater than First captured Activity Effective date then trigger the captured activity
+        actInitType = "USER"
+    END CASE
+
+    RETURN
+
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= COMPARE.TRANS.SCHEDULED.ACTIVITIES>
+*** <desc>Compare transaction and scheduled activities</desc>
+COMPARE.TRANS.SCHEDULED.ACTIVITIES:
+
+    BEGIN CASE
+    CASE NOT(simRunnerDate) OR (nextDate AND nextDate LT simRunnerDate)         ;* If nextdate(AA.SCHEDULED.ACTIVITY)is less than the first runner activity Effective date then trigger scheduled activity
+        actInitType = "SCHEDULED"
+
+    CASE nextDate EQ simRunnerDate      ;* If nextdate(AA.SCHEDULED.ACTIVITY)is equal to first runner Activity Effective date, based on nextMode decide the trigger activity
+        IF nextMode EQ "COB-SOD" THEN
+            actInitType = "SCHEDULED"
+        END ELSE
+            actInitType = "TRANSACTION"
+        END
+
+    CASE NOT(nextDate) OR (simRunnerDate AND simRunnerDate LT nextDate)         ;* If nextdate(AA.SCHEDULED.ACTIVITY)is greater than First runner Activity Effective date then trigger the runner activity
+        actInitType = "TRANSACTION"
+
+    END CASE
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= COMPARE.CAPTURE.TRANS.ACTIVITES>
+*** <desc>Compare capture and transaction activities</desc>
+COMPARE.CAPTURE.TRANS.ACTIVITES:
+
+    BEGIN CASE
+    CASE NOT(firstCapActDate) OR (simRunnerDate AND simRunnerDate LT firstCapActDate)     ;* If simRunnerDate(AA.SIMULATION.RUNNER)less than the first captured activity Effective date then trigger runner activity
+        actInitType = "TRANSACTION"
+
+    CASE NOT(simRunnerDate) OR (firstCapActDate AND firstCapActDate LE simRunnerDate)     ;* If simRunnerDate(AA.SIMULATION.RUNNER)is greater or equal to First captured Activity Effective date then trigger the capture activity
+        actInitType = "USER"
+
+    END CASE
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= COMPARE.WITH.SCHEDULED.ACTIVITY>
+*** <desc>Compare with scheduled activity</desc>
+COMPARE.WITH.SCHEDULED.ACTIVITY:
+
+    compareDate = ""
+* Based on the triggeractivity found, set the compare date
+    IF actInitType = "TRANSACTION" THEN
+        compareDate = simRunnerDate
+    END ELSE
+        compareDate = firstCapActDate
+    END
+
+    BEGIN CASE
+    CASE nextDate LT compareDate        ;*  next scheduled activity is before the trigger activity
+        actInitType = "SCHEDULED"
+
+    CASE nextDate EQ compareDate        ;* next scheduled activity is on the same date as trigger activity
+        IF nextMode EQ "COB-SOD" THEN
+            actInitType = "SCHEDULED"
+        END
+
+    CASE 1          ;*  leave the trigger activity as it is
+
+    END CASE
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name=SET.TRIGGER.ACT.DETAILS>
+*** <desc>Set the trigger activity details based on the initiation type</desc>
+SET.TRIGGER.ACT.DETAILS:
+
+    BEGIN CASE
+    CASE actInitType = "USER"
+        triggerActivity = captureActivity
+        triggerDate = firstCapActDate
+        triggerActRef = simCapId
+
+    CASE actInitType = "TRANSACTION"
+        triggerActivity = simRunnerActivity
+        triggerDate = simRunnerDate
+        triggerAmount = simRunnerAmount
+
+    CASE actInitType = "SCHEDULED"
+        triggerActivity =  nextActivity
+        triggerDate = nextScheduleDate
+    END CASE
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= CHECK.AND.CHANGE.PAYOFF.ACTIVITY>
+*** <desc> Check if trigger activity is calculate payoff, and, change it to issue payoff</desc>
+CHECK.AND.CHANGE.PAYOFF.ACTIVITY:
+
+    IF triggerActivity AND R.NEW(AA.SIM.EXECUTE.SIMULATION) EQ 'YES' THEN       ;* EXECUTE is set
+
+        GOSUB BUILD.PAYOFF.ACTIVITY.CLASS         ;* form the payoff activity class ID
+
+        CALL AA.GET.ACTIVITY.CLASS(triggerActivity, triggerActivityClass, "")   ;* get activity class ID
+
+        IF triggerActivityClass EQ payOffActivityClassId THEN         ;* if trigger is calculate payoff activity, change it to ISSUE-PAYOFF
+            activityId = "ISSUE"
+            triggerActivity =  productLine:AA$SEP:activityId:AA$SEP:payOffProperty        ;* change the trigger activity
+        END
+    END
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= GET.TRIGGER.ARRANGEMENT.ID>
+*** <desc>Get the Trigger Arrangement Id </desc>
+GET.TRIGGER.ARRANGEMENT.ID:
+
+    triggerArrangement = arrRef<1,1>
+
+    GOSUB GET.PRODUCT.CURRENCY
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+*** <region name= GET.PRODUCT.CURRENCY>
+*** <desc> Get product currency </desc>
+GET.PRODUCT.CURRENCY:
+
+    CALL AA.GET.ARRANGEMENT.PRODUCT(arrRef, triggerDate, rArrangement, productId, "")
+    currencyId = rArrangement<AA.ARR.CURRENCY>
+    customerId = rArrangement<AA.ARR.CUSTOMER>
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= TRIGGER.SIMULATION>
+*** <desc>Trigger the Simulation Acitivity </desc>
+TRIGGER.SIMULATION:
+
+    GOSUB CREATE.OFS.REQUEST  ;*Create the OFS Request for Trigger Activity
+
+    GOSUB BUILD.OFS.MESSAGE   ;* Build the OFS Message
+
+    RETURN
+
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= CREATE.OFS.REQUEST>
+*** <desc>Create the OFS Request for Trigger Activity </desc>
+CREATE.OFS.REQUEST:
+
+    aaaRequest = ""
+    aaaRequest<AA.ARR.ACT.ARRANGEMENT> = triggerArrangement
+    aaaRequest<AA.ARR.ACT.EFFECTIVE.DATE> = triggerDate
+    aaaRequest<AA.ARR.ACT.ACTIVITY> = triggerActivity
+    aaaRequest<AA.ARR.ACT.CUSTOMER> = customerId
+    aaaRequest<AA.ARR.ACT.CURRENCY> = currencyId
+    aaaRequest<AA.ARR.ACT.PRODUCT> =  productId
+    aaaRequest<AA.ARR.ACT.SIM.RUN.REF> = ID.NEW   ;* Store the AA.SIMULATION.RUNNER Id for future use.
+    aaaRequest<AA.ARR.ACT.TXN.AMOUNT> = triggerAmount
+    aaaRequest<AA.ARR.ACT.LOCAL.REF> = localRefValue
+
+    IF actInitType = 'SCHEDULED' THEN   ;* If it is scheduled, we need to be specific as to whether it is EOD or SOD
+        IF nextMode = 'COB-EOD' THEN
+            actInitType = "SCHEDULED*EOD"
+        END ELSE
+            actInitType = "SCHEDULED*SOD"
+        END
+    END
+
+    aaaRequest<AA.ARR.ACT.INITIATION.TYPE> = actInitType
+
+
+    IF triggerAmount THEN     ;* get local equivalent of trigger amount
+        GOSUB GET.LOCAL.AMOUNT
+    END
+
+    IF triggerActRef THEN
+        propertyList = ''
+        propertyFieldName = ''
+        propertyFieldValue = ''
+        AAA.REC = ''
+
+* Get the Property, Field name and Field value that has been changed during captured activity
+
+        CALL AA.BUILD.PROPERTY.DETAILS(triggerActRef, stage, AAA.REC, propertyList, propertyFieldName, propertyFieldValue, propertyPropEffDate)
+
+        GOSUB CHECK.DELETE.DATES        ;* Check if any condition is deleted during simulation capture
+
+        aaaRequest<AA.ARR.ACT.PROPERTY> = propertyList
+        aaaRequest<AA.ARR.ACT.FIELD.NAME> = propertyFieldName
+        aaaRequest<AA.ARR.ACT.FIELD.VALUE> = propertyFieldValue
+        aaaRequest<AA.ARR.ACT.EFFECTIVE> = propertyPropEffDate
+    END
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+*** <region name= Process Delete Dates>
+*** <desc> </desc>
+CHECK.DELETE.DATES:
+
+* Identify the condition that is deleted by reading simulation dated xref. If the condition is marked as
+* delete in dated xref then set FIELD.NAME as @ID and FIELD.VALUE as "DELETE" for the corresponding condition
+* date. When service is getting processed the condition will be processed just like how the user has deleted
+* the condition at arrangement level.
+
+    PROPERTY.LIST = ''
+    PROPERTY.EFF.DATE.LIST = ''
+    PROPERTY.FIELD.NAME.LIST = ''
+    PROPERTY.FIELD.VALUE.LIST = ''
+    PROP.COUNT = 0
+
+    FORWARD.PROPERTIES = ''
+
+    LOOP
+        REMOVE PROPERTY FROM propertyList SETTING PROP.POS
+        REMOVE PROPERTY.EFF.DATE FROM propertyPropEffDate SETTING EFF.POS
+        PROP.COUNT += 1
+    WHILE PROPERTY
+
+        PROPERTY.FIELD.NAME = propertyFieldName<1, PROP.COUNT>        ;* Load Field names
+        PROPERTY.FIELD.VALUE = propertyFieldValue<1, PROP.COUNT>      ;* Load corresponding Field Values
+
+        GOSUB GET.PROPERTY.RECORD       ;* Identify if the property is eligible for creating forward dated condition records
+
+        IF ALLOW.FORWARD.DISPLAY THEN   ;* Property is forward condition record
+            GOSUB PROCESS.DELETE.DATES  ;* Check if any forward dated condition is deleted and build property details accordingly
+        END
+
+* Build property details based on deleted condition
+
+        PROPERTY.LIST<1, -1> = PROPERTY
+        PROPERTY.EFF.DATE.LIST<1, -1> = PROPERTY.EFF.DATE
+        PROPERTY.FIELD.NAME.LIST<1, -1> = PROPERTY.FIELD.NAME
+        PROPERTY.FIELD.VALUE.LIST<1, -1> = PROPERTY.FIELD.VALUE
+
+    REPEAT
+
+* Rebuild property details
+
+    propertyList = PROPERTY.LIST
+    propertyPropEffDate = PROPERTY.EFF.DATE.LIST
+    propertyFieldName = PROPERTY.FIELD.NAME.LIST
+    propertyFieldValue = PROPERTY.FIELD.VALUE.LIST
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= Get Property Record>
+*** <desc> </desc>
+GET.PROPERTY.RECORD:
+
+    R.PROPERTY = ''
+    ERR.PROPERTY = ''
+    ALLOW.FORWARD.DISPLAY = ''
+
+    LOCATE PROPERTY IN FORWARD.PROPERTIES SETTING POS THEN  ;* Property is already identified as a forward dated property
+        ALLOW.FORWARD.DISPLAY = 1
+    END ELSE
+        GOSUB CHECK.FORWARD.DISPLAY     ;* Check if property is forward dated property
+    END
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= Check Forward Display>
+*** <desc> </desc>
+CHECK.FORWARD.DISPLAY:
+
+* Load the property to identify if it is forward dated property
+
+    CALL AA.LOAD.STATIC.DATA('F.AA.PROPERTY', PROPERTY, R.PROPERTY, ERR.PROPERTY)
+    LOCATE "FORWARD.DATED" IN R.PROPERTY<AA.PROP.PROPERTY.TYPE,1> SETTING FUTURE.FLAG THEN
+        ALLOW.FORWARD.DISPLAY = 1
+    END
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= Process Delete Dates>
+*** <desc> </desc>
+PROCESS.DELETE.DATES:
+
+* If a property is already identified as forward dated property then pick the deleted dates and update
+* field name and field value as "@id" and "DELETE"
+    REQUEST.TYPE = "SIM.RUNNER"
+
+    LOCATE PROPERTY IN FORWARD.PROPERTIES SETTING DEL.DT.POS THEN
+        DELETED.DATES = FORWARD.DEL.DATES<DEL.DT.POS>       ;* Condition that is deleted is identified
+        FORWARD.DATES = FORWARD.RELATIVE.DATES<DEL.DT.POS>  ;* Forward relative dates
+    END ELSE        ;* New property so load the forward property and its corresponding condition deletion dates
+        DELETED.DATES = ''
+        FORWARD.DATES = ''
+
+        CALL AA.CHECK.FORWARD.DATED.CHANGE(productId, "", REQUEST.TYPE, triggerActivity, currencyId, triggerArrangement, triggerDate, PROPERTY, "", FORWARD.DATES, DELETED.DATES)
+
+        IF DELETED.DATES THEN
+            GOSUB REMOVE.DUPLICATE.DATES          ;* Remove Duplicate dates
+        END
+
+        CONVERT @FM TO @VM IN DELETED.DATES
+        CONVERT @FM TO @VM IN FORWARD.DATES
+
+        FORWARD.PROPERTIES<DEL.DT.POS> = PROPERTY
+        FORWARD.RELATIVE.DATES<DEL.DT.POS> = FORWARD.DATES
+        FORWARD.DEL.DATES<DEL.DT.POS> = DELETED.DATES
+    END
+
+* Set Field name and Field value for the deleted condition
+
+    LOOP
+
+        REMOVE DELETE.DATE FROM DELETED.DATES SETTING DEL.POS
+        REMOVE FORWARD.DATE FROM FORWARD.DATES SETTING FWD.POS
+
+    WHILE DELETE.DATE OR FORWARD.DATE
+
+        GOSUB UPDATE.PROPERTY.VALUES
+
+    REPEAT
+
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= Remove Duplicate Dates>
+*** <desc> Remove the Duplicate dates from the deleted dates array</desc>
+REMOVE.DUPLICATE.DATES:
+
+    CHANGE.DATES = ""         ;* Deleted dates
+    LOOP
+        REMOVE DELETED.DATE FROM DELETED.DATES SETTING DEL.POS
+    WHILE DELETED.DATE
+        CHANGE.DATES<-1> = FIELD(DELETED.DATE, '.', 1)      ;* Dates will be passed with sequence no. so ignore the sequence no to compare
+    REPEAT
+
+** If there is any duplicate dates, this routine will remove those duplicate dates.
+    CALL AA.REMOVE.DUPLICATE.VALUES(CHANGE.DATES)
+
+    DELETED.DATES = CHANGE.DATES
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= Update Property Values>
+*** <desc> </desc>
+UPDATE.PROPERTY.VALUES:
+
+    BEGIN CASE
+    CASE PROPERTY.EFF.DATE EQ DELETE.DATE
+        PROPERTY.FIELD.NAME<1,1,-1> = '@ID'
+        PROPERTY.FIELD.VALUE<1,1,-1> = 'DELETE'
+
+    CASE PROPERTY.EFF.DATE EQ FIELD(FORWARD.DATE, "*", 2)
+        GOSUB CONVERT.FIELD.VALUE
+        PROPERTY.FIELD.NAME<1,1,-1> = 'ID.COMP.6'
+        PROPERTY.FIELD.VALUE<1,1,-1> = FORWARD.DATE
+    END CASE
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= Convert Field Value>
+*** <desc> </desc>
+CONVERT.FIELD.VALUE:
+
+    NEW.DATE = FIELD(FORWARD.DATE, "*", 1)
+    SPECIAL.SYMBOL = "_"
+    CONVERT.SYMBOL = "'_'"
+    FORWARD.DATE = CHANGE(NEW.DATE, SPECIAL.SYMBOL, CONVERT.SYMBOL)   ;*If any field value contains "_" convert into "'_
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= GET.LOCAL.AMOUNT>
+*** <desc>Get local amount</desc>
+GET.LOCAL.AMOUNT:
+
+    BEGIN CASE
+    CASE currencyId EQ LCCY   ;* Local curreny
+        triggerLocalAmount = triggerAmount
+
+    CASE 1          ;* Foreign currency
+
+** Get the local currency amount, Currency market is hard-coded to "1"
+        IN.CCY = currencyId
+        IN.AMOUNT = triggerAmount
+        triggerLocalAmount = ""
+        CALL MIDDLE.RATE.CONV.CHECK(IN.AMOUNT, IN.CCY, "", "1", triggerLocalAmount, "", "")
+        CALL EB.ROUND.AMOUNT(LCCY, triggerLocalAmount, "", "")
+    END CASE
+
+    aaaRequest<AA.ARR.ACT.TXN.AMOUNT.LCY> = triggerLocalAmount
+
+    RETURN
+
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= BUILD.OFS.MESSAGE>
+*** <desc>Build the OFS Message  </desc>
+BUILD.OFS.MESSAGE:
+
+*
+    simulationRef = ID.NEW
+    simMode = 1
+
+    appName = "AA.ARRANGEMENT.ACTIVITY"
+
+    IF INDEX(appName, "," , 1) THEN
+        versionName = appName
+    END ELSE
+        versionName = appName:","       ;* It is just the application, add the "," bit
+    END
+
+    inFunction = "I"
+
+    IF R.NEW(AA.SIM.EXECUTE.SIMULATION) NE 'YES' THEN       ;* If the simulation is executed, then it is not in Simulation mode. It is a Live request
+        inFunction := FM:simMode        ;* Flag this to indicate SIM mode
+        inFunction := FM:simulationRef  ;* Pass the Sim runner as simulation reference
+    END
+
+* Build the OFS Message
+
+    CALL OFS.BUILD.RECORD(appName, inFunction, "PROCESS", versionName, "", "0", "", aaaRequest, processMsg)
+    aaaRequest = ID.NEW:"~":triggerActRef:"~":triggerDate:"~":processMsg:"~":actInitType:"~":triggerActivity
+
+* Write the OFS Message and Request details to the List File
+
+    IF (R.NEW(AA.SIM.EXECUTE.SIMULATION) EQ "YES") THEN
+        serviceId = ID.NEW : ".EXECUTE"
+    END ELSE
+        serviceId = ID.NEW : ".SIMULATE"
+    END
+
+    CALL F.WRITE(FN.AA.SIMULATION.SERVICE.LIST, serviceId, aaaRequest)
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= BUILD.PAYOFF.ACTIVITY.CLASS>
+*** <desc>Build payoff calculate activity</desc>
+BUILD.PAYOFF.ACTIVITY.CLASS:
+
+    effDate = R.NEW(AA.SIM.SIM.END.DATE)
+    payOffActivityClassId = ""
+    payOffProperty = ""
+    CALL AA.GET.ARRANGEMENT.PRODUCT(arrRef, effDate, rArrangement, productId, arrPropertyList)
+    CALL AA.GET.PROPERTY.CLASS(arrPropertyList, propertyClassList)
+
+    LOCATE "PAYOFF" IN propertyClassList<1,1> SETTING payoffPos THEN
+        payOffProperty = arrPropertyList<1,payoffPos>
+        productLine = rArrangement<AA.ARR.PRODUCT.LINE>
+        activityId = "CALCULATE"
+
+        payOffActivityId = productLine:AA$SEP:activityId:AA$SEP:payOffProperty
+        CALL AA.GET.ACTIVITY.CLASS(payOffActivityId, payOffActivityClassId, "")
+    END
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+END
+

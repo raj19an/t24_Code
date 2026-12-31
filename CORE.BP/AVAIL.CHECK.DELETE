@@ -1,0 +1,539 @@
+*
+*-----------------------------------------------------------------------------
+* <Rating>586</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE AVAIL.CHECK.DELETE(ENTRY.ID,OVERRIDE)
+*
+*************************************************************************
+*                                                                       *
+*  Routine     :  AVAIL.CHECK.DELETE                                    *
+*                                                                       *
+*************************************************************************
+*                                                                       *
+*  Description : This routine will check to see if there is an overdraft*
+*                when reversing or deleting an entry from Globus        *
+*                                                                       *
+*                                                                       *
+*                                                                       *
+*************************************************************************
+*                                                                       *
+*  Modifications :                                                      *
+*                                                                       *
+*  11/03/96   -   GB9501201                                             *
+*                                                                       *
+*                 Initial Version.                                      *
+*                                                                       *
+* 25/06/02 - BG_100001462                                               *
+*          - Compilation error during G13 cut. Used ENT instead of      *
+*          - ENT.CNT in the loop.                                       *
+*                                                                       *
+* 23/07/02 - BG_100001673                                               *
+*            The field value that gives information on which entry has  *
+*            affected working and available balance is the last one in  *
+*            ENTRY.HOLD. Also deal with exceptional applications with   *
+*            particular IDs.                                            *
+* 18/09/02 - BG_100001752                                               *
+*            To add Cash Pooling check at RECORD.READ                   *
+* 19/09/02 - BG_100002072                                               *
+*            Fix the bug, missing overrides for account not belonging   *
+* 10/10/02 - BG_100002333                                               *
+*            Do not use Work file to save ACCOUNT records but a common  *
+*            file which will be used by AVAIL.CASH.POOL.ACCUM           *
+* 19/10/02 - BG_100002423                                               *
+*            Wrongly use variable ACT.REC instead of ACCT.REC           *
+*            Save the account record when looping through ENTRY.HOLD    *
+*
+* 29/01/03 - CI_10006529
+*            EOD crash when leave a fwd dated contract in INAU.
+* 30/01/03 - BG_100003322
+*            To get the correct position of the entry for FWD.ENTRY.HOLD
+*            and not to raise the entry
+*
+* 20/06/06 - EN_10002965
+*            Removed call to GET.CREDIT.CHECK and removed all credit
+*            check tests.
+* 29/07/09 - BG_100024669
+*            Ensure the common variables in I_AVAIL.CASH.POOL.COMMON are
+*            cleared before exiting. Otherwise,if after the delete there is
+*            an input, account will be picked up from the common variable
+*            instead from cache.
+* 01/12/09 - CI_10067946
+*            To update Available funds with split exposure, if EXPOSURE.DATED.AF
+*            is set.
+*
+* 06/07/11 - ENHANCEMENT 182577 - Task 191523
+*    		 Moving Balances from ACCOUNT to ECB
+*    		 Moving Cashflow Management Fields to ECB
+*
+*************************************************************************
+*
+******************
+*  Insert Files.
+******************
+*
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.STMT.ENTRY
+    $INSERT I_F.ACCOUNT
+    $INSERT I_AVAIL.CASH.POOL.COMMON    ;* BG_100002333
+    $INSERT I_F.ACCOUNT.PARAMETER
+*
+*************************************************************************
+*
+*************
+MAIN.PROCESS:
+*************
+*
+    GOSUB INITIALISATION
+*
+*Read entry hold records and check for override*
+*----------------------------------------------*
+*
+* Get the transaction application
+
+    TXN.APPL = ENTRY.ID[1,2]
+
+    GOSUB CHECK.EXCEPTION.APPS
+
+    NEW.ENTRY.ID = TXN.APPL:ENTRY.ID
+    R.ENTRY.HOLD="" ; REAL.ERR=""
+    CALL F.READ(FN.ENTRY.HOLD,NEW.ENTRY.ID,R.ENTRY.HOLD,F.ENTRY.HOLD,REAL.ERR)
+*
+    IF REAL.ERR THEN          ;*Try the FWD.ENTRY.HOLD...
+        FWD.ERR=""
+        CALL F.READ(FN.FWD.ENTRY.HOLD,NEW.ENTRY.ID,R.ENTRY.HOLD,F.FWD.ENTRY.HOLD,FWD.ERR)
+        IF FWD.ERR THEN
+        END ELSE
+            FWD.FLAG=1
+        END
+    END
+*
+*Check if forward entry or real time then do processing*
+*------------------------------------------------------*
+*
+    IF FWD.FLAG THEN
+        GOSUB PROCESS.FWD.ENT
+    END ELSE
+        GOSUB PROCESS.CURR.ENT
+    END
+*
+MAIN.PROCESS.EXIT:
+    ACCT.ARRAY = ''
+    ACCT.REC.ARRAY = ''
+    RETURN
+*
+********************************************************************************
+PROCESS.FWD.ENT:
+*==============
+
+    LAST.FM = ""
+    LAST.FM = COUNT(R.ENTRY.HOLD,FM)+1
+
+    IF R.ENTRY.HOLD<LAST.FM,1> <> 'NONE' THEN
+        NO.FWD.AV.BAL.UPD=DCOUNT(R.ENTRY.HOLD<LAST.FM>,VM)
+        FOR ENT.CNT=1 TO NO.FWD.AV.BAL.UPD
+            ENTRY.POS=R.ENTRY.HOLD<LAST.FM,ENT.CNT>         ;* BG_100003322
+            CURR.ENT=R.ENTRY.HOLD<ENTRY.POS>      ;* BG_100003322
+            CURR.ENT=RAISE(CURR.ENT)
+            POOL.POS = ENT.CNT
+            GOSUB AVAIL.FUNDS.UPDATE
+        NEXT ENT.CNT          ;* BG_100001462
+
+        *Now see if cash pool overdraft for available funds*
+        *--------------------------------------------------*
+        * Check if single account in Pool array
+        GOSUB CHECK.SINGLE.ACCOUNT
+        IF NOT(EXT.FLAG) THEN
+            IF OVERRIDE.STORE THEN
+                OVERRIDE = OVERRIDE.STORE
+            END
+        END ELSE
+            IF POOL.ARRAY <> "" THEN
+                OVERRIDE="" ; STMT.POS.ARRAY=""
+                DELETE.FLAG = 1
+                CALL AVAIL.CASH.POOL.ACCUM(POOL.ARRAY,STMT.POS.ARRAY,OVERRIDE)  ;* BG_100002333
+            END ELSE
+                IF OVERRIDE.STORE THEN
+                    OVERRIDE = OVERRIDE.STORE
+                END
+
+            END
+        END
+    END   ;* BG_100002232
+
+
+    RETURN
+**********************************************************************************
+PROCESS.CURR.ENT:
+*===============
+* Find the last field of the record
+    LAST.FM = ""
+    LAST.FM = COUNT(R.ENTRY.HOLD,FM)+1
+    IF R.ENTRY.HOLD<LAST.FM,2> <> 'NONE' THEN     ;* BG_100003322
+
+        NO.AV.BAL.UPD=DCOUNT(R.ENTRY.HOLD<LAST.FM,2>,SM)    ;* BG_100001673
+        FOR ENT.CNT=1 TO NO.AV.BAL.UPD
+            POOL.POS = ENT.CNT
+            ENTRY.POS=R.ENTRY.HOLD<LAST.FM,2,ENT.CNT>       ;* BG_100001673
+            CURR.ENT=R.ENTRY.HOLD<ENTRY.POS>
+            CURR.ENT=RAISE(CURR.ENT)
+
+            GOSUB AVAIL.FUNDS.UPDATE
+
+        NEXT ENT.CNT
+
+        *Now see if cash pool overdraft for available funds*
+        *--------------------------------------------------*
+        *
+        * Check if single account in Pool array
+
+        GOSUB CHECK.SINGLE.ACCOUNT
+
+        IF NOT(EXT.FLAG) THEN
+            IF OVERRIDE.STORE THEN
+                OVERRIDE = OVERRIDE.STORE
+            END
+        END ELSE
+            IF POOL.ARRAY <> "" THEN
+                OVERRIDE="" ; STMT.POS.ARRAY=""
+                DELETE.FLAG = 1
+                CALL AVAIL.CASH.POOL.ACCUM(POOL.ARRAY,STMT.POS.ARRAY,OVERRIDE)  ;* BG_100002333
+
+            END ELSE
+                IF OVERRIDE.STORE THEN
+                    OVERRIDE = OVERRIDE.STORE
+                END
+            END
+        END
+    END   ;* BG_100003322
+    RETURN
+***********************************************************************************************************
+
+INITIALISATION:
+*==============
+*
+*First open all files here*
+*-------------------------*
+*
+    F.ENTRY.HOLD=""
+    FN.ENTRY.HOLD = "F.ENTRY.HOLD"
+    CALL OPF(FN.ENTRY.HOLD,F.ENTRY.HOLD)
+*
+    F.FWD.ENTRY.HOLD=""
+    FN.FWD.ENTRY.HOLD = "F.FWD.ENTRY.HOLD"
+    CALL OPF(FN.FWD.ENTRY.HOLD,F.FWD.ENTRY.HOLD)
+*
+    F.ACCOUNT=""
+    FN.ACCOUNT="F.ACCOUNT"
+    CALL OPF(FN.ACCOUNT,F.ACCOUNT)
+
+*
+*Initialise all variables here*
+*-----------------------------*
+*
+    FWD.FLAG=""     ;* EN_10002965 S/E
+    DIM R.ACCOUNT(AC.AUDIT.DATE.TIME)
+    OVERRIDE=""
+    TXN.APPL = ""   ;*  used to hold the transaction application
+    EXCEP.APPS = ""
+    EXCEP.ID = ""
+*
+    GOSUB EXCEPTION.APPS      ;* BG_100001673 (Build a list of exceptional applications)
+*
+    POOL.ARRAY = ""
+    OVERRIDE.STORE = ""
+    EXT.FLAG = ""
+    GROUP.ARRAY = ""
+    DELETE.FLAG = ""
+    ACCT.ARRAY = "" ; ACCT.REC.ARRAY = ""         ;* BG_100002333
+
+    RETURN
+*
+*************************************************************************
+* BG_100001673 S
+* These applications do not have these prefixes in the IDs but
+* these prefixes are included in their corresponding ENTRY.HOLD ids
+
+EXCEPTION.APPS:
+*=============
+
+    EXCEP.APPS<1> = 'DATA.CAPTURE'
+    EXCEP.ID<1> = 'DC'
+
+    EXCEP.APPS<2> = 'MM.PAYMENT.ENTRY'
+    EXCEP.ID<2> = 'MMP'
+
+    EXCEP.APPS<3> = 'MM.RECEIPT.ENTRY'
+    EXCEP.ID<3> = 'MMR'
+
+    RETURN
+
+*************************************************************************
+
+CHECK.EXCEPTION.APPS:
+*===================
+
+    LOCATE APPLICATION IN EXCEP.APPS<1> SETTING POS THEN
+        TXN.APPL = EXCEP.ID<POS>
+    END
+
+* Check for Letter of Credit transactions
+* The ID starts with 'TF' but the id to ENTRY.HOLD is written as 'LCTF' as EB.ACCOUNTING
+* is being called with 'LC'
+
+    IF TXN.APPL = 'TF' THEN
+        TXN.APPL = 'LC'
+    END
+
+    RETURN
+* BG_100001673 E
+*************************************************************************
+
+AVAIL.FUNDS.UPDATE:
+*==================
+*
+    ACC.ID=CURR.ENT<AC.STE.ACCOUNT.NUMBER>
+    IF ACC.ID = "" THEN
+        RETURN
+    END
+
+* Check if the Account has been updated with previous transactions from
+* ENTRY.HOLD
+
+    LOCATE ACC.ID IN ACCT.ARRAY<1> BY 'AL' SETTING ACT.POS THEN
+        ACCT.REC = ACCT.REC.ARRAY<ACT.POS>
+        ACCT.REC = RAISE(ACCT.REC)
+
+        MATPARSE R.ACCOUNT FROM ACCT.REC
+    END ELSE
+        CALL F.MATREAD(FN.ACCOUNT,ACC.ID,MAT R.ACCOUNT,AC.AUDIT.DATE.TIME,F.ACCOUNT,E)
+    END   ;* BG_100002423
+
+*
+    AMOUNT=CURR.ENT<AC.STE.AMOUNT.FCY>
+    IF NOT(AMOUNT) THEN
+        AMOUNT=CURR.ENT<AC.STE.AMOUNT.LCY>
+    END
+
+    TRANS.CODE = CURR.ENT<AC.STE.TRANSACTION.CODE>
+    TRANS.TYPE = CURR.ENT<AC.STE.SYSTEM.ID>
+    FORWARD=FWD.FLAG ; MESSAGE="" ; REV.IND = ""
+    UPD.FLAG="" ; REC.STATUS="DEL"
+*
+*Set date to exposure, value or booking date*
+*-------------------------------------------*
+*
+    EXP.DATE=CURR.ENT<AC.STE.EXPOSURE.DATE>
+    VAL.DATE=CURR.ENT<AC.STE.VALUE.DATE>
+    BOOK.DATE=CURR.ENT<AC.STE.BOOKING.DATE>
+
+
+    IF CURR.ENT<AC.STE.EXP.SPLIT.DATE>  AND R.ACCOUNT.PARAMETER<AC.PAR.EXPOSURE.DATED.AF> EQ 'Y' THEN
+        NO.OF.EXP.DATES = DCOUNT(CURR.ENT<AC.STE.EXP.SPLIT.DATE>,VM)
+        FOR EXP.CNT = 1 TO NO.OF.EXP.DATES
+            EXP.DATE = CURR.ENT<AC.STE.EXP.SPLIT.DATE,EXP.CNT>
+            EXP.AMOUNT = CURR.ENT<AC.STE.EXP.SPLIT.AMT,EXP.CNT>
+            GOSUB CHECK.AVAIL.FUNDS
+
+        NEXT EXP.CNT
+
+    END ELSE
+        EXP.DATE=CURR.ENT<AC.STE.EXPOSURE.DATE>
+        EXP.AMOUNT = AMOUNT
+
+        GOSUB CHECK.AVAIL.FUNDS
+
+    END
+
+
+*Check for account overdraft or build cash pool array*
+*----------------------------------------------------*
+*
+    IF NOT(R.ACCOUNT(AC.SB.GROUP.ID)) THEN
+        EXT.FLAG=1
+        IF OVER.MSG THEN
+            IF NOT(OVERRIDE.STORE) THEN
+                OVERRIDE.STORE=OVER.MSG
+            END ELSE
+                OVERRIDE.STORE := @FM:OVER.MSG
+            END
+        END
+    END ELSE
+        IF OVER.MSG THEN
+            IF NOT(OVERRIDE.STORE) THEN
+                OVERRIDE.STORE=OVER.MSG
+            END ELSE
+                OVERRIDE.STORE := @FM:OVER.MSG
+            END
+        END
+        *
+        *Build a pool array to check for overdrafts at later stage*
+        *---------------------------------------------------------*
+
+        MATBUILD POOL.ACCOUNT FROM R.ACCOUNT
+        POOL.ACCOUNT = LOWER(POOL.ACCOUNT)
+        LOCATE ACC.ID IN ACCT.ARRAY<1> BY 'AL' SETTING POS THEN       ;* BG_100002423
+            ACCT.REC.ARRAY<POS> = POOL.ACCOUNT    ;* BG_100002423
+        END ELSE
+            ACCT.ARRAY = INSERT(ACCT.ARRAY,POS,0,0,ACC.ID )
+
+            ACCT.REC.ARRAY = INSERT(ACCT.REC.ARRAY,POS,0,0,POOL.ACCOUNT)
+        END
+        GOSUB BUILD.CASH.POOL.ARRAY
+    END
+*
+    RETURN
+*
+*************************************************************************
+CHECK.AVAIL.FUNDS:
+*=================
+
+    CALL GET.AVAIL.DATE(EXP.DATE, VAL.DATE, BOOK.DATE, EXP.AMOUNT, REV.IND, AF.DATE)
+* ACCOUNT SERVICE FOR CASH POOL
+    AC.AVAIL.BAL.DET=''
+    CALL AccountService.getAvailableBalanceDetails(ACC.ID,AC.AVAIL.BAL.DET,RESPONSE)
+
+* added new argument to pass cash flow fields
+    CALL AVAIL.FUNDS.UPDATE(ACC.ID, MAT R.ACCOUNT, EXP.AMOUNT, AF.DATE,UPD.FLAG, FORWARD, REV.IND, REC.STATUS, TRANS.TYPE, TRANS.CODE,OVER.MSG,AC.AVAIL.BAL.DET)
+
+    RETURN
+********************************************************************************
+BUILD.CASH.POOL.ARRAY:
+*=====================
+*
+*Update pool array with debit amount*
+*-----------------------------------*
+*
+    REVERSAL = ""
+    IF CURR.ENT<AC.STE.REVERSAL.MARKER> OR V$FUNCTION = 'R' THEN
+        REVERSAL = 1
+    END
+
+    POOL.UPDATE=""
+    IF UPD.FLAG THEN
+        GROUP.ID = R.ACCOUNT(AC.SB.GROUP.ID)
+        LOCATE GROUP.ID IN GROUP.ARRAY<1> BY "AL" SETTING POS THEN
+            GOSUB UPDATE.EXISTING.GROUP
+        END ELSE
+            GOSUB UPDATE.NEW.GROUP
+        END
+
+        RETURN
+        *
+*************************************************************************
+UPDATE.EXISTING.GROUP:
+        *===================
+        *Sort from highest to lowest debit*
+        *---------------------------------*
+        *
+        UPDATE.POOL=""
+        NO.POOL=DCOUNT(POOL.ARRAY,FM)
+        NO.POOL+=1
+        FOR POOL.CNT=POS TO NO.POOL
+            IF POOL.ARRAY<POOL.CNT> THEN
+                IF GROUP.ID EQ POOL.ARRAY<POS,1> THEN
+                    IF AMOUNT > POOL.ARRAY<1,4> THEN
+                        POOL.ARRAY=INSERT(POOL.ARRAY,POOL.CNT,0,0,GROUP.ID)
+                        GROUP.ARRAY=INSERT(GROUP.ARRAY,POOL.CNT,0,0,GROUP.ID)
+                        POOL.ARRAY<POOL.CNT,2>=ACC.ID
+                        POOL.ARRAY<POOL.CNT,3>=AF.DATE
+                        POOL.ARRAY<POOL.CNT,4>=AMOUNT
+                        POOL.ARRAY<POOL.CNT,5>=POOL.POS
+                        IF REVERSAL THEN
+                            POOL.ARRAY<POOL.CNT,6> = 'REV'
+                        END
+                        IF V$FUNCTION = 'D' THEN
+                            POOL.ARRAY<POOL.CNT,7> = 'DEL'
+                        END
+                        UPDATE.POOL=1 ; POOL.CNT=NO.POOL
+                    END
+                END ELSE
+                    NEW.POOL.CNT=POOL.CNT
+                    POOL.CNT=NO.POOL
+                END
+            END ELSE
+                NEW.POOL.CNT=POOL.CNT
+            END
+        NEXT POOL.CNT
+        *
+        IF NOT(UPDATE.POOL) THEN
+            POOL.ARRAY=INSERT(POOL.ARRAY,NEW.POOL.CNT,0,0,GROUP.ID)
+            GROUP.ARRAY=INSERT(GROUP.ARRAY,NEW.POOL.CNT,0,0,GROUP.ID)
+            POOL.ARRAY<NEW.POOL.CNT,2>=ACC.ID
+            POOL.ARRAY<NEW.POOL.CNT,3>=AF.DATE
+            POOL.ARRAY<NEW.POOL.CNT,4>=AMOUNT
+            POOL.ARRAY<NEW.POOL.CNT,5>=POOL.POS
+            IF REVERSAL THEN
+                POOL.ARRAY<POOL.CNT,6> = 'REV'
+            END
+            IF V$FUNCTION = 'D' THEN
+                POOL.ARRAY<POOL.CNT,7> = 'DEL'
+            END
+        END
+        *
+        RETURN
+************************************************************************************
+UPDATE.NEW.GROUP:
+        *================
+
+        IF POOL.ARRAY THEN
+            EXT.FLAG=1
+            POOL.ARRAY=INSERT(POOL.ARRAY,POS,0,0,GROUP.ID)
+            GROUP.ARRAY=INSERT(GROUP.ARRAY,POS,0,0,GROUP.ID)
+            POOL.ARRAY<POS,2>=ACC.ID
+            POOL.ARRAY<POS,3>=AF.DATE
+            POOL.ARRAY<POS,4>=AMOUNT
+            POOL.ARRAY<POS,5>=POOL.POS
+            IF REVERSAL THEN
+                POOL.ARRAY<POS,6> = 'REV'
+            END
+            IF V$FUNCTION = 'D' THEN
+                POOL.ARRAY<POS,7> = 'DEL'
+            END
+        END ELSE
+            POOL.ARRAY<1,1>=GROUP.ID
+            POOL.ARRAY<1,2>=ACC.ID
+            POOL.ARRAY<1,3>=AF.DATE
+            POOL.ARRAY<1,4>=AMOUNT
+            POOL.ARRAY<1,5>=POOL.POS
+            IF REVERSAL THEN
+                POOL.ARRAY<POS,6> = 'REV'
+            END
+            IF V$FUNCTION = 'D' THEN
+                POOL.ARRAY<POS,7> = 'DEL'
+            END
+
+            GROUP.ARRAY<1,1>=GROUP.ID
+        END
+    END
+    RETURN
+**************************************************************************************
+CHECK.SINGLE.ACCOUNT:
+*===================
+* If all transactions relate to only one account and that account
+* forms part of a group shared balance then the Group override should be
+* raised
+
+    CNT.ENT = DCOUNT(POOL.ARRAY,FM)
+    DIFF.ACCOUNT = ""
+    FIRST.ACCOUNT = ""
+    FIRST.ACCOUNT = POOL.ARRAY<1,2>
+    FOR X = 1 TO CNT.ENT
+        IF FIRST.ACCOUNT <> POOL.ARRAY<CNT.ENT,2> THEN
+            DIFF.ACCOUNT = 1
+        END
+    NEXT X
+    IF DIFF.ACCOUNT = "" THEN
+        EXT.FLAG = 1
+    END
+    RETURN
+*************************************************************************
+FATAL.ERROR:
+*===========
+    TEXT = ETEXT
+    CALL FATAL.ERROR("PD.CALC.LIMIT.AMOUNT")
+    RETURN
+*************************************************************************
+*
+    END
+

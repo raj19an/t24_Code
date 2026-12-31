@@ -1,0 +1,714 @@
+* Version 9 06/06/01  GLOBUS Release No. G12.0.00 29/06/01
+*-----------------------------------------------------------------------------
+* <Rating>1846</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE LC.BUILD.SWIFT.TAG(MISC.REC, MAT TXN.REC)
+*
+*
+* The HANDOFF record 6 will populate the required SWIFT tag,
+* and other required information during L/C operation.
+*
+*
+***********************************************************************
+*
+* CHANGE CONTROL
+* --------------
+*
+* 30/03/00 - GB0000603
+*            Jbase Compatibility
+*            The use of EQU LIT & EQU TO "" must be limited to
+*            only literals and not variables. In Universe even
+*            if variables have been included into the literals
+*            they are acted upon by the pre-processor and hence
+*            replaced if equated. In jBase this does not happen
+*            and the variable is left alone
+*
+* 28/05/00 - GB0001267
+*            Default PRESENT.CUSTNO from L/C in accordance with type of
+*            transaction, if PRESENT.CUST is left blank.
+*
+* 15/02/02 - EN_10000458
+*            Enhancement to SWIFT func, of Collections, for 4XX series
+*
+* 26/02/02 - BG_100000589
+*            Bug fixes for EN_10000458 (MT4XX series)
+*
+* 20/04/02 - EN_10000612
+*            Additional functionality on PART SHIPMENTS / TRANSSHIPMENTS
+*            / CONF.ADDNL.INSTRUCTIONS
+*
+* 23/04/02 - CI_10001673
+*            Map ADV.BK.CUSTNO, or ADV.THRU.CUSTNO, or BENE for MT720
+*
+* 27/03/03 - CI_10007728
+*            DECREASE.AMT should be made NULL when its value is Zero.
+*
+* 03/06/03 - BG_100004315
+*            MT103 related changes. Defaulting BK.OP.CODE.MT103 to 'CRED'
+*            and CHARGES.FOR to 'SHA'.
+*
+* 11/06/03 - CI_10009856
+*            Tag 39a for MT707
+*
+* 16/06/03 - CI_10009972
+*            Tag 34B for MT750.
+*
+* 19/07/03 - CI_10011751
+*            Populate Swift Address and Carrier for 103.
+*
+* 28/09/04 - CI_10023506
+*            In LC, if both the fields PART.SHIPMENTS and TRANSSHIPMENTS are left
+*            blank tags 43P and 43T in MT700 assigned as 'NOT ALLOWED'.
+*            'NOT ALLOWED' will be assigned if both the fields are set to 'NO'.
+*
+* 01/10/04 - EN_10002346
+*            SEAT changes - Cache read LC.ENRICHMENT and LANGUAGE
+*
+* 07/10/04 - CI_10023772
+*            Map 7.17 to REVOCABLE text and CONF.ADDL.INST
+*
+* 21/09/05 - EN_10002681
+*            Soft Delivery fields in DR.DISC.AMENDMENTS.
+*
+* 06/09/06 - CI_10043881
+*            LC.AMENDMENTS  produce incorrect MT707 if there is any change in
+*            DR or CR or NEW.EXPIRY.DATE fields.
+*
+* 24/07/09 - CI_10064915
+*            TAG '39A' in MT707 message does not hold any value if zero tolerance is specified in both
+*            Percentage DR Amt & Percentage Cr Amt.This works fine when any one of the fields
+*            contains value greater than zero.
+*            REF : HD0926692
+*
+* 11/08/10 - Task - 74093
+*            Tag 43T in MT700/MT710/MT720 to be populated with NOT ALLOWED or ALLOWED for the
+*            values N and NO/Y and YES given in TRANSSHIPMENTS field in LC
+*            Defect  - 74016
+*
+* 06/09/10 - 41842: Amend Lending routines to use the Customer Service API's
+*
+* 03/10/11 - TASK : 286453
+*            Syndicated LC's delivery message.
+*            REF : 284656
+*
+***************************************************************************
+
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_LC.COMMON
+    $INSERT I_F.LETTER.OF.CREDIT
+    $INSERT I_F.DRAWINGS
+    $INSERT I_F.LC.TYPES
+    $INSERT I_F.ACCOUNT
+    $INSERT I_F.LANGUAGE
+    $INSERT I_F.LC.PARAMETERS
+    $INSERT I_CustomerService_Language
+
+* GB0000603 S
+    EQU ISSUING.BANK.ADD TO IF TXN.REC(TF.LC.ISSUING.BANK.NO) THEN TXN.REC(TF.LC.ISSUING.BANK.NO) ELSE TXN.REC(TF.LC.ISSUING.BANK)
+    EQU PRESENT.BNK.ADD TO IF R.NEW(TF.DR.PRESENTOR.CUST) THEN R.NEW(TF.DR.PRESENTOR.CUST) ELSE R.NEW(TF.DR.PRESENTOR)
+    EQU APPLICANT.ADD TO IF TXN.REC(TF.LC.APPLICANT.CUSTNO) THEN TXN.REC(TF.LC.APPLICANT.CUSTNO) ELSE TXN.REC(TF.LC.APPLICANT)
+    EQU BENEFICIARY.ADD TO IF TXN.REC(TF.LC.BENEFICIARY.CUSTNO) THEN TXN.REC(TF.LC.BENEFICIARY.CUSTNO) ELSE TXN.REC(TF.LC.BENEFICIARY)
+    EQU ADVISING.ADD TO IF TXN.REC(TF.LC.ADVISING.BK.CUSTNO) THEN TXN.REC(TF.LC.ADVISING.BK.CUSTNO) ELSE TXN.REC(TF.LC.ADVISING.BK)
+    EQU REIMBURSING.ADD TO IF TXN.REC(TF.LC.THIRD.PARTY.CUSTNO) THEN TXN.REC(TF.LC.THIRD.PARTY.CUSTNO) ELSE TXN.REC(TF.LC.THIRD.PARTY)
+    EQU ADV.THRU.ADD TO IF TXN.REC(TF.LC.ADVISE.THRU.CUSTNO) THEN TXN.REC(TF.LC.ADVISE.THRU.CUSTNO) ELSE TXN.REC(TF.LC.ADVISE.THRU)
+    EQU AVAIL.BNK.ADD TO IF TXN.REC(TF.LC.AVAIL.WITH.CUSTNO) THEN TXN.REC(TF.LC.AVAIL.WITH.CUSTNO) ELSE TXN.REC(TF.LC.AVAILABLE.WITH)
+    EQU OLD.BEN.ADD TO IF R.OLD(TF.LC.BENEFICIARY.CUSTNO) THEN R.OLD(TF.LC.BENEFICIARY.CUSTNO) ELSE R.OLD(TF.LC.BENEFICIARY)
+
+    EQU TOLERANCE.SET TO TXN.REC(TF.LC.PERCENTAGE.CR.AMT) NE '' OR TXN.REC(TF.LC.PERCENTAGE.DR.AMT) NE ''
+    EQU SYNDICATED.LC TO  TXN.REC(TF.LC.SL.REF.TRANCHE) NE ''
+* GB0000603 E
+    EQU TRUE TO 1
+    EQU FALSE TO 0
+    EQU LC.RECORD TO 3
+    EQU LOCAL.REF TO 5
+    EQU MISC.REC7 TO 7
+    EQU LC.PRE.OPEN TO 1000
+    EQU LC.AMENDMENT TO 2000
+    EQU LC.RES1 TO 1
+    EQU PREADV.REF TO 2
+    EQU PARENT.ID TO 3
+    EQU TAG27 TO 4
+    EQU TAG23B TO 5 ;* BG_100004315
+    EQU TAG32BCCY TO 6
+    EQU TAG33BCCY TO 7
+    EQU TAG31D TO 8
+    EQU TAG31E TO 9
+    EQU TAG32A TO 10
+    EQU TAG32B TO 11
+    EQU TAG33B TO 12
+    EQU TAG34BCCY TO 13
+    EQU TAG34B TO 14
+    EQU TAG39A TO 15
+    EQU TAG40A TO 16
+    EQU TAG40B TO 17
+    EQU TAG41A TO 18
+    EQU TAG43P TO 19
+    EQU TAG43T TO 20
+    EQU TAG44C TO 21
+    EQU TAG59 TO 22
+    EQU TAG71A TO 23
+    EQU TAG71B TO 24
+    EQU TAG73 TO 25
+    EQU TAG77A TO 26
+    EQU TAG77B TO 27
+    EQU TAG72MT100 TO 28
+    EQU TAG72MT202 TO 29
+    EQU TAG72IE TO 42
+    EQU TAG72MT720 TO 43
+    EQU TAG72REIM TO 44
+    EQU TAG72MIS TO 45
+    EQU EB.COMPANY TO 50
+    EQU EB.DEPARTMENT TO 51
+    EQU EB.CUS.COMPANY TO 52
+    EQU TF.LC.ADVISE.THRU.REF TO TF.LC.ADVISE.THUR.REF
+    EQU CRPROV.POS TO 208
+    EQU DBPROV.POS TO 214
+    EQU TAG39A707 TO 237      ;* CI_9856
+    EQU PARTICIPANT TO 171
+    EQU PART.AGENCY TO 178
+
+    GOSUB INITIALIZE
+    GOSUB POPULATE.COMMON.TAG
+    CALL LC.POP.CHG.HANDOFF(MISC.REC)
+    GOSUB POPULATE.PROVISION.INFO
+    GOSUB POPULATE.SYNDICATED.INFO
+    RETURN
+
+POPULATE.COMMON.TAG:
+    MISC.REC<3> = TXN.REC(TF.LC.PARENT.LC.NO)
+    MISC.REC<TAG27> = '1'     ;* Always default '1'
+    MISC.REC<TAG23B> = 'CRED' ;* BG_100004315 +
+    MISC.REC<TAG71A> = 'SHA'  ;* BG_100004315 -
+    IF NOT(LC.REC(1)) THEN
+        GOSUB TAG.CHECK
+    END
+    IF LC.REC(1) THEN         ;* CI_10009972 +
+        IF R.NEW(TF.DR.ADD.AMT.CLAIM) THEN
+            MISC.REC<TAG34BCCY> = XLC.CCY
+            TOT.AMT = R.NEW(TF.DR.DOCUMENT.AMOUNT) + R.NEW(TF.DR.ADD.AMT.CLAIM)
+            CALL EB.ROUND.AMOUNT(XLC.CCY,TOT.AMT,'1','')
+            MISC.REC<TAG34B> = TOT.AMT
+        END
+    END   ;* CI_10009972 -
+*// LC Type
+* REVOC.TXT = IF REVOC.FLG THEN "REVOCABLE" ELSE "IRREVOCABLE"
+    GOSUB FLAG.CHECK
+* CI_10023772 E
+
+
+
+
+* CI_10023506 S
+* Transshipments would popualte ALLOWED for both Y and YES
+* Likewise it populates NOT ALLOWED for both N and NO
+    BEGIN CASE
+        CASE TXN.REC(TF.LC.TRANSSHIPMENTS) MATCHES "Y":VM:"YES"
+            MISC.REC<TAG43T> = "ALLOWED"
+        CASE TXN.REC(TF.LC.TRANSSHIPMENTS) MATCHES "N":VM:"NO"
+            MISC.REC<TAG43T> = "NOT ALLOWED"
+        CASE 1
+            MISC.REC<TAG43T> = TXN.REC(TF.LC.TRANSSHIPMENTS)
+    END CASE
+* CI_10023506 E
+    GOSUB CR.DR.AMOUNT.CHANGE
+
+
+*// Multiple Parties Information
+    CUST.NO = ISSUING.BANK.ADD
+    GOSUB FIND.CUST.LANGUAGE
+    MISC.REC<31> = CUST.NO
+    MISC.REC<32> = CUST.LANG
+
+    GOSUB CHECK.CHILD         ;* CI_10001673
+    GOSUB FIND.CUST.LANGUAGE
+    MISC.REC<36> = CUST.NO
+    MISC.REC<37> = CUST.LANG
+
+    CUST.NO = APPLICANT.ADD
+    GOSUB FIND.CUST.LANGUAGE
+    MISC.REC<41> = CUST.NO
+    MISC.REC<42> = CUST.LANG
+
+    CUST.NO = BENEFICIARY.ADD
+    GOSUB FIND.CUST.LANGUAGE
+    MISC.REC<46> = CUST.NO
+    MISC.REC<47> = CUST.LANG
+
+    CUST.NO = REIMBURSING.ADD
+    GOSUB FIND.CUST.LANGUAGE
+    MISC.REC<51> = CUST.NO
+    MISC.REC<52> = CUST.LANG
+
+    CUST.NO = ADV.THRU.ADD
+    GOSUB FIND.CUST.LANGUAGE
+    MISC.REC<56> = CUST.NO
+    MISC.REC<57> = CUST.LANG
+
+    CUST.NO = AVAIL.BNK.ADD
+    GOSUB FIND.CUST.LANGUAGE
+    MISC.REC<61> = CUST.NO
+    MISC.REC<62> = CUST.LANG
+
+    GOSUB CUST.NO.CHECK
+
+    IF R.OLD(TF.LC.OPERATION) = 'P' AND NOT(LC.REC(1)) THEN
+        IF R.OLD(TF.LC.ISSUE.DATE) THEN
+            MISC.REC<PREADV.REF> = 'PREADV/':R.OLD(TF.LC.ISSUE.DATE)
+        END
+    END
+
+* GB0002931 S
+* Add External Reference in HANDOFF-7.30
+*
+    IF LC.REC(1) THEN
+        IF LC.REC(TF.LC.EXTERNAL.REFERENCE) THEN
+            MISC.REC<30> = LC.REC(TF.LC.EXTERNAL.REFERENCE)
+        END ELSE
+            MISC.REC<30> = 'NONREF'
+        END
+    END ELSE
+        IF R.NEW(TF.LC.EXTERNAL.REFERENCE) THEN
+            MISC.REC<30> = R.NEW(TF.LC.EXTERNAL.REFERENCE)
+        END ELSE
+            MISC.REC<30> = 'NONREF'
+        END
+    END
+*
+* GB0002931 E
+    IF TXN.REC(TF.LC.OLD.LC.NUMBER) THEN
+        MISC.REC<28> = TXN.REC(TF.LC.OLD.LC.NUMBER)
+    END ELSE
+        * MISC.REC<28> = IF LC.REC(1) THEN ID.NEW[1,12] ELSE ID.NEW
+        IF LC.REC(1) THEN
+            MISC.REC<28> = ID.NEW[1,12]
+        END ELSE
+            MISC.REC<28> = ID.NEW
+        END
+    END
+
+*EN_10000458 +
+    GOSUB AMOUNT.COLLECTED.TAG
+    MISC.REC<230> = TAG
+    MISC.REC<231> = AMT.COLL.DATE
+    MISC.REC<232> = O.TAG
+    MISC.REC<233> = O.AMT.COLL.DATE
+
+    ORDERING.BANK = ''
+    ADVISING.BANK = ''
+    IF ADV.THRU.ADD THEN      ;*BG_100000589
+        ORDERING.BANK = ADV.THRU.ADD
+    END ELSE
+        ORDERING.BANK = R$PARAMETER(LC.PARA.CUST.BY.ORDER)
+    END
+    MISC.REC<234> = ORDERING.BANK
+
+    IF ADVISING.ADD THEN
+        ADVISING.BANK = ADVISING.ADD
+    END ELSE
+        IF LC.REC(1) THEN
+            ADVISING.BANK = R.NEW(TF.DR.RECEIVERS.BANK)
+        END
+    END
+    MISC.REC<235> = ADVISING.BANK       ;*BG_100000589
+*EN_10000458 -
+    IF LC.REC(1) THEN         ;* CI_11751 +
+        SW.ADDRESS = R.NEW(TF.DR.RECEIVERS.BANK)<1,1>
+        IF SW.ADDRESS[1,3] = "SW-" THEN
+            SW.LEN = LEN(SW.ADDRESS)
+            SW.ADDRESS = SW.ADDRESS[4, SW.LEN-3]
+            MISC.REC<239> = SW.ADDRESS
+            MISC.REC<240> = "SWIFT"
+            MISC.REC<241> = LC.REC(TF.LC.CON.CUS.LINK)
+        END ELSE
+            IF NUM(SW.ADDRESS) THEN
+                MISC.REC<241> = SW.ADDRESS
+            END ELSE
+                MISC.REC<241> = SW.ADDRESS
+            END
+        END
+    END   ;* CI_11751 -
+
+    RETURN
+
+CHECK.CHILD:        * CI_10001673
+    IF R.NEW(TF.LC.PARENT.LC.NO) THEN
+        CUST.NO = ADVISING.ADD
+        IF NOT(CUST.NO) THEN
+            CUST.NO = ADV.THRU.ADD
+        END
+        IF NOT(CUST.NO) THEN
+            CUST.NO = BENEFICIARY.ADD
+        END
+    END ELSE
+        CUST.NO = ADVISING.ADD
+    END
+    RETURN
+
+* GB0001267 +
+DEFAULT.PRESENT.CUST:
+    CALL DBR("LC.TYPES":FM:LC.TYP.IMPORT.EXPORT,
+    LC.REC(TF.LC.LC.TYPE),IE.FLG)
+    IF IE.FLG[1,1] = 'I' THEN
+        * EN_10002681 S
+        IF ADVISING.ADD THEN
+            CUST.NO = ADVISING.ADD
+        END ELSE
+            CUST.NO = AVAIL.BNK.ADD
+        END         ;* EN_10002681 E
+        PRESENT.REF = LC.REC(TF.LC.EXTERNAL.REFERENCE)
+    END ELSE
+        IF ADV.THRU.ADD THEN
+            CUST.NO = ADV.THRU.ADD
+            PRESENT.REF = LC.REC(TF.LC.ADVISE.THRU.REF)
+        END ELSE
+            CUST.NO = BENEFICIARY.ADD
+            PRESENT.REF = ''
+        END
+    END
+    RETURN
+
+POPULATE.PROVISION.INFO:
+    IF NOT(LC.REC(1)) THEN
+        IF R.NEW(TF.LC.PROVISION)[1,1] = 'Y' THEN
+            GOSUB LC.PROVIS.INFO
+        END
+    END ELSE
+        IF R.NEW(TF.DR.PROV.AMT.REL) > 0 OR R.NEW(TF.DR.COVERED.AMOUNT) > 0 THEN
+            GOSUB DR.PROVIS.INFO
+        END
+    END
+    RETURN
+*
+POPULATE.SYNDICATED.INFO:
+**To generate MT799 message for participant's.
+****Participant ID's are stored in 7.171 Handoff position.
+    IF NOT(LC.REC(1)) THEN
+        IF SYNDICATED.LC THEN
+            NO.OF.PART = DCOUNT(R.NEW(TF.LC.PARTICIPANT),VM)
+            FOR PART.ID = 1 TO NO.OF.PART
+                PARTICIPANT.ID = R.NEW(TF.LC.PARTICIPANT)<1,PART.ID>
+                IF PARTICIPANT.ID = C$OWN.BANK ELSE
+                    MISC.REC<PARTICIPANT,-1> = PARTICIPANT.ID ;* Populate the participant ID's except own bank.
+                    GOSUB FIND.PART.AGENCY
+                END
+            NEXT PART.ID
+        END
+    END ELSE
+        IF SYNDICATED.LC THEN
+            NO.OF.PART = DCOUNT(R.NEW(TF.DR.PARTICIPANT),VM)
+            FOR PART.ID = 1 TO NO.OF.PART
+                PARTICIPANT.ID = R.NEW(TF.DR.PARTICIPANT)<1,PART.ID>
+                IF PARTICIPANT.ID = C$OWN.BANK ELSE
+                    MISC.REC<PARTICIPANT,-1> = PARTICIPANT.ID
+                    GOSUB FIND.PART.AGENCY
+                END
+            NEXT PART.ID
+        END
+    END
+    RETURN
+*
+LC.PROVIS.INFO:
+    CR.PROV.ACCT = R.NEW(TF.LC.CREDIT.PROVIS.ACC)
+    CR.PROV.CCY = ''
+    CR.CUST.NO = ''
+    CALL DBR("ACCOUNT":FM:AC.CURRENCY, CR.PROV.ACCT, CR.PROV.CCY)
+    CALL DBR("ACCOUNT":FM:AC.CUSTOMER, CR.PROV.ACCT, CR.CUST.NO)
+    CR.PROV.AMT = R.NEW(TF.LC.PROVIS.AMOUNT)
+    DB.PROV.ACCT = R.NEW(TF.LC.PROVIS.ACC)
+    DB.PROV.CCY = ''
+    DB.CUST.NO = ''
+    CALL DBR("ACCOUNT":FM:AC.CURRENCY, DB.PROV.ACCT, DB.PROV.CCY)
+    CALL DBR("ACCOUNT":FM:AC.CUSTOMER, DB.PROV.ACCT, DB.CUST.NO)
+    DB.PROV.AMT = R.NEW(TF.LC.DB.PROV.AMOUNT)
+    IF R.NEW(TF.LC.PROVIS.AMOUNT) > 0 THEN
+        MISC.REC<CRPROV.POS> = CR.PROV.ACCT
+        MISC.REC<CRPROV.POS+1> = CR.CUST.NO
+        MISC.REC<CRPROV.POS+2> = CR.PROV.CCY
+        MISC.REC<CRPROV.POS+3> = CR.PROV.AMT
+        MISC.REC<DBPROV.POS> = DB.PROV.ACCT
+        MISC.REC<DBPROV.POS+1> = DB.CUST.NO
+        MISC.REC<DBPROV.POS+2> = DB.PROV.CCY
+        MISC.REC<DBPROV.POS+3> = DB.PROV.AMT
+    END ELSE
+        IF R.NEW(TF.LC.PROVIS.AMOUNT) AND R.NEW(TF.LC.PROVIS.AMOUNT) < 0 THEN
+            GOSUB UPDATE.REV.PROV.HANDOFF
+        END
+    END
+    RETURN
+*
+DR.PROVIS.INFO:
+    CR.PROV.ACCT = LC.REC(TF.LC.CREDIT.PROVIS.ACC)
+    CR.PROV.CCY = ''
+    CR.CUST.NO = ''
+    CALL DBR("ACCOUNT":FM:AC.CURRENCY, CR.PROV.ACCT, CR.PROV.CCY)
+    CALL DBR("ACCOUNT":FM:AC.CUSTOMER, CR.PROV.ACCT, CR.CUST.NO)
+    CR.PROV.AMT = R.NEW(TF.DR.PROV.AMT.REL)
+    DB.PROV.CCY = ''
+    DB.CUST.NO = ''
+    DB.PROV.ACCT = R.NEW(TF.DR.PROV.COVER.ACCT)
+    CALL DBR("ACCOUNT":FM:AC.CURRENCY, DB.PROV.ACCT, DB.PROV.CCY)
+    CALL DBR("ACCOUNT":FM:AC.CUSTOMER, DB.PROV.ACCT, DB.CUST.NO)
+    DB.PROV.AMT = R.NEW(TF.DR.COVERED.AMOUNT)
+    IF R.NEW(TF.DR.DRAWDOWN.ACCOUNT) = LC.REC(TF.LC.CREDIT.PROVIS.ACC) THEN
+        IF DB.PROV.AMT > 0 THEN
+            MISC.REC<CRPROV.POS> = DB.PROV.ACCT
+            MISC.REC<CRPROV.POS+1> = DB.CUST.NO
+            MISC.REC<CRPROV.POS+2> = DB.PROV.CCY
+            MISC.REC<CRPROV.POS+3> = DB.PROV.AMT
+        END ELSE
+            IF DB.PROV.AMT AND DB.PROV.AMT < 0 THEN
+                MISC.REC<DBPROV.POS> = DB.PROV.ACCT
+                MISC.REC<DBPROV.POS+1> = DB.CUST.NO
+                MISC.REC<DBPROV.POS+2> = DB.PROV.CCY
+                MISC.REC<DBPROV.POS+3> = DB.PROV.AMT
+            END
+        END
+    END ELSE
+        GOSUB UPDATE.REV.PROV.HANDOFF
+    END
+    RETURN
+
+UPDATE.REV.PROV.HANDOFF:
+    MISC.REC<DBPROV.POS> = CR.PROV.ACCT
+    MISC.REC<DBPROV.POS+1> = CR.CUST.NO
+    MISC.REC<DBPROV.POS+2> = CR.PROV.CCY
+    MISC.REC<DBPROV.POS+3> = CR.PROV.AMT
+    MISC.REC<CRPROV.POS> = DB.PROV.ACCT
+    MISC.REC<CRPROV.POS+1> = DB.CUST.NO
+    MISC.REC<CRPROV.POS+2> = DB.PROV.CCY
+    MISC.REC<CRPROV.POS+3> = DB.PROV.AMT
+    RETURN
+* GB0001267 -
+
+*EN_10000458 +
+AMOUNT.COLLECTED.TAG:
+    IF LC.REC(1) THEN
+        DATE.ACCEPTED = LC.REC(TF.LC.DATE.ACCEPTED)
+        DAYS = LC.REC(TF.LC.DAYS)
+        COL.MAT.CODE = LC.REC(TF.LC.COLL.MAT.CODE)
+    END ELSE
+        DATE.ACCEPTED = R.NEW(TF.LC.DATE.ACCEPTED)
+        DAYS = R.NEW(TF.LC.DAYS)
+        COL.MAT.CODE = R.NEW(TF.LC.COLL.MAT.CODE)
+    END
+    IF DATE.ACCEPTED THEN
+        TAG = 'A'
+        AMT.COLL.DATE = DATE.ACCEPTED[3,6]
+    END ELSE
+        IF COL.MAT.CODE THEN
+            TAG = 'K'
+            AMT.COLL.DATE = DAYS:COL.MAT.CODE
+        END ELSE
+            TAG = 'B'
+            AMT.COLL.DATE = ''
+        END
+    END
+    IF R.OLD(1) THEN
+        O.DATE.ACCEPTED = R.OLD(TF.LC.DATE.ACCEPTED)
+        O.DAYS = R.OLD(TF.LC.DAYS)
+        O.COL.MAT.CODE = R.OLD(TF.LC.COLL.MAT.CODE)
+        IF O.DATE.ACCEPTED THEN
+            O.TAG = 'A'
+            O.AMT.COLL.DATE = O.DATE.ACCEPTED[3,6]
+        END ELSE
+            IF O.COL.MAT.CODE THEN
+                O.TAG = 'K'
+                O.AMT.COLL.DATE = O.DAYS:O.COL.MAT.CODE
+            END ELSE
+                O.TAG = 'B'
+                O.AMT.COLL.DATE = ''
+            END
+        END
+    END
+    RETURN
+*EN_10000458 -
+
+FIND.CUST.LANGUAGE:
+    CUST.LANG = ''
+    IF NOT(NUM(CUST.NO)) THEN RETURN
+
+    customerKey = CUST.NO
+    customerLanguage = ''
+    CALL CustomerService.getLanguage(customerKey,customerLanguage)
+    IF ETEXT = '' THEN
+        YLANG = customerLanguage<Language.language>
+    END ELSE ;* Don't fatal on language retrieval
+        YLANG = LNGG
+        ETEXT = ''
+    END
+
+    CUST.LANG = CU.LANG.LIST<YLANG>
+
+    IF YLANG AND NOT(CUST.LANG) THEN
+        * EN_10002346 -s
+        R.LANG = '' ; ER = ''
+        CALL CACHE.READ('F.LANGUAGE', YLANG, R.LANG, ER)
+        CUST.LANG = R.LANG<EB.LAN.MNEMONIC>
+        * EN_10002346 -e
+        CU.LANG.LIST<YLANG> = CUST.LANG
+    END
+    RETURN
+
+INITIALIZE:
+    MISC.REC = ''
+    TOT.AMT = ''    ;* CI_10009972
+    O.TAG = '' ; O.AMT.COLL.DATE = ''   ;*EN_10000458
+    CU.LANG.LIST = ''
+    XCCY.MKT = TXN.REC(TF.LC.CURRENCY.MARKET)
+    XLC.CCY = TXN.REC(TF.LC.LC.CURRENCY)
+    XCONF.TYP = TXN.REC(TF.LC.CONFIRM.INST)[1,1]
+    REVOC.FLG = TXN.REC(TF.LC.REVOCABLE)[1,1] = "Y"
+    XLC.REF = TXN.REC(TF.LC.OLD.LC.NUMBER)
+*XLC.REF = IF XLC.REF THEN XLC.REF ELSE ID.NEW
+    IF XLC.REF THEN
+        XLC.REF = XLC.REF
+    END ELSE
+        XLC.REF = ID.NEW
+    END
+    TRANS.FLG = R$TYPES(LC.TYP.TRANSFERABLE)[1,1] = 'Y'
+    STANDBY.FLG = R$TYPES(LC.TYP.STANDBY)[1,1] = 'Y'
+    XPAY.TYPE = R$TYPES(LC.TYP.PAY.TYPE)
+    PARTSHIP = TXN.REC(TF.LC.PART.SHIPMENTS)[1,1] = 'Y'
+    PART.SHIP.TEXT = TXN.REC(TF.LC.PART.SHIP.TEXT)          ;* EN_10000612 +/-
+*// Get Enrichment of Payment Description
+* EN_10002346 -s
+    R.ENRICH = '' ; ER = ''
+    CALL CACHE.READ('F.LC.ENRICHMENT', XPAY.TYPE, R.ENRICH, ER)
+* EN_10002346 -e
+    RETURN
+
+***********************
+CUST.NO.CHECK:
+***********************
+
+    IF LC.REC(1) THEN
+        CUST.NO = PRESENT.BNK.ADD
+        * GB0001267 +
+        IF CUST.NO = '' THEN
+            GOSUB DEFAULT.PRESENT.CUST
+        END ELSE
+            PRESENT.REF = R.NEW(TF.DR.PRESENTOR.REF)
+        END
+        * GB0001267 -
+        GOSUB FIND.CUST.LANGUAGE
+        MISC.REC<66> = CUST.NO
+        MISC.REC<67> = CUST.LANG
+        * EN_10002681 S
+        IF R.NEW(TF.DR.PRESENTOR.REF) THEN
+            MISC.REC<69> = R.NEW(TF.DR.PRESENTOR.REF)
+        END ELSE
+            IF LC.REC(TF.LC.EXTERNAL.REFERENCE) THEN
+                MISC.REC<69> = LC.REC(TF.LC.EXTERNAL.REFERENCE)
+            END ELSE
+                MISC.REC<69> = 'NONREF'
+            END
+        END         ;* EN_10002681 E
+
+    END
+    RETURN
+
+**********************
+CR.DR.AMOUNT.CHANGE:
+**********************
+
+
+    IF TOLERANCE.SET THEN
+        DR.PERCENT = 0 + FIELD(TXN.REC(TF.LC.PERCENTAGE.DR.AMT),'.',1)
+        CR.PERCENT = 0 + FIELD(TXN.REC(TF.LC.PERCENTAGE.CR.AMT),'.',1)
+        MISC.REC<TAG39A> = CR.PERCENT 'R%2':'/':DR.PERCENT 'R%2'
+        OLD.DR.PERCENT = 0 + FIELD(R.OLD(TF.LC.PERCENTAGE.DR.AMT),'.',1)        ;* CI_9856 +
+        OLD.CR.PERCENT = 0 + FIELD(R.OLD(TF.LC.PERCENTAGE.CR.AMT),'.',1)
+        IF ( DR.PERCENT NE OLD.DR.PERCENT ) OR ( CR.PERCENT NE OLD.CR.PERCENT ) THEN
+            MISC.REC<TAG39A707> = CR.PERCENT 'R%2':'/':DR.PERCENT 'R%2'
+        END         ;* CI_9856 -
+    END
+    RETURN
+*******************
+FLAG.CHECK:
+******************
+
+    IF REVOC.FLG THEN
+        REVOC.TXT = "REVOCABLE"
+    END ELSE
+        REVOC.TXT = "IRREVOCABLE"
+    END
+    IF TRANS.FLG THEN
+        REVOC.TXT := " TRANSFERABLE"
+    END
+    IF STANDBY.FLG THEN
+        REVOC.TXT := " STANDBY"
+    END
+
+    MISC.REC<TAG40A> = REVOC.TXT
+
+* CI_10023772 S
+* Map Tag 40B to Revoc text and Confirm additional instruction.
+
+    IF R.NEW(TF.LC.CONF.ADDL.INST) THEN
+        MISC.REC<TAG40B> = REVOC.TXT : VM : R.NEW(TF.LC.CONF.ADDL.INST)
+    END  ELSE
+        MISC.REC<TAG40B> = REVOC.TXT
+    END
+
+    IF R.ENRICH THEN
+        MISC.REC<TAG41A> = R.ENRICH<15> ;* LC Payment type
+    END
+
+    IF TXN.REC(TF.LC.PART.SHIP.TEXT) THEN         ;*EN_10000612 +
+        MISC.REC<TAG43P> = TXN.REC(TF.LC.PART.SHIP.TEXT)
+    END ELSE
+        * CI_10023506 S
+        IF PARTSHIP THEN
+            MISC.REC<TAG43P> = "ALLOWED"
+        END ELSE
+            IF TXN.REC(TF.LC.PART.SHIPMENTS) EQ "NO" THEN
+                MISC.REC<TAG43P> = "NOT ALLOWED"
+            END
+        END
+        * CI_10023506 E
+    END
+    RETURN
+
+********************
+TAG.CHECK:
+*********************
+    MISC.REC<TAG59> = OLD.BEN.ADD
+    MISC.REC<TAG31D> = R.OLD(TF.LC.ADVICE.EXPIRY.DATE)
+    IF R.OLD(TF.LC.EXPIRY.DATE) NE R.NEW(TF.LC.EXPIRY.DATE) THEN
+        MISC.REC<TAG31E> = R.NEW(TF.LC.EXPIRY.DATE)
+    END
+    DIFF.AMT = R.NEW(TF.LC.LC.AMOUNT) - R.OLD(TF.LC.LC.AMOUNT)
+    IF DIFF.AMT > 0 THEN
+        MISC.REC<TAG32B> = DIFF.AMT
+        MISC.REC<TAG32BCCY> = XLC.CCY
+    END ELSE
+        IF DIFF.AMT NE 0 THEN ;* CI_10007728
+            MISC.REC<TAG33B> = ABS(DIFF.AMT)
+            MISC.REC<TAG33BCCY> = XLC.CCY
+        END         ;* CI_10007728
+    END
+    MISC.REC<TAG34B> = R.NEW(TF.LC.LC.AMOUNT)
+    RETURN
+
+*================
+FIND.PART.AGENCY:
+*================
+    IF NOT(LC.REC(1)) THEN
+        IN.CCY = XLC.CCY
+    END ELSE
+        IN.CCY = R.NEW(TF.DR.DRAW.CURRENCY)
+    END
+    IN.CUST = PARTICIPANT.ID
+    IN.APP = 'LC' ; IN.AGENT = ""
+    RB.VOSTRO = "" ; RB.NOSTRO = "" ; RB.TEST.SIG = ""
+    RB.SWIFT = "" ; RB.COUNTRY = "" ; CB.COUNTRY = "" ; CB.REGION = ""
+    CB.CUST = "" ; CB.ACCT = "" ; IB.COUNTRY = "" ; IB.REGION = ""
+    IB.CUST = "" ; IB.ACCT = "" ; RETURN.CODE = ""
+    CALL GET.AGENT(IN.CUST,IN.CCY,IN.APP,IN.AGENT,RB.SWIFT,RB.COUNTRY,RB.NOSTRO,RB.VOSTRO,RB.TEST.SIG,CB.COUNTRY,CB.REGION,CB.CUST,CB.ACCT,IB.COUNTRY,IB.REGION,IB.CUST,IB.ACCT,RETURN.CODE)
+    MISC.REC<PART.AGENCY,-1> = CB.CUST
+    RETURN
+
+
+    END
+

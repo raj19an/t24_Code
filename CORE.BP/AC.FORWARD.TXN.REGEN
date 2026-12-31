@@ -1,0 +1,276 @@
+* Version n dd/mm/yy  GLOBUS Release No. 200511 31/10/05
+*-----------------------------------------------------------------------------
+* <Rating>357</Rating>
+*-----------------------------------------------------------------------------
+      SUBROUTINE AC.FORWARD.TXN.REGEN(TRANS.ID)
+
+*
+************************************************************************
+*
+* This routine will run in the end of day to look for any
+* AC.AUTO.PAY.TODAY records that indicate that the AUTO.PAY.ACCT field
+* was changed on the ACCOUNT record for the account number in view.
+* This must trigger off calling the EB.ACCOUNTING routine to re-generate
+* the existing forward entries (ids are held in the file TRANS.FWD) for
+* each transaction.
+*
+************************************************************************
+*
+* Change Control
+* --------------
+*
+* 13/03/98 - GB9800229
+*            New program
+*
+* 19/05/98 - GB9800521
+*            The program AC.FORWARD.TXN.REGEN was loading
+*            company i.e. calling LOAD.COMPANY with the
+*            company on the STMT.ENTRY rather than the
+*            company in which the transaction originated.
+*
+* 26/05/98 - GB9800551
+*            There were problems in the way the files TRANS.FWD
+*            and STMT.ENTRY were being opened.
+*
+* 11/06/98 - GB9800693
+*            Program does not need to re-dimension the R.NEW array
+*
+* 30/11/98 - GB9801491
+*            Do not re-raise entries without amounts as forward accounting
+*            fatals in this situation
+* 25/08/99 - GB9901193
+*            Unassigned variable (SE.LOCAL.CCY) stops batch processing
+*
+* 31/07/02 - EN_10000864
+*            AC.FORWARD.TXN.REGEN is multithreaded.
+*
+************************************************************************
+*
+$INSERT I_COMMON
+$INSERT I_EQUATE
+$INSERT I_AC.FORWARD.TXN.REGEN.COMMON
+$INSERT I_F.STMT.ENTRY
+$INSERT I_F.INTERCO.PARAMETER
+$INSERT I_F.COMPANY
+
+      GOSUB INITIALISE
+      GOSUB PROCESS.TRANS.ID.LIST
+
+      IF ORIG.COMP.ID # ID.COMPANY THEN
+         CALL LOAD.COMPANY(ORIG.COMP.ID)
+      END
+
+      RETURN
+
+*------------
+INITIALISE:
+*------------
+
+      COMP.ID = ID.COMPANY
+      CURR.COMP.MNE = ''
+* GB9800551
+      SE.CURR.COMP.MNE = R.COMPANY(EB.COM.MNEMONIC)
+* GB9901193 - Define local ccy at Init
+      SE.LOCAL.CCY = ''
+      CALL DBR("COMPANY":FM:EB.COM.LOCAL.CURRENCY, COMP.ID, SE.LOCAL.CCY)
+*
+** Set dummy values for the R.NEW & V fields
+** that will be used in the FWD.ACCOUNTING
+** program.
+*
+* GB9800697
+      MAT R.NEW = ""
+      V = 200
+      RETURN
+
+*
+PROCESS.TRANS.ID.LIST:
+*--------------------
+
+***!         CRT 'Processing ':TRANS.ID
+      GOSUB READ.TRANS.FWD
+
+      GOSUB PROCESS.FWD.ENTRIES
+
+      RETURN
+*
+*----------------------------------------------------------------------
+*
+PROCESS.FWD.ENTRIES:
+*------------------
+
+      ENTRIES = ""
+
+      LOOP
+
+         REMOVE STMT.ID.WITH.COMP FROM R.TRANS.FWD SETTING STMT.ID.WITH.COMP.POS
+
+      WHILE STMT.ID.WITH.COMP:STMT.ID.WITH.COMP.POS
+
+         STMT.ID = FIELD(STMT.ID.WITH.COMP,"\",1)
+         MNE = FIELD(STMT.ID.WITH.COMP,"\",2)
+
+         IF STMT.ID[1,1] = "F" THEN      ; * Only forward entries to be considered
+
+            IF MNE NE SE.CURR.COMP.MNE THEN
+               SE.CURR.COMP.MNE = MNE
+               GOSUB OPEN.STMT.ENTRY.FILE
+            END
+            GOSUB READ.STMT.ENTRY
+
+            GOSUB CHANGE.THE.ENTRY
+*
+** Only raise the entry if there is an amount, accounting
+** will fatal if we don't have an amount
+*
+            IF R.STMT.ENTRY<AC.STE.AMOUNT.FCY> NE '' OR R.STMT.ENTRY<AC.STE.AMOUNT.LCY> NE '' THEN
+               IF ENTRIES THEN
+                  ENTRIES := FM:LOWER(R.STMT.ENTRY)
+               END ELSE
+                  ENTRIES = LOWER(R.STMT.ENTRY)
+               END
+            END
+
+         END
+
+      REPEAT
+*
+** Call accounting with delete to remove the entries
+** We need to be in the company of the original transaction
+** before calling accounting
+*
+* GB9800521
+      IF ENTRIES THEN
+         IF TRANS.MNE NE ORIG.MNE THEN
+* GB9800521
+            LOCATE TRANS.MNE IN R.INTERCO.PARAMETER<ST.ICP.FIN.MNEMONIC,1> SETTING COMP.POS ELSE
+               TEXT = "COMPANY MNEMONIC INVALID"
+               GOTO PROGRAM.ABORT
+            END
+            COMP.ID = R.INTERCO.PARAMETER<ST.ICP.COMPANY,COMP.POS>
+            CALL LOAD.COMPANY(COMP.ID)
+         END
+*
+         SYS.ID = ENTRIES<1,AC.STE.SYSTEM.ID>
+         ID.NEW = TRANS.ID
+         CALL EB.ACCOUNTING(SYS.ID,"REV.AUT","","1")
+*
+** Now re-raise the entries with the changes
+*
+         IF ENTRIES THEN
+            UPD.MODE = "ADD.AUT":FM:"STORE.OVERRIDES"
+* GB9800521
+         END
+
+         CALL EB.ACCOUNTING(SYS.ID,UPD.MODE,ENTRIES,"1")
+      END
+*
+** Return to A/C company
+*
+      IF ORIG.COMP.ID NE ID.COMPANY THEN
+         CALL LOAD.COMPANY(ORIG.COMP.ID)
+      END
+*
+      RETURN
+*
+*-----------------------------------------------------------------------
+*
+CHANGE.THE.ENTRY:
+*---------------
+
+      IF R.STMT.ENTRY<AC.STE.ORIGINAL.ACCT> THEN
+         R.STMT.ENTRY<AC.STE.ACCOUNT.NUMBER> = R.STMT.ENTRY<AC.STE.ORIGINAL.ACCT>
+         R.STMT.ENTRY<AC.STE.ORIGINAL.ACCT> = ""
+         IF R.STMT.ENTRY<AC.STE.ORIGINAL.CCY> # SE.LOCAL.CCY THEN
+            R.STMT.ENTRY<AC.STE.AMOUNT.FCY> = R.STMT.ENTRY<AC.STE.ORIGINAL.AMOUNT>
+            IF R.STMT.ENTRY<AC.STE.AMOUNT.FCY> = '' THEN R.STMT.ENTRY<AC.STE.AMOUNT.FCY> = 0         ; * Force amount
+         END
+         R.STMT.ENTRY<AC.STE.ORIGINAL.AMOUNT> = ""
+         R.STMT.ENTRY<AC.STE.CURRENCY> = R.STMT.ENTRY<AC.STE.ORIGINAL.CCY>
+         R.STMT.ENTRY<AC.STE.ORIGINAL.CCY> = ""
+         R.STMT.ENTRY<AC.STE.EXCHANGE.RATE> = R.STMT.ENTRY<AC.STE.ORIGINAL.EXCH.RATE>
+         R.STMT.ENTRY<AC.STE.ORIGINAL.EXCH.RATE> = ""
+      END
+
+      RETURN
+*-----------------------------------------------------------------------
+*
+READ.STMT.ENTRY:
+*----------------
+
+      READ.ERR = ""
+      CALL F.READ(F.STMT.ENTRY.NAME,
+         STMT.ID,
+         R.STMT.ENTRY,
+         F.STMT.ENTRY,
+         READ.ERR)
+
+      RETURN
+*
+*-----------------------------------------------------------------------
+*
+READ.TRANS.FWD:
+*----------------
+
+** If the transaction id has a / with company code then
+** read TRANS.FWD from that company. If not then assume it
+** is the current company
+*
+      ORIG.TRANS.ID = TRANS.ID           ; * Store the original
+      TRANS.MNE = TRANS.ID['\',2,1]
+      TRANS.ID = TRANS.ID['\',1,1]
+      IF TRANS.MNE = '' THEN TRANS.MNE = ORIG.MNE  ; * The account co
+      IF TRANS.MNE NE CURR.COMP.MNE THEN           ; * Open new file
+         CURR.COMP.MNE = TRANS.MNE
+         GOSUB OPEN.TRANS.FWD.FILE
+      END
+*
+      READ.ERR = ""
+      CALL F.READ(F.TRANS.FWD.NAME,
+         TRANS.ID,
+         R.TRANS.FWD,
+         F.TRANS.FWD,
+         READ.ERR)
+
+      RETURN
+*
+*---------------------------------------------------------------------
+OPEN.TRANS.FWD.FILE:
+*===================
+* Open trans Fwd in the correct company
+*
+      F.TRANS.FWD.NAME = "F":CURR.COMP.MNE:".TRANS.FWD"
+      CALL OPF(F.TRANS.FWD.NAME, F.TRANS.FWD)
+*
+      RETURN
+*
+*---------------------------------------------------------------------
+OPEN.STMT.ENTRY.FILE:
+*===================
+* Open Stmt Entry in the correct company
+*
+      LOCATE MNE IN R.INTERCO.PARAMETER<ST.ICP.FIN.MNEMONIC,1> SETTING COMP.POS ELSE
+         TEXT = "COMPANY MNEMONIC INVALID ":MNE
+         GOTO PROGRAM.ABORT
+      END
+
+      COMP.ID = R.INTERCO.PARAMETER<ST.ICP.COMPANY,COMP.POS>
+*
+* GB9901193 - Define local ccy and open correct file
+      SE.LOCAL.CCY = ''
+      CALL DBR("COMPANY":FM:EB.COM.LOCAL.CURRENCY, COMP.ID, SE.LOCAL.CCY)
+*
+      F.STMT.ENTRY.NAME = "F":SE.CURR.COMP.MNE:".STMT.ENTRY"
+      CALL OPF(F.STMT.ENTRY.NAME, F.STMT.ENTRY)
+*
+      RETURN
+
+*-----------------------------------------------------------------------
+*
+PROGRAM.ABORT:
+*------------
+
+      CALL FATAL.ERROR("AC.FORWARD.TXN.REGEN")
+
+      RETURN
+   END

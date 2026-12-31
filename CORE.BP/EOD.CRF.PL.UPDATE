@@ -1,0 +1,311 @@
+*-----------------------------------------------------------------------------
+* <Rating>63</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE EOD.CRF.PL.UPDATE(ID)
+*-----------------------------------------------------------------------------
+* Batch routine to take the records in PL.UPDATE.CONSOL.WORK and call
+* RE.CONSOL.UPDATE to update the CRF.
+*
+* At the same time the RE.CONSOL.PROFIT. records will also be update.
+*
+** We will be supplied with a list of keys in ID delimited as follows:
+** ID["|",1,1] = Consol Key
+** ID["|",2,1] = Rest of work file keys split by !
+**
+** Keys will need to be assembled to build the key to read
+*
+*-----------------------------------------------------------------------------
+* 30/03/05 - EN_10002464
+*            New routine.
+*
+* 08/11/06 - CI_10045359
+*            Cob crash due to failure to read RE.CONSOL.PROFIT.WORK.
+* 19/12/06 - EN_10003112
+*            PL.CLOSE.OUT Improvement. The CRF related files should be updated
+*            for closing as follows:
+*            The CPL will have the same processing date as in the PL.CLOSE.PARAMETER
+*
+* 23/04/07 - BG_100013447
+*            Rename field name
+*
+* 25/06/07 - CI_10046339
+*            Lock the CPL record to avoid the deadly embrace.
+*
+* 31/03/09 - CI_10061846
+*            To stop generation of dummy categ entry, when UPDT.CONSOL.PROFIT
+*            field is not set in CONSOLIDATE.COND
+*
+* 18/05/09 - CI_10062906
+*            CPL is updated with entries that have processing date on a non-working day
+*            and less than period end. RE.CONSOL.PROFIT is updated with processing date in entries as
+*            RE.CONSOL.PROFIT.WORK is updated with processing date in EOD.RE.PROFIT.LOSS and EB.UPDATE.AC.XREF.
+*
+* 27/07/09 - BG_100023327
+*            Form the RE.CONSOL.PROFIT ID with date part should be TODAY.
+*
+* 08/09/09 - CI_10066030
+*            Company code from the consol key is fetched wrongly, while building
+*            the dummy categ entry
+*
+* 08/02/10 - 20868
+*            Categ entry with 'SESSION' as trans reference gets raised even if the field
+*            UPDT.CONSOL.PROFIT is set as null.
+*
+*-----------------------------------------------------------------------------
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.CATEG.ENTRY
+    $INSERT I_EOD.CRF.PL.UPDATE.COMMON
+    $INSERT I_F.PL.CONSOL.UPDATE.WORK
+    $INSERT I_F.PL.CLOSE.PARAMETER
+    $INSERT I_F.CONSOLIDATE.COND
+    $INSERT I_F.DATES
+*-----------------------------------------------------------------------------
+* Main routine
+
+    GOSUB INITIALISE
+*
+    LOOP
+        REMOVE PART.ID FROM PART.KEY.LIST SETTING YD
+    WHILE PART.ID:YD
+        *
+        * Read from the PL.CONSOL.UPDATE.WORK, then check if there is a  record
+        * in RE.CONSOL.PROFIT.WORK then updates RE.CONSOL.PROFIT
+        * otherwise create dummy categ entry
+        *
+        PROCESSING.DATE = PART.ID["*",3,1]
+        PROCESSING.DATE = PROCESSING.DATE[1,8]
+        *
+        IF PROCESSING.DATE LE R.DATES(EB.DAT.PERIOD.END) THEN          ;* Ignore future dates from NS and VD processing
+            CCY = PART.ID["*",1,1]
+            TERMNO = ID["*",4,1]
+            PL.WORK.ID = CONSOL.KEY:"*":PART.ID   ;* Put the key back together
+            R.PL.WORK = ''
+            CALL F.READU(FN.PL.CONSOL.UPDATE.WORK, PL.WORK.ID, R.PL.WORK, F.PL.CONSOL.UPDATE.WORK, "", "")
+            IF R.PL.WORK THEN
+                *
+                YPARAMS.CON = CONSOL.KEY
+                YPARAMS.CON<2> = CCY
+                YPARAMS.CON<4> = R.PL.WORK<RE.PCUW.CREDIT.LCY.MVMT>
+                YPARAMS.CON<6> = R.PL.WORK<RE.PCUW.CREDIT.MVMT>
+                YPARAMS.CON<3> = R.PL.WORK<RE.PCUW.DEBIT.LCY.MVMT>
+                YPARAMS.CON<5> = R.PL.WORK<RE.PCUW.DEBIT.MVMT>
+
+                R.CONSOLIDATE.PRFT.LOSS = ''
+                CALL F.READU(FN.CONSOLIDATE.PRFT.LOSS, CONSOL.KEY, R.CONSOLIDATE.PRFT.LOSS, F.CONSOLIDATE.PRFT.LOSS, "", "")
+
+                WORK.ID = PL.WORK.ID
+                GOSUB READ.WORK.REC
+                IF R.RE.CONSOL.WORK THEN          ;* We need to update the CONSOL.PROFIT.FILE
+
+                    GOSUB BUILD.CONSOL.PROFIT
+                END ELSE      ;* Not set up for CONSOL.PROFIT.UPDATE
+                    IF UPDT.CONS.PROFIT EQ 'NONE' OR NOT(CATEG.UPDATED) THEN
+                        GOSUB BUILD.CATEG.ENTRY
+                    END
+                END
+                GOSUB POST.TO.CRF
+
+                CALL F.DELETE(FN.PL.CONSOL.UPDATE.WORK, PL.WORK.ID)
+                CALL F.RELEASE(FN.CONSOLIDATE.PRFT.LOSS,CONSOL.KEY,F.CONSOLIDATE.PRFT.LOSS)
+
+            END ELSE          ;* Should never happen
+                CALL F.RELEASE(FN.PL.CONSOL.UPDATE.WORK, PL.WORK.ID, F.PL.CONSOL.UPDATE.WORK)
+            END
+        END
+        *
+    REPEAT
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+INITIALISE:
+
+    YID.CONSOL = ""
+    CONSOL.KEY = ID["|",1,1]
+    PART.KEY.LIST = ID["|",2,99]        ;* Rest of keys are supplied after the |
+    CONVERT "!" TO FM IN PART.KEY.LIST  ;* Build a list of elements to remove through
+    PL.CLOSE.RUN = R.PLC.PARAM<PL.PAR.CLOSE.OUT.RUN>
+    PL.CATEG.CODE = CONSOL.KEY['.',2,1]
+    GOSUB CHECK.CATEG
+
+*
+    RETURN
+*-----------------------------------------------------------------------------
+BUILD.CATEG.ENTRY:
+*================
+* Post the consolidated movement to the CRF
+* Create dummy entry if RE.CONSOL.PROFIT.WORK is not populated
+
+    R.CATEG.ENTRY = ""
+    R.CATEG.ENTRY<AC.CAT.COMPANY.CODE> = ID.COMPANY
+* Take from the consolidated amount
+    R.CATEG.ENTRY<AC.CAT.AMOUNT.LCY> = R.PL.WORK<RE.PCUW.CREDIT.LCY.MVMT> + R.PL.WORK<RE.PCUW.DEBIT.LCY.MVMT>
+    R.CATEG.ENTRY<AC.CAT.VALUE.DATE> = TODAY
+    R.CATEG.ENTRY<AC.CAT.SYSTEM.ID> = 'RE'
+    R.CATEG.ENTRY<AC.CAT.BOOKING.DATE> = TODAY
+    R.CATEG.ENTRY<AC.CAT.POSITION.TYPE> = 'TR'
+    R.CATEG.ENTRY<AC.CAT.CURRENCY.MARKET> = 1
+    R.CATEG.ENTRY<AC.CAT.CONSOL.KEY>= CONSOL.KEY
+*
+* See if we can pick up the company code from the consol key
+*
+    CONSOL.COMPANY = FIELD(R.CATEG.ENTRY<AC.CAT.CONSOL.KEY>,'.',14)
+    IF CONSOL.COMPANY THEN
+        R.CATEG.ENTRY<AC.CAT.COMPANY.CODE> = CONSOL.COMPANY
+    END
+    R.CATEG.ENTRY<AC.CAT.TRANS.REFERENCE> = "SESSION":".":TERMNO
+    PL.CAT.ID = CONSOL.KEY
+    R.CATEG.ENTRY<AC.CAT.PL.CATEGORY> = FIELD(PL.CAT.ID,'.',2)
+*
+    IF R.PL.WORK<RE.PCUW.CURRENCY> # LCCY THEN    ;* Update foreign currency fields
+        CCY = R.PL.WORK<RE.PCUW.CURRENCY>         ;* The currency
+        FOREIGN.AMOUNT = R.PL.WORK<RE.PCUW.CREDIT.MVMT> + R.PL.WORK<RE.PCUW.DEBIT.MVMT>
+
+        RATE = ""
+        LOCAL.AMOUNT = R.CATEG.ENTRY<AC.CAT.AMOUNT.LCY>     ;* Net local movement
+        CALL MIDDLE.RATE.CONV.CHECK(FOREIGN.AMOUNT,CCY,RATE,1,LOCAL.AMOUNT,"","")         ;* Get conversion rate
+        R.CATEG.ENTRY<AC.CAT.AMOUNT.FCY> = FOREIGN.AMOUNT
+        R.CATEG.ENTRY<AC.CAT.EXCHANGE.RATE> = RATE
+        R.CATEG.ENTRY<AC.CAT.CURRENCY> = CCY
+    END
+
+    CATEG.ENTRY.ID = ""
+    CALL ALLOCATE.UNIQUE.TIME(CATEG.ENTRY.ID)     ;* Get a unique key
+    CATEG.ENTRY.ID = DATE(): CATEG.ENTRY.ID: "0001"         ;* Make a categ entry key
+    CALL F.WRITE(FN.CATEG.ENTRY, CATEG.ENTRY.ID, R.CATEG.ENTRY)
+
+    YPARAMS.CON<7> = CATEG.ENTRY.ID     ;* For P&L key cross reference
+
+    RETURN
+*---------------------------------------------------------------------------------------
+POST.TO.CRF:
+*===========
+** Actually post to the crf
+*
+    CALL RE.CONSOL.UPDATE.PL(YPARAMS.CON)
+
+    RETURN
+
+*---------------------------------------------------------------------------------------
+BUILD.CONSOL.PROFIT:
+*===================
+* Reading the record from the RE.CONSOL.PROFIT.WORK using the key from
+* PL.CONSOL.UPDATE.WORK
+* Update the RE.CONSOL.PROFIT file with the work records updated by transactions
+* First construct the main record
+*
+    YID.DATE = ""
+
+    IF PL.CLOSE.RUN EQ 'Y' THEN
+        YID.DATE = R.PLC.PARAM<PL.PAR.PROCESSING.DATE>
+    END ELSE
+        YID.DATE = TODAY
+    END
+
+    YID.CONSOL.MAIN = CONSOL.KEY:'.':CCY:'.':YID.DATE
+    YID.CONSOL = YID.CONSOL.MAIN
+    GOSUB READ.CONS.REC
+    CONS.WRK.SEQ.NO = R.RE.CONSOL.WORK<1>
+*
+** If there is no record we simply add the work records to the main
+** record in the same sequence
+*
+    NEXT.SEQUENCE.NO = YREC.CONSOL<1> + 0         ;* Next number to add to
+*
+    IF YREC.CONSOL = '' THEN
+        YREC.CONSOL = R.RE.CONSOL.WORK  ;* Replace with the work record first time
+        GOSUB WRITE.CONS.REC
+    END ELSE        ;* Add additional splits to the main record
+        YREC.CONSOL<1> += CONS.WRK.SEQ.NO + 1     ;* One extra for the main work record
+        GOSUB WRITE.CONS.REC
+        *
+        NEXT.SEQUENCE.NO += 1
+        YID.CONSOL = YID.CONSOL.MAIN:";":NEXT.SEQUENCE.NO
+        GOSUB READ.CONS.REC
+        DEL R.RE.CONSOL.WORK<1>         ;* Get rid of zero in the split number
+        YREC.CONSOL = R.RE.CONSOL.WORK
+        GOSUB WRITE.CONS.REC
+    END
+    GOSUB DELETE.WORK.REC
+*
+** Then the split records
+*
+    FOR SPLIT.NO = 1 TO CONS.WRK.SEQ.NO ;* For number of splits in the work record
+        WORK.ID = PL.WORK.ID:";":SPLIT.NO
+        GOSUB READ.WORK.REC
+        NEXT.SEQUENCE.NO += 1 ;* Next Number
+        YID.CONSOL = YID.CONSOL.MAIN:";":NEXT.SEQUENCE.NO
+        GOSUB READ.CONS.REC
+        YREC.CONSOL  = R.RE.CONSOL.WORK
+        GOSUB WRITE.CONS.REC
+        GOSUB DELETE.WORK.REC
+    NEXT SPLIT.NO
+
+    RETURN
+
+*************************************************************************
+*
+READ.CONS.REC:
+*=============
+*
+    YREC.CONSOL = ''
+    CALL F.READU(FN.RE.CONSOL.PROFIT, YID.CONSOL, YREC.CONSOL, F.RE.CONSOL.PROFIT, "", "")
+
+    RETURN
+*
+*------------------------------------------------------------------------
+WRITE.CONS.REC:
+*==============
+*
+    CALL F.WRITE(FN.RE.CONSOL.PROFIT, YID.CONSOL, YREC.CONSOL)
+*
+    RETURN
+*
+*-----------------------------------------------------------------------
+READ.WORK.REC:
+*=============
+** No need to lock as key is for the user
+*
+    R.RE.CONSOL.WORK = ''
+    CALL F.READU(FN.RE.CONSOL.PROFIT.WORK, WORK.ID, R.RE.CONSOL.WORK, F.RE.CONSOL.PROFIT.WORK, "", "")
+*
+    RETURN
+*
+*-----------------------------------------------------------------------
+DELETE.WORK.REC:
+*==============
+*
+    CALL F.DELETE(FN.RE.CONSOL.PROFIT.WORK, WORK.ID)
+*
+    RETURN
+*
+*------------------------------------------------------------------------
+CHECK.CATEG:
+*===========
+*
+    CATEG.UPDATED = ''
+
+    IF UPDT.CONS.PROFIT NE 'NONE' THEN
+        LOCATE PL.CATEG.CODE IN R.CONS.COND<RE.CON.CATEG.START,1> BY "AL" SETTING CAT.POS THEN
+            CATEG.UPDATED = 1
+        END ELSE
+            IF CAT.POS GT 1 THEN
+                IF PL.CATEG.CODE LE R.CONS.COND<RE.CON.CATEG.END,CAT.POS-1> AND PL.CATEG.CODE GE R.CONS.COND<RE.CON.CATEG.START,CAT.POS-1> THEN
+                    CATEG.UPDATED = 1
+                END
+            END
+        END
+        IF R.CONS.COND<RE.CON.CATEG.END> EQ '' AND R.CONS.COND<RE.CON.CATEG.START> EQ '' THEN
+            CATEG.UPDATED = 1
+        END
+    END
+
+*
+    RETURN
+**************************************************************************
+
+*-----------------------------------------------------------------------------
+
+***
+    END

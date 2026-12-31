@@ -1,0 +1,485 @@
+*-----------------------------------------------------------------------------
+* <Rating>37</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE ACCT.ACTIVITY.MERGER(AC.HVT.TRIGGER.ID,R.AC.HVT.TRIGGER,ACTIVITY.DETAIL,ACTION,NOTIONAL.MERGE)
+
+* TRIGGER.ID      - TRIGGER ID.
+* TRIGGER.RECORD  - TRIGGER RECORD which will have the list of entries and corresponding records.
+* ACTIVITY.DETAIL - List of Activity Months, IDS, Records respectively.
+* ACTION          - 'MERGE', only merging or 'UPDATE', to merge and also to update main ACTIVITY record.
+*
+* 20/08/2011 - ENHANCEMENT 211022 / TASK 211273
+*              Activity Merger for High Volume Account
+*
+* 11/04/2011 - Enhancement 211042 / TASK 211365
+*              Conversion to change existing Sub Accounts to New HVT Design.
+*
+* 12/01/2011 - Defect 318456 / Task 318460
+*              When merge info is before activity month on master CNT variable for picking months
+*              is not assigned.
+*
+* 12/05/2011 - Defect 317404 / Task 319336
+*              Initializing uninitialized variables
+*
+* 12/12/2011 - Defect 320557 / Task 323688
+*              Read and lock master account before write
+*
+* 26/12/2011 - Defect 323305 /Task 330324
+*              Initializing uninitialized variables
+*-----------------------------------------------------------------------------
+
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.DATES
+    $INSERT I_F.ACCT.ACTIVITY
+    $INSERT I_F.AC.HVT.TRIGGER
+    $INSERT I_F.ACCOUNT.PARAMETER
+    $INSERT I_AC.HVT.MERGE.COMMON
+    $INSERT I_F.EB.CONTRACT.BALANCES
+
+*------------------------------------------------------------------------------
+*
+    GOSUB INITIALISE
+
+    BEGIN CASE
+            *
+        CASE ACTION EQ 'MERGE'
+            *
+            GOSUB MERGE.RECORDS
+
+        CASE ACTION EQ 'UPDATE'
+            *
+            GOSUB MERGE.MASTER
+            IF NOTIONAL.MERGE EQ 'YES' THEN
+                ACTIVITY.DETAIL<1> = LOWER(R.MERGED.IDS)
+                ACTIVITY.DETAIL<2> = LOWER(R.MERGED.RECORDS)
+                ACTIVITY.DETAIL<3> = LOWER(R.MERGED.MONTHS)
+            END ELSE
+                GOSUB WRITE.MERGED.RECORDS
+            END
+
+    END CASE
+
+    RETURN
+*-------------------------------------------------------------------------------------------
+INITIALISE:
+*----------
+* Initialise variables
+    ACTIVITY.ID = ''
+    YEAR.MTH.ARRAY = ''   ; * Variable that holds only months
+    ACTIVITY.DETAIL = ''  ; * Used for output of result in Notional merge
+    CNT = ''
+    VADJ.POS = ''
+    BALANCE.FIELD = ''
+    
+* Below four variables are used to take initial balance to ripple in VALUE and BOOK Type.
+    PREV.BK.BALANCE = 0
+    LAST.BK.BAL = 0
+    PREV.VD.BALANCE = 0
+    LAST.VAL.BAL = 0
+
+
+* Main variables used to store the Full activity ID, months, activity records respectively.
+    IF NOT(R.MERGED.MONTHS) THEN
+        R.MERGED.IDS = ''
+        R.MERGED.MONTHS = ''
+        R.MERGED.RECORDS = ''
+    END
+
+    RETURN
+*-------------------------------------------------------------------------------------------
+MERGE.MASTER:
+*------------
+*
+* This call will come for suffixed records mergning or for sub account information merging only
+
+    HVT.YT.YEARM = '' ; * Used to write back Activity months to ECB and it is not done in ECB merger
+    MASTER.ACCOUNT = FIELD(AC.HVT.TRIGGER.ID,"!",1)  ; * Here sub account ID can also come so Master ID becomes meaningless then.
+    ECB.ID = MASTER.ACCOUNT
+    GOSUB READ.ECB
+    START.MONTH = R.MERGED.MONTHS<1>
+
+    LOCATE START.MONTH IN YEAR.MTH.ARRAY BY 'AR' SETTING MASTER.MONTH THEN
+        CNT = MASTER.MONTH
+        PREV.MASTER.MTH.POS = MASTER.MONTH-1
+    END ELSE
+        * Merge information dates back even before the update on master account record.
+        * Then the merging should happen from 1st month of master record itself.
+        CNT = 1
+        PREV.MASTER.MTH.POS = 0
+    END
+
+    IF YEAR.MTH.ARRAY THEN
+        LOOP
+            CURR.YM = YEAR.MTH.ARRAY<CNT>
+        UNTIL CURR.YM EQ '' DO
+            LOCATE CURR.YM IN R.MERGED.MONTHS BY 'AR' SETTING YPOS ELSE
+                INS CURR.YM BEFORE R.MERGED.MONTHS<YPOS>
+                INS '' BEFORE R.MERGED.RECORDS<YPOS> ; * Ensure the records positions are also moved
+            END
+            ACTIVITY.ID = MASTER.ACCOUNT:"-":CURR.YM
+            GOSUB READ.ACTIVITY
+            R.MERGED.ACTIVITY =  RAISE(R.MERGED.RECORDS<YPOS>)
+            GOSUB MERGE.ACTIVITY.RECORDS
+            R.MERGED.RECORDS<YPOS> = LOWER(R.MERGED.ACTIVITY)
+            CNT += 1
+        REPEAT
+    END
+
+    MERGED.MTHS = R.MERGED.MONTHS
+    HVT.YT.YEARM = YEAR.MTH.ARRAY
+    LOOP
+        REMOVE MERGE.MTH FROM MERGED.MTHS SETTING MER.POS
+    WHILE MERGE.MTH : MER.POS
+        LOCATE MERGE.MTH IN HVT.YT.YEARM BY 'AR' SETTING INS.MTH THEN
+            IF MERGE.MTH NE HVT.YT.YEARM<INS.MTH> THEN
+                INS MERGE.MTH BEFORE HVT.YT.YEARM<INS.MTH>
+            END
+        END ELSE
+            INS MERGE.MTH BEFORE HVT.YT.YEARM<INS.MTH>
+        END
+    REPEAT
+
+    IF PREV.MASTER.MTH.POS > 0 THEN
+        GOSUB GET.OPENING.BALANCE
+    END
+
+    TOTAL.RECORDS = DCOUNT(R.MERGED.MONTHS,FM)
+    FOR REC = 1 TO TOTAL.RECORDS
+        ID.ACTIVITY = MASTER.ACCOUNT:"-":R.MERGED.MONTHS<REC>
+        CURR.RECORD = RAISE(R.MERGED.RECORDS<REC>)
+        GOSUB RIPPLE.BALANCES.FORWARD
+        R.MERGED.IDS<REC> = ID.ACTIVITY
+        R.MERGED.RECORDS<REC> = LOWER(CURR.RECORD)
+    NEXT REC
+
+    RETURN
+*-------------------------------------------------------------------------------------------
+READ.ECB:
+*-------
+* The call can be for getting suffixed record or to read from original file in case of master account or reads for sub account records
+    IF INDEX(AC.HVT.TRIGGER.ID,"!",1) THEN
+        YEAR.MTH.ARRAY = RAISE(R.AC.HVT.TRIGGER<AC.HVT.ACTIVITY.MONTH>)
+    END ELSE
+        R.ECB = ''
+        CALL EB.READ.CONTRACT.BALANCES(ECB.ID, R.ECB,ER,'')
+        YEAR.MTH.ARRAY = RAISE(R.ECB<ECB.ACTIVITY.MONTHS>)
+    END
+
+    RETURN
+*--------------------------------------------------------------------------------------------
+GET.OPENING.BALANCE:
+*------------------
+* In this para we are just trying to take the initial balance for VALUE and BOOK types
+*
+    DAY.FIELD = IC.ACT.DAY.NO
+    PREV.VD = PREV.MASTER.MTH.POS
+    BALANCE.FIELD = IC.ACT.BALANCE
+    LOOP
+    UNTIL PREV.VD = 0 DO
+        ACTIVITY.ID = MASTER.ACCOUNT:'-':YEAR.MTH.ARRAY<PREV.VD>
+        GOSUB READ.ACTIVITY
+        IF R.SUB.ACTIVITY<DAY.FIELD> <> "" THEN
+            X = DCOUNT(R.SUB.ACTIVITY<DAY.FIELD>,VM)        ;* Find last balance figure
+            LAST.VAL.BAL = R.SUB.ACTIVITY<BALANCE.FIELD,X>
+            PREV.VD = 0
+        END ELSE
+            PREV.VD -= 1
+        END
+    REPEAT
+
+    DAY.FIELD = IC.ACT.BK.DAY.NO
+    PREV.BK = PREV.MASTER.MTH.POS
+    BALANCE.FIELD = IC.ACT.BK.BALANCE
+    LOOP
+    UNTIL PREV.BK = 0 DO
+        ACTIVITY.ID = MASTER.ACCOUNT:'-':YEAR.MTH.ARRAY<PREV.BK>
+        GOSUB READ.ACTIVITY
+        IF R.SUB.ACTIVITY<DAY.FIELD> <> "" THEN
+            X = DCOUNT(R.SUB.ACTIVITY<DAY.FIELD>,VM)        ;* Find last balance figure
+            LAST.BK.BAL = R.SUB.ACTIVITY<BALANCE.FIELD,X>
+            PREV.BK = 0
+        END ELSE
+            PREV.BK -= 1
+        END
+    REPEAT
+
+    RETURN
+*---------------------------------------------------------------------------------------
+READ.ACTIVITY:
+*============
+* Read the Activity record
+* Instead of using fm,vm,sm special characters used so that record is updated in one field in AC.HVT.TRIGGER so convert it back.
+
+    IF INDEX(AC.HVT.TRIGGER.ID,"!",1) THEN
+        R.SUB.ACTIVITY = R.AC.HVT.TRIGGER<AC.HVT.ACTIVITY.RECORD,YMP>
+        CONVERT '*' TO FM IN R.SUB.ACTIVITY
+        CONVERT '!' TO VM IN R.SUB.ACTIVITY
+        CONVERT '#' TO SM IN R.SUB.ACTIVITY
+    END ELSE
+        CALL F.READ(FN.ACCT.ACTIVITY, ACTIVITY.ID, R.SUB.ACTIVITY, F.ACCT.ACTIVITY, ER)
+    END
+
+    RETURN
+*-------------------------------------------------------------------------------------------
+MERGE.RECORDS:
+*-------------
+
+    ECB.ID = AC.HVT.TRIGGER.ID
+    GOSUB READ.ECB
+    TOT.YMTH = DCOUNT(YEAR.MTH.ARRAY, @FM)
+    YMP = 1
+    LOOP
+    UNTIL YMP > TOT.YMTH DO
+        CURR.YM = YEAR.MTH.ARRAY<YMP>
+        LOCATE CURR.YM IN R.MERGED.MONTHS BY 'AR' SETTING YPOS ELSE
+            INS CURR.YM BEFORE R.MERGED.MONTHS<YPOS>
+            INS '' BEFORE R.MERGED.RECORDS<YPOS>
+        END
+        R.MERGED.ACTIVITY =  RAISE(R.MERGED.RECORDS<YPOS>)
+        ACTIVITY.ID = FIELD(AC.HVT.TRIGGER.ID,"!",1):"-":CURR.YM
+        GOSUB READ.ACTIVITY
+        GOSUB MERGE.ACTIVITY.RECORDS
+        R.MERGED.RECORDS<YPOS> = LOWER(R.MERGED.ACTIVITY)
+        YMP += 1
+    REPEAT
+
+    IF CONVERSION AND ACTION EQ 'MERGE' AND ACTIVITY.ID THEN
+        CALL F.DELETE(FN.ACCT.ACTIVITY, ACTIVITY.ID)
+    END
+
+    RETURN
+*---------------------------------------------------------------------------------------
+MERGE.ACTIVITY.RECORDS:
+*=====================
+* Initially all fields grouped below are merged in month wise order without updating carry forward balances
+*
+    GOSUB TRANSACTION.FIELDS
+    GOSUB VALUE.DATE.FIELDS
+    GOSUB BOOKING.DATE.FIELDS
+    GOSUB VALUE.DATE.ADJ.FIELDS
+    GOSUB TRADE.DATE.ADJ.FIELDS
+
+    RETURN
+*---------------------------------------------------------------------------------------
+TRANSACTION.FIELDS:
+*=================
+
+    TXN.CODE = R.SUB.ACTIVITY<IC.ACT.TRANSACT.CODE>
+    I = 1
+    LOOP
+    UNTIL TXN.CODE<1,I> EQ '' DO
+        LOCATE TXN.CODE<1,I> IN R.MERGED.ACTIVITY<IC.ACT.TRANSACT.CODE,1> BY 'AR' SETTING TXN.POS THEN
+            R.MERGED.ACTIVITY<IC.ACT.NO.OF.TRANSACT,TXN.POS> += R.SUB.ACTIVITY<IC.ACT.NO.OF.TRANSACT,I>
+            R.MERGED.ACTIVITY<IC.ACT.TRANSACT.AMT,TXN.POS> += R.SUB.ACTIVITY<IC.ACT.TRANSACT.AMT,I>
+        END ELSE
+            INS TXN.CODE<1,I> BEFORE R.MERGED.ACTIVITY<IC.ACT.TRANSACT.CODE,TXN.POS>
+            INS  R.SUB.ACTIVITY<IC.ACT.NO.OF.TRANSACT,I> BEFORE R.MERGED.ACTIVITY<IC.ACT.NO.OF.TRANSACT,TXN.POS>
+            INS R.SUB.ACTIVITY<IC.ACT.TRANSACT.AMT,I> BEFORE R.MERGED.ACTIVITY<IC.ACT.TRANSACT.AMT,TXN.POS>
+        END
+        I = I+ 1
+    REPEAT
+
+    RETURN
+*
+*---------------------------------------------------------------------------------------
+VALUE.DATE.FIELDS:
+*-----------------
+
+    DAY.FIELD = IC.ACT.DAY.NO
+    CR.FIELD = IC.ACT.TURNOVER.CREDIT
+    DB.FIELD = IC.ACT.TURNOVER.DEBIT
+    BALANCE.FIELD = IC.ACT.BALANCE
+
+    VAL.DAY = R.SUB.ACTIVITY<DAY.FIELD>
+    J = 1
+    LOOP
+    UNTIL VAL.DAY<1,J> = '' DO
+        LOCATE VAL.DAY<1,J> IN R.MERGED.ACTIVITY<DAY.FIELD,1> BY 'AR' SETTING VAL.POS THEN
+            R.MERGED.ACTIVITY<CR.FIELD,VAL.POS> += R.SUB.ACTIVITY<CR.FIELD,J>
+            R.MERGED.ACTIVITY<DB.FIELD,VAL.POS> += R.SUB.ACTIVITY<DB.FIELD,J>
+        END ELSE
+            INS VAL.DAY<1,J> BEFORE  R.MERGED.ACTIVITY<DAY.FIELD,VAL.POS>
+            INS R.SUB.ACTIVITY<CR.FIELD,J> BEFORE R.MERGED.ACTIVITY<CR.FIELD,VAL.POS>
+            INS R.SUB.ACTIVITY<DB.FIELD,J> BEFORE R.MERGED.ACTIVITY<DB.FIELD,VAL.POS>
+        END
+        J =  J + 1
+    REPEAT
+
+    RETURN
+*
+*-----------------------------------------------------------------------------------------
+BOOKING.DATE.FIELDS:
+*-----------------
+
+    DAY.FIELD = IC.ACT.BK.DAY.NO
+    CR.FIELD = IC.ACT.BK.CREDIT.MVMT
+    DB.FIELD = IC.ACT.BK.DEBIT.MVMT
+    BALANCE.FIELD = IC.ACT.BK.BALANCE
+
+    BK.DAY = R.SUB.ACTIVITY<DAY.FIELD>
+    K = 1
+    LOOP
+    UNTIL BK.DAY<1,K> = '' DO
+        LOCATE BK.DAY<1,K> IN R.MERGED.ACTIVITY<DAY.FIELD,1> BY 'AR' SETTING BK.POS THEN
+            R.MERGED.ACTIVITY<CR.FIELD,BK.POS> += R.SUB.ACTIVITY<CR.FIELD,K>
+            R.MERGED.ACTIVITY<DB.FIELD,BK.POS> += R.SUB.ACTIVITY<DB.FIELD,K>
+        END ELSE
+            INS BK.DAY<1,K> BEFORE  R.MERGED.ACTIVITY<DAY.FIELD,BK.POS>
+            INS R.SUB.ACTIVITY<CR.FIELD,K> BEFORE R.MERGED.ACTIVITY<CR.FIELD,BK.POS>
+            INS R.SUB.ACTIVITY<DB.FIELD,K> BEFORE  R.MERGED.ACTIVITY<DB.FIELD,BK.POS>
+        END
+        K = K + 1
+    REPEAT
+
+    RETURN
+*
+*-----------------------------------------------------------------------------------------
+VALUE.DATE.ADJ.FIELDS:
+*-----------------
+
+    ADJ.DAY.FIELD = IC.ACT.VALUE.DAY
+    ADJ.DATE.FIELD = IC.ACT.BOOKING.DATE
+    ADJ.CR.FIELD = IC.ACT.BOOK.TOVR.CR
+    ADJ.DR.FIELD = IC.ACT.BOOK.TOVR.DB
+
+    VAL.ADJ = R.SUB.ACTIVITY<ADJ.DAY.FIELD>
+    L = 1
+    LOOP
+    UNTIL VAL.ADJ<1,L> = '' DO
+        LOCATE VAL.ADJ<1,L> IN R.MERGED.ACTIVITY<ADJ.DAY.FIELD,1> BY 'AR' SETTING VADJ.POS THEN
+            VAL.BK.ADJ = R.SUB.ACTIVITY<ADJ.DATE.FIELD,L>
+            M = 1
+            LOOP
+            UNTIL VAL.BK.ADJ<1,L,M> = '' DO
+                LOCATE VAL.BK.ADJ<1,L,M> IN R.MERGED.ACTIVITY<ADJ.DATE.FIELD,VADJ.POS,1> BY 'AR' SETTING VBK.POS THEN
+                    R.MERGED.ACTIVITY<ADJ.CR.FIELD,VADJ.POS,VBK.POS> += R.SUB.ACTIVITY<ADJ.CR.FIELD,L,M>
+                    R.MERGED.ACTIVITY<ADJ.DR.FIELD,VADJ.POS,VBK.POS> += R.SUB.ACTIVITY<ADJ.DR.FIELD,L,M>
+                END ELSE
+                    INS VAL.BK.ADJ<1,L,M> BEFORE R.MERGED.ACTIVITY<ADJ.DATE.FIELD,VADJ.POS,VBK.POS>
+                    INS R.SUB.ACTIVITY<ADJ.CR.FIELD,L,M> BEFORE R.MERGED.ACTIVITY<ADJ.CR.FIELD,VADJ.POS,VBK.POS>
+                    INS R.SUB.ACTIVITY<ADJ.DR.FIELD,L,M> BEFORE R.MERGED.ACTIVITY<ADJ.DR.FIELD,VADJ.POS,VBK.POS>
+                END
+                M = M + 1
+            REPEAT
+        END ELSE
+            INS VAL.ADJ<1,L> BEFORE R.MERGED.ACTIVITY<ADJ.DAY.FIELD,VADJ.POS>
+            INS R.SUB.ACTIVITY<ADJ.DATE.FIELD,L> BEFORE R.MERGED.ACTIVITY<ADJ.DATE.FIELD,VADJ.POS>
+            INS R.SUB.ACTIVITY<ADJ.CR.FIELD,L> BEFORE R.MERGED.ACTIVITY<ADJ.CR.FIELD,VADJ.POS>
+            INS R.SUB.ACTIVITY<ADJ.DR.FIELD,L> BEFORE R.MERGED.ACTIVITY<ADJ.DR.FIELD,VADJ.POS>
+        END
+        L = L + 1
+    REPEAT
+
+    RETURN
+*
+*-----------------------------------------------------------------------------------------
+TRADE.DATE.ADJ.FIELDS:
+*-----------------
+
+    ADJ.DAY.FIELD = IC.ACT.BOOKING.DAY
+    ADJ.DATE.FIELD = IC.ACT.BK.TRADE.DATE
+    ADJ.CR.FIELD = IC.ACT.BK.TRADE.TOVR.CR
+    ADJ.DR.FIELD = IC.ACT.BK.TRADE.TOVR.DB
+
+    TR.ADJ = R.SUB.ACTIVITY<ADJ.DAY.FIELD>
+    NN = 1
+    LOOP
+    UNTIL TR.ADJ<1,NN> = '' DO
+        LOCATE TR.ADJ<1,NN> IN R.MERGED.ACTIVITY<ADJ.DAY.FIELD,1> BY 'AR' SETTING BK.ADJ.POS THEN
+            TR.BK.ADJ = R.SUB.ACTIVITY<ADJ.DATE.FIELD,NN>
+            PP = 1
+            LOOP
+            UNTIL TR.BK.ADJ<1,NN,PP> = '' DO
+                LOCATE TR.BK.ADJ<1,NN,PP> IN R.MERGED.ACTIVITY<ADJ.DATE.FIELD,BK.ADJ.POS,1> BY 'AR' SETTING TBK.POS THEN
+                    R.MERGED.ACTIVITY<ADJ.CR.FIELD,BK.ADJ.POS,TBK.POS> += R.SUB.ACTIVITY<ADJ.CR.FIELD,NN,PP>
+                    R.MERGED.ACTIVITY<ADJ.DR.FIELD,BK.ADJ.POS,TBK.POS> += R.SUB.ACTIVITY<ADJ.DR.FIELD,NN,PP>
+                END ELSE
+                    INS TR.BK.ADJ<1,NN,PP> BEFORE R.MERGED.ACTIVITY<ADJ.DATE.FIELD,BK.ADJ.POS,TBK.POS>
+                    INS R.SUB.ACTIVITY<ADJ.CR.FIELD,NN,PP> BEFORE R.MERGED.ACTIVITY<ADJ.CR.FIELD,BK.ADJ.POS,TBK.POS>
+                    INS R.SUB.ACTIVITY<ADJ.DR.FIELD,NN,PP> BEFORE R.MERGED.ACTIVITY<ADJ.DR.FIELD,BK.ADJ.POS,TBK.POS>
+                END
+                PP = PP + 1
+            REPEAT
+        END ELSE
+            INS TR.ADJ<1,NN> BEFORE R.MERGED.ACTIVITY<ADJ.DAY.FIELD,BK.ADJ.POS>
+            INS R.SUB.ACTIVITY<ADJ.DATE.FIELD,NN> BEFORE R.MERGED.ACTIVITY<ADJ.DATE.FIELD,BK.ADJ.POS>
+            INS R.SUB.ACTIVITY<ADJ.CR.FIELD,NN> BEFORE R.MERGED.ACTIVITY<ADJ.CR.FIELD,BK.ADJ.POS>
+            INS R.SUB.ACTIVITY<ADJ.DR.FIELD,NN> BEFORE R.MERGED.ACTIVITY<ADJ.DR.FIELD,BK.ADJ.POS>
+        END
+        NN = NN + 1
+    REPEAT
+
+    RETURN
+*----------------------------------------------------------------------------------------------------------------
+WRITE.MERGED.RECORDS:
+*------------------
+
+    TOTAL.RECORDS = DCOUNT(R.MERGED.IDS,FM)
+    FOR REC = 1 TO TOTAL.RECORDS
+        ID.ACTIVITY = R.MERGED.IDS<REC>
+        * Lock the MASTER ACCT ACTIVITY before writing
+        CALL F.READU(FN.ACCT.ACTIVITY, ID.ACTIVITY, R.ACTIVITY, F.ACCT.ACTIVITY, ER,'')
+        R.ACTIVITY = RAISE(R.MERGED.RECORDS<REC>)
+        CALL F.WRITE(FN.ACCT.ACTIVITY, ID.ACTIVITY , R.ACTIVITY)
+    NEXT REC
+*
+* Always used EB.READ/EB.WRITE API for account read from ECB
+*
+    CONTRACT.RECORD = ""
+    CALL EB.READ.CONTRACT.BALANCES(MASTER.ACCOUNT, CONTRACT.RECORD,"","LOCK")
+    CONTRACT.RECORD<ECB.ACTIVITY.MONTHS> = LOWER(HVT.YT.YEARM)
+    CALL EB.WRITE.CONTRACT.BALANCES(MASTER.ACCOUNT, CONTRACT.RECORD)
+
+    RETURN
+*-------------------------------------------------------------------------------------------
+RIPPLE.BALANCES.FORWARD:
+*-----------------
+* For clarity purpose code has not be shrinked
+* Here all balance fields starting from the month from where we have records to merge are done.
+*
+    DAY.FIELD = IC.ACT.DAY.NO
+    CR.FIELD = IC.ACT.TURNOVER.CREDIT
+    DB.FIELD = IC.ACT.TURNOVER.DEBIT
+    BALANCE.FIELD = IC.ACT.BALANCE
+
+    Q = 1
+    YLOC.END = DCOUNT(CURR.RECORD<DAY.FIELD>,VM)
+    LOOP UNTIL Q > YLOC.END
+        IF Q EQ 1 THEN
+            PREV.VD.BALANCE = LAST.VAL.BAL
+        END ELSE
+            PREV.VD.BALANCE = CURR.RECORD<BALANCE.FIELD,Q-1>
+        END
+        CURR.RECORD<BALANCE.FIELD,Q> = PREV.VD.BALANCE + CURR.RECORD<CR.FIELD,Q> + CURR.RECORD<DB.FIELD,Q>
+        Q += 1
+    REPEAT
+    IF YLOC.END THEN
+        LAST.VAL.BAL = CURR.RECORD<BALANCE.FIELD,YLOC.END>
+    END
+
+    DAY.FIELD = IC.ACT.BK.DAY.NO
+    CR.FIELD = IC.ACT.BK.CREDIT.MVMT
+    DB.FIELD = IC.ACT.BK.DEBIT.MVMT
+    BALANCE.FIELD = IC.ACT.BK.BALANCE
+
+    RR = 1
+    YLOC.END = DCOUNT(CURR.RECORD<DAY.FIELD>,VM)
+    LOOP UNTIL RR > YLOC.END
+        IF RR EQ 1 THEN
+            PREV.BK.BALANCE = LAST.BK.BAL
+        END ELSE
+            PREV.BK.BALANCE = CURR.RECORD<BALANCE.FIELD,RR-1>
+        END
+        CURR.RECORD<BALANCE.FIELD,RR> = PREV.BK.BALANCE  + CURR.RECORD<CR.FIELD,RR> + CURR.RECORD<DB.FIELD,RR>
+        RR += 1
+    REPEAT
+    IF YLOC.END THEN
+        LAST.BK.BAL = CURR.RECORD<BALANCE.FIELD,YLOC.END>
+    END
+
+    RETURN
+
+*-----------------------------------------------------------------------------------------
+    END
+

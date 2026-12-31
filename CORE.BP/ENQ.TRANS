@@ -1,0 +1,475 @@
+* Version 12 07/06/01  GLOBUS Release No. G15.0.00 29/07/04
+*-----------------------------------------------------------------------------
+* <Rating>-58</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE ENQ.TRANS(RESULT,FILE,V$KEY,V$FIELD)
+*-----------------------------------------------------------------
+* I-descriptor routine to return a field from another file.
+* This has to be invoked instead of as straight TRANS because the
+* name of the file is unknown. Ie no company prefix.
+*
+* RESULT       =   Returned result
+* FILE         =   Name of file
+* V$KEY        =   Key - can be more than one
+* V$FIELD      =   Either field name, number (including 0 for ID) or Idesc name
+*-----------------------------------------------------------------------------
+* 16/12/93 - GB9301817
+*            Allow field name to be specified as well as number.
+*
+* 25/08/94 - GB9400978
+*            Allow $HIS/$NAU files.
+*
+* 30/05/95 - GB9500654
+*            Return the key when field zero is specified
+*
+* 23/01/96 - GB9600086
+*            Try to find the record on the history file (if there is one)
+*            if the record was not found on the live file.
+*
+* 12/02/97 - GB9700132
+*            Use GET.STANDARD.SELECTION.DETS to read the record
+*
+* 11/02/98 - GB9800118
+*            Allow a new flag which means check the Unau file first
+*            This is held in the secound field of the FILE argument
+*
+* 02/07/98 - GB9800841
+*            Don't fatal error if the file does not exist
+*
+* 07/07/00 - GB0001742
+*            Change F.FILE$NAU to F.FILE.NAU and
+*            F.FILE$HIS to F.FILE.HIS to prevent corrupting common
+*
+* 08/02/02 - CI_10000937
+*            Remove $HIS from file name, if the incoming file name
+*            is of the form APPLICATION$HIS.
+
+* 12/08/02 - BG_100001806
+*            The incoming ID in case of an LC can be more than 14
+*            chars if the record is mixed paymt/revolving. Strip off
+*            the chars other than the ID.
+*
+* 27/11/02 - GLOBUS_CI_10004956
+*            Enquiry ENQ.TRANS dosent work with Multivalues.so appropriate
+*            changes have been made
+*
+* 27/11/02 - GLOBUS_BG_100002877
+*            Data cannot be retrieved from $NAU FILES using I-descriptors
+* 19/02/03 - GLOBUS_CI_10006923
+*            Changes made under the CD GLOBUS_CI_10004956 is nullifying
+*            the value in the variable V$KEY .Temperory fix to store the
+*            value of V$KEY in a temp variable and assign it back
+*            to V$KEY before RETURN.
+* 14/06/03 - GLOBUS_CI_0009930
+*            ENQ.TRANS routine lowers the result value due to this reason
+*            we are not getting proper results. Hence RESULT variable is
+*            is raised to higher value delimiter.
+*
+* 13/02/04 - GLOBUS_BG_100006227
+*            Remove changes made in CI_10009930 as these are wrong.
+*
+* 18/02/04 - GLOBUS_CI_10017474
+*            Truncate V$KEY to get the actual ID
+*
+* 15/03/04 - GLOBUS_BG_100006387
+*            Assign V$KEY to HIST.ID after call has been made to
+*            EB.READ.HISTORY.REC
+*
+* 19/08/04 - GLOBUS_BG_100006998
+*            Changes were done to obtain values from history file in case
+*            the file is ND.BALANCES or SWAP.BALANCES and the contracts were
+*            moved to history.
+*
+* 21/09/04 - GLOBUS_BG_100007266
+*            Change read of FILE.CONTROL to Cache Read
+*
+* 17/09/04 - CI_10025323
+*            Rewrite this because it's appalling slow.
+*            SELECT statements in jBase which involves I-desc or J-desc fields had
+*            serious performance issues. Therefore caching is introduced. Opening of files,
+*            loading the SS, translating field.names are done once. If the subsequent
+*            file_field combination is the same, we take the values from the cache,
+*            instead of repeating the above operation each time.
+*            Ref:HD0407292
+*
+* 11/03/05 - BG_100008332
+*            Changes to support when the incoming ID is m/v'ed.
+*
+* 29/05/07 -  GLOBUS_CI_10049409
+*             Delivery in REPAIR with message INVALID I-DESCRIPTOR FOUND PORTFOLIO.NO
+*             REF:HD0703476
+*
+* 31/07/07 - CI_10049839
+*            Clear the ETEXT when there is no history file
+*
+* 08/09/09 - CI_10065933
+*            If we are in transaction boundary use F.READ but don't load the cache.
+*
+* 11/11/10 - Task:107102 / Defect:100213
+*            Don't perform the lower operation if V$KEY hold only one value, since
+*            it end up with different delimeters in the enquiry result.
+*
+*-------------------------------------------------------------------------
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.STANDARD.SELECTION
+*
+    EQU MAXIMUM.CACHE TO 10
+*
+    COMMON /ENQ.TRANS/ FILE.FIELD.ARRAY,          ;* Used to determine if we need to re-initialise company:file:field
+    F.LIVE.FILE.ARRAY(MAXIMUM.CACHE),   ;* File variable for live file
+    F.UNAU.FILE.ARRAY(MAXIMUM.CACHE),   ;* For unauthorised
+    F.HIST.FILE.ARRAY(MAXIMUM.CACHE),   ;* History file
+    FN.LIVE.FILE.ARRAY,       ;* Actual file names
+    FN.UNAU.FILE.ARRAY,       ;* Null if they don't exist or we don't want to try the $NAU
+    FN.HIST.FILE.ARRAY,       ;* Null if doesn't exist
+    FILE.NAME.ARRAY,          ;* The Application name alone
+    SS.LOAD.ARRAY,  ;* The file name whose SS is currently cached
+    ET.ERROR.ARRAY, ;* It there are any errors in initialisation - return this as the result
+    FIELD.NO.ARRAY, ;* Could be a field number (usual) or Idesc name
+    I.TYPE.ARRAY,   ;* The idescriptor to evaluate
+    C$COUNTER,      ;* No.of.items cached
+    RECENT.POS      ;* Recently referenced index
+*-------------------------------------------------------------------------
+*
+    GOSUB LOCATE.IN.CACHE     ;* Check whether already loaded in cache
+
+    BEGIN CASE
+        CASE CACHE.LOCATE         ;* If found in cache
+            GOSUB LOAD.DETAILS.FROM.CACHE   ;* get details from cache
+        CASE OTHERWISE  ;* not found in cache
+            GOSUB OPEN.FILES      ;* open required files,read SS and get field.no
+            GOSUB LOAD.DETAILS.INTO.CACHE   ;* load the cache
+    END CASE
+
+    SAVE.CACHE.OFF = CACHE.OFF          ;*save the CACHE.OFF
+    CACHE.OFF = 1   ;*cache will not be loaded if any F.READ is performed inside the GET.FIELD.VALUE para.
+    GOSUB GET.FIELD.VALUE     ;* get the field value
+    CACHE.OFF = SAVE.CACHE.OFF          ;*restore the CACHE.OFF
+
+    RETURN
+*-------------------------------------------------------------------------
+GET.FIELD.VALUE:
+*
+    IF ET.ERROR THEN          ;* If FIELD.NAME cannot be found in SS or LIVE.FILE cannot be opened
+        IF FN.LIVE.FILE = '' THEN       ;* Can't open live.file
+            RESULT = ET.ERROR ;* Tell them
+            RETURN  ;* return here itself and do not waste time
+        END ELSE
+            IF FILE.NAME NE 'ND.BALANCES' AND FILE.NAME NE 'SWAP.BALANCES' THEN ;* if not of either of these files
+                RESULT = ''   ;* set RESULT to NULL
+                RETURN        ;* return here itself and do not waste time
+            END
+        END
+    END
+*
+    firstTime = 1  ;*Flag to identify ID for the first time
+    LOOP REMOVE ID FROM ID.LIST SETTING MORE.KEYS WHILE ID:MORE.KEYS  ;* For each key
+        IF ID[1,2] EQ "TF" THEN         ;*BG_100001806+ <== This is a really stupid piece of code
+            IF LEN(ID) EQ "12" THEN     ;* Trade finance code belongs in trade finance not EB!
+                NULL
+            END ELSE
+                IF NOT(NUM(ID[13,2])) THEN
+                    ID = ID[1,12]
+                END
+            END
+        END
+        GOSUB PROCESS.DATA    ;* Get the data
+        IF firstTime EQ 1 AND MORE.KEYS EQ 0 ELSE          ;* Don't perform LOWER for the first time and ID.LIST has single value
+            RESULT = LOWER(RESULT)          ;* In case it's multivalued
+            firstTime = 0    ;* Reset the flag so that for MORE.KEYS set, RESULT will be LOWERed from next time
+        END
+        BEGIN CASE
+            CASE  MORE.KEYS =0    ;* The norm - ie one ID passed  only
+                FULL.RESULT := RESULT       ;* To be returned
+            CASE MORE.KEYS = 3
+                FULL.RESULT := RESULT:VM
+            CASE MORE.KEYS = 4
+                FULL.RESULT := RESULT:SM
+            CASE MORE.KEYS = 5
+                FULL.RESULT := RESULT:CHARX(251)
+            CASE OTHERWISE
+                FULL.RESULT := RESULT
+        END CASE
+    REPEAT
+
+    RESULT = FULL.RESULT      ;* return the info
+
+    RETURN
+*--------------------------------------------------------------------------
+PROCESS.DATA:
+* Read record and return field or i-descriptor
+*
+    SS.FILE = FILE.NAME       ;* Key to standard selection
+
+    RESULT = ""     ;* Initialise again
+    R.RECORD = ""   ;* Initialise again
+    FN.NAME = ""    ;*To hold the file name
+    F.FILE.PATH = ""          ;*To hold the file path
+
+    IF FN.UNAU.FILE THEN      ;* Been told to try the unauthorised file first
+        FN.NAME = FN.UNAU.FILE          ;* In case it's a idesc extract
+        F.FILE.PATH = F.UNAU.FILE       ;*Assign the unauthorised file path
+        GOSUB READ.RECORD     ;*read the record
+    END
+
+    IF R.RECORD = '' THEN     ;* let me check in LIVE file
+        FN.NAME = FN.LIVE.FILE          ;* So we know it's from the live file
+        F.FILE.PATH = F.LIVE.FILE       ;*Assign the live file path
+        GOSUB READ.RECORD     ;*read the record
+        IF ERR.MSG AND FN.HIST.FILE THEN          ;* Can't find it on the live file but we do have a history file
+            ID = FIELD(ID,";",1)        ;* CI_10017474 S/E
+            IF FILE.NAME EQ 'ND.BALANCES' OR FILE.NAME EQ 'SWAP.BALANCES' THEN  ;* if either of these then check as follows
+                FN.NAME = FN.HIST.FILE  ;*Assign the history file name
+                F.FILE.PATH = F.HIST.FILE         ;* Assign the file path
+                GOSUB READ.RECORD       ;*read the record
+                IF NOT(ERR.MSG) THEN    ;*if record present
+                    SS.FILE = FILE.NAME:'.HIST'   ;* the file is FILENAME.HIST
+                END
+            END ELSE
+                CALL EB.READ.HISTORY.REC(F.HIST.FILE,ID,R.RECORD,'')  ;* Try and find it
+            END
+            FNAME = FN.HIST.FILE        ;* For Idesc
+        END
+    END
+    IF R.RECORD THEN          ;* If record found
+        IF SS.FILE <> SS.LOAD THEN      ;* Incase required to get the data from .HIST files
+            GOSUB TRANSLATE.FIELD.NAME  ;* Return the field number or the i-desc
+            SS.LOAD.ARRAY<C$COUNTER>  = SS.LOAD   ;* Incase of change, populate cache again
+        END
+        GOSUB TRANSLATE.DATA  ;* Go get it
+    END
+
+    RETURN
+*-----------------------------------------------------------------
+LOCATE.IN.CACHE:
+
+    ID.LIST  = V$KEY          ;* Don't distrub this variable. Better store this and use
+    FIELD.NAME = V$FIELD      ;* Don't distrub this variable. Better store this and use
+    FULL.RESULT = ''          ;* Build result if we have more than one key to deal with
+    RESULT = ""     ;* Initialise
+    R.RECORD = ""   ;* Initialise
+    FILE.FIELD = ID.COMPANY: FILE : FIELD.NAME    ;* index for locate
+    CACHE.LOCATE = ''         ;* variable to hold the searched cache.index
+
+    IF NOT(FILE.FIELD.ARRAY) THEN       ;* First time called in this session
+
+        MAT F.LIVE.FILE.ARRAY = ''      ;* File variables
+        MAT F.UNAU.FILE.ARRAY = ''      ;*   ''
+        MAT F.HIST.FILE.ARRAY = ''      ;*   ''
+
+        FN.LIVE.FILE.ARRAY = ''         ;* File names
+        FN.UNAU.FILE.ARRAY = ''         ;*   ''
+        FN.HIST.FILE.ARRAY = ''         ;*   ''
+
+        I.TYPE.ARRAY = ''     ;* Initialise
+        FILE.NAME.ARRAY = ''  ;*     ''
+        SS.LOAD.ARRAY = ''    ;*     ''
+        ET.ERROR.ARRAY = ''   ;*     ''
+        FIELD.NO.ARRAY = ''   ;*     ''
+        FILE.FIELD.ARRAY = '' ;*     ''
+        RECENT.POS = 0        ;*     ''
+        C$COUNTER = 0         ;*     ''
+    END ELSE
+        IF FILE.FIELD  =  FILE.FIELD.ARRAY<RECENT.POS> THEN ;* Same as previous then
+            CACHE.LOCATE = RECENT.POS   ;* get the position in the cache
+            RETURN
+        END ELSE
+            LOCATE FILE.FIELD IN FILE.FIELD.ARRAY<1> SETTING POS THEN ;* check in CACHE Array
+                CACHE.LOCATE = POS      ;* get the position in the cache
+                RECENT.POS = POS        ;* recently referenced element in the cache
+                RETURN
+            END
+        END
+    END
+    RETURN
+*------------------------------------------------------------------------------
+OPEN.FILES:
+* Open target file, determine field number etc. Only do this once otherwise
+* this routine is very slow and it's called for every record in the select
+*
+
+    F.LIVE.FILE = ''          ;* File variables
+    F.UNAU.FILE = ''          ;*   ''
+    F.HIST.FILE = ''          ;*   ''
+
+    FN.LIVE.FILE = ''         ;* File names
+    FN.UNAU.FILE = ''         ;*    ''
+    FN.HIST.FILE = ''         ;*    ''
+
+    I.TYPE = ''     ;* initialise
+    FILE.NAME = ''  ;*     ''
+    SS.LOAD = ''    ;*     ''
+    ET.ERROR = ''   ;*     ''
+    FIELD.NO = ''   ;*     ''
+
+    FILE.NAME= FILE['$',1,1]  ;* And drop the flag
+    IF FILE.NAME[1,2] = 'F.' THEN       ;* Drop any 'F.'
+        FILE.NAME = FILE.NAME[3,999]    ;* Just the Application name alone
+    END
+
+    FN.LIVE.FILE = 'F.':FILE.NAME       ;* Name of live file to open
+    FN.LIVE.FILE<2> = 'NO.FATAL.ERROR'  ;* Don't fatal
+    CALL OPF(FN.LIVE.FILE,F.LIVE.FILE)  ;* Open the live
+    IF ETEXT THEN   ;* Can't open file
+        RESULT = 'Unable to open ':FN.LIVE.FILE   ;* Tell them
+        ET.ERROR = RESULT     ;* Set error here so that next time we return immediately
+        FN.LIVE.FILE = ''     ;* to say that the error is unable to open the file
+        GOTO PROGRAM.ABORT
+    END
+
+    IF FILE['$',2,1] = 'NAU' THEN       ;* Try the unauthorised file first
+        FN.UNAU.FILE = 'F.':FILE.NAME:'$NAU'      ;* Name of unauthorised file
+        FN.UNAU.FILE<2> = 'NO.FATAL.ERROR'        ;* Don't fatal
+        CALL OPF(FN.UNAU.FILE,F.UNAU.FILE)        ;* Try and open it
+        IF ETEXT THEN         ;* Couldn't open it
+            FN.UNAU.FILE = '' ;* So we know there's no unauthorised file
+        END
+    END
+
+    IF FILE.NAME EQ 'ND.BALANCES' OR FILE.NAME EQ 'SWAP.BALANCES' THEN
+        FN.HIST.FILE = 'F.':FILE.NAME:'.HIST'     ;* Use the .HIST files for this
+    END ELSE
+        FN.HIST.FILE = 'F.':FILE.NAME: '$HIS'     ;* Name of history file
+    END
+    FN.HIST.FILE<2> = 'NO.FATAL.ERROR'  ;* Don't fatal
+    CALL OPF(FN.HIST.FILE,F.HIST.FILE)  ;* Try and open it
+    IF ETEXT THEN   ;* Couldn't open it
+        FN.HIST.FILE = ''     ;* So we know there's no history file
+        ETEXT = ""  ;*Clear the error since there is no history file
+    END
+
+    SS.FILE = FILE.NAME       ;* Key to standard selection
+    GOSUB TRANSLATE.FIELD.NAME          ;* Return the field number or the i-desc
+
+    RETURN
+*-------------------------------------------------------------------------
+TRANSLATE.FIELD.NAME:
+* Turn the field name into a number or get the idescriptor
+
+    IF NUM(FIELD.NAME) THEN   ;* Passed field number of 0 for ID
+        FIELD.NO = FIELD.NAME ;* So just store this
+        RETURN      ;* No need to continue further
+    END
+
+    ET.ERROR = ''   ;* Set Error to NULL
+    R.STANDARD.SELECTION = "" ;*
+    SS.LOAD = SS.FILE         ;* Set SS.LOAD here so that I will not reload SS again and again
+    CALL GET.STANDARD.SELECTION.DETS(SS.LOAD, R.STANDARD.SELECTION)   ;* Return the SS record
+    LOCATE FIELD.NAME IN R.STANDARD.SELECTION<SSL.SYS.FIELD.NAME,1> SETTING POS THEN      ;* Found it
+        FIELD.TYPE = R.STANDARD.SELECTION<SSL.SYS.TYPE,POS> ;* Type of field
+        BEGIN CASE
+            CASE FIELD.TYPE = 'D' ;* Normal data field
+                FIELD.NO = R.STANDARD.SELECTION<SSL.SYS.FIELD.NO,POS>     ;* Convert to field number
+            CASE FIELD.TYPE = 'I' OR FIELD.TYPE = 'J' ;* Idescriptors
+                FIELD.NO = FIELD.NAME       ;* Use the name instead
+                OPEN "DICT", FN.LIVE.FILE TO F.DICT THEN        ;* Open the dictionary
+                    READ I.TYPE FROM F.DICT, FIELD.NAME ELSE    ;* To get and store the idescriptor
+                        ET.ERROR = 'Missing I-descriptor ':FIELD.NAME
+                    END
+                END
+            CASE OTHERWISE
+                ET.ERROR = 'Invalid field supplied ':FIELD.NAME
+        END CASE
+    END ELSE
+        ET.ERROR = 'Invalid field supplied ':FIELD.NAME     ;* Can't find this is the SS record
+    END
+
+    RETURN
+*-----------------------------------------------------------------------------
+TRANSLATE.DATA:
+*
+    BEGIN CASE
+        CASE ET.ERROR   ;* the FIELD.NAME not found in SS
+            RESULT = '' ;* leave with NULL value
+        CASE FIELD.NO = 0         ;* return the key
+            RESULT = ID ;* Record found so return key
+        CASE NUM(FIELD.NO)        ;* Just a field
+            RESULT = R.RECORD<FIELD.NO>     ;* Extract the field
+        CASE OTHERWISE
+            GOSUB EVALUATE.IDESC  ;* It's an idescriptor
+    END CASE
+
+    RETURN
+*-------------------------------------------------------------------------
+EVALUATE.IDESC:
+* Evaluate the idescriptor (stored in common)
+
+    @ID = ID        ;* Need to build internal variables before we can evaluate
+    @RECORD = R.RECORD        ;* Record read
+    @FILENAME = FNAME         ;* Name of file
+
+    RESULT = ITYPE(I.TYPE)    ;* Perform the idescriptor
+
+    RETURN
+*-------------------------------------------------------------------------
+LOAD.DETAILS.FROM.CACHE:
+*
+    F.LIVE.FILE  = F.LIVE.FILE.ARRAY(RECENT.POS)  ;* path of the live file
+    F.UNAU.FILE  = F.UNAU.FILE.ARRAY(RECENT.POS)  ;* path of the unau file
+    F.HIST.FILE  = F.HIST.FILE.ARRAY(RECENT.POS)  ;* path of the his file
+
+    FN.LIVE.FILE = FN.LIVE.FILE.ARRAY<RECENT.POS> ;* Live File name
+    FN.UNAU.FILE = FN.UNAU.FILE.ARRAY<RECENT.POS> ;* Unauth File name
+    FN.HIST.FILE = FN.HIST.FILE.ARRAY<RECENT.POS> ;* HIS File name
+
+    I.TYPE = RAISE(I.TYPE.ARRAY<RECENT.POS>)      ;* I.TYPE
+    FILE.NAME = FILE.NAME.ARRAY<RECENT.POS>       ;* Actual File.name
+    SS.LOAD = SS.LOAD.ARRAY<RECENT.POS> ;* name of the application whose's SS is loaded
+    ET.ERROR = ET.ERROR.ARRAY<RECENT.POS>         ;* Any error
+    FIELD.NO = FIELD.NO.ARRAY<RECENT.POS>         ;* FIELD.NO transalated
+
+    RETURN
+*------------------------------------------------------------------------------
+LOAD.DETAILS.INTO.CACHE:
+*
+
+    C$COUNTER +=1   ;* Increase the counter by 1
+    IF C$COUNTER > MAXIMUM.CACHE THEN   ;* If counter greater than MAXIMUM.CACHE
+        C$COUNTER = 1         ;* then rotate the cache
+    END
+
+    F.LIVE.FILE.ARRAY(C$COUNTER) = F.LIVE.FILE    ;* path of the live file
+    F.UNAU.FILE.ARRAY(C$COUNTER) = F.UNAU.FILE    ;* path of the unau file
+    F.HIST.FILE.ARRAY(C$COUNTER) = F.HIST.FILE    ;* path of the his file
+
+    FN.LIVE.FILE.ARRAY<C$COUNTER> = FN.LIVE.FILE  ;* Live File name
+    FN.UNAU.FILE.ARRAY<C$COUNTER> = FN.UNAU.FILE  ;* Unauth File name
+    FN.HIST.FILE.ARRAY<C$COUNTER> = FN.HIST.FILE  ;* HIS File name
+
+    I.TYPE.ARRAY<C$COUNTER> = LOWER(I.TYPE)       ;* I.TYPE
+    FILE.NAME.ARRAY<C$COUNTER> = FILE.NAME        ;* Actual File.name
+    SS.LOAD.ARRAY<C$COUNTER>  = SS.LOAD ;* name of the application whose's SS is loaded
+    ET.ERROR.ARRAY<C$COUNTER> = ET.ERROR          ;* Any error
+    FIELD.NO.ARRAY<C$COUNTER> = FIELD.NO          ;* FIELD.NO transalated
+    FILE.FIELD.ARRAY<C$COUNTER> = FILE.FIELD      ;* search index
+
+    RECENT.POS = C$COUNTER    ;* recently referenced index.no
+
+    RETURN
+*------------------------------------------------------------------------------
+READ.RECORD:
+*if we are in transaction boundary use F.READ otherwise use READ command
+    R.RECORD = ""
+    ERR.MSG = ""
+    IF SYSTEM(47) THEN        ;* if transaction boundary
+        CALL F.READ(FN.NAME,ID,R.RECORD,F.FILE.PATH,ERR.MSG)          ;*read the record using F.READ to load the transaction cache.
+    END ELSE
+        READ R.RECORD FROM F.FILE.PATH, ID ELSE   ;*not within a transaction boundary read the record using READ command
+            ERR.MSG = 'RECORD NOT FOUND'
+        END
+    END
+    IF NOT(ERR.MSG) THEN      ;*record is present
+        FNAME = FN.NAME       ;*assing the file name as record
+    END ELSE        ;*if record not found
+        R.RECORD = ''         ;*set it to null
+    END
+    RETURN
+*------------------------------------------------------------------------------
+PROGRAM.ABORT:
+*
+    RETURN TO PROGRAM.ABORT
+
+    RETURN
+*-------------------------------------------------------------------------
+    END

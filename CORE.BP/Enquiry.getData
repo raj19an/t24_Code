@@ -1,0 +1,290 @@
+*-----------------------------------------------------------------------------
+* <Rating>126</Rating>
+*-----------------------------------------------------------------------------
+
+    SUBROUTINE Enquiry.getData(EnquiryDataResponse, START.PAGE, LAST.PAGE)
+*
+* Produces XML of enquiry data for the new UI. Called from ENQUIRY.HARDCOPY
+*
+* In Parameters
+*  None
+*
+* Out Parameters
+*  ENQ.OFS.OUTPUT - this is a common var which contains the data returned from ENQUIRY.HARDCOPY.
+*
+*----------------------------------------------------------------------------
+* Modification History :
+*
+* 23/03/10 - 30289: Support image display and file download in enquiry
+* 25/05/10 - 52074: Handle enquiries which have fields declared as IMAGE type but no column number.
+* 20/07/10 - 69275: Align columns properly in enquiry data.
+* 10/08/10 - 75209: Handle Fast Path (add extra column with checksum value)
+* 12/01/11 - 129010: Add field name and type to header fields in Enquiry data
+* 09/02/11 - 151394: Return header-row tag correctly when no page is present
+* 20/07/11 - 247126: Improve the type information for enquiry metadata
+* 08/09/11 - 273673: T24: Add DISPLAY.BREAK id to rows in Enquiry.getData
+* 19/10/11 - 294747: T24 - Fix to fastpath as no data was being returned
+* 21/11/11 - 311419: T24 - Headers are not being passed back in Enquiry Data
+*
+*----------------------------------------------------------------------------
+*
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_ENQUIRY.COMMON
+    $INSERT I_F.ENQUIRY
+    $INSERT I_F.STANDARD.SELECTION
+*
+*----------------------------------------------------------------------------
+*** <region name= Declare functions>
+    DEFFUN Enquiry.getImPath(data)
+    DEFFUN Enquiry.getFieldType()
+*** </region>
+*
+*----------------------------------------------------------------------------
+*
+    GOSUB initialise
+    GOSUB buildNewXml
+*
+    RETURN          ;* to calling program
+*
+*----------------------------------------------------------------------------
+**** <region name= buildTheResponse>
+buildNewXml:
+
+    headers=''
+    IF NOT(ID.FOUND) THEN     ;* means there are no records selection
+        GOSUB buildMessage
+        RETURN
+    END
+
+    GOSUB buildStaticHeaders
+
+    LAST.DATA = ''
+    LAST.DATA.NAME = ''
+    tmp = '<?xml version="1.0" encoding="UTF-8"?>'
+    tmp := '<pages xmlns="http://www.temenos.com/T24/query" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" '
+    tmp := 'xsi:schemaLocation="http://www.temenos.com/T24/query query.xsd">'
+    FOR PG = START.PAGE TO LAST.PAGE
+        page = ''
+        headers = ''
+        IF PG = 1 THEN
+            headers = staticHeaders
+        END
+        HARDCOPY.PAGE = HARDCOPY(PG)
+
+        GOSUB buildNewXmlPage
+
+        page = '<page>' : headers :page : '</page>'
+        tmp:=page
+    NEXT PG
+
+    tmp := '</pages>'
+    EnquiryDataResponse = tmp
+
+    CALL CLEAN.XML.TEXT(ENQ.OFS.OUTPUT,"REPLACE.SPECIAL.CHARS.ONLY","FALSE")
+
+    RETURN
+*** </region>
+*
+*----------------------------------------------------------------------------
+*
+**** <region name= buildNewXmlPage>
+buildNewXmlPage:
+* build the actual xml tags
+*
+    dispBreakList = ""
+    HEADER.LINE = R.ENQ<ENQ.PAGE.SIZE>[',',1,1] - 1         ;* this is the 4,19 type page size defined on the enquiry rec
+    IF HEADER.LINE < 0 THEN
+        HEADER.LINE = 0
+    END
+    LOOP
+
+        REMOVE OUTPUT FROM HARDCOPY.PAGE SETTING D
+    WHILE D:OUTPUT
+        colNo = FIELD(OUTPUT,HCPY.SEP,1)
+
+        IF NOT(NUM(colNo)) THEN CONTINUE          ;* colNo could = 'P' indicating start of page
+
+        lineNo = FIELD(OUTPUT,HCPY.SEP,2)
+        data   = TRIM(FIELD(OUTPUT,HCPY.SEP,3))   ;* Data enclosed in quotes
+        CALL CLEAN.XML.TEXT(data ,"REPLACE.CHARS", "FALSE")
+        dispBreak = FIELD(OUTPUT,HCPY.SEP,5)
+        IF dispBreak THEN
+            dispBreakList<lineNo> = dispBreak
+        END
+         
+        IF lineNo <= HEADER.LINE AND data NE '' THEN   ;* Header data
+            fieldName = FIELD(OUTPUT, HCPY.SEP, 4)
+            fieldType = Enquiry.getFieldType(fieldName, R.ENQ, rSS, resultInfo)
+            fieldName  = ' name="' : fieldName : '"'
+            fieldType  = ' type="' : fieldType : '"'
+            headers<lineNo+1,colNo>='<cell col="':colNo:'"': fieldName : fieldType : '>':data:'</cell>'  ;* Add one as the header starts a line 0
+
+        END ELSE    ;* data section
+* If the column is defined as an image display type, then try to resolve the data into the file path
+            LOCATE colNo IN imageColList<1> SETTING isImage THEN
+                data = Enquiry.getImPath(data)
+            END
+* TODO check that this IF is correct - do we always want to ignore the next bit of data is something already exists in the same place
+* in this case the total in stmt.ent.book was being overwritten by an empty cell
+            IF data = "" AND page<lineNo> = "" THEN CONTINUE          ;* do not add empty cells to blank rows
+            IF NOT(page<lineNo,colNo>) THEN
+                page<lineNo,colNo> = '<col>':data:'</col>'
+*  keep a list of column numbers
+                dataColumnList<colNo> = colNo
+            END
+        END
+    REPEAT
+
+* Get rid of first 4 lines which would be header lines.
+    FOR I = 1 TO HEADER.LINE
+        DEL page<1>
+        DEL dispBreakList<1>
+    NEXT I
+
+* Get rid of any blank rows
+    rowTot = DCOUNT(page,@FM)
+    FOR rowCnt = rowTot TO 1 STEP -1
+        IF page<rowCnt> = "" THEN
+            DEL page<rowCnt>
+            DEL dispBreakList<rowCnt>
+        END
+    NEXT rowCnt
+    GOSUB populatePageWithEmptyColumnTags
+    
+    IF fastPath THEN
+        GOSUB addFastPathColumn
+    END
+    
+* Build up the rows
+    rowTot = DCOUNT(page,@FM)
+    FOR rowCnt = 1 TO rowTot
+        IF dispBreakList<rowCnt> THEN
+            page<rowCnt> = '<row break-id="':dispBreakList<rowCnt>:'">':page<rowCnt>:'</row>'
+        END ELSE
+            page<rowCnt> = '<row>':page<rowCnt>:'</row>'
+        END
+    NEXT rowCnt
+    CHANGE FM TO '' IN page
+    CHANGE FM TO '</header-row><header-row>' IN headers
+    CONVERT VM TO '' IN page
+    CONVERT VM TO '' IN headers
+    IF page THEN    ;* Don't send back data or headers if there is no page data
+        IF headers THEN
+            headers = '<header-row>' : headers : '</header-row>'
+            headers = '<header>':headers:'</header>'
+        END
+    END ELSE
+* send back header in corrected format
+        headers = '<header-row>' : headers : '</header-row>'
+        headers = '<header>':headers:'</header>'
+    END
+*
+    RETURN
+
+*** </region>
+*
+*----------------------------------------------------------------------------
+**** <region name= buildActionTag>
+buildMessage:
+*
+    ENQ.OFS.OUTPUT = '<?xml version="1.0" encoding="UTF-8"?>'
+    ENQ.OFS.OUTPUT := '<pages xmlns="http://www.temenos.com/T24/query" '
+    ENQ.OFS.OUTPUT := 'xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://www.temenos.com/T24/query query.xsd" '
+    ENQ.OFS.OUTPUT := 'count="0"/>'
+*
+    RETURN
+*** </region>
+*
+*------------------------------------------------------------------------------------------------------------
+*** <region name= initialise>
+initialise:
+
+* Try to work out which columns are image display columns
+    imageColList = ""
+    ColTot = DCOUNT(R.ENQ<ENQ.FIELD.DISP.TYPE>,@VM)
+    FOR ColCnt = 1 TO ColTot
+        IF R.ENQ<ENQ.FIELD.DISP.TYPE,ColCnt> = "IMAGE" THEN
+            imageColList<-1> = R.ENQ<ENQ.COLUMN,ColCnt>
+        END
+    NEXT ColCnt
+
+    dataColumnList = ''
+
+    fileName = R.ENQ<ENQ.FILE.NAME>
+    enquiryDetails = R.ENQ<Enquiry_EnquiryName,1>
+    
+    fastPath = ''
+    
+    IF INDEX(R.ENQ<Enquiry_Attributes>, 'FASTPATH', 1) AND NOT(fileName[1,6] EQ 'NOFILE') THEN
+        fastPath = 1
+* e.g SECTOR.CODE
+        enquiryFieldName = FIELD(enquiryDetails, ' ', 3)
+    END
+    
+    RETURN
+*
+*** </region>
+*------------------------------------------------------------------------------------------------------------
+*** <region name= buildStaticHeaders>
+*** <desc> </desc>
+buildStaticHeaders:
+*
+    staticHeaders = ''
+    HEADER = ''
+    LOOP
+        REMOVE HEADER FROM HEADER.HARDCOPY SETTING D
+    WHILE D:HEADER
+        colNo  = FIELD(HEADER, HCPY.SEP, 1)
+        lineNo = FIELD(HEADER, HCPY.SEP, 2)
+        data   = TRIM(FIELD(HEADER, HCPY.SEP, 3)) ;* Data enclosed in quotes
+        IF colNo = '' THEN CONTINUE
+        fieldName  = FIELD(HEADER, HCPY.SEP, 4)
+        fieldType  = Enquiry.getFieldType(fieldName, R.ENQ, rSS, resultInfo)
+        fieldName  = ' name="' : fieldName : '"'
+        fieldType  = ' type="' : fieldType : '"'
+        staticHeaders<lineNo+1,colNo>='<cell static="true" col="':colNo:'"':fieldName : fieldType : '>':data:'</cell>'  ;* Add one as the header starts a line 0
+    REPEAT
+*
+    RETURN
+*
+*** </region>
+*------------------------------------------------------------------------------------------------------------
+*** <region name= populatePageWithEmptyColumnTags>
+populatePageWithEmptyColumnTags:
+* so here we go through the page and put the missing col tags in
+    NO.OF.ROWS = DCOUNT(page,FM)
+    NO.OF.COLUMNS = DCOUNT(dataColumnList,FM)
+    FOR COL.NO = 1 TO NO.OF.COLUMNS
+* check each row and column position. If empty, populate with <col></col> tag!
+        COL.POS = dataColumnList<COL.NO>
+        IF COL.POS = '' THEN CONTINUE
+        FOR ROW.NO = 1 TO NO.OF.ROWS
+            IF page<ROW.NO,COL.POS> = '' THEN
+                page<ROW.NO,COL.POS> = '<col></col>'
+            END
+        NEXT ROW.NO
+    NEXT COL.NO
+    RETURN
+*** </region>
+*------------------------------------------------------------------------------------------------------------
+*** <region name= addFastPathColumn>
+addFastPathColumn:
+* find the column containing the id in the enquiry data
+    LOCATE enquiryFieldName IN R.ENQ<Enquiry_FieldName,1> SETTING fieldFound THEN
+        ID.POS = R.ENQ<ENQ.COLUMN,fieldFound>
+    END
+
+* total rows already worked out from populatePageWithEmptyColumnTags
+    FOR ROW.NO = 1 TO NO.OF.ROWS
+        recordIdTagged = page<ROW.NO,ID.POS>
+* check each row and add a checksum column
+        CALL OS.GET.TAG.VALUE( recordIdTagged, '<col>', recordId)
+        CALL OS.CHECKSUM(fileName, recordId, checkSum)
+        page<ROW.NO> =  '<col>': checkSum :'</col>' : VM : page<ROW.NO>
+    NEXT ROW.NO
+    RETURN
+*** </region>
+
+END
+

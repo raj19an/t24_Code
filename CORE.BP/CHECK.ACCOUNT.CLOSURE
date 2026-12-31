@@ -1,0 +1,501 @@
+* Version 3 15/05/01  GLOBUS Release No. G12.0.00 29/06/01
+*-----------------------------------------------------------------------------
+* <Rating>249</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE CHECK.ACCOUNT.CLOSURE(YID.ACCT)
+*************************************************************************
+*
+** This module is a $INSERT module within EOD.ACCT.ACTIVITY.
+** Its functions are to check if accounts flagged for closure
+** can be closed or whether an interim capitalisation is to
+** be initiated prior to closure.
+*
+** This module will :
+** a) Read the file F.ACCOUNT.CLOSURE which contains the ids
+**    of all accounts flagged to be closed(PR = 90-99) and
+**    the capitalisation date after which they can be closed.
+** b) If the cap. date is less then the next working day then a record
+**    for the account will be loaded to F.ACCT.INTERIM.CAP for
+**    the capitalisation day.
+** c) If the cap. date is less then TODAY then the opening and
+**    online balances will be checked to be zero.
+**    If they are then the account id will be loaded to the
+**    F.ACCOUNT.CLOSED file of accounts which can be closed.
+**    If any of the balances are non-zero then another interim
+**    capitalisation will be initiated as in b).
+*
+* 03/03/92 - HY9200669
+*            Replace READLIST with call to EB.READLIST
+*
+* 10/05/95 - GB9500525
+*            Direct Debits Interface
+*            Do not allow an account to be closed if a direct debit
+*            mandate exists for an account.
+*
+* 15/02/99 - GB9900193
+*            Do not allow accounts to be closed automatically in Eod if
+*            they are present on AC.AUTO.PAY.TRANS
+*
+*
+* 11/06/99 - GB9900378
+*            ACCOUNT.CLOSURE record was left unauthorised and after the
+*            account got closed ACCOUNT.CLOSURE unau record could not
+*            be seen or deleted.
+*            Changes were done not to close these types of account and update
+*            in exception log file.
+*
+* 03/20/01 - GB0100805
+*            Replace all MATCHES "3A9N" within any GLOBUS
+*            routine with a call to INT.ACC to test whether it is an
+*            internal account in multibook or non-multibook.
+*
+* 05/09/02 - GLOBUS_EN_10001063
+*          Conversion Of all Error Messages to Error Codes
+*
+* 14/01/03 - GLOBUS_EN_10001558
+*            Modification done for the enhancement - ONLINE.
+*            ACCOUNT.CLOSURE.
+*
+* 29/05/03 - EN_10001842
+*            Multi Threaded Changes
+*
+* 11/12/03 - EN_10002090
+*            Company level parameters in a MB environment.
+*            Moved the reading and its related activities of ACCOUNT.ACCRUAL file
+*            from LOAD routine to this RECORD routine
+*
+* 20/10/04 - CI_10024074
+*            Account not closed on the second EOD when an account is
+*            closed a day before weekend, instead it is closed on 3rd EOD.
+*
+* 02/02/05 - CI_10026929
+*            The check and assignment related to YCAP.DATE done through the pif CI_10024074
+*            should not be done for online account closure, as this is done through the
+*            pif  CI_10025076 in INT.CHARGE.ENTER which is specfic to online account closure
+*
+* 01/03/05 - CI_10027885
+*            In desktop EOD, all the accounts that are marked for ONLINE.CLOSURE
+*            are not getting closed. Since ACCOUNT.CLOSED is reading with READ
+*            Command insted of READU.
+* 11/04/05 - EN_10002472
+*            The ACCOUNT.CLOSED has written keyed on account number with closure
+*            date as the only field.
+*
+* 12/08/05 - CI_10033410
+*            When multiple sessions in COB trying to write the same record
+*            into the file ACCT.INTERIM.CAP with same id, unique constraint
+*            error occurs in ORACLE. Hence, WRITE and READ are replaced with
+*            F.WRITE and F.READU.
+*
+* 26/08/05 - CI_10033934
+*            Account not moved to history when closed online and accrual
+*            set daily.
+*
+* 17/05/06 - CI_10041172
+*            We need to replace the update of ACCT.INTERIM.CAP, ideally with a direct call
+*            to INT.CHARGE.ENTER for interest capitalisation as currently occurs with charge
+*            capitalisation
+*
+* 15/05/06 - EN_10002924
+*            Use core routine and set the flag ENT.TODAY.UPDATE in
+*            in ACCOUNT.PARAMETER to get OPEN.ACTUAL.BAL and OPEN.CLEARED.BAL
+*            to avoid the usage of OPEN balances fields in ACCOUNT application
+*            and hence allow removal of ACCT.ENT.TODAY .
+*
+* 09/02/07 - CI_10047056
+*            For a normal account closure, check if the account has future value dated
+*            dated entries,(transactions inputted for account after account closure)
+*            by reading EB.CONTRACT.BALANCES for the account to be closed. If there are
+*            entries, do not close account on that day.
+*
+* 02/11/07 - BG_100015686
+*            Internal account upon Normal closure gets closed, even when the
+*            balance is not zero. Fix done to resolve this.
+*
+* 20/05/11 - Enhancement - 182581 / Task- 191536
+*            Moving Balances to ECB from Account Balance Fields.
+*
+* 18/10/11 - DEFECT 284981 / TASK 293946 
+*            Normal closure for an account, which contains general charge
+*            setup (BALANCE.REQUIREMENT),then system fails to calculate charge
+*            during month end COB whereas these charges are process during first
+*            cob of next month. When  CHARGE.CALCULATION as M in respective company record.
+*-----------------------------------------------------------------------------
+
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.ACCOUNT
+    $INSERT I_F.COMPANY
+    $INSERT I_F.DATES
+    $INSERT I_F.ACCT.INTERIM.CAP
+    $INSERT I_F.ACCOUNT.CLOSURE
+    $INSERT I_F.ACCOUNT.ACCRUAL
+    $INSERT I_CHECK.ACCOUNT.CLOSURE.COMMON
+    $INSERT I_F.ACCOUNT.PARAMETER
+    $INSERT I_F.EB.CONTRACT.BALANCES
+    $INSERT I_AccountService_OpenClearedBalance
+    $INSERT I_AccountService_OnlineClearedBalance
+*-----------------------------------------------------------------------------
+*
+*
+
+* EN_10002090 /S
+    DIM YR.AC.ACR(AC.ACR.CONVERT.FCY.TAX)
+
+    Y.AC.ACCR.PARAM.ID = ''
+    Y.ERR = ''
+    MAT YR.AC.ACR = ''
+    CALL EB.READ.PARAMETER("F.ACCOUNT.ACCRUAL",'N',MAT YR.AC.ACR,'',Y.AC.ACCR.PARAM.ID,F.ACCOUNT.ACCRUAL,Y.ERR)
+    IF Y.ERR THEN
+        E = "EB.RTN.MISS.FILE.F.ACCOUNT.ACCRUAL.ID":FM:Y.AC.ACCR.PARAM.ID
+        GOTO FATAL.ERROR
+    END
+    YR.AC.ACR(0) = ""
+* delete not needed fields
+    LOCAL2 = YR.AC.ACR(AC.ACR.CONVERT.FCY.TAX)
+    IF LOCAL2 = "" THEN
+        LOCAL2 = "N"
+    END
+* use LOCAL2 to hold information about tax foreign currency conversion
+    LOCAL3 = YR.AC.ACR(AC.ACR.APP.POSTING.DAY)
+* use LOCAL3 to hold information about APP.POSTING.DAY
+
+* EN_10002090 /E
+* Get balances as per the flag
+    ENT.TODAY.UPD = 0
+    IF R.ACCOUNT.PARAMETER<AC.PAR.ENT.TODAY.UPDATE>[1,1] NE "N" THEN
+        ENT.TODAY.UPD = 1
+    END
+*
+    YACCOUNT = YID.ACCT
+    YR.ACCT.CLOSURE$NAU = ''  ;*GB9900378S
+    READ YR.ACCT.CLOSURE$NAU FROM F.ACCOUNT.CLOSURE$NAU, YACCOUNT ELSE
+        YR.ACCT.CLOSURE$NAU = ''
+    END
+    IF YR.ACCT.CLOSURE$NAU <> '' THEN
+        CALL EXCEPTION.LOG('U','AC','EOD.ACCT.ACTIVITY','I_CHECK.ACCOUNT.CLOSURE','150','','F.ACCOUNT.CLOSURE$NAU',YACCOUNT,'','NO CLOSURE - UNAUTH. RECORD EXISTS',YR.ACCOUNT(AC.DEPT.CODE))
+        RETURN
+    END   ;*GB9900378E
+    READ YR.ACCOUNT.CLOSURE FROM F.ACCOUNT.CLOSURE , YACCOUNT ELSE
+        YR.ACCOUNT.CLOSURE = ""
+    END
+    IF YR.ACCOUNT.CLOSURE <> "" THEN
+        *
+        * EN_10001558 S
+        * If the account is marked for online closure, it has
+        * to check zero balances today itself.
+        *
+        YNO.CLOSE = 0
+        IF (YR.ACCOUNT.CLOSURE<AC.ACL.CAPITAL.DATE> < TODAY) OR (YR.ACCOUNT.CLOSURE<AC.ACL.CLOSE.ONLINE> = 'Y') THEN
+            GOSUB CHECK.ZERO.BALANCES
+            IF YR.ACCOUNT.CLOSURE<AC.ACL.CLOSE.ONLINE> = 'Y' THEN
+                YNO.CLOSE = 1
+            END
+            *
+            * EN_10001558 E
+            IF YNO.CLOSE THEN
+                GOSUB UPDATE.INTERIM.CAP
+            END
+        END ELSE
+            IF YR.ACCOUNT.CLOSURE<AC.ACL.CAPITAL.DATE> < R.DATES(EB.DAT.NEXT.WORKING.DAY) THEN
+                GOSUB UPDATE.INTERIM.CAP
+            END
+        END
+    END
+
+    RETURN          ;* Back to caller
+*
+*************************************************************************
+CHECK.ZERO.BALANCES:
+    YNO.CLOSE = 0
+    MATREAD YR.ACCOUNT FROM F.ACCOUNT, YACCOUNT ELSE
+    E = "EB.RTN.MISS.FILE.F.ACCOUNT.ID":FM:YACCOUNT
+    GOTO FATAL.ERROR
+    END
+* Get balances
+    GOSUB GET.ACCOUNT.BALANCES
+    YOPEN.ACTUAL.BAL = YBALANCE
+*
+* EN_10001558 S
+* If the account is closed online then it have to check
+* only ONLINE and WORKING balances.
+*
+*
+    IF YR.ACCOUNT.CLOSURE<AC.ACL.CLOSE.ONLINE> = 'Y' THEN
+        FOR YAF = AC.ONLINE.ACTUAL.BAL TO AC.WORKING.BALANCE
+            BEGIN CASE
+                CASE YR.ACCOUNT(YAF) = '' ; NULL
+                CASE YR.ACCOUNT(YAF) = 0 ; NULL
+                CASE OTHERWISE
+                    YNO.CLOSE = 1
+                    GOSUB SET.INTERIM.DATE
+                    RETURN
+            END CASE
+        NEXT YAF
+        GOTO WRITE.CLOSED
+    END ELSE
+        GOSUB CHECK.EOD.CLOSURE
+        IF YNO.CLOSE THEN
+            RETURN
+        END
+    END
+*
+* EN_10001558 E
+    YNO.CLOSE = 0
+    FOR YAF = AC.ACCR.CHG.AMOUNT TO AC.ACCR.DR2.AMOUNT STEP 4
+        IF YAF = AC.ACCR.CHG.AMOUNT OR YR.ACCOUNT(AC.INT.NO.BOOKING) # 'Y' THEN
+            *
+            ** GB9100085 Check that amount and suspensed amounts are not zero
+            *
+            IF (YR.ACCOUNT(YAF)+0) OR (YR.ACCOUNT(YAF+1)+0) THEN
+                YNO.CLOSE = 1
+                GOSUB SET.INTERIM.DATE
+                RETURN
+            END
+            *
+        END
+    NEXT YAF
+*
+* EB9000451 Check for any forward entries existing for the account
+*
+    READV YDUM.VAR FROM F.ACCT.ENT.FWD , YACCOUNT, 1 THEN
+    YNO.CLOSE = 1
+    GOSUB SET.INTERIM.DATE
+    RETURN
+    END ELSE
+    YNO.CLOSE = 0
+    END
+
+* check if there are any forward entries in EB.CONTRACT.BALANCES, as the forward dated
+* entries doesn't get updated in acct.ent.fwd. Now acct.ent.fwd is updated for F entries.
+
+    YERR = ''
+    R.EB.CONTRACT.BALANCES = ''
+    CALL F.READ(FN.EB.CONTRACT.BALANCES,YACCOUNT,R.EB.CONTRACT.BALANCES,F.EB.CONTRACT.BALANCES,YERR)
+    IF NOT(YERR) AND R.EB.CONTRACT.BALANCES THEN
+        TYPE.LIST = R.EB.CONTRACT.BALANCES<ECB.TYPE.SYSDATE>
+        LOOP
+            REMOVE TYPE.SYSDATE FROM TYPE.LIST SETTING DELIM
+        WHILE TYPE.SYSDATE:DELIM
+            Y.SYSDATE = TYPE.SYSDATE["-",2,1]
+            IF Y.SYSDATE NE '' AND Y.SYSDATE GT TODAY THEN
+                YNO.CLOSE = 1
+                GOSUB SET.INTERIM.DATE
+                RETURN
+            END
+        REPEAT
+    END
+*
+* check for any unauthorised entries existing for an account. 
+*
+    balanceDetails = ''
+    CALL AccountService.getUnauDetails(YACCOUNT, balanceDetails, 'GET.BALANCE', 'BOTH')
+
+    IF balanceDetails<1> OR balanceDetails<2> OR balanceDetails<4> OR balanceDetails<5> THEN
+        YNO.CLOSE = 1
+        GOSUB SET.INTERIM.DATE
+        RETURN
+    END ELSE
+        YNO.CLOSE = 0
+    END
+**
+** PIF GB9500525
+** Check for any direct debit mandates existing for the account
+**
+    READV YDUM.VAR FROM F.STO.DD.LIST , YACCOUNT, 1 THEN
+    YNO.CLOSE = 1
+    GOSUB SET.INTERIM.DATE
+    RETURN
+    END ELSE
+    YNO.CLOSE = 0
+    END
+*
+** HY9100391 If account is on AC.REF.ACCOUNT don't allow closure
+*
+    IF SC.INSTALLED THEN      ;* Check SC.REF.ACCOUNT
+        READV YDUM.VAR FROM F.SC.REF.ACCOUNT, YACCOUNT, 0 THEN
+        YNO.CLOSE = 1
+        GOSUB SET.INTERIM.DATE
+        RETURN
+    END ELSE
+        YNO.CLOSE = 0
+    END
+    END
+*
+* GB9900193 - Check AC.AUTO.PAY.TRANS for this account
+    LOCATE YACCOUNT IN AUTO.PAY.WORK.LIST<1> BY 'AR' SETTING X THEN
+        YNO.CLOSE = 1
+        GOSUB SET.INTERIM.DATE
+        RETURN
+    END ELSE
+        YNO.CLOSE = 0
+    END
+*
+* GB9000313 Do not allow account to be closed if unauthorised record
+* exists.
+*
+    READV YDUM.VAR FROM F.ACCOUNT$NAU, YACCOUNT, 0 THEN
+    CALL EXCEPTION.LOG('U','AC','EOD.ACCT.ACTIVITY','I_CHECK.ACCOUNT.CLOSURE','150','','F.ACCOUNT$NAU',YACCOUNT,'','NO CLOSURE - UNAUTH. RECORD EXISTS',YR.ACCOUNT(AC.DEPT.CODE))
+    GOSUB SET.INTERIM.DATE
+    YNO.CLOSE = 1
+    RETURN
+    END ELSE
+    NULL
+    END
+*
+WRITE.CLOSED:
+    WRITE TODAY TO F.ACCOUNT.CLOSED, YACCOUNT
+***!      DELETE F.ACCOUNT.CLOSURE, YACCOUNT
+ROUTINE.EXIT:
+    RETURN
+****************************************************************************************************
+GET.ACCOUNT.BALANCES:
+********************
+* Get OPEN.ACTUAL.BAL using the core routine
+* Get balance for today to avoid balances retaining values after the prior job
+    BALANCE.DATE = R.DATES(EB.DAT.TODAY)
+    YBALANCE = ""
+    CR.MVMT = ""
+    DR.MVMT = ""
+    ERR = ""
+    MATBUILD R.ACCT FROM YR.ACCOUNT
+    CALL EB.GET.ACCT.BALANCE(YACCOUNT,R.ACCT,"BOOKING",BALANCE.DATE,"",YBALANCE,CR.MVMT,DR.MVMT,ERR)
+
+**get balance using service routine.
+    accountKey = YACCOUNT
+    response.Details = ''
+*--     Assign ONLINE.CLEARED to OPEN.CLEARED if flag is not set
+    IF ENT.TODAY.UPD THEN
+        openClearedBal = ''
+        CALL  AccountService.getOpenClearedBalance(accountKey, openClearedBal, response.Details)
+        YOPEN.CLEARED.BAL = openClearedBal<Balance.openClearedBal>
+    END ELSE
+        onlineClearedBal = ''
+        CALL  AccountService.getOnlineClearedBalance(accountKey, onlineClearedBal,response.Details)
+        YOPEN.CLEARED.BAL = onlineClearedBal<Balance.onlineClearedBal>
+    END
+*
+    RETURN
+*************************************************************************
+CHECK.EOD.CLOSURE:
+*****************
+* Check for online and working balances and also for open balaances separately
+    FOR YAF = AC.ONLINE.ACTUAL.BAL TO AC.WORKING.BALANCE
+        BEGIN CASE
+            CASE YR.ACCOUNT(YAF) = '' ; NULL
+            CASE YR.ACCOUNT(YAF) = 0 ; NULL
+            CASE OTHERWISE
+                YNO.CLOSE = 1
+                GOSUB SET.INTERIM.DATE
+                RETURN
+        END CASE
+    NEXT YAF
+* Check for open balances
+    BEGIN CASE
+        CASE YOPEN.ACTUAL.BAL = "" AND YOPEN.CLEARED.BAL = 0
+        CASE YOPEN.ACTUAL.BAL = 0 AND YOPEN.CLEARED.BAL = 0
+        CASE OTHERWISE
+            YNO.CLOSE = 1
+            GOSUB SET.INTERIM.DATE
+            RETURN
+    END CASE
+    RETURN
+**************************************************************************
+SET.INTERIM.DATE:
+*
+    YR.ACCOUNT.CLOSURE<AC.ACL.CAPITAL.DATE> = TODAY
+    WRITE YR.ACCOUNT.CLOSURE TO F.ACCOUNT.CLOSURE, YACCOUNT
+*
+    RETURN
+*
+*************************************************************************
+*
+UPDATE.INTERIM.CAP:
+*
+* BD8800219. Do not write ACCT.INTERIM.CAP record if the account is an
+* internal account.
+*
+    YINT.ACC = ""
+    CALL INT.ACC(YACCOUNT,YINT.ACC)
+    IF YINT.ACC THEN
+        RETURN
+    END
+*
+    YCAP.DATE = YR.ACCOUNT.CLOSURE<AC.ACL.CAPITAL.DATE>
+*check this is month end cob then set the YCAP.DATE as period end date if the ACL record CAPITAL.DATE
+*as month end cob date then it should calculate the charge upto this month end also. if the ACL record
+* CAPITAL.DATE not month end date then upto previous month calculate charges.
+
+    MONTH.END.COB.DATE = ""
+    MONTH.END.COB.DATE = YCAP.DATE
+    CALL CDT('',MONTH.END.COB.DATE,'+1W')
+    IF YCAP.DATE[1,6] NE MONTH.END.COB.DATE[1,6] THEN       ;* different month means current cob as Month end cob
+        YCAP.DATE = R.DATES(EB.DAT.PERIOD.END)    ;* assign the period end date
+    END
+ 
+    IF NOT(YNO.CLOSE) AND YCAP.DATE LT R.DATES(EB.DAT.NEXT.WORKING.DAY) THEN
+        YCAP.DATE = R.DATES(EB.DAT.NEXT.WORKING.DAY)
+        CALL CDT('',YCAP.DATE,'-1C')
+    END
+*
+*************************************************************************
+****  Generate charges entries for closed accounts. If account is    ****
+****  closed on month end then charges will be generated upto this   ****
+****  date. However, if closure date is not a month end then charges ****
+****  are only calculated upto the previous month end.               ****
+*************************************************************************
+    Y.DATE = YCAP.DATE[1,6]:'32'
+    CALL CDT('',Y.DATE,'-01C')
+    IF Y.DATE # YCAP.DATE THEN
+        YYR = YCAP.DATE[1,4] ; YMTH = YCAP.DATE[5,2] - 1
+        IF YMTH < 1 THEN
+            YMTH = 12 ; YYR -= 1
+        END ELSE
+            IF YMTH < 10 THEN
+                YMTH = '0':YMTH
+            END
+        END
+        Y.DATE = YYR:YMTH:'32' ; CALL CDT('',Y.DATE,'-01C')
+    END
+    READV YCAP.CHG FROM F.ACCOUNT,YACCOUNT,AC.CAP.DATE.CHARGE ELSE
+    YCAP.CHG = ''
+    END
+    IF Y.DATE > YCAP.CHG<1,1> THEN
+        YCALC = 'YNNNNS'
+        GOSUB CALL.INT.CHARGE.ENTER
+    END
+
+* now capitalise interest
+
+    YCALC = 'NYYYYS'
+    Y.DATE = YCAP.DATE
+    GOSUB CALL.INT.CHARGE.ENTER
+*
+*
+    RETURN
+*
+*************************************************************************
+*
+CALL.INT.CHARGE.ENTER:
+    APP.ID = 'AC' ; CALL.TYPE = 1 ; RETURN.CODE = '' ; ERROR.MESSAGE = ''
+    MVMT.TYPE = '' ; CCY.MKT = '' ; DEFAULT.MKT = ''
+*
+    CALL FIND.CCY.MKT(APP.ID,CALL.TYPE,MVMT.TYPE,CCY.MKT,DEFAULT.MKT,RETURN.CODE,ERROR.MESSAGE)
+    IF RETURN.CODE THEN
+        E = ERROR.MESSAGE
+        GOTO FATAL.ERROR
+    END
+    YACCT.DEF = YACCOUNT
+    CALL INT.CHARGE.ENTER(YACCT.DEF,Y.DATE,YCALC)
+
+    RETURN
+*
+*************************************************************************
+*
+FATAL.ERROR:
+    TEXT = E
+    CALL FATAL.ERROR("CHECK.ACCOUNT.CLOSURE")
+    RETURN
+*-----------------------------------------------------------------------------
+    END
+

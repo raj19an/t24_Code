@@ -1,0 +1,318 @@
+*-----------------------------------------------------------------------------
+* <Rating>-100</Rating>
+*-----------------------------------------------------------------------------
+************************************************************************
+    SUBROUTINE MF.EOD.AMORT(FUNDID)
+*-----------------------------------------------------------------------------
+*** <region name= MODIFICATION.HISTORY>
+*** <desc>Modification History</desc>
+*
+* 21/07/06 - EN_10003019
+*            Creation
+*
+* 19/01/09 - GLOBUS_BG_100021671 - dadkinson@temenos.com
+*            TTS0905296
+*            Unassigned variable messages - ID.NEW not assigned prior
+*            to the call to EB.ACCOUNTING 
+*
+* 06/02/09 - GLOBUS_BG_100021990 - dadkinson@temenos.com
+*            TTS0905653
+*            Unassigned variable messages - A.OFF not assigned if
+*            either of the READs on ACCOUNT or CUSTOMER fail in
+*            the ACC.CUS.READ paragraph. In this circumstance the
+*            accounting will not now be raised (formerly the Account
+*            Officer field on STMT.ENTRY would have been null).
+*
+* 20/07/10 - 68871: Amend SC routines to use the Customer Service API's
+*
+*** </region>
+
+*-----------------------------------------------------------------------------
+*** <region name= INSERTS>
+*** <desc>Inserts </desc>
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_MF.EOD.AMORT.COMMON
+    $INSERT I_F.MF.AMORT.MASTER
+    $INSERT I_F.DATES
+    $INSERT I_F.STMT.ENTRY
+    $INSERT I_F.MF.FUND.MASTER
+    $INSERT I_F.ACCOUNT
+    $INSERT I_F.USER
+    $INSERT I_F.MF.PARAMETER
+    $INSERT I_CustomerService_AccountOfficer    
+*** </region>
+
+    GOSUB INITIALISATION
+
+    GOSUB READ.MF.AMORT.MASTER
+
+    IF R.MFAM THEN
+        DR.TRANS = R.MFAM<MF.AM.DR.TRAN.CODE>
+        CR.TRANS = R.MFAM<MF.AM.CR.TRAN.CODE>
+        MVCOUNT = DCOUNT(R.MFAM<MF.AM.AMORT.CHRG.AMT>,VM)
+
+        GOSUB AMORTIZE.PROCESS
+
+        CALL F.WRITE(FN.MF.AMORT.MASTER,FUNDID,R.MFAM)
+    END
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+*** <region name= INITIALISATION>
+*** <desc>Initialisation </desc>
+INITIALISATION:
+    
+    ID.NEW = FUNDID ;* Assign in readiness for EB.ACCOUNTING call
+    
+    RETURN
+
+*** </region>
+    
+*-----------------------------------------------------------------------------
+*** <region name= AMORTIZE.PROCESS>
+*** <desc>AMORTIZE.PROCESS </desc>
+AMORTIZE.PROCESS:
+
+    FOR MCNT = 1 TO MVCOUNT
+        T.DAYS = ''
+        T.CHRG.BAL = R.MFAM<MF.AM.AMORT.CHRG.BAL,MCNT>
+        T.START.DATE = R.MFAM<MF.AM.AMORT.START.DT,MCNT>
+        T.END.DATE = R.MFAM<MF.AM.AMORT.END.DT,MCNT>
+        T.DAYS = ""
+
+        IF R.MFAM<MF.AM.PREV.CHRG.DT,MCNT> THEN
+            T.DATE = R.MFAM<MF.AM.PREV.CHRG.DT,MCNT>
+        END ELSE
+            T.DATE = T.START.DATE
+            CALL CDT('',T.DATE,'-1C')
+        END
+
+        GOSUB CHECK.DATE.TO.START
+
+    NEXT MCNT
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+*** <region name= CHECK.DATE.TO.START>
+*** <desc>CHECK.DATE.TO.START </desc>
+CHECK.DATE.TO.START:
+
+    IF T.START.DATE LE TODAY AND R.MFAM<MF.AM.ACTIVE.CLOSE,MCNT> NE 'CLOSE' THEN
+        IF T.END.DATE GT TODAY THEN
+            T.DAYS = 'C'
+            CALL CDD('',T.DATE,T.END.DATE,T.DAYS)
+            T.AMT = T.CHRG.BAL/T.DAYS
+            T.DAYS.APPLY = 'C'
+            CALL CDD('',T.DATE,TODAY,T.DAYS.APPLY)
+
+            T.AMT = T.AMT * T.DAYS.APPLY
+        END ELSE
+            T.AMT = T.CHRG.BAL
+        END
+        IF T.AMT NE 0 THEN
+            GOSUB POST.ACCOUNT
+            IF ETEXT THEN
+                RETURN
+            END
+        END
+
+        IF TODAY GE T.END.DATE THEN
+            R.MFAM<MF.AM.ACTIVE.CLOSE,MCNT> = "CLOSE"
+            R.MFAM<MF.AM.NEXT.CHRG.DT,MCNT> = ''
+            R.MFAM<MF.AM.AMORT.CHRG.BAL,MCNT> = 0
+        END ELSE
+            R.MFAM<MF.AM.AMORT.CHRG.BAL,MCNT> = T.CHRG.BAL - T.AMT
+            T.COMI = R.MFAM<MF.AM.AMORT.CHRG.FREQ,MCNT>
+            T.FREQ = T.COMI
+            T.DATE =T.COMI[1,8]
+            COMI = T.COMI[9,5]
+            CALL IN2FQU (16, 'FQU')
+            T.COMI = COMI[1,8]
+            R.MFAM<MF.AM.AMORT.CHRG.FREQ,MCNT> = COMI
+            N.WORK.DATE = T.COMI
+            CALL CDT('', N.WORK.DATE, "-1W")
+            CALL CDT('', N.WORK.DATE, "+1W")
+            R.MFAM<MF.AM.NEXT.CHRG.DT,MCNT> = N.WORK.DATE
+        END
+        R.MFAM<MF.AM.PREV.CHRG.DT,MCNT> = TODAY
+    END
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+*** <region name= POST.ACCOUNT>
+*** <desc>POST.ACCOUNT </desc>
+POST.ACCOUNT:
+
+    ETEXT = ''
+    RR.ACCT.PASSED = ''
+    IF NOT(R.MFAM<MF.AM.AMORT.SETT.ACC,MCNT>) OR NOT(R.MFAM<MF.AM.AMORT.CHRG.ACC,MCNT>) THEN
+        RETURN
+    END
+
+    I = 1
+    LOOP
+    UNTIL I GT 2 OR ETEXT DO ;* If first iteration fails, don't loop again or we'll get an unbalanced accounting crash
+
+        IF I = 1 THEN
+* Post Entry for Credit Account
+            ENT.ACCT = R.MFAM<MF.AM.AMORT.SETT.ACC,MCNT>
+            MY.SIGN = '1'
+        END ELSE
+* Post Entry for Debit Account
+            ENT.ACCT = R.MFAM<MF.AM.AMORT.CHRG.ACC,MCNT>
+            MY.SIGN = '-1'
+        END
+        GOSUB ACC.CUS.READ
+        
+        IF ETEXT = '' THEN ;* Don't build account record if Account or Customer READ failed
+           CATEGORY = R.ACC<AC.CATEGORY>
+
+           ENT.CAT = ''
+           ENT.CCY = R.MFAM<MF.AM.AMORT.CCY,MCNT>
+
+           CALL SC.FORMAT.CCY.AMT(ENT.CCY,T.AMT)
+           ENT.AMT = T.AMT * MY.SIGN
+           ENTRY.AMT = T.AMT * MY.SIGN
+
+           GOSUB FORM.ENTRY
+        END
+
+        I += 1
+    REPEAT
+
+    IF RR.ACCT.PASSED AND ETEXT = '' THEN
+        V = MF.AM.AUDIT.DATE.TIME
+        CALL EB.ACCOUNTING('MF','SAO',RR.ACCT.PASSED,'')
+    END
+
+    RETURN
+    
+*** </region>
+
+*-----------------------------------------------------------------------------
+*** <region name= FORM.ENTRY>
+*** <desc>FORM.ENTRY </desc>
+FORM.ENTRY:
+
+    USER.DEPT = R.USER<EB.USE.DEPARTMENT.CODE>
+    RR.ACC = ''
+    IF ENT.AMT EQ 0 THEN
+        RETURN
+    END
+    RR.ACC<AC.STE.REVERSAL.MARKER> = ''
+
+    IF ENT.AMT GT 0 THEN
+        TRANS.CODE = CR.TRANS
+    END ELSE
+        TRANS.CODE = DR.TRANS
+    END
+
+    IF ENT.CCY NE LCCY THEN
+        AMT1 = ENT.AMT
+        CCY1 = ENT.CCY
+        GOSUB CONVERT.AMT
+        IF ETEXT THEN
+            RETURN
+        END
+        ENTRY.AMT = AMT2
+        RR.ACC<AC.STE.AMOUNT.FCY> = AMT1
+        RR.ACC<AC.STE.EXCHANGE.RATE> = XCHANGE
+    END
+
+    RR.ACC<AC.STE.ACCOUNT.NUMBER> = ENT.ACCT
+    RR.ACC<AC.STE.CURRENCY> = ENT.CCY
+    RR.ACC<AC.STE.COMPANY.CODE> = ID.COMPANY
+    YAMT = ENTRY.AMT
+    CALL SC.FORMAT.CCY.AMT(LCCY,YAMT)
+    RR.ACC<AC.STE.AMOUNT.LCY> = YAMT
+    RR.ACC<AC.STE.TRANSACTION.CODE> = TRANS.CODE
+    RR.ACC<AC.STE.NARRATIVE> = 'MF AMORTIZATION CHARGES'
+    RR.ACC<AC.STE.CUSTOMER.ID> = ENT.CUSTOMER
+    RR.ACC<AC.STE.ACCOUNT.OFFICER> = A.OFF
+    RR.ACC<AC.STE.PRODUCT.CATEGORY> = CATEGORY
+    RR.ACC<AC.STE.VALUE.DATE> = TODAY
+    RR.ACC<AC.STE.CURRENCY> = R.MFAM<MF.AM.AMORT.CCY,MCNT>
+    RR.ACC<AC.STE.POSITION.TYPE> = 'TR'
+    RR.ACC<AC.STE.OUR.REFERENCE> = FUNDID
+    RR.ACC<AC.STE.EXPOSURE.DATE> = TODAY
+    RR.ACC<AC.STE.CURRENCY.MARKET> = 1
+    RR.ACC<AC.STE.DEPARTMENT.CODE> = USER.DEPT
+    RR.ACC<AC.STE.TRANS.REFERENCE> = FUNDID
+    RR.ACC<AC.STE.SYSTEM.ID> = 'MFAM'
+    RR.ACC<AC.STE.BOOKING.DATE> = TODAY
+    RR.ACC<AC.STE.AUTHORISER> = ''
+    CONVERT VM TO SM IN RR.ACC
+    CONVERT FM TO VM IN RR.ACC
+    RR.ACCT.PASSED<-1> = RR.ACC
+
+    RETURN
+    
+*** </region>
+
+*-----------------------------------------------------------------------------
+*** <region name= CONVERT.AMT>
+*** <desc>CONVERT.AMT </desc>
+CONVERT.AMT:
+
+    CCY2 = LCCY
+    AMT2 = ''
+    E="" ; ETEXT="" ; RET.CODE=""
+    Y3 = '' ; Y5 = '' ; Y6 = ''
+    XCHANGE = ''
+
+    CALL EXCHRATE(T.CCY.MKT,CCY1,AMT1,CCY2,AMT2,Y3,XCHANGE,Y5,Y6,RET.CODE)
+    IF ETEXT THEN
+        RETURN
+    END
+
+    RETURN
+    
+*** </region>
+
+*-----------------------------------------------------------------------------
+*** <region name= READ.MF.AMORT.MASTER>
+*** <desc>READ.MF.AMORT.MASTER </desc>
+READ.MF.AMORT.MASTER:
+
+    R.MFAM = '' ; MAF.ERR = ''
+    CALL F.READ(FN.MF.AMORT.MASTER,FUNDID,R.MFAM,FV.MF.AMORT.MASTER,MAF.ERR)
+
+    RETURN
+    
+*** </region>
+
+*-----------------------------------------------------------------------------
+*** <region name= ACC.CUS.READ>
+*** <desc>ACC.CUS.READ </desc>
+ACC.CUS.READ:
+
+    ACC.ERR = ''
+    R.ACC = ''
+    CALL F.READ(FN.ACCOUNT, ENT.ACCT, R.ACC, FV.ACCOUNT, ACC.ERR)
+    IF ACC.ERR THEN
+       ETEXT = ACC.ERR
+    END ELSE
+       ENT.CUSTOMER = R.ACC<AC.CUSTOMER>
+       
+       customerKey = ENT.CUSTOMER
+       customerAccountOfficer = ''
+       CALL CustomerService.getAccountOfficer(customerKey,customerAccountOfficer)
+       IF ETEXT = '' THEN   
+          A.OFF = customerAccountOfficer<AccountOfficer.accountOfficer>
+       END 
+              
+    END
+
+    RETURN
+    
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+END

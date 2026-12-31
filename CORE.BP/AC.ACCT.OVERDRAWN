@@ -1,0 +1,450 @@
+*-----------------------------------------------------------------------------
+* <Rating>1637</Rating>
+*-----------------------------------------------------------------------------
+* Version 15 15/05/01  GLOBUS Release No. G12.1.00 30/10/01
+* Version 9.1.0A released on 29/09/89
+    SUBROUTINE AC.ACCT.OVERDRAWN(CONTRACT.ID)
+REM "AC.ACCT.OVERDRAWN",850116-001,"SUBPGM"
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_AC.ACCT.OVERDRAWN.COMMON
+    $INSERT I_F.ACCOUNT
+    $INSERT I_F.ACCOUNT.OVERDRAWN
+    $INSERT I_F.EB.CONTRACT.BALANCES
+    $INSERT I_CustomerService_AccountOfficer
+    $INSERT I_AccountService_OnlineClearedBalance
+    $INSERT I_AccountService_OpenClearedBalance
+    $INSERT I_F.DATES
+    $INSERT I_F.ACCOUNT.PARAMETER
+******************************************************************
+* This program is the Accounting End-Of-Day Overdraft check
+* program.
+* Its function is :
+*          To update and maintain the Overdrawn Accounts list
+*          for both Account Limits and for simple overdrafts.
+*
+* 03/03/92 - HY9200669
+*            Replace READLIST with call to EB.READLIST
+*
+* 23/05/02 - EN10000734
+*            Multithread this pgm.Select moved to AC.ACCT.OVERDRAWN.SELECT
+*
+* 28/06/02 - BG_100001462
+*            Variable initialisation and correcting the flow of the program
+*
+* 25/08/04 - CI_10022502
+*            Batch crashed in Process BNK/ACCOUNT.OVERDRAWN
+*            To avoid crash, the OPF of F.CUSTOMER is moved to AC.ACCT.OVERDRAWN.LOAD,
+*            declared File variable in I_AC.ACCT.OVERDRAWN.COMMON and the code
+*            which opens F.CUSTOMER is removed from AC.ACCT.OVERDRAWN
+*
+* 02/08/05 - EN_10002606
+*            For account movement DATE.LAST.UPDATE field is used instead
+*            of ACCT.ENT.LWORK.DAY.
+*
+* 15/05/06 - EN_10002924
+*            Use core routine and set the flag ENT.TODAY.UPDATE in
+*            in ACCOUNT.PARAMETER to get OPEN.ACTUAL.BAL and OPEN.CLEARED.BAL
+*            to avoid the usage of OPEN balances fields in ACCOUNT application
+*            and hence allow removal of ACCT.ENT.TODAY .
+*
+* 23/08/06 - BG_100011892
+*            Get balance as per the updation in EOD.ACCT.ACTIVITY
+*
+* 01/04/10 - Task 36336
+*            Replacing READ/WRITE/DELETE statements by T24 API F.READ/F.WRITE/F.DELETE
+*
+* 30/11/10 - Task - 84421
+*            Replace the enterprise code into  Banking framework related routines
+*            which  is calling CUSTOMER to get the customer information.
+*
+* 09/05/11 - Enhancement - 182581 / Task- 191536
+*            Moving Balances to ECB from Account Balance Fields.
+*
+* 06/05/2011 - ENHANCEMENT 182577 / TASK 191599
+*              Moving Cashflow Management Fields from ACCOUNT to EB.CONTRACT.BALANCES
+*
+* 29/08/2011 - DEFECT 268405 / TASK 268416
+*              	ACCOUNT record's balance field reference is removed, since those
+*               fields moved to ECB  
+*------------------------------------------------------------------------
+*
+    GOSUB INITIALISE.INDICES
+    GOSUB READ.OD.CUMUL
+    RETURN
+*
+**********************
+INITIALISE.INDICES:
+**********************
+* Initialise indics *
+    NEW.CLRD.BAL.OD = "" ; CLRD.BAL.OD.CLRD = ""
+    ACT.BAL.OD.CLRD = "" ; NEW.ACT.BAL.OD = ""
+    ACT.BAL.OD.INCR = "" ; ACT.BAL.OD.DECR = ""
+    CLRD.BAL.OD.INCR = "" ; CLRD.BAL.OD.DECR = ""
+    YCUM.CHANGE = 0 ; YID.ACCT = ""
+    YR.CLEARED.OD = '' ; SELECT.COMMAND = ''
+    OFFICER.CHANGE = ''
+* Get balances as per the flag
+    ENT.TODAY.UPD = 0
+    IF R.ACCOUNT.PARAMETER<AC.PAR.ENT.TODAY.UPDATE>[1,1] NE "N" THEN
+        ENT.TODAY.UPD = 1
+    END
+*
+    RETURN
+**************
+READ.OD.CUMUL:
+**************
+    YID.ACCT = CONTRACT.ID
+    accountKey = YID.ACCT
+    response=''
+    READ.ERR = ''
+    CALL F.READ(FN.ACCOUNT,YID.ACCT,YR.ACCOUNT,FV.ACCOUNT,READ.ERR)
+    IF READ.ERR THEN
+        TEXT = "MISSING FILE=F.ACCOUNT ID= ":YID.ACCT
+        GOTO FATAL.ERROR
+    END
+* Get open balances
+    GOSUB GET.ACCOUNT.BALANCES
+    YOPEN.ACTUAL.BAL = YBALANCE
+*
+    READ.ERR = ''
+    CALL F.READ(FN.ACCOUNT.OVERDRAWN,YID.ACCT,YR.OD.ACCOUNT,FV.ACCOUNT.OVERDRAWN,READ.ERR)
+    IF READ.ERR THEN
+        GOSUB CREATE.ACCT.OD.RECORD
+        *
+        IF OFFICER.CHANGE THEN
+            GOSUB WRITE.ACCOUNT.OVERDRAWN
+        END
+        GOTO PROGRAM.EXIT
+        *
+    END
+*************************************************************************
+****  Check for limit reference                                      ****
+*************************************************************************
+    IF YR.ACCOUNT<AC.LIMIT.REF> # '' THEN
+        CALL F.DELETE(FN.EXCESS.OD.CUMUL,YID.ACCT)
+        CALL F.DELETE(FN.ACCOUNT.OVERDRAWN,YID.ACCT)
+        *
+        IF OFFICER.CHANGE THEN
+            GOSUB WRITE.ACCOUNT.OVERDRAWN
+        END
+        GOTO PROGRAM.EXIT
+        *
+    END
+*
+BALANCES.CHECK:
+*
+* Check if any movements across overdrawn account today
+*
+    IF YR.ACCOUNT<AC.ACCOUNT.OFFICER> <> "" THEN
+        IF YR.OD.ACCOUNT<AC.OD.ACCOUNT.OFFICER> <> YR.ACCOUNT<AC.ACCOUNT.OFFICER> THEN
+            YR.OD.ACCOUNT<AC.OD.ACCOUNT.OFFICER> = YR.ACCOUNT<AC.ACCOUNT.OFFICER>
+            OFFICER.CHANGE = 1
+        END
+    END ELSE
+        customerId = YR.ACCOUNT<AC.CUSTOMER>
+        customerAccountOfficer = ''
+        * getting the ACCOUNT.OFFICER from the customer
+        CALL CustomerService.getAccountOfficer(customerId, customerAccountOfficer)
+        IF ETEXT THEN
+            TEXT = "MISSING FILE=F.CUSTOMER ID= ":YR.ACCOUNT<AC.CUSTOMER>
+            GOTO FATAL.ERROR
+        END
+        YACCT.OFF = customerAccountOfficer<AccountOfficer.accountOfficer>
+        IF YR.OD.ACCOUNT<AC.OD.ACCOUNT.OFFICER> <> YACCT.OFF THEN
+            YR.OD.ACCOUNT<AC.OD.ACCOUNT.OFFICER> = YACCT.OFF
+            OFFICER.CHANGE = 1
+        END
+    END
+    GOSUB CHECK.MOVED.TODAY
+    IF MOVED.TODAY = "" THEN
+        IF YR.OD.ACCOUNT<AC.OD.CLRD.BAL.LIMIT> = YOPEN.CLEARED.BAL THEN
+            IF YR.OD.ACCOUNT<AC.OD.MOVED.NARR> <> "NOT MOVED" THEN
+                YR.OD.ACCOUNT<AC.OD.MOVED.NARR> = "NOT MOVED"
+                GOSUB WRITE.ACCOUNT.OVERDRAWN
+            END
+        END ELSE
+            GOTO CHECK.CLEARED.BAL:
+        END
+        *
+        IF OFFICER.CHANGE THEN
+            GOSUB WRITE.ACCOUNT.OVERDRAWN
+        END
+        GOTO PROGRAM.EXIT
+    END
+*
+* Check if the account is still overdrawn and,if so,has the overdraft
+* increased or decreased.
+*
+*
+    IF YOPEN.ACTUAL.BAL = YR.OD.ACCOUNT<AC.OD.ACT.BAL.TOT.OUT> AND YOPEN.CLEARED.BAL = YR.OD.ACCOUNT<AC.OD.CLRD.BAL.LIMIT> THEN
+        YR.OD.ACCOUNT<AC.OD.DATE.LAST.MOVE> = R.DATES(1)
+        YR.OD.ACCOUNT<AC.OD.MOVED.NARR> = "MOVED"
+        GOSUB WRITE.ACCOUNT.OVERDRAWN
+        *
+        IF OFFICER.CHANGE THEN
+            GOSUB WRITE.ACCOUNT.OVERDRAWN
+        END
+        GOTO PROGRAM.EXIT
+        *
+    END
+    IF YOPEN.ACTUAL.BAL >= 0 AND YR.OD.ACCOUNT<AC.OD.ACT.BAL.TOT.OUT> < 0 THEN
+        ACT.BAL.OD.CLRD= "Y"
+        GOTO CHECK.CLEARED.BAL
+    END
+*
+    IF YOPEN.ACTUAL.BAL < 0 AND YR.OD.ACCOUNT<AC.OD.ACT.BAL.TOT.OUT> >= 0 THEN
+        NEW.ACT.BAL.OD = "Y"
+        GOSUB UPDATE.ACCT.OD
+        NEW.ACT.BAL.OD = ""
+        IF OFFICER.CHANGE THEN
+            GOSUB WRITE.ACCOUNT.OVERDRAWN
+        END
+        GOTO PROGRAM.EXIT
+    END
+*
+    IF YOPEN.ACTUAL.BAL < 0 AND YR.OD.ACCOUNT<AC.OD.ACT.BAL.TOT.OUT> < 0 AND YOPEN.ACTUAL.BAL < YR.OD.ACCOUNT<AC.OD.ACT.BAL.TOT.OUT> THEN
+        ACT.BAL.OD.INCR= "Y"
+        GOSUB UPDATE.ACCT.OD
+        ACT.BAL.OD.INCR = ""
+        *
+        IF OFFICER.CHANGE THEN
+            GOSUB WRITE.ACCOUNT.OVERDRAWN
+        END
+        GOTO PROGRAM.EXIT
+        *
+    END
+    IF YOPEN.ACTUAL.BAL < 0 AND YR.OD.ACCOUNT<AC.OD.ACT.BAL.TOT.OUT> < 0 AND YOPEN.ACTUAL.BAL > YR.OD.ACCOUNT<AC.OD.ACT.BAL.TOT.OUT> THEN
+        ACT.BAL.OD.DECR= "Y"
+        GOSUB UPDATE.ACCT.OD
+        ACT.BAL.OD.DECR = ""
+        *
+        IF OFFICER.CHANGE THEN
+            GOSUB WRITE.ACCOUNT.OVERDRAWN
+        END
+        GOTO PROGRAM.EXIT
+        *
+    END
+*****************
+CHECK.CLEARED.BAL:
+******************
+    GOSUB GET.OPEN.CLEARED.BAL
+    IF ACT.BAL.OD.CLRD = "Y" THEN
+        IF YOPEN.CLEARED.BAL < 0 THEN
+            NEW.CLRD.BAL.OD = "Y"
+            ACT.BAL.OD.CLRD = ""
+        END
+        GOSUB UPDATE.ACCT.OD
+        NEW.CLRD.BAL.OD = ""
+        ACT.BAL.OD.CLRD = ""
+        *
+        IF OFFICER.CHANGE THEN
+            GOSUB WRITE.ACCOUNT.OVERDRAWN
+        END
+        GOTO PROGRAM.EXIT
+        *
+    END
+*
+    IF YOPEN.CLEARED.BAL >= 0 AND YR.OD.ACCOUNT<AC.OD.CLRD.BAL.LIMIT> < 0 THEN
+        CLRD.BAL.OD.CLRD= "Y"
+        GOSUB UPDATE.ACCT.OD
+        CLRD.BAL.OD.CLRD = ""
+        IF OFFICER.CHANGE THEN
+            GOSUB WRITE.ACCOUNT.OVERDRAWN
+        END
+        GOTO PROGRAM.EXIT
+    END
+*
+    IF YOPEN.CLEARED.BAL < 0 AND YR.OD.ACCOUNT<AC.OD.CLRD.BAL.LIMIT> >= 0 THEN
+        NEW.CLRD.BAL.OD= "Y"
+        GOSUB UPDATE.ACCT.OD
+        NEW.CLRD.BAL.OD = ""
+        *
+        IF OFFICER.CHANGE THEN
+            GOSUB WRITE.ACCOUNT.OVERDRAWN
+        END
+        GOTO PROGRAM.EXIT
+        *
+    END
+*
+    IF YOPEN.CLEARED.BAL < 0 AND YR.OD.ACCOUNT<AC.OD.CLRD.BAL.LIMIT> < 0 AND YOPEN.CLEARED.BAL < YR.OD.ACCOUNT<AC.OD.CLRD.BAL.LIMIT> THEN
+        CLRD.BAL.OD.INCR= "Y"
+        GOSUB UPDATE.ACCT.OD
+        CLRD.BAL.OD.INCR = ""
+        *
+        IF OFFICER.CHANGE THEN
+            GOSUB WRITE.ACCOUNT.OVERDRAWN
+        END
+        GOTO PROGRAM.EXIT
+        *
+    END
+*
+    IF YOPEN.CLEARED.BAL < 0 AND YR.OD.ACCOUNT<AC.OD.CLRD.BAL.LIMIT> < 0 AND YOPEN.CLEARED.BAL > YR.OD.ACCOUNT<AC.OD.CLRD.BAL.LIMIT> THEN
+        CLRD.BAL.OD.DECR= "Y"
+        GOSUB UPDATE.ACCT.OD
+        CLRD.BAL.OD.DECR = ""
+        *
+        IF OFFICER.CHANGE THEN
+            GOSUB WRITE.ACCOUNT.OVERDRAWN
+        END
+        GOTO PROGRAM.EXIT
+        *
+    END
+    GOSUB GET.ONLINE.CLEARED.BAL
+    IF YOPEN.CLEARED.BAL = onlineClearedBal<Balance.onlineClearedBal> THEN
+        GOSUB UPDATE.OD.BALS
+        IF OFFICER.CHANGE THEN
+            GOSUB WRITE.ACCOUNT.OVERDRAWN
+        END
+        GOTO PROGRAM.EXIT
+    END
+*
+    GOSUB GET.OPEN.CLEARED.BAL
+
+    IF OFFICER.CHANGE THEN
+        GOSUB WRITE.ACCOUNT.OVERDRAWN
+    END
+    GOTO PROGRAM.EXIT
+*
+**********************
+CREATE.ACCT.OD.RECORD:
+**********************
+*
+* Check if an account which has been flagged as a new overdraft
+* today is in fact still overdrawn.It may have gone into credit as a
+* result of entries generated during the system wide end of day.
+*
+    IF (YOPEN.ACTUAL.BAL >= 0 AND YOPEN.CLEARED.BAL >= 0) OR YR.ACCOUNT<AC.LIMIT.REF> <> "" THEN
+        CALL F.DELETE(FN.EXCESS.OD.CUMUL,YID.ACCT)
+        RETURN
+    END
+*
+    YR.OD.ACCOUNT<AC.OD.LIMIT.NARRATIVE> = ""
+    IF YR.ACCOUNT<AC.ACCOUNT.OFFICER> <> "" THEN
+        YR.OD.ACCOUNT<AC.OD.ACCOUNT.OFFICER> = YR.ACCOUNT<AC.ACCOUNT.OFFICER>
+    END ELSE
+
+        customerKey = YR.ACCOUNT<AC.CUSTOMER>
+        custAccountOfficer = ''
+        * getting the ACCOUNT.OFFICER from the customer
+        CALL CustomerService.getAccountOfficer(customerKey, custAccountOfficer)
+        IF ETEXT THEN
+            TEXT = "MISSING FILE=F.CUSTOMER ID= ":YR.ACCOUNT<AC.CUSTOMER>
+            GOTO FATAL.ERROR
+        END
+        YACCT.OFF = custAccountOfficer<AccountOfficer.accountOfficer>
+        YR.OD.ACCOUNT<AC.OD.ACCOUNT.OFFICER> = YACCT.OFF
+    END
+    YR.OD.ACCOUNT<AC.OD.CUSTOMER> = YR.ACCOUNT<AC.CUSTOMER>
+    YR.OD.ACCOUNT<AC.OD.CURRENCY> = YR.ACCOUNT<AC.CURRENCY>
+    YR.OD.ACCOUNT<AC.OD.CLRD.BAL.LIMIT> = YOPEN.CLEARED.BAL
+    YR.OD.ACCOUNT<AC.OD.ACT.BAL.TOT.OUT> = YOPEN.ACTUAL.BAL
+    YR.OD.ACCOUNT<AC.OD.DATE.FIRST.OD> = R.DATES(1)
+    YR.OD.ACCOUNT<AC.OD.DATE.LAST.MOVE> = R.DATES(1)
+    IF YR.OD.ACCOUNT<AC.OD.ACT.BAL.TOT.OUT> <> "" THEN
+        IF YR.OD.ACCOUNT<AC.OD.ACT.BAL.TOT.OUT> < 0 THEN
+            YR.OD.ACCOUNT<AC.OD.OD.EXCESS.NARR> = "UNAUTHORISED OVERDRAFT"
+        END ELSE
+            YR.OD.ACCOUNT<AC.OD.OD.EXCESS.NARR> = "TECHNICAL.OVERDRAFT"
+        END
+    END
+    YR.OD.ACCOUNT<AC.OD.MOVED.NARR> = "NEW"
+*
+************************
+WRITE.ACCOUNT.OVERDRAWN:
+************************
+    CALL F.WRITE(FN.ACCOUNT.OVERDRAWN,YID.ACCT,YR.OD.ACCOUNT)
+    OFFICER.CHANGE = ''
+    RETURN
+**************************************************************************************************
+GET.ACCOUNT.BALANCES:
+********************
+    BALANCE.DATE = R.DATES(EB.DAT.TODAY)
+    YBALANCE = ""
+    CR.MVMT = ""
+    DR.MVMT = ""
+    ERR = ""
+    CALL EB.GET.ACCT.BALANCE(YID.ACCT,YR.ACCOUNT,"BOOKING",BALANCE.DATE,"",YBALANCE,CR.MVMT,DR.MVMT,ERR)
+**get balance using service routine.
+    IF ENT.TODAY.UPD THEN
+        GOSUB GET.OPEN.CLEARED.BAL
+        YOPEN.CLEARED.BAL = openClearedBal<Balance.openClearedBal>
+    END ELSE
+        GOSUB GET.ONLINE.CLEARED.BAL
+        YOPEN.CLEARED.BAL = onlineClearedBal<Balance.onlineClearedBal>
+    END
+    RETURN
+****************************************************************************************************
+GET.OPEN.CLEARED.BAL:
+*--------------------
+    openClearedBal = ''
+    CALL AccountService.getOpenClearedBalance(accountKey, openClearedBal, response)
+    RETURN
+****************************************************************************************************
+GET.ONLINE.CLEARED.BAL:
+*--------------------
+    onlineClearedBal = ''
+    CALL AccountService.getOnlineClearedBalance(accountKey, onlineClearedBal, response)
+    RETURN
+****************************************************************************************************
+
+
+UPDATE.ACCT.OD:
+***************
+    BEGIN CASE
+        CASE ACT.BAL.OD.CLRD = "Y" OR CLRD.BAL.OD.CLRD = "Y"
+            YR.OD.ACCOUNT<AC.OD.OD.EXCESS.NARR> = "OUT OF OVERDRAFT"
+            YR.OD.ACCOUNT<AC.OD.MOVED.NARR> = "CLEARED"
+            CALL F.WRITE(FN.CLEARED.OD,YID.ACCT,"")
+        CASE NEW.ACT.BAL.OD = "Y"
+            YR.OD.ACCOUNT<AC.OD.OD.EXCESS.NARR> = "UNAUTHORISED OVERDRAFT"
+        CASE ACT.BAL.OD.INCR = "Y"
+            INC.DEC.AMT = YOPEN.ACTUAL.BAL-YR.OD.ACCOUNT<AC.OD.ACT.BAL.TOT.OUT>
+            YR.OD.ACCOUNT<AC.OD.OD.EXCESS.NARR> = "OVERDRAFT INCREASED BY ":INC.DEC.AMT
+        CASE ACT.BAL.OD.DECR = "Y"
+            INC.DEC.AMT = YR.OD.ACCOUNT<AC.OD.ACT.BAL.TOT.OUT>-YOPEN.ACTUAL.BAL
+            YR.OD.ACCOUNT<AC.OD.OD.EXCESS.NARR> = "OVERDRAFT DECREASED BY ":INC.DEC.AMT
+        CASE NEW.CLRD.BAL.OD = "Y"
+            YR.OD.ACCOUNT<AC.OD.OD.EXCESS.NARR> = "TECHNICAL OVERDRAFT"
+        CASE CLRD.BAL.OD.INCR = "Y"
+            INC.DEC.AMT = YOPEN.CLEARED.BAL-YR.OD.ACCOUNT<AC.OD.CLRD.BAL.LIMIT>
+            YR.OD.ACCOUNT<AC.OD.OD.EXCESS.NARR> = "TECHNICAL OVERDRAFT INCREASED BY ":INC.DEC.AMT
+        CASE CLRD.BAL.OD.DECR = "Y"
+            INC.DEC.AMT = YR.OD.ACCOUNT<AC.OD.CLRD.BAL.LIMIT>-YOPEN.CLEARED.BAL
+            YR.OD.ACCOUNT<AC.OD.OD.EXCESS.NARR> = "TECHNICAL OVERDRAFT DECREASED BY ":INC.DEC.AMT
+    END CASE
+***************
+UPDATE.OD.BALS:
+***************
+    YR.OD.ACCOUNT<AC.OD.CLRD.BAL.LIMIT> = YOPEN.CLEARED.BAL
+    YR.OD.ACCOUNT<AC.OD.ACT.BAL.TOT.OUT> = YOPEN.ACTUAL.BAL
+    YR.OD.ACCOUNT<AC.OD.DATE.LAST.MOVE> = R.DATES(1)
+    IF NEW.ACT.BAL.OD = "Y" OR NEW.CLRD.BAL.OD = "Y" THEN
+        YR.OD.ACCOUNT<AC.OD.MOVED.NARR> = "CHANGED"
+    END ELSE
+        YR.OD.ACCOUNT<AC.OD.MOVED.NARR> = "MOVED"
+    END
+    IF ACT.BAL.OD.CLRD = "Y" OR CLRD.BAL.OD.CLRD = "Y" THEN
+        YR.OD.ACCOUNT<AC.OD.MOVED.NARR> = "CLEARED"
+    END
+    GOSUB WRITE.ACCOUNT.OVERDRAWN
+    RETURN
+*********************
+CHECK.MOVED.TODAY:
+*********************
+    CALL EB.READ.CONTRACT.BALANCES(YID.ACCT, CONTRACT.DETAILS,'','')
+    IF CONTRACT.DETAILS<ECB.LAST.AC.BAL.UPD> EQ TODAY THEN
+        MOVED.TODAY = "Y"
+    END ELSE
+        MOVED.TODAY = ""
+    END
+    RETURN
+*************************************************************************
+FATAL.ERROR:
+    CALL FATAL.ERROR("AC.ACCT.OVERDRAWN")
+    RETURN
+**************************************************************************
+PROGRAM.EXIT:
+    RETURN
+    END
+

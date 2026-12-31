@@ -1,0 +1,470 @@
+* Version n dd/mm/yy  GLOBUS Release No. G12.1.02 05/02/02
+*-----------------------------------------------------------------------------
+* <Rating>-47</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE DX.CREATE.FOREX.TRADE(PRI.TXNS, SEC.TXN, PRI.TXN.RECS, SEC.TXN.REC, FX.TRADE.ID, RETURN.CODE)
+
+***********************************************************************
+*
+* Routine to create a FOREX trade on exercise of a Derivatives FX
+* option.
+*
+*  IN      PRI.TXNS - list of primary transaction record id's
+*  IN      SEC.TXN - secondary transaction record id
+*  IN      PRI.TXN.RECS - primary DX.TRANSACTION format recs (LOWERED)
+*  IN      SEC.TXN.REC - secondary DX.TRANSACTION format rec
+*  OUT     FX.TRADE.ID - ID(s) of FOREX record generated
+*  OUT     RETURN.CODE - set if an error is encountered
+*
+* Assumptions - DX.ORD.CROSSVAL and DX.TRA.CROSSVAL can allow
+* FX OTC trade/order entry to be broker/client(s) vs. own book. This creates
+* two FOREX deals to replicate 'counterparty vs treasury' format of FOREX.
+* If FX OTC is between a client (or broker) and an 'own book' customer, only
+* one FOREX deal is generated. I.e. do not create forex trades for own book
+* clients.
+*
+************************************************************************
+* Modifications:
+*
+* 22/08/02 - GLOBUS_BG_100001877
+*            Allow OTC Forex customer v broker deals (creating 2 FOREX trades)
+*
+* 06/06/03 - GLOBUS_CI_10009712
+*            Currency option exercise- FX trade posting backwards
+*
+* 09/09/03 - CI_10012460
+*            Fix for FX deal created in the wrong direction during assignment.
+*
+* 16/04/04 - CI_10018918
+*          - Problem in creation of underlying trades,
+*          - when an exercise/ assignment closeout is made
+*
+* 20/09/04 - CI_10023295
+*          - Change where "RECORD NOT FOUND" is used for checking.
+*
+* 11/05/07 - CI_10049011
+*            Update Link reference while creating FOREX TRADE.
+*
+* 07/09/07 - CI_10051253
+*            derivatives creation of FX on Hold in T24r06.004 site ATF bank Kazachstan
+*            BUY and SELL amt are defaulted wrogly irrespective of currency
+*
+* 18/08/08 - CI_10057364
+*            Generation of incorrect FX deal during option exercise.
+*
+* 09/01/09 - BG_100021563 - aleggett@temenos.com
+*            FX deal reference not reported in browser (Ref TTS0905182)
+*
+* 15/01/09 - BG_100021615 - aleggett@temenos.com
+*            FX deal being written on validate due to JOURNAL.UPDATE
+*            Also, don't display confirmation about deal being created
+*            if only validating!
+*            (Ref: TTS0905181).
+*
+* 15/05/09 - BG_100023638
+*            Wrong Forex ID from DX.CLOSEOUT once it set to Unique in AUTO.ID.START
+*
+*********************************************************************
+
+
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_DX.COMMON
+    $INSERT I_F.DX.CONTRACT.MASTER
+    $INSERT I_F.DX.TRANSACTION
+    $INSERT I_F.DX.TRADE
+*$INSERT I_F.DX.PARAMETER
+    $INSERT I_F.USER
+    $INSERT I_F.FOREX
+    $INSERT I_F.DATES
+    $INSERT I_F.SEC.ACC.MASTER
+    $INSERT I_GTS.COMMON
+*************************************************************
+
+    GOSUB INITIALISE
+
+    GOSUB MAIN.PROCESS
+
+    RETURN
+
+*************************************************************************
+*----------
+INITIALISE:
+*----------
+
+    CU.DEAL.BOOK = '' ; BR.DEAL.BOOK = '' ; P.CU.DEAL.BOOK = ''
+    THIS.TXN = ''
+    FX.TRADE.ID = ''          ;* Returned list of Forex Trade IDs.
+*
+    CUST.NO = ''
+*
+    FN.FOREX = 'F.FOREX'
+    F.FOREX = ''
+    CALL OPF(FN.FOREX, F.FOREX)
+
+    FN.FOREX$NAU = 'F.FOREX$NAU'
+    F.FOREX$NAU = ''
+    CALL OPF(FN.FOREX$NAU, F.FOREX$NAU)
+
+    FN.FOREX$HIS = 'F.FOREX$HIS'
+    F.FOREX$HIS = ''
+    CALL OPF(FN.FOREX$HIS, F.FOREX$HIS)
+*
+*      FN.DX.PARAMETER = 'F.DX.PARAMETER'
+*      F.DX.PARAMETER = ''
+*      CALL OPF(FN.DX.PARAMETER, F.DX.PARAMETER)
+
+    ER = ''
+*      R.DX.PARAMETER = ''
+*      CALL F.READ(FN.DX.PARAMETER, 'SYSTEM', R.DX.PARAMETER, F.DX.PARAMETER, ER)
+
+    FN.DX.CONTRACT.MASTER = 'F.DX.CONTRACT.MASTER'
+    F.DX.CONTRACT.MASTER = ''
+    CALL OPF(FN.DX.CONTRACT.MASTER, F.DX.CONTRACT.MASTER)
+*
+    FN.DX.TRANSACTION = 'F.DX.TRANSACTION'
+    F.DX.TRANSACTION = ''
+    CALL OPF(FN.DX.TRANSACTION, F.DX.TRANSACTION)
+
+* Validate arguments and read TRANSACTION records if not passed
+
+    NO.OF.PRI.TXNS = DCOUNT(PRI.TXNS, VM)         ;* CI_10018918
+    IF NOT(PRI.TXN.RECS) THEN
+        GOSUB validatePriTxns
+    END
+
+    IF NOT(SEC.TXN.REC) THEN
+        GOSUB validateSecTxn
+    END
+
+    ID.DXCM = SEC.TXN.REC<DX.TX.CONTRACT.CODE>
+    R.DXCM = ''
+    ER = ''
+    CALL F.READ(FN.DX.CONTRACT.MASTER, ID.DXCM, R.DXCM, F.DX.CONTRACT.MASTER, ER)
+    IF ER THEN
+        TEXT = 'DX.CREATE.FOREX.TRADE - MISSING DX CONTRACT $':@FM:ID.DXCM
+        GOSUB RAISE.ERROR
+    END
+
+* These variables are used in the subroutine EXCHRATE
+
+    CCY.ID = ''
+    BUY.CCY = ''
+
+    FOREX.TRADE.KEY = ''
+*
+* Initialise any common variables.
+*
+
+    RETURN
+   
+*-----------------------------------------------------------------------------
+*** <region name= validatePriTxns>
+*** <desc>Validate the Primary Transactions</desc>
+validatePriTxns:
+
+    IF PRI.TXNS THEN
+        FOR PRI.TXN.CNT = 1 TO NO.OF.PRI.TXNS
+            PRI.TXN.ID = PRI.TXNS<PRI.TXN.CNT>
+            R.TRANSACTION = ''
+            ER = ''
+            CALL F.READ(FN.DX.TRANSACTION,PRI.TXN.ID,R.TRANSACTION,F.DX.TRANSACTION,ER)
+            IF ER THEN
+                TEXT = 'MISSING DX.TRANSACTION &':@FM:PRI.TXN.ID
+                GOSUB RAISE.ERROR
+            END
+            PRI.TXN.RECS<PRI.TXN.CNT> = LOWER(R.TRANSACTION)
+        NEXT PRI.TXN.CNT
+    END ELSE
+        TEXT = 'DX.CREATE.FOREX.TRADE - NO PRI TRANSACTIONS OR IDS'
+        GOSUB RAISE.ERROR
+    END
+
+    RETURN
+   
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= validateSecTxn>
+*** <desc>Validate the Secondary Transaction</desc>
+validateSecTxn:
+
+    IF SEC.TXN THEN
+        R.TRANSACTION = ''
+        ER = ''
+        CALL F.READ(FN.DX.TRANSACTION,SEC.TXN,R.TRANSACTION,F.DX.TRANSACTION,ER)
+        IF ER THEN
+            TEXT = 'DX.CREATE.FOREX.TRADE - MISSING DX.TRANSACTION &':@FM:PRI.TXN.ID
+            GOSUB RAISE.ERROR
+        END
+        SEC.TXN.REC = R.TRANSACTION
+    END ELSE
+        TEXT = 'DX.CREATE.FOREX.TRADE - NO SEC TRANSACTIONS OR IDS'
+        GOSUB RAISE.ERROR
+    END
+
+    RETURN
+
+*** </region>
+**********************************************************
+*-------------
+MAIN.PROCESS:
+*------------
+*     Only create Forex Trade if customer is broker or client (ie non own-book)
+
+    FOR TXNCNT = 1 TO NO.OF.PRI.TXNS UNTIL ER
+
+        THIS.TXN = RAISE(PRI.TXN.RECS<TXNCNT>)
+        GOSUB CHECK.IF.OWN.BOOK
+
+        IF NOT(OWN.BOOK) THEN
+            FOREX.TRADE.KEY = ''     ; *CI_10018918
+            GOSUB BUILD.FOREX.TRADE
+
+            IF NOT(ER) THEN
+                GOSUB CREATE.FOREX.TRADES
+            END ELSE
+                RETURN.CODE = ER
+            END
+        END
+
+    NEXT TXNCNT
+
+    THIS.TXN = SEC.TXN.REC
+    GOSUB CHECK.IF.OWN.BOOK
+    IF NOT(OWN.BOOK) THEN
+        FOREX.TRADE.KEY = ''
+        GOSUB BUILD.FOREX.TRADE
+        IF NOT(ER) THEN
+            GOSUB CREATE.FOREX.TRADES
+        END ELSE
+            RETURN.CODE = ER
+        END
+    END
+
+    RETURN
+**********************************************************
+*-----------------
+CHECK.IF.OWN.BOOK:
+*-----------------
+
+    DEALER.BOOK = ''
+    THIS.PORT.CUST.ID = THIS.TXN<DX.TX.PORT.CUST.ID>
+    IF FIELD(THIS.PORT.CUST.ID, "-", 2) THEN
+        TMP.CHECKFILE = "SEC.ACC.MASTER":FM:SC.SAM.DEALER.BOOK
+        ETEXT = ''
+        CALL DBR(TMP.CHECKFILE,THIS.PORT.CUST.ID,DEALER.BOOK)
+    END
+    IF DEALER.BOOK THEN
+        OWN.BOOK = @TRUE
+    END ELSE
+        OWN.BOOK = @FALSE
+    END
+
+    RETURN
+**********************************************************
+*-----------------
+BUILD.FOREX.TRADE:
+*-----------------
+
+    R.FOREX.TRADE = ''
+    IF FOREX.TRADE.KEY ELSE
+        GOSUB GET.NEXT.KEY
+    END
+    IF NOT(ER) THEN
+        GOSUB UPDATE.COMMON.DET
+    END
+*
+    RETURN
+*****************************************************
+*-------------------
+CREATE.FOREX.TRADES:
+*-------------------
+    YTEXT = ''
+    IF PHNO = 0 THEN
+        YTEXT = '        CREATING FOREX TRADES '
+        CALL TXT(YTEXT)
+    END
+
+    IF INDEX(TTYPE,"GUI",1) = 0 AND NOT(GTSACTIVE) THEN    ;* GB9700777 tidy up message
+        RTN = ",   PRESS <CR> "
+        CALL TXT(RTN)
+
+        YTEXT = ''
+        YTEXT := FOREX.TRADE.KEY
+        YTEXT := RTN
+        YT = '' ; YN = '1'
+    END ELSE
+        YTEXT := FOREX.TRADE.KEY
+        YT = '' ; YT<2> = 'YES' ; YN = '3'
+    END
+    YC = 8 ; YL = 22
+
+    IF INDEX(TTYPE,"GUI",1) = 0 THEN
+        IF NOT(GTSACTIVE) THEN
+            CALL TXTINP(YTEXT,YC,YL,YN,YT)
+        END ELSE
+* Don't give the FX id if just validating in browser as the txn will roll back
+            IF OFS$OPERATION # 'VALIDATE' THEN
+                RTN = " Created Successfully"
+                CALL TXT(RTN)
+                TEXT = YTEXT:RTN
+                CALL REM
+            END
+            COMI = ''
+        END
+    END ELSE
+        TEXT = YTEXT
+        CALL REM
+        COMI = ''
+    END
+*
+    CALL STANDARD.DISPLAY
+
+    CONVERT '@@@@' TO '' IN R.FOREX.TRADE
+    R.TRD = ''
+    FOR CT = 1 TO FX.AUDIT.DATE.TIME
+        R.TRD<CT> = R.FOREX.TRADE<CT>
+    NEXT CT
+*
+*
+    CALL F.WRITE('F.FOREX$NAU',FOREX.TRADE.KEY,R.TRD)
+
+    FX.TRADE.ID<1,-1> = FOREX.TRADE.KEY
+
+    RETURN
+************************************************************
+*------------
+GET.NEXT.KEY:
+*------------
+*
+        YFUNCTION = V$FUNCTION
+        YFULL.FNAME = FULL.FNAME
+        YPGM.TYPE = PGM.TYPE
+        COMI = ''
+        YBASEID = ''
+        FULL.FNAME = FN.FOREX
+        V$FUNCTION = 'I'
+        ID.N = '16' ; ID.T = 'S'
+        PGM.TYPE = '.IDA' ; YTYPE = 'F'
+        THE.APPLICATION = 'FOREX'                                               ;*BG_100023638 S
+        THE.NEXT.ID = ''
+        CALL EB.GET.NEXT.FIN.APPLICATION.ID(THE.APPLICATION,'',THE.NEXT.ID)
+*
+        FULL.FNAME = YFULL.FNAME
+        V$FUNCTION = YFUNCTION
+        PGM.TYPE = YPGM.TYPE
+        JUL.PROCESSDATE = R.DATES(EB.DAT.JULIAN.DATE)[3,5]
+        IF LEN(THE.NEXT.ID) <= 5 THEN
+            THE.NEXT.ID = "FX":JUL.PROCESSDATE:FMT(THE.NEXT.ID,"5'0'R")
+        END ELSE
+            IF LEN(THE.NEXT.ID) = 10 THEN
+                THE.NEXT.ID = "FX":THE.NEXT.ID
+            END
+        END
+        IF THE.NEXT.ID[1,2] NE 'FX' THEN
+            THE.NEXT.ID[1,2] = 'FX'
+        END
+        R.FOREX = ''
+   
+        FOREX.TRADE.KEY = THE.NEXT.ID                                           ;*BG_100023638 E
+   
+
+*
+
+
+    RETURN
+   
+*Check for FOREX key has been removed as it is already done in EB.GET.NEXT.FIN.APPLICATION.ID subroutine
+*** </region>
+*******************************************************
+*---------------------
+UPDATE.COMMON.DET:
+*---------------------
+*
+    R.FOREX.TRADE<FX.DEAL.TYPE> = 'SP'  ;* Only spot deals
+    R.FOREX.TRADE<FX.DEALER.DESK> = THIS.TXN<DX.TX.DEALER.DESK>
+    R.FOREX.TRADE<FX.CURRENCY.MARKET> = THIS.TXN<DX.TX.CURRENCY.MARKET>
+
+    R.FOREX.TRADE<FX.COUNTERPARTY> = THIS.TXN<DX.TX.CUSTOMER>
+    R.FOREX.TRADE<FX.LINK.REFERENCE> = THIS.TXN<DX.TX.SOURCE.ID>     ; * CI_10049011 - S/E
+
+    R.FOREX.TRADE<FX.DEAL.SUB.TYPE> = ''
+    R.FOREX.TRADE<FX.BROKER> = ''
+
+    CONTRACT.SIZE = R.DXCM<DX.CM.CONTRACT.SIZE>
+* Amount of currency bought = no of lots * contract size.
+* Use the strike price as the underlying exchange rate.
+
+    NO.OF.LOTS = THIS.TXN<DX.TX.LOTS>
+
+    CALL.PUT = THIS.TXN<DX.TX.CALL.PUT>
+    BUY.SELL = THIS.TXN<DX.TX.BUY.SELL>
+
+* Delivery ccy is what a Call option buyer is receiving in exchange for contract ccy
+
+    BEGIN CASE
+* CI_10012460
+    CASE (CALL.PUT = "PUT" AND BUY.SELL = "BUY") OR (CALL.PUT = "CALL" AND BUY.SELL = "SELL")
+        BOUGHT.AMT = NO.OF.LOTS * CONTRACT.SIZE                                               ;* ;* CI_10057364 -S
+        R.FOREX.TRADE<FX.AMOUNT.BOUGHT> = BOUGHT.AMT                                             ;* CI_10057364 -E
+        R.FOREX.TRADE<FX.CURRENCY.BOUGHT> = R.DXCM<DX.CM.DELIVERY.CURRENCY>
+        R.FOREX.TRADE<FX.CURRENCY.SOLD> = R.DXCM<DX.CM.CURRENCY>
+        SPOT.RATE = THIS.TXN<DX.TX.STRIKE>
+        R.FOREX.TRADE<FX.SPOT.RATE> = SPOT.RATE
+    CASE 1
+        SOLD.AMT = NO.OF.LOTS * CONTRACT.SIZE                                                    ;* CI_10057364 -S
+        R.FOREX.TRADE<FX.AMOUNT.SOLD> = SOLD.AMT                                                 ;* CI_10057364 -E
+        R.FOREX.TRADE<FX.CURRENCY.SOLD> = R.DXCM<DX.CM.DELIVERY.CURRENCY>
+        R.FOREX.TRADE<FX.CURRENCY.BOUGHT> = R.DXCM<DX.CM.CURRENCY>
+        SPOT.RATE = THIS.TXN<DX.TX.STRIKE>
+        R.FOREX.TRADE<FX.SPOT.RATE> = SPOT.RATE
+    END CASE
+    X = OCONV(DATE(),'D4-')
+    TIME.STAMP = TIMEDATE()
+    DATE.TIME = X[9,2]:X[1,2]:X[4,2]:TIME.STAMP[1,2]:TIME.STAMP[4,2]
+    R.FOREX.TRADE<FX.RECORD.STATUS> = 'IHLD'
+    R.FOREX.TRADE<FX.CURR.NO> = '1'
+    R.FOREX.TRADE<FX.INPUTTER> = TNO:'_':OPERATOR
+    R.FOREX.TRADE<FX.DATE.TIME> = DATE.TIME
+    R.FOREX.TRADE<FX.CO.CODE> = ID.COMPANY
+    R.FOREX.TRADE<FX.DEPT.CODE> = R.USER<EB.USE.DEPARTMENT.CODE>
+
+    RETURN
+***********************************************************
+*-------------
+CALC.EXCHRATE:
+*-------------
+*
+    Y3="" ; Y5="" ; Y6="" ; RET.CODE="" ;
+    E="" ; ETEXT=""
+    CALL EXCHRATE(CCY.MKT,CCY1,AMT1,CCY2,AMT2,Y3,EX.RATE,Y5,Y6,RET.CODE)
+    IF ETEXT > "" THEN
+       TEXT = ETEXT
+       GOSUB RAISE.ERROR
+    END
+   
+    IF RET.CODE<2> > "" THEN
+        TEXT="RATE OUT OF TOLERANCE BY ":RET.CODE<2>
+        GOSUB RAISE.ERROR
+    END
+*
+    RETURN
+*****************************************************************
+*----------
+RAISE.ERROR:
+*----------
+*
+    RETURN.CODE = TEXT
+    TEXT = ''
+    GOTO PROGRAM.ABORT
+*
+    RETURN
+*
+**********************************************************
+PROGRAM.ABORT:
+*
+* Get out of dodge
+*
+    RETURN TO PROGRAM.ABORT
+    RETURN
+END

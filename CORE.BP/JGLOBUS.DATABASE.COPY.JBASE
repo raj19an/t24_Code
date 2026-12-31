@@ -1,0 +1,378 @@
+* Version 1 13/06/01  GLOBUS Release No. G13.1.00 31/10/02
+*-----------------------------------------------------------------------------
+* <Rating>474</Rating>
+*-----------------------------------------------------------------------------
+      PROGRAM JGLOBUS.DATABASE.COPY.JBASE
+*-------------------------------------------------------------------------------------------
+* The purpose of this program is to convert jBASE files to their DB2/ORACLE equivalent. The
+* Unix jBASE file is first renamed, the database table created, the records copied from the
+* original and then the original file deleted.
+*
+*-----------------------------------------------------------------------------
+      EXECUTE 'COMO ON JGLOBUS.DATABASE.COPY.JBASE.':@USERNO
+*
+      GOSUB INITIALISATION
+      GOSUB CHECK.RESUME                 ; * See if we're restarting after 'crash'
+      GOSUB COUNT.TOTAL.FILES
+      CRT 'Convert........':TOTAL.FILES:" files  ":TOTAL.SIZE:"mb"
+*
+      IF ARGUMENTS # "" THEN
+         YN = 'Y'
+      END ELSE
+         CRT 'Continue with conversion <default=Y> ': ; INPUT YN
+      END
+      YN = UPCASE(YN)
+      IF YN = 'N' THEN
+         GOTO PROGRAM.END
+      END
+
+      IF RESUME.OPTION # 3 THEN          ; * Look for starting point
+         CRT 'Resuming...........'
+      END
+      LOOP LIDX(LEVEL)+=1 WHILE LEVEL > 0          ; * get next file/directory in current directory
+         CURRENT.FILE = LDIR(LEVEL)<LIDX(LEVEL)>   ; * Name of file
+         CURRENT.PATH<LEVEL> = CURRENT.FILE        ; * And it's full path
+         DISPLAY.PATH = CURRENT.PATH
+         CONVERT @FM TO SLASH IN DISPLAY.PATH      ; * So it looks like a proper pathname
+         IF RESUME.OPTION # 3 AND R.RESUME THEN    ; * We're resuming
+            BEGIN CASE
+               CASE R.RESUME = DISPLAY.PATH AND RESUME.OPTION = 1      ; * Found it
+                  R.RESUME = ""          ; * Search no more - and process this file
+               CASE R.RESUME = DISPLAY.PATH AND RESUME.OPTION = 2      ; * Found it
+                  R.RESUME = "Skipping"  ; * Search no more but skip this file
+            END CASE
+         END
+         IF REPORT.FILES = "Y" AND R.RESUME = "" THEN        ; * Report the current file we're on
+            CRT DISPLAY.PATH
+         END
+         IF R.RESUME = "" THEN           ; * Don't write current file name if we're still searching
+            WRITE DISPLAY.PATH TO F.UFD, RESUME.KEY          ; * In case we abort
+         END
+         FILETYPE = ""                   ; * What are we dealing with here
+         IF CURRENT.FILE THEN            ; * In case we're at the end of the list
+            GOSUB CHECK.FILE.TYPE        ; * Directory/uvFile/flatfile
+         END
+         FILE.COUNT +=1                  ; * How many files have we processed
+         BEGIN CASE
+            CASE FILETYPE = 'UD'
+               GOSUB INCREMENT.LEVEL     ; * Go down one level
+               FILE.COUNT -=1            ; * Don't include directories in the file count
+            CASE FILETYPE = ""
+               GOSUB DECREMENT.LEVEL     ; * End of this directory - go back
+               FILE.COUNT -=1
+            CASE R.RESUME = 'Skipping'   ; * Found the starting point but skip to the next file
+               R.RESUME = ""             ; * process the next one
+            CASE R.RESUME                ; * Still searching
+               NULL
+            CASE FILETYPE = 'FLAT'
+            CASE FILETYPE = "DISTRIBUTED"
+               CRT FULL.PATH:' is a distributed file ...skipping'
+            CASE FILETYPE[1,1] = 'J'     ; * Proper file
+               GOSUB RENAME.CURRENT.FILE
+               GOSUB CREATE.TABLE
+               GOSUB COPY.JBASE.FILE     ; * Select read and copy
+               GOSUB DELETE.ORIGINAL.FILE
+         END CASE
+      REPEAT
+
+      GOSUB FINISH.CONVERSION            ; * Tidy up
+*
+      GOTO PROGRAM.END
+
+*--------------------------------------------------------------------
+INITIALISATION:
+*
+      DIM LDIR(50)                       ; * Holds 50 levels of directories
+      DIM LIDX(50)                       ; * And where you are in each level
+*
+      EXECUTE 'TERM 132'                 ; * Needs 132 output (if the terminal is set to 80 the output's a mess
+      CRT 'Convert jBASE files to DataBase Tables'
+      CRT '--------------------------------------'
+*
+      ARGUMENTS = @COMMAND[" ",2,99]     ; * Can be supplied with arguments on the command line
+      CONVERT ' ' TO @FM IN ARGUMENTS
+*
+      START.DIRECTORY = ARGUMENTS<1>
+      IF START.DIRECTORY = "" THEN
+         CRT 'Input starting directory ': ; INPUT START.DIRECTORY
+      END
+*
+      IF START.DIRECTORY = "" THEN
+         GOTO PROGRAM.END
+      END
+*
+      DATABASE.TYPE = ARGUMENTS<2>
+      IF DATABASE.TYPE = "" THEN
+         CRT 'Input database driver name GENORA, GENDB2, other ': ; INPUT DATABASE.TYPE
+      END
+      CREATE.TYPE = "TYPE": DATABASE.TYPE          ; * Hence CREATE-FILE xxxx TYPE=GENORA
+*
+      CREATE.OPTIONS = ARGUMENTS<3>
+      IF CREATE.OPTIONS = "" THEN
+         CRT 'Input additional CREATE-FILE options ': ; INPUT CREATE.OPTIONS
+      END
+      CREATE.OPTIONS = CREATE.TYPE:" ":CREATE.OPTIONS        ; * The full CREATE-FILE options
+*
+      IF ARGUMENTS # "" THEN
+         REPORTING.SLICE = -1
+      END ELSE
+         CRT 'Input reporting interval in minutes <default=1> ': ; INPUT REPORTING.SLICE
+      END
+      IF REPORTING.SLICE+0 = 0 THEN      ; * So it works for 0 or null
+         REPORTING.SLICE = 1
+      END
+      REPORTING.SLICE = REPORTING.SLICE * 60       ; * Convert to minutes
+*
+      IF ARGUMENTS # "" THEN
+         REPORT.FILES = 'Y'
+      END ELSE
+         CRT 'Report all file names as they are encountered Y/N <Default=N> ': ; INPUT REPORT.FILES
+      END
+      REPORT.FILES = UPCASE(REPORT.FILES)
+*
+      CURRENT.PATH = ""                  ; * Start from START.DIRECTORY
+      LDIR(1) = START.DIRECTORY          ; * Start at the very beginning
+      LEVEL = 1                          ; * At the first level
+      LIDX(1) = 0                        ; * The loop adds 1
+*
+      JTEMP = 'jTemp'                    ; * The name used for renaming the jBASE file.
+      SLASH = "/"                        ; * Unix
+      LAST.TIME = 0                      ; * Progress should be reported every N minutes - report immediately on start up
+      FILE.BUFFER = ""                   ; * Buffer to hold record data. Written to jxfer for converting to jBASE
+      DUMMY = @(0,0)                     ; * Suppress screen page prompts
+      TOTAL.BYTES = 0                    ; * Total number of bytes copied
+      START.TIME = TIME()                ; * For the calculation of the transfer rate
+      FILE.COUNT =0
+      RESUME.KEY = 'jCurrentFile'        ; * file in ufd which holds the last file processed
+
+      OPEN '.' TO F.UFD ELSE
+         CRT 'Unable to open ufd'
+         GOTO PROGRAM.END
+      END
+*
+      RETURN
+*---------------------------------------------------------------------
+CHECK.RESUME:
+*
+* Check is a 'current transfer' file is present in the UFD - if so then we're
+* resuming from a crash. Ask the user if he wants to start from the last file,
+* skip it and go on to the next, or just start again.
+*
+      RESUME.OPTION = 3                  ; * Default start all over again
+*
+      READ R.RESUME FROM F.UFD, RESUME.KEY ELSE
+         R.RESUME = ""
+      END
+*
+      IF R.RESUME THEN                   ; * Resuming
+         CRT 'The last conversion was terminated while processing ':R.RESUME
+         CRT 'You have three options:'
+         CRT '1 Resume the conversion from this file'
+         CRT '2 Resume the conversion but skip this file'
+         CRT '3 Start the whole conversion again'
+         CRT 'Input your choice <default=3> ': ; INPUT RESUME.OPTION
+         BEGIN CASE
+            CASE RESUME.OPTION = 1
+               CRT 'Resume conversion from ':R.RESUME
+            CASE RESUME.OPTION = 2
+               CRT 'Resume conversion skipping ':R.RESUME
+            CASE 1
+               CRT 'Start conversion again'
+               RESUME.OPTION = 3         ; * Default in case they entered rubbish
+               R.RESUME = ""             ; * Signal no resume to do
+         END CASE
+      END
+*
+      RETURN
+*---------------------------------------------------------------------
+COUNT.TOTAL.FILES:
+* Count the total number of files to be transferred - so we can give
+* a meaningful progress report
+*
+      CRT 'Counting the number of files in ':START.DIRECTORY
+      FIND.COMMAND = 'find ': SQUOTE(START.DIRECTORY): ' -type f -print > jFileList'
+      DATA FIND.COMMAND
+      EXECUTE 'sh'
+*
+      READ R.JFILELIST FROM F.UFD, 'jFileList' ELSE          ; * read in all the file names
+         CRT 'Unable to obtain the number of files to transfer'
+         CRT 'Proceeding...'
+         R.JFILELIST = ""
+      END
+*
+      DU.COMMAND = 'du -sk ':SQUOTE(START.DIRECTORY)
+      DATA DU.COMMAND
+      EXECUTE 'sh' CAPTURING TOTAL.SIZE
+      CONVERT CHAR(9) TO " " IN TOTAL.SIZE         ; * In case it's delimited by tab
+      TOTAL.SIZE = TOTAL.SIZE[" ",1,1]/1000        ; * Total size in mb
+      TOTAL.SIZE = INT(TOTAL.SIZE)
+      TOTAL.FILES = DCOUNT(R.JFILELIST,@FM)
+*
+      RETURN
+*---------------------------------------------------------------------
+CHECK.FILE.TYPE:
+* Determine which type of file we're dealing with. It could be a directory
+*
+      FULL.PATH = CURRENT.PATH           ; * Actual pointer with FMs
+      CONVERT @FM TO SLASH IN FULL.PATH
+*
+      OPEN FULL.PATH TO F.CURRENT.FILE THEN        ; * File
+         STATUS FSTAT FROM F.CURRENT.FILE ELSE FSTAT = ""
+         FILETYPE = FSTAT<21>
+         FILESIZE = FSTAT<6>
+         FILESEP = FSTAT<23>
+         FILEMODULO = FSTAT<22>
+*#        IF FSTAT<26> # "" THEN          ;* Eeek a distributed file (ignore this)
+*#            FILETYPE = 'DISTRIBUTED'
+*#        END
+      END ELSE
+         FILETYPE = 'FLAT'
+      END
+*
+      IF FILETYPE = "" THEN
+         FILETYPE = 'FLAT'               ; * Ie ignore it
+      END
+
+      PROGRESS = 'Current file ':FULL.PATH:' type ':FILETYPE
+      GOSUB PROGRESS.BAR
+*
+      RETURN
+*-------------------------------------------------------------
+INCREMENT.LEVEL:
+* Select the ccurrent directory and go down one level
+*
+      PROGRESS = 'Selecting ':FULL.PATH
+      GOSUB PROGRESS.BAR
+      EXECUTE 'SELECT ':FULL.PATH CAPTURING OUTPUT           ; * JFILE = voc pointer to the current directory
+      LEVEL += 1                         ; * Going down
+      READLIST LDIR(LEVEL) ELSE LDIR(LEVEL) = ""   ; * Store its contents
+      LIDX(LEVEL) = 0                    ; * Loop will start at one
+
+      RETURN
+*----------------------------------------------------------------
+DECREMENT.LEVEL:
+* Go back up and get rid of last file in current path
+
+      DEL CURRENT.PATH<LEVEL>            ; * Drop the last bit FM and all
+      LEVEL -=1                          ; * Going up
+      PROGRESS = 'Level ':LEVEL
+      GOSUB PROGRESS.BAR
+
+      RETURN
+*-----------------------------------------------------------------------------
+RENAME.CURRENT.FILE:
+* Prior to copying.
+
+      ORIGINAL.PATH = CURRENT.PATH
+      CONVERT @FM TO SLASH IN ORIGINAL.PATH        ; * So we can mv
+      TEMP.PATH = CURRENT.PATH
+      FILEPART = DCOUNT(TEMP.PATH,@FM)   ; * Last bit
+      TEMP.PATH<FILEPART> = JTEMP        ; * Change to jTemp
+      CONVERT @FM TO SLASH IN TEMP.PATH  ; * proper path
+
+      MV.COMMAND = 'mv ':SQUOTE(ORIGINAL.PATH):' ':SQUOTE(TEMP.PATH)
+      PROGRESS = MV.COMMAND
+      GOSUB PROGRESS.BAR
+
+      DATA MV.COMMAND
+      EXECUTE 'sh'                       ; * Do it
+
+      RETURN
+
+*-----------------------------------------------------------------------------
+CREATE.TABLE:
+* Create the new table in DB2 or Oracle
+
+      TEMP.CURRENT.PATH = CURRENT.PATH
+      CONVERT SLASH TO @FM IN TEMP.CURRENT.PATH
+      FILEPART = DCOUNT(TEMP.CURRENT.PATH,@FM)     ; * The last bit
+      TABLE.PREFIX = TEMP.CURRENT.PATH<FILEPART-1>           ; * Avoid duplicate table names so use the directory name (ie ac/fx/mm etc)
+      IF TABLE.PREFIX[".",2,1] THEN      ; * Change bnk.jnl
+         TABLE.PREFIX = TABLE.PREFIX[".",2,1]      ; * To jnl
+      END
+      TABLE.PREFIX = DOWNCASE(TABLE.PREFIX)        ; * Lowercase so it's easily distinguished in the table name
+      DB.TABLE.NAME = TABLE.PREFIX:TEMP.CURRENT.PATH<FILEPART>         ; * Last directory plus the file name
+      FILE.NAME = TEMP.CURRENT.PATH<FILEPART>
+
+* DICTs need different create- and delete commands
+      IF FILE.NAME[2] = ']D' THEN        ; * If it's a dictionary then just CREATE-DICT
+         TMP_LEN = LEN(DB.TABLE.NAME)
+         DB.TABLE.NAME = DB.TABLE.NAME[1,TMP_LEN-2]          ; * The dict in SQL is D_table not table]D, the driver will add D_
+         CONVERT '.&$' TO '___' IN DB.TABLE.NAME   ; * Replace dot's with underscores (and &,$..)
+         CREATE.COMMAND = 'CREATE-FILE DICT ':ORIGINAL.PATH:' TABLE=':DB.TABLE.NAME:' ':CREATE.OPTIONS
+      END ELSE
+         CONVERT '.&$' TO '___' IN DB.TABLE.NAME   ; * Replace dot's with underscores (and &,$..)
+         CREATE.COMMAND = 'CREATE-FILE DATA ':ORIGINAL.PATH:' TABLE=':DB.TABLE.NAME:' ':CREATE.OPTIONS
+      END
+      PROGRESS = CREATE.COMMAND
+      GOSUB PROGRESS.BAR
+
+      EXECUTE CREATE.COMMAND CAPTURING OUTPUT
+
+*##      MV.COMMAND = 'mv ': SQUOTE(FILE.NAME):' ':SQUOTE(ORIGINAL.PATH)  ; * Move stub to original location
+*##      PROGRESS = MV.COMMAND
+*##      GOSUB PROGRESS.BAR
+*##
+*##      DATA MV.COMMAND
+*##      EXECUTE 'sh'                       ; * Move new file - and thus delete the original one
+*##
+      RETURN
+
+*-----------------------------------------------------------------------------
+COPY.JBASE.FILE:
+* Copy all records from the jBASE file to the DataBase Table
+*
+      COPY.COMMAND = 'COPY FROM ': TEMP.PATH:' TO ':ORIGINAL.PATH:' ALL OVERWRITING'
+      PROGRESS = COPY.COMMAND
+      GOSUB PROGRESS.BAR
+
+      EXECUTE COPY.COMMAND
+
+      RETURN
+*-----------------------------------------------------------------------------
+DELETE.ORIGINAL.FILE:
+*
+      DELETE.COMMAND = 'rm ':SQUOTE(TEMP.PATH)     ; * From rename
+      PROGRESS = DELETE.COMMAND
+      GOSUB PROGRESS.BAR
+
+      DATA DELETE.COMMAND
+      EXECUTE 'sh'                       ; * Delete original now renamed file
+
+
+      RETURN
+*-----------------------------------------------------------------------------
+PROGRESS.BAR:
+* Tell 'em where we are
+*
+      CURRENT.TIME = TIME()
+      IF CURRENT.TIME < START.TIME THEN  ; * Gone past midnight
+         CURRENT.TIME += (60*60*124)     ; * Seconds in a day
+      END
+      IF CURRENT.TIME-LAST.TIME > REPORTING.SLICE OR REPORTING.SLICE < 0 THEN
+         MSG = OCONV(TIME(),'MT'):" ":PROGRESS[65]           ; * Time + last 65 charactersof PROGRESS
+         MSG = FMT(MSG,'75L')
+         MSG := FILE.COUNT:' of ':TOTAL.FILES
+         CRT MSG                         ; * One line at a time
+         LAST.TIME = TIME()
+      END
+*
+      RETURN
+*----------------------------------------------------------------------------
+FINISH.CONVERSION:
+* Say we're done and tidy up
+*
+      REPORTING.SLICE = 0                ; * Force output
+      PROGRESS = 'Conversion complete'
+      GOSUB PROGRESS.BAR
+*
+      DELETE F.UFD, RESUME.KEY           ; * We're done so get rid of 'current' file flag
+*
+      RETURN
+*----------------------------------------------------------------------------
+PROGRAM.END:
+*
+      EXECUTE 'COMO OFF'
+      STOP
+*----------------------------------------------------------------------------
+   END

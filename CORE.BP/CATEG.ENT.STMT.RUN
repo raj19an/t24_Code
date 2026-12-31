@@ -1,0 +1,613 @@
+* Version 19 15/05/01  GLOBUS Release No. G12.0.00 29/06/01
+*-----------------------------------------------------------------------------
+* <Rating>1309</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE CATEG.ENT.STMT.RUN
+*
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.CATEG.ENTRY
+    $INSERT I_F.COMPANY
+    $INSERT I_F.TRANSACTION
+    $INSERT I_F.USER
+    $INSERT I_F.DEPT.ACCT.OFFICER
+    $INSERT I_F.CURRENCY
+    $INSERT I_DAS.COMMON
+    $INSERT I_DAS.CATEG.ENT.TODAY
+*
+* This routine is called from CATEG.ENT.STMT by the "V" function. It
+* is used to select the CATEG.ENTRY records to be printed, for the
+* selection criteria held in R.NEW.
+* R.NEW(2) contains the category code for which the statement has been
+* requested.
+* R.NEW(3) and R.NEW(4) contain the start and end dates for the statement
+* R.NEW(5) contains the account officer code (this may be null)
+* R.NEW(6) contains the product category code (this may be null)
+*
+* Entry id's are extracted from 2 files, CATEG.MONTH and CATEG.ENT.TODAY
+* CATEG.MONTH contains all entry ids up to and including the last
+* working day, CATEG.ENT.TODAY contains the the id's of entries made
+* since the last working day. Each file is keyed on CATEGORY CODE.
+*
+* Having extracted the booking date, transaction code, reference, amount
+* from the category entry records, a statement is printed.
+*
+* The headings and narratives for the statement are held in a STATIC.TEXT
+* record with the key of "PL.STMT.TEXT" so they may be translated.
+*
+* 03/03/92 - HY9200669
+*            Replace READLIST with call to EB.READLIST
+*
+* 20/02/03 - GLOBUS_BG_100003483
+*            Conversion of '$' to '_' in routine name.
+*
+* 04/06/03 - GLOBUS_BG_100004358
+*            Conversion "$" & "_"  to "."  in routine name.
+*            (overwrite/ignore the previous conversion of  "$" to "_").
+*            This is to ensure that routines will compile and work in
+*            jBASE 4.1 and on non ASCII platforms.
+*
+* 24/06/03 - EN_10001880
+*            Multi.book processing. New files have been created to replace
+*            CATEG.ENT.MONTH, namely CATEG.ENT.ACTIVITY and CATEG.ENT.MONTH.
+*
+*            CATEG.ENT.ACTIVITY is keyed on CATEGORY.YYYYMMDD.COMPANY.THREAD;SEQUENCE
+*            and holds the list of categ ids
+*            CATEG.ENT.MONTH is keyed on CATEGORY.YYYYMM.COMPANY, it holds the
+*            list of days of activity in DAY.NO and the associated multi-valued
+*            filed THREAD holds the list of sessions for each day
+*
+*            New routine GET.CATEG.MONTH.ENTRIES has been built to fetch the
+*            list of categ ids from CATEG.MONTH and  CATEG.ENT.ACTIVITY for
+*            a given CATEGORY and period.
+*            Once we get the list of entries, ensure we are processing for the
+*            right company.
+*
+* 15/06/05 - CI_10031210
+*            Adding ACCOUNT.OFFICER field as a column in CATEG.ENT.STMT output
+*
+* 27/02/07 - EN_10003227
+*            Modified to call DAS to select data.
+*
+* 01/05/07 - BG_100013739
+*            Various DAS related fixes, SAVING AS not being accounted for.
+*
+* 03/05/08 - EN_10003635
+*            Update to CATEG.ENT.TODAY/LWORK is based on ENT.TODAY.UPDATE flag in ACCOUNT.PARAMETER.
+*            CALL AC.GET.CATEG.ENT.TODAY.LWORK by passing CATEG.ENTRY.LIST with CATEG.TODAY.
+*
+*-----------------------------------------------------------------------
+MAIN.PARA:
+*=========
+*
+    GOSUB OPEN.FILES
+    GOSUB GET.OPEN.BAL
+    GOSUB GET.ENTRIES
+    GOSUB PRINT.PL.STMT
+    RETURN
+*
+*-----------------------------------------------------------------------
+*
+OPEN.FILES:
+*==========
+*
+    F.CATEG.ENTRY = ""
+    CALL OPF("F.CATEG.ENTRY",F.CATEG.ENTRY)
+*
+    F.CATEG.MONTH = ""
+    CALL OPF("F.CATEG.MONTH",F.CATEG.MONTH)
+*
+    F.CATEG.ENT.TODAY = ""
+    CATEG.ENT.TODAY.FILE = "F.CATEG.ENT.TODAY"
+    CALL OPF(CATEG.ENT.TODAY.FILE,F.CATEG.ENT.TODAY)
+*
+    F.TRANSACTION = ""
+    CALL OPF("F.TRANSACTION",F.TRANSACTION)
+*
+    F.DEPT.ACCT.OFFICER = ""
+    CALL OPF("F.DEPT.ACCT.OFFICER",F.DEPT.ACCT.OFFICER)
+*
+    F.CURRENCY = ""
+    CALL OPF("F.CURRENCY",F.CURRENCY)
+*
+    F.STATIC.TEXT = ""
+    CALL OPF("F.STATIC.TEXT",F.STATIC.TEXT)
+*
+    F.DE.TRANSLATION = ""
+    CALL OPF("F.DE.TRANSLATION",F.DE.TRANSLATION)
+*
+    RETURN
+*
+*-----------------------------------------------------------------------
+*
+GET.OPEN.BAL:
+*============
+*
+* The opening balance will be obtained eventually from from the CATEG.
+* MONTH, at present this is not stored, so to get the opening balance,
+* all entries for the year up to the starting date that meet the selection
+* criteria must be totalled.
+*
+* Store the local region
+*
+    YLOCAL.REGION = R.COMPANY(EB.COM.LOCAL.COUNTRY)
+    IF YLOCAL.REGION = "" THEN
+        YLOCAL.REGION = R.COMPANY(EB.COM.LOCAL.REGION)
+    END ELSE
+        YLOCAL.REGION := "00"
+    END
+*
+* Calaculate the first day of the current year to get the month
+*
+    YTHIS.YEAR.START = R.COMPANY(EB.COM.LAST.YEAR.END)
+    CALL CDT(YLOCAL.REGION,YTHIS.YEAR.START,"+1C")
+*
+* EB8801371. Date may be in last financial year, therefore year start
+* date must be of the previous year.
+*
+    IF R.NEW(3) LT YTHIS.YEAR.START THEN
+        YTHIS.YEAR.START = R.COMPANY(EB.COM.LAST.YEAR.END)
+        IF MOD(YTHIS.YEAR.START[3,2],4) = 0 AND YTHIS.YEAR.START[5,4] GT "0229" THEN
+*
+* Year was a leap year
+*
+            NO.OF.DAYS = "-365C"
+        END ELSE
+            NO.OF.DAYS = "-364C"
+        END
+        CALL CDT(YLOCAL.REGION,YTHIS.YEAR.START,NO.OF.DAYS)
+    END
+
+
+    Y.END = '' ; YSTART.BAL = 0
+* EN_100001880 S
+* Get entries from Start of financial year to today from both CATEG.MONTH
+* and CATEG.ENT.ACTIVITY
+    YR.CATEG.MONTH = ""
+    FROM.DATE = YTHIS.YEAR.START
+    TO.DATE = ""
+    CALL GET.CATEG.MONTH.ENTRIES(FROM.DATE,TO.DATE,R.NEW(2),YR.CATEG.MONTH)
+    GOSUB PROCESS.OPEN.BAL.ENTRIES
+    RETURN
+*
+*-----------------------------------------------------------------------
+*
+GET.ENTRIES:
+*===========
+*
+    YENTRY.STORE = ""
+* EN_100001880 S
+* Get the entries from start date to end date
+    Y.END = ""
+    YR.CATEG.MONTH = ""
+    FROM.DATE = R.NEW(3)
+    TO.DATE = R.NEW(4)
+    CATEGORY = R.NEW(2)
+    CALL GET.CATEG.MONTH.ENTRIES(FROM.DATE,TO.DATE,CATEGORY,YR.CATEG.MONTH)
+
+    GOSUB PROCESS.CATEG.MONTH
+* Check CATEG.ENT.TODAY for todays entries
+*
+    IF Y.END = "" THEN
+        GOSUB TODAYS.ENTRIES
+    END
+    RETURN
+*
+*-----------------------------------------------------------------------
+*
+PROCESS.OPEN.BAL.ENTRIES:
+*========================
+*
+* Read each CATEG.ENTRY in order to find the opening balance
+*
+    LOOP
+        IF Y.END NE "END" THEN
+            REMOVE Y.CATEG.ENT.KEY FROM YR.CATEG.MONTH SETTING YCODE
+        END
+    UNTIL Y.CATEG.ENT.KEY = "" OR Y.END = "END"
+        READ YR.CATEG.ENTRY FROM F.CATEG.ENTRY, Y.CATEG.ENT.KEY ELSE YR.CATEG.ENTRY = ""
+        IF YR.CATEG.ENTRY NE "" THEN
+            IF YR.CATEG.ENTRY<AC.CAT.COMPANY.CODE> = ID.COMPANY THEN
+                GOSUB CALC.OPEN.BAL
+            END
+        END
+    REPEAT
+    RETURN
+*
+*-----------------------------------------------------------------------
+*
+CALC.OPEN.BAL:
+*=============
+*
+    IF YR.CATEG.ENTRY<AC.CAT.BOOKING.DATE> GE R.NEW(3) THEN
+        Y.END = 'END'
+    END ELSE
+*
+* If the ACCOUNT.OFFICER and PRODUCT.CATEGORY match those specified
+* then add the local currency amount to the starting balance
+*
+        IF R.NEW(5) EQ "" OR R.NEW(5) EQ YR.CATEG.ENTRY<AC.CAT.ACCOUNT.OFFICER> THEN
+            IF R.NEW(6) EQ "" OR R.NEW(6) EQ YR.CATEG.ENTRY<AC.CAT.PRODUCT.CATEGORY> THEN
+                YSTART.BAL += YR.CATEG.ENTRY<AC.CAT.AMOUNT.LCY>
+            END
+        END
+    END
+    RETURN
+*
+*-----------------------------------------------------------------------
+*
+PROCESS.CATEG.MONTH:
+*===================
+*
+* This sub routine will remove an entry id from CATEG.MONTH and read
+* the CATEG.ENTRY in.
+*
+    LOOP
+        REMOVE Y.CATEG.ENTRY.KEY FROM YR.CATEG.MONTH SETTING YCODE
+    UNTIL Y.CATEG.ENTRY.KEY = "" OR Y.END = "END"
+        READ YR.CATEG.ENTRY FROM F.CATEG.ENTRY, Y.CATEG.ENTRY.KEY ELSE YR.CATEG.ENTRY = ""
+        IF YR.CATEG.ENTRY NE "" THEN
+            IF YR.CATEG.ENTRY<AC.CAT.COMPANY.CODE> = ID.COMPANY THEN
+                GOSUB CHECK.ENTRY
+            END
+        END
+    REPEAT
+    RETURN
+*
+*-----------------------------------------------------------------------
+*
+CHECK.ENTRY:
+*===========
+
+    IF YR.CATEG.ENTRY<AC.CAT.BOOKING.DATE> GE R.NEW(3) THEN ;* EN_100001880
+
+
+        IF YR.CATEG.ENTRY<AC.CAT.BOOKING.DATE> GT R.NEW(4) THEN
+            Y.END = 'END'
+        END ELSE
+*
+* Check that the specified details are met
+*
+            IF R.NEW(5) EQ "" OR R.NEW(5) EQ YR.CATEG.ENTRY<AC.CAT.ACCOUNT.OFFICER> THEN
+                IF R.NEW(6) EQ "" OR R.NEW(6) EQ YR.CATEG.ENTRY<AC.CAT.PRODUCT.CATEGORY> THEN
+*
+* Store details from entry here
+*
+* Read the TRANSACTION record for the TRANSACTION.CODE so that the narrative
+* and the reference type for the statement can be found
+*
+                    READ YR.TRANS FROM F.TRANSACTION, YR.CATEG.ENTRY<AC.CAT.TRANSACTION.CODE> ELSE YR.TRANS = ""
+                    BEGIN CASE
+                    CASE YR.TRANS<AC.TRA.STMT.NARR.REF> = "THEIR"
+                        YREF.FIELD = AC.CAT.THEIR.REFERENCE
+                    CASE YR.TRANS<AC.TRA.STMT.NARR.REF> = "OUR"
+                        YREF.FIELD = AC.CAT.OUR.REFERENCE
+                    CASE YR.TRANS<AC.TRA.STMT.NARR.REF> = "TRANS"
+                        YREF.FIELD = AC.CAT.TRANS.REFERENCE
+                    CASE 1
+                        YREF.FIELD = AC.CAT.TRANSACTION.CODE
+                    END CASE
+                    YNARR = YR.CATEG.ENTRY<AC.CAT.NARRATIVE>
+*    MODIFICATION FOR RFM EB8801055
+                    IF YR.CATEG.ENTRY<AC.CAT.TRANS.REFERENCE>[1,2] = "LD" THEN
+                        IF YR.CATEG.ENTRY<AC.CAT.THEIR.REFERENCE> THEN
+                            INS YR.CATEG.ENTRY<AC.CAT.THEIR.REFERENCE> BEFORE YNARR<1, 1>
+                        END
+                    END
+*    END OF MODIFICATION FOR RFM EB8801055
+                    YBOOK.DATE = YR.CATEG.ENTRY<AC.CAT.BOOKING.DATE>
+*
+* Get the transcation narrative using DBR to obtain any possible translation
+*
+                    YTRANS.CODE = ""
+                    CALL DBR("TRANSACTION":FM:AC.TRA.NARRATIVE:FM:"L",YR.CATEG.ENTRY<AC.CAT.TRANSACTION.CODE>,YTRANS.CODE)
+                    YREF = YR.CATEG.ENTRY<YREF.FIELD>
+                    YAMT = YR.CATEG.ENTRY<AC.CAT.AMOUNT.LCY>
+                    YACO = YR.CATEG.ENTRY<AC.CAT.ACCOUNT.OFFICER>
+*
+* Store the details in a dynamic array
+*
+                    YENTRY.STORE<-1> = YBOOK.DATE:'*':YACO:'*':YTRANS.CODE:'*':YREF:'*':YNARR:'*':YAMT
+
+                END
+            END
+        END
+    END   ;* EN_100001880
+    RETURN
+*
+*-----------------------------------------------------------------------
+*
+TODAYS.ENTRIES:
+*==============
+*
+* Find the last working day
+*
+    YLAST.WORK.DAY = TODAY
+    CALL CDT(YLOCAL.REGION,YLAST.WORK.DAY,"-1W")
+*
+* Only do this if the END.DATE is greater than the last working day
+*
+    IF R.NEW(4) GT YLAST.WORK.DAY THEN
+
+        YCODE = ""
+        YR.CATEG.ENT.TODAY = "CATEG.TODAY"
+        THE.ARGS = R.NEW(2)
+        CALL AC.GET.CATEG.ENT.TODAY.LWORK("","",THE.ARGS,YR.CATEG.ENT.TODAY)
+
+        LOOP
+            REMOVE Y.CATEG.ENT.TODAY.KEY FROM YR.CATEG.ENT.TODAY SETTING YCODE
+        WHILE Y.CATEG.ENT.TODAY.KEY:YCODE
+            Y.CATEG.ENTRY.KEY = Y.CATEG.ENT.TODAY.KEY
+            READ YR.CATEG.ENTRY FROM F.CATEG.ENTRY, Y.CATEG.ENTRY.KEY ELSE YR.CATEG.ENTRY = ""
+            IF YR.CATEG.ENTRY NE "" THEN
+                GOSUB CHECK.ENTRY
+            END
+        REPEAT
+    END
+    RETURN
+*
+*
+*-----------------------------------------------------------------------
+*
+PRINT.PL.STMT:
+*=============
+*
+    IF YENTRY.STORE = "" THEN
+*
+* Display message "NO ENTRIES FOUND"
+*
+    END
+*
+* Display BUILDING STATEMENT
+*
+    GOSUB BUILD.HEADER
+    CALL PRINTER.ON("PL.STMT","")
+*
+* Set the running balance to the starting balance and keep a running
+* balance that is formatted for printing
+*
+    YBAL.TOT = YSTART.BAL
+    YBAL.TOT.PRINT = OCONV(ICONV(YBAL.TOT,"MD":YNO.DECS),"MD":YNO.DECS:",")
+    YENTRY.DATE = R.NEW(3)
+    GOSUB CONVERT.DATE
+    GOSUB PRINT.HEADINGS
+*
+* Remove each field from the dynamic array which contains the details for
+* printing. 20 lines of entries are allowed per page.
+*
+    LOOP
+        YENTRY = YENTRY.STORE<1>
+    UNTIL YENTRY = ""
+*
+* Extract the data from the store
+*
+        YENTRY.DATE = FIELD(YENTRY,"*",1)
+        GOSUB CONVERT.DATE
+        YACO.PRINT  = FIELD(YENTRY,"*",2)
+        YTRANS.PRINT = FIELD(YENTRY,"*",3)
+        YREF.PRINT = FIELD(YENTRY,"*",4)
+*
+* Add the amount to the running balance, format the amount for printing
+*
+        YAMT = FIELD(YENTRY,"*",6)
+        YAMT.PRINT = OCONV(ICONV(YAMT,"MD":YNO.DECS),"MD":YNO.DECS:",")
+        YBAL.TOT += YAMT
+        YBAL.TOT.PRINT = OCONV(ICONV(YBAL.TOT,"MD":YNO.DECS),"MD":YNO.DECS:",")
+        YNARR.PRINT = FIELD(YENTRY,"*",5)
+*
+* PRINT THE ENTRY
+*
+        PRINT YENTRY.DATE:" ":FMT(YACO.PRINT,"16L"):FMT(YTRANS.PRINT,"31L"):FMT(YREF.PRINT,"17L"):
+*
+* Print amount in debit or credit column depending on sign
+*
+        IF YAMT.PRINT LT 0 THEN
+            PRINT FMT(YAMT.PRINT,"18R"):SPACE(19):
+        END ELSE
+            PRINT SPACE(19):FMT(YAMT.PRINT,"18R"):
+        END
+        PRINT FMT(YBAL.TOT.PRINT,"19R")
+        YLINE.COUNT += 1
+*
+* If there is any narrative present (there may be up to 3 lines) then
+* print each line under the entry.
+*
+        IF YNARR.PRINT NE "" THEN
+            LOOP
+                YNARR.LINE = YNARR.PRINT<1,1>
+            UNTIL YNARR.LINE = ""
+*
+* CB8901073. Narrative may be translatable from DE.TRANSLATION
+*
+                IF YNARR.LINE[1,2] = "::" THEN
+                    TRANS.ID = "SW":YNARR.LINE[3,LEN(YNARR.LINE)-2]
+                    READ TRANS.REC FROM F.DE.TRANSLATION, TRANS.ID ELSE TRANS.REC = ""
+                    IF TRANS.REC THEN
+                        YNARR.LINE = TRANS.REC<1,YLANG>
+                        IF YNARR.LINE = "" THEN YNARR.LINE = TRANS.REC<1,1>
+                    END
+                END
+*
+                PRINT SPACE(25):FMT(YNARR.LINE,"35L")
+                YLINE.COUNT += 1
+                DEL YNARR.PRINT<1,1>
+            REPEAT
+        END
+*
+* If 20+ lines of entries + narrative have been printed, go to a new page
+* and print the balance carried forward
+*
+        IF YLINE.COUNT GE 20 THEN
+            PRINT
+            PRINT YENTRY.DATE:" ":FMT(YHEAD.STORE<26>[1,30],"30L"):SPACE(71):FMT(YBAL.TOT.PRINT,"19R")
+            GOSUB PRINT.HEADINGS
+        END
+        DEL YENTRY.STORE<1>
+    REPEAT
+*
+* All the selected entries have been processed print the final figure
+* carried forward.
+*
+    PRINT
+    YENTRY.DATE = R.NEW(4)
+    GOSUB CONVERT.DATE
+    PRINT YENTRY.DATE:" ":FMT(YHEAD.STORE<26>[1,30],"30L"):SPACE(71):FMT(YBAL.TOT.PRINT,"19R")
+    CALL PRINTER.OFF
+    CALL PRINTER.CLOSE("PL.STMT","","")
+    RETURN
+*
+*-----------------------------------------------------------------------
+*
+BUILD.HEADER:
+*===========
+*
+*
+* Set the DESTINATION of the print out - either to the account officer
+* specified or the users department
+*
+    IF R.NEW(5) NE "" THEN
+        READ YR.ACCT.OFFICER FROM F.DEPT.ACCT.OFFICER, R.NEW(5) ELSE YR.ACCT.OFFICER =""
+        YDEST.NAME = YR.ACCT.OFFICER<EB.DAO.NAME>
+        YDEST.AREA = YR.ACCT.OFFICER<EB.DAO.AREA>
+        YDEST.DEL.PT = YR.ACCT.OFFICER<EB.DAO.DELIVERY.POINT>
+    END ELSE
+        YDEST.NAME = R.USER<EB.USE.USER.ADDR,1>
+        YDEST.AREA = R.USER<EB.USE.USER.ADDR,2>
+        YDEST.DEL.PT = R.USER<EB.USE.USER.ADDR,3>
+    END
+*
+* Read the local currency record to get the no of decimals for formatting
+*
+    READ YR.CURRENCY FROM F.CURRENCY, LCCY ELSE YR.CURRENCY = ""
+    YNO.DECS = YR.CURRENCY<EB.CUR.NO.OF.DECIMALS>
+*
+* Read the STATIC TEXT for CATEG.ENT.STMT, the key is "PL.STMT.TEXT"
+* If the local language text is not there, default to GB
+*
+    READ YR.STATIC.TEXT FROM F.STATIC.TEXT, "PL.STMT.TEXT" ELSE YR.STAIC.TEXT = ""
+    YLANG = R.COMPANY(EB.COM.LANGUAGE.CODE)
+    YTEXT = YR.STATIC.TEXT<YLANG> ; YHEAD.STORE = ""
+    IF YTEXT = "" THEN
+        YTEXT = YR.STATIC.TEXT<1>
+    END
+    LOOP
+        REMOVE YDET FROM YTEXT SETTING YCODE
+    UNTIL YDET = ""
+        YHEAD.STORE<-1> = YDET
+    REPEAT
+*
+* Build up the header
+*
+    YENTRY.DATE = TODAY
+    GOSUB CONVERT.DATE
+    YPRINT.DATE = YENTRY.DATE
+    YCATEG.DESCRIPTION = ""
+    CALL DBR(CHECKFILE(2),R.NEW(2),YCATEG.DESCRIPTION)
+    YPROD.CATEG.DESC = ""
+    CALL DBR(CHECKFILE(6),R.NEW(6),YPROD.CATEG.DESC)
+    YPAGE.NO = 0
+*
+* The heading may be up to 15 lines in length, if the full 15 lines
+* are not used the last value of the matrix YHEADER.LINE will contain
+* the value "HEADING END"
+*
+    DIM YHEADER.LINE(16) ; MAT YHEADER.LINE = ""
+    YHEADER.LINE(1) = FMT(YDEST.NAME,"35L"):SPACE(15):FMT(YHEAD.STORE<1>[1,35],"35L"):SPACE(10):FMT(YHEAD.STORE<3>[1,4],"4L"):" ":YPRINT.DATE:"  ":FMT(YHEAD.STORE<4>[1,6],"6L"):FMT(YPAGE.NO,"2R")
+    YHEADER.LINE(2) = FMT(YDEST.AREA,"35L"):SPACE(15):FMT(YHEAD.STORE<2>[1,35],"35L")
+    YHEADER.LINE(3) = FMT(YDEST.DEL.PT,"35L")
+    YHEADER.LINE(4) = ""
+    YENTRY.DATE = R.NEW(3)
+    GOSUB CONVERT.DATE
+    YHEADER.LINE(5) = YHEAD.STORE<5>:"  ":YENTRY.DATE
+    YENTRY.DATE = R.NEW(4)
+    GOSUB CONVERT.DATE
+    YHEADER.LINE(5) := "  ":YHEAD.STORE<6>:"  ":YENTRY.DATE
+    YHEADER.LINE(6) = ""
+    YHEADER.LINE(7) = YHEAD.STORE<7>:" : ":FMT(R.NEW(2),"R##-###"):"   ":YHEAD.STORE<8>:" :":LCCY
+    YHEADER.LINE(8) = FMT(YCATEG.DESCRIPTION,"35L")
+    YHEADER.LINE(9) = ""
+    IF YPROD.CATEG.DESC OR R.NEW(5) THEN
+        IF YPROD.CATEG.DESC THEN
+            YHEADER.LINE(10) = YHEAD.STORE<9>[1,25]:" : ":FMT(R.NEW(6),"R##-###")
+            YHEADER.LINE(11) = FMT(YPROD.CATEG.DESC,"35L")
+            IF R.NEW(5) THEN
+                YHEADER.LINE(10) = FMT(YHEADER.LINE(10),"40L"):YHEAD.STORE<10>:" : ":R.NEW(5)
+                YHEADER.LINE(11) = FMT(YHEADER.LINE(11),"40L"):FMT(YDEST.NAME,"35L")
+            END
+        END ELSE
+            YHEADER.LINE(10) = YHEAD.STORE<10>:" : ":R.NEW(5)
+            YHEADER.LINE(11) = FMT(YDEST.NAME,"35L")
+        END
+*
+* 13 and 14 are the column headings and underlining respectively
+*
+        YHEADER.LINE(12) = ""
+        YHEADER.LINE(13)= FMT(YHEAD.STORE<11>[1,9],"9L")
+        YHEADER.LINE(13) := FMT(YHEAD.STORE<13>[1,16],"16L"):FMT(YHEAD.STORE<15>[1,31],"31L"):FMT(YHEAD.STORE<17>[1,17],"17L")
+        YHEADER.LINE(13) := FMT(YHEAD.STORE<19>[1,19],"19L"):FMT(YHEAD.STORE<21>[1,19],"19L"):FMT(YHEAD.STORE<23>[1,19],"19L")
+        YHEADER.LINE(14)= FMT(YHEAD.STORE<12>[1,9],"9L")
+        YHEADER.LINE(14) := FMT(YHEAD.STORE<14>[1,16],"16L"):FMT(YHEAD.STORE<16>[1,31],"31L"):FMT(YHEAD.STORE<18>[1,17],"17L")
+        YHEADER.LINE(14) := FMT(YHEAD.STORE<20>[1,19],"19L"):FMT(YHEAD.STORE<22>[1,19],"19L"):FMT(YHEAD.STORE<24>[1,19],"19L")
+        YHEADER.LINE(15) = ""
+    END ELSE
+*
+* 10 and 11 are the column headings and underlining
+*
+        YHEADER.LINE(10)= FMT(YHEAD.STORE<11>[1,9],"9L")
+        YHEADER.LINE(10) := FMT(YHEAD.STORE<13>[1,16],"16L"):FMT(YHEAD.STORE<15>[1,31],"31L"):FMT(YHEAD.STORE<17>[1,17],"17L")
+        YHEADER.LINE(10) := FMT(YHEAD.STORE<19>[1,19],"19L"):FMT(YHEAD.STORE<21>[1,19],"19L"):FMT(YHEAD.STORE<23>[1,19],"19L")
+        YHEADER.LINE(11)= FMT(YHEAD.STORE<12>[1,9],"9L")
+        YHEADER.LINE(11) := FMT(YHEAD.STORE<14>[1,16],"16L"):FMT(YHEAD.STORE<16>[1,31],"31L"):FMT(YHEAD.STORE<18>[1,17],"17L")
+        YHEADER.LINE(11) := FMT(YHEAD.STORE<20>[1,19],"19L"):FMT(YHEAD.STORE<22>[1,19],"19L"):FMT(YHEAD.STORE<24>[1,19],"19L")
+        YHEADER.LINE(12) = ""
+        YHEADER.LINE(13) = "HEADING END"
+    END
+    RETURN
+*
+*
+*
+*-----------------------------------------------------------------------
+*
+PRINT.HEADINGS:
+*==============
+*
+* Increment the header line count YCNT and the page count. The first
+* line of the heading must be reset to include the new page no.
+*
+    YCNT = 1
+    YPAGE.NO += 1
+    PAGE
+    YHEADER.LINE(1) = FMT(YDEST.NAME,"35L"):SPACE(15):FMT(YHEAD.STORE<1>[1,35],"35L"):SPACE(10):FMT(YHEAD.STORE<3>[1,4],"4L"):" ":YPRINT.DATE:"  ":FMT(YHEAD.STORE<4>[1,6],"6L"):FMT(YPAGE.NO,"2R")
+    LOOP
+    UNTIL YCNT GT 15 OR YHEADER.LINE(YCNT) = "HEADING END"
+        PRINT YHEADER.LINE(YCNT)
+        YCNT += 1
+    REPEAT
+    PRINT YENTRY.DATE:" ":FMT(YHEAD.STORE<25>[1,30],"30L"):SPACE(71):FMT(YBAL.TOT.PRINT,"19R")
+    PRINT
+*
+* Reset the line count
+*
+    YLINE.COUNT = 0
+    RETURN
+*
+*-----------------------------------------------------------------------
+*
+CONVERT.DATE:
+*============
+*
+* This will convert dates to the output format
+*
+* Call Dieter Date to do conversion as Prime conversion does not work
+* under unix
+*
+    YCALL.DATE = YENTRY.DATE
+    YENTRY.DATE = ""
+    CALL DIETER.DATE(YCALL.DATE,YENTRY.DATE,"D2.E")
+    RETURN
+*
+*-----------------------------------------------------------------------
+*
+*
+END
+

@@ -1,0 +1,631 @@
+*-----------------------------------------------------------------------------
+* <Rating>173</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE AA.ACCOUNT.ISSUE.CLOSURE.BILL
+*-----------------------------------------------------------------------------
+*
+* Action routine will generate closure bill when REQUEST.CLOSURE activity is triggered on the arrangement.
+* In UPDATE mode
+*	Generates closure bill only if arrangement as balance.
+*	Calculates credit/debit interest accruals till the date on which REQUEST.CLOSURE activity is triggered.
+*	Calculates tax for the credit interest if applicable.
+*	Writes bill with calculated credit/debit interests, taxes with payment type as ACCOUNT.CLOSURE, payment method as CAPITALISE, bill status as CAPITALISED and settle status as SETTLED.
+* In REVERSE mode
+*	Checks for bills with payment method as CAPITALISE and for activity effective date
+*	If bill exist, knocks off all the balances in bill.
+*	Deletes the bill and references from AA.ACCOUNT.DETAILS.
+*
+* Note : Bill will be generate even if there is zero interest amount.
+*
+ 
+*** <region name= Inserts>
+*** <desc>File inserts and common variables used in the sub-routine</desc>
+* Inserts
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_AA.APP.COMMON
+    $INSERT I_AA.ACTION.CONTEXT
+    $INSERT I_F.AA.DEBUG.LOG.DETAILS
+    $INSERT I_F.AA.ARRANGEMENT
+    $INSERT I_F.AA.ARRANGEMENT.ACTIVITY
+    $INSERT I_F.ACCT.ACTIVITY
+    $INSERT I_F.AA.BILL.DETAILS
+    $INSERT I_AA.BILLS.HANDOFF
+    $INSERT I_F.AA.PAYMENT.SCHEDULE
+
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= Main control>
+*** <desc>main control logic in the sub-routine</desc>
+
+    GOSUB SET.ACTIVITY.DETAILS
+
+    GOSUB INITIALISE
+
+    GOSUB PROCESS.ACTION
+
+    IF RET.ERROR AND NOT(PROCESS.ERROR) THEN
+        GOSUB HANDLE.ERROR
+    END
+
+	GOSUB UPDATE.LOG
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= Activity Details>
+*** <desc>Set common activity details</desc>
+
+SET.ACTIVITY.DETAILS:
+
+** This section initialises Arrangement Activity related information
+
+    R.ACTIVITY.STATUS = c_arrActivityStatus["-",1,1]        ;* Arrangement Activity status
+    R.ACTIVITY.FULL.STATUS = c_arrActivityStatus  ;* Arrangement Activity full status
+
+    ARR.ACTIVITY.ID = c_arrActivityId   ;* Arrangement Activity Id
+    R.ACTIVITY = c_arrActivityRec       ;* Arrangement Activity record
+
+    ACTIVITY.ACTION = AA$CURR.ACTION    ;* Activity Action
+
+    EFFECTIVE.DATE = AA$ACTIVITY.EFF.DATE         ;* Arrangement Activity effective date
+
+    ARRANGEMENT.ID = AA$ARR.ID          ;* Arrangement contract Id
+    
+    R.ARR = AA$R.ARRANGEMENT
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= Initialise>
+*** <desc>File variables and local variables</desc>
+INITIALISE:
+
+    CURRENT.PROPERTY = ''
+    CURRENT.AMT = ''
+    CURRENT.AMT.LCY = ''
+    PAYMENT.METHOD = ''
+
+    INT.PROPERTIES = ''
+    INT.PROPERTIES.AMOUNT = ''
+    TAX.PROPERTIES = ''
+
+    DUES.SETTLED = ''
+
+    ACCOUNT.NO = AA$LINKED.ACCOUNT
+
+    ARR.CCY = R.ARR<AA.ARR.CURRENCY>    ;* Arrangement currency, used for rounding and charge calculations
+    ARR.START.DATE = R.ARR<AA.ARR.START.DATE>     ;* Date from when all calculations are required
+
+    PRODUCT.LINE = AA$ACTIVITY.ID<AA$ACT.PRODUCT.LINE>      ;* Product Line from Activity
+
+    PRODUCT.RECORD =   AA$PRODUCT.RECORD
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= PROCESS.ACTION>
+*** <desc>Description for the main process</desc>
+PROCESS.ACTION:
+
+* This section sets up different processing modules for the action routine
+    GOSUB INITIALISE
+
+    BEGIN CASE
+    CASE R.ACTIVITY.STATUS = "UNAUTH"
+        GOSUB PROCESS.INPUT.ACTION      ;* Update processing
+
+    CASE R.ACTIVITY.FULL.STATUS = "DELETE-REV"
+        GOSUB PROCESS.INPUT.ACTION      ;* Deletion of reversal processing
+
+    CASE R.ACTIVITY.STATUS = "DELETE"
+        GOSUB PROCESS.DELETE.ACTION     ;* Deletion processing
+
+    CASE R.ACTIVITY.STATUS = "AUTH"
+        GOSUB PROCESS.AUTH.ACTION       ;* Authorisation processing
+
+    CASE R.ACTIVITY.STATUS = 'REVERSE'
+        GOSUB PROCESS.DELETE.ACTION     ;* Reversal processing
+
+    END CASE
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= Activity Details>
+*** <desc>Set common activity details</desc>
+
+PROCESS.INPUT.ACTION:
+
+* Generate closure bill only if there are dues pending for the arrangement. 
+    GOSUB DETERMINE.DUE.AMOUNT.EXIST
+
+    IF DUES.SETTLED EQ 'FALSE' THEN
+        GOSUB GENERATE.CLOSURE.BILL
+    END
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= DETERMINE.DUE.AND.UPDATE>
+*** <desc>Determine Due amounts </desc>
+
+DETERMINE.DUE.AMOUNT.EXIST:
+
+** If all bill are settled then routine AA.DETERMINE.DUE.AMOUNT will return TRUE value.
+
+    CALL AA.DETERMINE.DUE.AMOUNT(ARRANGEMENT.ID, EFFECTIVE.DATE, DUES.SETTLED, '',RET.ERROR)
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= Build Activity Record>
+*** <desc>Build Secondary activity as mature arrangement</desc>
+GENERATE.CLOSURE.BILL:
+
+    PROCESS.TYPE = "UPDATE"
+
+    GOSUB CALCULATE.CURRENT.AMOUNTS  ;* Calculates interest 
+    GOSUB UPDATE.BILL.DETAILS
+    GOSUB PROCESS.TAX	;* Calculates tax
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= Build Activity Record>
+*** <desc>Build Secondary activity as mature arrangement</desc>
+CALCULATE.CURRENT.AMOUNTS:
+
+    BALANCE.STATUS = "ACC"
+    PROPERTY.CLASS = "INTEREST"
+    GOSUB UPDATE.CURRENT.BALANCES
+
+    RETURN
+
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= Build Activity Record>
+*** <desc>Build Secondary activity as mature arrangement</desc>
+UPDATE.CURRENT.BALANCES:
+
+    PROPERTIES = ''
+    CALL AA.GET.PROPERTY.NAME(PRODUCT.RECORD, PROPERTY.CLASS, PROPERTIES)       ;* Get the property names for the given property class
+
+    IDX = 1
+    LOOP
+        PROPERTY.ID = PROPERTIES<IDX>
+    WHILE PROPERTY.ID
+
+		GOSUB GET.SOURCE.BALANCE.TYPE
+        
+        CALL AA.PROPERTY.GET.BALANCE.NAME(PROPERTY.ID, BALANCE.STATUS, "", BALANCE.TYPE)
+
+        IF PROPERTY.CLASS = "INTEREST" AND BALANCE.STATUS = "ACC" THEN
+            REQUEST.TYPE = "CURRENT"
+            REQUEST.DATE = EFFECTIVE.DATE
+            PROPERTY.DUE.AMOUNT = ""
+            CALL AA.GET.ADJUSTED.INTEREST.AMOUNT(ARRANGEMENT.ID, PROPERTY.ID, REQUEST.TYPE, "", REQUEST.DATE, PROPERTY.DUE.AMOUNT, ERROR.MESSAGE)
+            PROPERTY.AMT = PROPERTY.DUE.AMOUNT    ;* Accrual balance due
+        END ELSE
+            GOSUB GET.BALANCE.AMOUNT    ;* Get the Balance amount for the current balance type.
+        END
+
+        GOSUB UPDATE.CURRENT.AMOUNTS  
+        
+* To determine tax processing
+        IF PROPERTY.CLASS ='INTEREST' AND PROPERTY.AMT  THEN
+            LOCATE PROPERTY.ID IN INT.PROPERTIES<1> SETTING INTPOS THEN
+                INT.PROPERTIES.AMOUNT += PROPERTY.AMT
+            END ELSE
+                NO.INT.PROPERTIES =DCOUNT(INT.PROPERTIES,FM)+1
+                INT.PROPERTIES<NO.INT.PROPERTIES> = PROPERTY.ID
+                INT.PROPERTIES.AMOUNT<NO.INT.PROPERTIES> = PROPERTY.AMT
+            END
+        END
+
+        IDX += 1
+
+    REPEAT
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= GET.SOURCE.BALANCE.TYPE>
+*** <desc>Get the source type of the property</desc>
+GET.SOURCE.BALANCE.TYPE:
+
+    SOURCE.BALANCE.TYPE = ''
+    RET.ERR = ''
+    CALL AA.GET.SOURCE.BALANCE.TYPE(PROPERTY.ID, '', '', SOURCE.BALANCE.TYPE, RET.ERR)
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= UPDATE.CURRENT.AMOUNTS>
+*** <desc>Update current amounts and properties </desc>
+UPDATE.CURRENT.AMOUNTS:
+
+    LOCATE PROPERTY.ID IN CURRENT.PROPERTIES<1,1,1> SETTING PROP.POS THEN
+        CURRENT.AMT<1,1,PROP.POS> += PROPERTY.AMT
+        IF PROPERTY.AMT.LCY THEN
+            CURRENT.AMT.LCY<1,1,PROP.POS> += PROPERTY.AMT.LCY
+        END
+    END ELSE
+        PROP.POS = DCOUNT(CURRENT.PROPERTIES<1,1>,SM) + 1
+        CURRENT.PROPERTIES<1,1,PROP.POS> = PROPERTY.ID
+        CURRENT.PROP.AMT<1,1,PROP.POS> = PROPERTY.AMT
+        CURRENT.PROP.AMT.LCY<1,1,PROP.POS> = PROPERTY.AMT.LCY
+        PAYMENT.METHOD<PROP.POS> = SOURCE.BALANCE.TYPE
+    END
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= GET.BALANCE.AMOUNT>
+*** <desc>Get the Balance amount for the current balance type. </desc>
+GET.BALANCE.AMOUNT:
+
+    PROPERTY.AMOUNT = ""
+    REQUEST.TYPE = ""
+    REQUEST.TYPE<2> = "ALL"
+    START.DATE = EFFECTIVE.DATE
+    CALL AA.GET.PERIOD.BALANCES(ACCOUNT.ID, BALANCE.TYPE, REQUEST.TYPE, START.DATE, EFFECTIVE.DATE, "", BALANCE.DETAILS, ERROR.MESSAGE)     ;* Get Property amount from EB.CONTRACT.BALANCES file.
+    PROPERTY.AMT = ABS(BALANCE.DETAILS<IC.ACT.BALANCE>)     ;* Get the Current balance for the balance Type.
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= UPDATE.BILL.DETAILS>
+*** <desc>Update bill details with property split and other details</desc>
+UPDATE.BILL.DETAILS:
+
+** Update basic detail
+    BILL.DETAILS = ""
+    UPDATE.FLAG = ""
+
+    ACTIVITY.DATE = EFFECTIVE.DATE
+    PAYMENT.TYPE = "ACCOUNT.CLOSURE"
+
+    GOSUB GET.BILL.REFERENCES ;*Get the  bill references for the arrangement for the bill type and Payment method
+
+    IF NOT(BILL.REFERENCE) AND (PROCESS.TYPE ='UPDATE') THEN          ;* No bill match found
+        GOSUB GENERATE.NEW.BILL.ID      ;*Generate new bill ID
+    END
+
+    IDX = 1
+    UPDATE.TYPES = "BILL":@FM:"CAPITALISE"
+    LOOP
+        ACTIVITY.TYPE = UPDATE.TYPES<IDX>
+    WHILE ACTIVITY.TYPE
+        IF BILL.DETAILS = '' THEN
+            BILL.DETAILS<AA.BD.ARRANGEMENT.ID> = ARRANGEMENT.ID
+            BILL.DETAILS<AA.BD.PAYMENT.DATE> = EFFECTIVE.DATE
+            BILL.DETAILS<AA.BD.ACTUAL.PAY.DATE> = EFFECTIVE.DATE
+            BILL.DETAILS<AA.BD.FINANCIAL.DATE> = EFFECTIVE.DATE
+            BILL.DETAILS<AA.BD.CURRENCY> = AA$ARR.CURRENCY
+            BILL.DETAILS<AA.BD.PAYMENT.METHOD> = "CAPITALISE"
+            BILL.DETAILS<AA.BD.BILL.TYPE> = "PAYMENT"
+        END
+
+        CALL AA.UPDATE.BILL.PROPERTY.AMOUNT(PROCESS.TYPE, ACTIVITY.TYPE, ACTIVITY.DATE, PAYMENT.TYPE, CURRENT.PROPERTIES, CURRENT.PROP.AMT, "", PAYMENT.METHOD, BILL.DETAILS, RET.ERROR)
+        IDX += 1
+    REPEAT
+
+    GOSUB UPDATE.BILL.STATUS
+
+    GOSUB WRITE.BILL.DETAILS  ;* Write bill record
+
+    RETURN
+
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= GET.BILL.REFERENCES>
+GET.BILL.REFERENCES:
+*** <desc>Get the EXPECTED bill references for the arrangement </desc>
+
+    BILL.REFERENCES = ''
+    CALL  AA.GET.BILL(ARRANGEMENT.ID, '', ACTIVITY.DATE, '', 'PAYMENT', 'CAPITALISE', '', '', '', '', '', BILL.REFERENCES, RET.ERROR)
+    IF RET.ERROR THEN
+        GOSUB HANDLE.ERROR    ;*Handle error message
+    END
+
+    GOSUB FILTER.BILL.IDS     ;* Filter based on Payment type required
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name=FILTER.BILL.IDS>
+*** <desc> when AA.GET.BILL returns more than one bill IDs, pick the bill which is needed for us</desc>
+FILTER.BILL.IDS:
+
+    BILL.REF.COUNT = DCOUNT(BILL.REFERENCES,VM)
+
+    FOR BILL.CNT = 1 TO BILL.REF.COUNT
+
+        BILL.REFERENCE = BILL.REFERENCES<1,BILL.CNT>
+
+        GOSUB GET.BILL.DETAILS
+
+        LOCATE PAYMENT.TYPE IN BILL.DETAILS<AA.BD.PAYMENT.TYPE, 1> SETTING PAY.TYPE.POS THEN
+            BILL.CNT = BILL.REF.COUNT
+        END
+
+    NEXT BILL.CNT
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= UPDATE.BILL.DETAILS>
+*** <desc>Update bill details with property split and other details</desc>
+UPDATE.BILL.STATUS:
+
+    STATUS.COUNT = 1
+    STATUS.UPDATE.TYPE.ALL = ''
+    STATUS.UPDATE.STATUS.ALL = ''
+
+    IF NOT(TAX.PROPERTIES) THEN  ;* Do not update bills status for tax as status would already be updated during interest process
+        STATUS.UPDATE.TYPE.ALL = "BILL.STATUS":@FM:"BILL.STATUS":@FM:"SETTLE.STATUS":@FM:"SETTLE.STATUS"
+        STATUS.UPDATE.STATUS.ALL = "ISSUED":@FM:"CAPITALISE":@FM:"UNPAID":@FM:"SETTLED"
+    END
+
+    LOOP
+        STATUS.UPDATE.TYPE = STATUS.UPDATE.TYPE.ALL<STATUS.COUNT>
+    WHILE STATUS.UPDATE.TYPE
+
+        BILL.STATUS = STATUS.UPDATE.STATUS.ALL<STATUS.COUNT>
+        CALL AA.UPDATE.BILL.STATUS(PROCESS.TYPE, STATUS.UPDATE.TYPE, BILL.STATUS, EFFECTIVE.DATE, BILL.DETAILS, RET.ERROR)
+        IF RET.ERROR THEN
+            GOSUB HANDLE.ERROR          ;*Handle error message
+            BREAK   ;* Terminate
+        END
+        STATUS.COUNT += 1
+    REPEAT
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= GENERATE.NEW.BILL.ID>
+*** <desc>Generate new closure bill ID</desc>
+GENERATE.NEW.BILL.ID:
+
+    CLOSURE.BILL.REFERENCE = ''
+    CALL AA.GET.BILL.ID(ARRANGEMENT.ID, "NEW", "", "", "", "", BILL.REFERENCE, "")
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= WRITE.BILL.DETAILS>
+*** <desc>Write bill details</desc>
+WRITE.BILL.DETAILS:
+
+** Write out the record
+
+    IF NOT(PROCESS.ERROR) THEN
+        CALL AA.UPDATE.BILL.DETAILS(ARRANGEMENT.ID, PROCESS.TYPE, BILL.REFERENCE, BILL.DETAILS, RET.ERROR)
+    END
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= Reversal process>
+*** <desc>Process reversal action</desc>
+PROCESS.DELETE.ACTION:
+
+    GOSUB GET.CLOSURE.BILLS
+    GOSUB GET.BILL.DETAILS
+    GOSUB DELETE.CLOSURE.BILLS
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name=GET.UNSETTLED.BILLS>
+*** <desc>Get unsettled bills whose status are in DUE/AGING </desc>
+GET.CLOSURE.BILLS:
+
+    BILL.STATUS = ""
+    BILL.TYPE = ""
+    PAYMENT.METHOD = ""
+    ACTIVITY.REF = ARR.ACTIVITY.ID
+    GOSUB GET.BILL
+    BILL.REFERENCE = BILL.REFERENCES
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= GET.BILL>
+*** <desc>Get Bill record</desc>
+GET.BILL:
+
+    BILL.REFERENCES = ""
+    CALL AA.GET.BILL(ARRANGEMENT.ID, ACTIVITY.REF, "", "", BILL.TYPE, PAYMENT.METHOD, BILL.STATUS, "", "", "", "", BILL.REFERENCES, RET.ERROR)
+
+    IF RET.ERROR THEN
+        GOSUB HANDLE.ERROR
+    END
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= GET.BILL.DETAILS>
+*** <desc>Get Bill details</desc>
+GET.BILL.DETAILS:
+
+** Load bill details record
+
+    BILL.DETAILS = ""
+
+    IF BILL.REFERENCE THEN
+        CALL AA.GET.BILL.DETAILS(ARRANGEMENT.ID, BILL.REFERENCE, BILL.DETAILS, RET.ERROR)
+    END
+
+    IF RET.ERROR THEN
+        GOSUB HANDLE.ERROR
+    END
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= REDEM.CANCELLED.BILLS>
+*** <desc>Cancell the Issued Bills </desc>
+DELETE.CLOSURE.BILLS:
+* get all the information and passed to bills manager. pass the payment date here.
+* Proceed only if BILL.DETAILS is found
+    IF BILL.DETAILS THEN
+
+        SOURCE.BALANCE.TYPE = ''
+        RET.ERR = ''
+        BILL.ARRAY = ""
+        PROCESS.TYPE = "REVERSE"
+        ACTIVITY.DATE = EFFECTIVE.DATE
+        PAYMENT.TYPE = "ACCOUNT.CLOSURE"
+
+        IDX = 1
+        UPDATE.TYPES = "CAPITALISE":@FM:"BILL"
+        LOOP
+            ACTIVITY.TYPE = UPDATE.TYPES<IDX>
+        WHILE ACTIVITY.TYPE
+
+            GOSUB GET.BILL.AMOUNTS      ;* Get bill amount from existing bills
+
+            REV.COUNTER =1
+            LOOP
+                REMOVE PROPERTIES FROM BILL.PROPERTIES SETTING BILL.POS
+            WHILE PROPERTIES:BILL.POS
+                PROPERTIES.AMOUNT = BILL.PROPERTIES.AMOUNT<1,1,REV.COUNTER>
+                PROPERTIES.AMOUNT.LCY = BILL.PROPERTIES.AMOUNT.LCY<1,1,REV.COUNTER>
+                FINDSTR AA$SEP IN PROPERTIES SETTING FM.POS THEN   ;* For tax, payment method is alway CREDIT so that tax amount get negated in bill
+        			SOURCE.BALANCE.TYPE = "CREDIT"
+    			END ELSE
+                	CALL AA.GET.SOURCE.BALANCE.TYPE(PROPERTIES, '', '', SOURCE.BALANCE.TYPE, RET.ERR)
+                END
+                PAYMENT.METHOD = SOURCE.BALANCE.TYPE
+                CALL AA.UPDATE.BILL.PROPERTY.AMOUNT(PROCESS.TYPE, ACTIVITY.TYPE, ACTIVITY.DATE, PAYMENT.TYPE, PROPERTIES, PROPERTIES.AMOUNT, "", PAYMENT.METHOD, BILL.DETAILS, RET.ERROR)
+                REV.COUNTER += 1
+            REPEAT
+
+            IDX += 1
+        REPEAT
+        GOSUB WRITE.BILL.DETAILS
+    END
+    
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= Bill Amounts>
+*** <desc>Get Bill amounts</desc>
+GET.BILL.AMOUNTS:
+
+** Get the billed amounts updated in Bill details, these needs to be reversed
+** Property and amounts are required only for the payment type being processed
+
+    BILL.PROPERTIES = ""
+    BILL.PROPERTIES.AMOUNT = ""
+    BILL.PROPERTIES.AMOUNT.LCY = ""
+
+    CALL AA.GET.BILL.PROPERTY.AMOUNT(ACTIVITY.TYPE, PAYMENT.TYPE, BILL.PROPERTIES, EFFECTIVE.DATE, BILL.DETAILS, BILL.PROPERTIES.AMOUNT,  BILL.PROPERTIES.AMOUNT.LCY , RET.ERROR)
+
+    IF RET.ERROR THEN
+        GOSUB HANDLE.ERROR
+    END
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= Authorisation process>
+*** <desc>Process Authorise action</desc>
+PROCESS.AUTH.ACTION:
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= PROCESS.TAX>
+*** <desc>Get the TAX amount for the current Interest property. </desc>
+PROCESS.TAX:
+* Get the Tax amount by calling the Tax calculation routine.
+
+    CURRENT.PROPERTIES = ''
+    CURRENT.PROP.AMT = ''
+    CURRENT.PROP.AMT.LCY = ''
+    SOURCE.BALANCE.TYPE = "DEBIT"
+    TAX.CTR = 1
+    LOOP
+        REMOVE PROPERTY.ID FROM INT.PROPERTIES SETTING POS
+    WHILE PROPERTY.ID:POS
+        PROPERTY.AMT = INT.PROPERTIES.AMOUNT<TAX.CTR>
+        TAX.PROPERTIES = '' ; TAX.AMOUNTS = '' ; TAX.AMOUNTS.LCY = '' ;  RET.ERROR = ''
+        CALL AA.CALCULATE.TAX(ARRANGEMENT.ID , EFFECTIVE.DATE , PROPERTY.ID , PROPERTY.AMT , TAX.PROPERTIES , "", TAX.AMOUNTS , TAX.AMOUNTS.LCY , RET.ERROR)
+        IF RET.ERROR THEN
+            GOSUB HANDLE.ERROR
+        END ELSE
+
+            NO.TAX.PROPERTIES = DCOUNT(TAX.PROPERTIES,SM)
+            FOR TAX.PROPERTY.I = 1 TO NO.TAX.PROPERTIES
+                PROPERTY.ID = PROPERTY.ID:AA$SEP:TAX.PROPERTIES<1,1,TAX.PROPERTY.I>
+                PROPERTY.AMT = TAX.AMOUNTS<1,1,TAX.PROPERTY.I>
+                PROPERTY.AMT.LCY = TAX.AMOUNTS.LCY<1,1,TAX.PROPERTY.I>
+                GOSUB UPDATE.CURRENT.AMOUNTS
+            NEXT TAX.PROPERTY.I
+        END
+        TAX.CTR += 1
+
+    REPEAT
+    
+    IF CURRENT.PROPERTIES THEN
+        GOSUB UPDATE.BILL.DETAILS
+    END
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= HANDLE.ERROR>
+HANDLE.ERROR:
+*** <desc>Handle error message </desc>
+
+** This builds up a list of errors in PROCESS.ERROR
+
+    PROCESS.ERROR<-1> = RET.ERROR
+    ETEXT = RET.ERROR
+
+    CALL STORE.END.ERROR
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= UPDATE.LOG>
+*** <desc>Update debug information</desc>
+UPDATE.LOG:
+
+    LOG.INFO = ""
+
+    LOG.INFO<AA.DL.ROUTINE> = "AA.ACCOUNT.ISSUE.CLOSURE.BILL"
+    LOG.INFO<AA.DL.KEY.NAME,-1> = "PROCESS.TYPE"
+    LOG.INFO<AA.DL.KEY.VALUE,-1> = PROCESS.TYPE
+
+    LOG.INFO<AA.DL.KEY.NAME,-1> = "CURRENT.PROP.AMT"
+    LOG.INFO<AA.DL.KEY.VALUE,-1> = "CURRENT.PROP.AMT"
+
+    CONVERT FM TO "&FM&" IN PROCESS.ERROR
+
+    IF PROCESS.ERROR THEN
+        LOG.INFO<AA.DL.KEY.NAME,-1> = "ERROR DETECTED"
+        LOG.INFO<AA.DL.KEY.VALUE,-1> = PROCESS.ERROR
+    END
+
+    CALL AA.LOG.MANAGER("UPDATE", "DEBUG", LOG.INFO, "")
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+END
+

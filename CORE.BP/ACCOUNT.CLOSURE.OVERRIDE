@@ -1,0 +1,471 @@
+* Version 3 15/11/00  GLOBUS Release No. G11.1.01 11/12/00
+*-----------------------------------------------------------------------------
+* <Rating>197</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE ACCOUNT.CLOSURE.OVERRIDE(CURR.NO)
+
+************************************************************************
+*
+* Routine to process the overrides for a ACCOUNT.CLOSURE contract.
+*
+************************************************************************
+* 16/09/05 - EN_10002611
+*            Initial Version Ref : SAR-2005-04-28-0005
+*
+* 19/07/06 - CI_10042691
+*            Override messages are hard coded
+*
+* 04/01/07 - CI_10046445
+*            Override 'ACCOUNT XXX is in use in customer.security' is not thrown
+*            on closing the (depository)account XXX, because the LOCATE BY 'AL'
+*            on depository accounts in CUSTOMER.SECURITY fails.
+*
+* 22/02/07 - EN_10003217
+*            Modified to call DAS to select data.
+*
+* 11/10/07 - EN_10003529
+*            Changed forward entry check from error to override.
+*
+* 17/11/07 - BG_100015911 / REF:TTS0707332
+*            Converted the override "ACCOUNT ATTACHED TO AZ ACCOUNT", given
+*            when an AZ.ACCOUNT is attached to the account being closed,
+*            into an error message.
+*
+* 12/02/08 - CI_10053681(CSS REF:HD0801829)
+*            DBR in CHK.CUST.SECURITY para is changed to F.READ
+*
+* 30/04/08 - CI_10055045
+*           Open CUSTOMER.SECURITY only if the SC product is installed
+*
+*
+*03/05/08 - EN_10003635
+*           Access on ACCT.ENT.TODAY is removed as entries can be arrived from
+*           STMT.PRINTED through call to AC.GET.ACCT.ENT.TODAY.LWORKDAY.
+*
+* 11/09/08 - EN_10003825
+*            Removal of ACCT.ACCT.ACTIVITY.
+*
+* 25/06/09 - CI_10063816(CSS REF:HD0922674)
+*            Changes done to raise override when SETTLEMENT.ACCT is not given and TT is not insattled.
+*            If the override is accepted ,then funds have to be moved manually from the closure account.
+*            Otherwise,settlement account is mandatory.
+*
+* 29/07/09 - CI_10064780 (CSS REF: HD0926403)
+*            Check forward entries and future valued real entries in case of value dated system
+*            for the closure account. If exists, then error will be raised for online closure.
+*            For normal closure, override will be raised. System will allow committing account closure record upon the acceptance
+*            of this override and account record will move to history once all the forward entries gets processed.
+*
+* 04/08/09 - EN_10004211
+*            ACCT.BALANCE.ACTIVITY.
+*
+* 31/05/10 - Task 44814
+*            When Accounts with unused cheques are closed, system allows to close the accounts
+*            without raising any override and also in the closure process, the record in CHEQUE.ISSUE
+*            is not moved to CHEQUE.ISSUE$HIS
+************************************************************************
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.ACCOUNT.CLOSURE
+    $INSERT I_F.ACCOUNT
+    $INSERT I_F.AC.LOCKED.EVENTS
+    $INSERT I_F.COMPANY
+    $INSERT I_F.ACCT.ACTIVITY
+    $INSERT I_TT.COMMON
+    $INSERT I_F.CUSTOMER.SECURITY
+    $INSERT I_DAS.COMMON
+    $INSERT I_DAS.AC.LOCKED.EVENTS
+    $INSERT I_DAS.AC.AUTO.PAY.TRANS
+    $INSERT I_F.DATES
+    $INSERT I_F.EB.CONTRACT.BALANCES
+    $INSERT I_F.CHEQUE.REGISTER
+************************************************************************
+
+    GOSUB INITIALISE
+
+    GOSUB PROCESS.OVERRIDES
+
+    RETURN
+*
+************************************************************************
+PROCESS.OVERRIDES:
+************************************************************************
+*
+* Place Overrides Here
+*
+    IF SC.INSTALLED = 1 THEN
+        GOSUB CHK.CUST.SECURITY
+    END
+* If there is a settlement account present and the
+* customer of this account is not the customer of the account
+* being closed then an override is required.
+
+    IF R.NEW(AC.ACL.SETTLEMENT.ACCT) THEN
+        CUS.NO = ''
+        R.SETTLE.ACCOUNT = ''
+        YERR = ''
+        CALL F.READ(FN.ACCOUNT,R.NEW(AC.ACL.SETTLEMENT.ACCT),R.SETTLE.ACCOUNT,F.ACCOUNT,YERR)
+        CUS.NO = R.SETTLE.ACCOUNT<AC.CUSTOMER>
+        *
+        * Allow Settlement account to be external
+        IF YERR THEN
+            CUS.NO = ''
+            YERR = ''
+        END ELSE
+            IF CUS.NO <> R.ACCOUNT<AC.CUSTOMER> THEN
+                AF = AC.ACL.SETTLEMENT.ACCT
+                TEXT = 'ACL.ACCT.NOT.BELONG.CUST':FM:R.ACCOUNT<AC.CUSTOMER>
+                GOSUB DO.OVERRIDE
+            END
+        END
+
+    END
+
+    IF R.NEW(AC.ACL.CLOSE.ONLINE) NE 'Y' THEN
+        SAVE.CURR.NO = CURR.NO
+        ID.ACCT.ENT.FWD = ID.NEW
+        * Forward entries check
+        GOSUB FWD.ENTRIES.CHECK
+        IF SAVE.CURR.NO EQ CURR.NO AND  R.ACCOUNT<AC.ORIGINAL.ACCT> THEN
+            ID.ACCT.ENT.FWD = R.ACCOUNT<AC.ORIGINAL.ACCT>
+            * Forward entries check
+            GOSUB FWD.ENTRIES.CHECK
+        END
+    END
+
+
+*Check future valued entries in value dated system.
+*Since R7,they will reside in ACCT.ENT.TODAY.
+    IF R.NEW(AC.ACL.CLOSE.ONLINE) NE 'Y' AND NO.ACCT.ENT.FWD THEN
+        SAVE.CURR.NO = CURR.NO
+        ECB.ID = ID.NEW
+        GOSUB CHECK.FUTURE.VD.ENTRIES
+        IF SAVE.CURR.NO EQ CURR.NO AND  R.ACCOUNT<AC.ORIGINAL.ACCT> THEN
+            ECB.ID = R.ACCOUNT<AC.ORIGINAL.ACCT>
+            GOSUB CHECK.FUTURE.VD.ENTRIES
+        END
+    END
+
+
+*
+* Generate override if there are forward entries beyond closure date
+*
+    YEAR.MONTH = R.NEW(AC.ACL.CAPITAL.DATE)[1,6]
+    ID.ACCT.ACTIVITY = ID.NEW:"-":YEAR.MONTH
+    R.ACCT.ACTIVITY = ""
+    ER = ""
+    CALL EB.READ.ACCT.ACTIVITY.RECORD(ID.ACCT.ACTIVITY, R.ACCT.ACTIVITY, "", ER)
+
+    DAY.NO = TODAY[2]
+    POS = ""
+    LOCATE DAY.NO IN R.ACCT.ACTIVITY<IC.ACT.DAY.NO,1> BY 'AR' SETTING POS ELSE
+        POS -= 1
+    END
+    IF POS < DCOUNT(R.ACCT.ACTIVITY<IC.ACT.DAY.NO>,@VM) THEN
+        AF = AC.ACL.CAPITAL.DATE
+        TEXT = "ACL.ENTRIES.BEYOND.CLOSURE.DT"
+        GOSUB DO.OVERRIDE
+    END ELSE
+
+        CALL GET.ACTIVITY.DATES(ID.NEW, ACCT.ACTIVITY.DATES)
+        POS = ""
+        LOCATE YEAR.MONTH IN ACCT.ACTIVITY.DATES<1> BY 'AR' SETTING POS ELSE
+            POS -= 1
+        END
+        IF POS < DCOUNT(ACCT.ACTIVITY.DATES,FM) THEN
+            AF = AC.ACL.CAPITAL.DATE
+            TEXT = "ACL.ENTRIES.BEYOND.CLOSURE.DT"
+            GOSUB DO.OVERRIDE
+        END
+    END
+*
+* Check that the account we are settling is not pending closure itself.
+*
+    IF POST.RESTRICT NE '' THEN
+        IF POST.RESTRICT > 79 THEN
+            IF POST.RESTRICT < 90 THEN
+                AF = AC.ACL.SETTLEMENT.ACCT
+                TEXT = "ACL.SETTLEMENT.ACCT.PENDING.CLOSURE"
+                GOSUB DO.OVERRIDE
+            END
+        END
+    END
+*
+    GOSUB CHECK.AUTO.TRANS
+    IF AC.AUTO.PAY.TRANS.LIST THEN
+        TEXT = "ACL.ACCT.ACTIVE.CONTRACTS"
+        GOSUB DO.OVERRIDE
+    END
+
+*    IF TEXT = "NO" THEN RETURN ; *(Before it was GOTO OVERRIDE.END)
+*
+* Entries that were raised today are arrived from
+* STMT.PRINTED instead of ACCT.ENT.TODAY.
+*
+    YR.ACCT.ENT.TODAY = ''
+    START.DAT = ""
+    END.DAT = ""
+    AC.NO = ""
+    AC.NO<1> = ID.NEW
+    ENT.LIST = ""
+    AC.NO<2> = 1    ;*retrieve entries from ACCT.ENT.TODAY.
+    ERROR.MSG = ""
+    CALL AC.GET.ACCT.ENT.TODAY.LWORKDAY(AC.NO,ENT.LIST,ERROR.MSG)
+    YR.ACCT.ENT.TODAY = ENT.LIST
+
+    IF YR.ACCT.ENT.TODAY THEN
+        AF = AC.ACL.CAPITAL.DATE
+        TEXT = 'ACL.ENTRIES.POSTED.TODAY'
+        GOSUB DO.OVERRIDE
+    END
+
+* Give a Override when Closure is a Cash Type and Settlement account is
+* not specified during online closure.
+
+
+    IF R.NEW(AC.ACL.SETTLEMENT.ACCT) EQ '' THEN
+        IF R.NEW(AC.ACL.CLOSE.ONLINE) EQ 'Y' THEN
+            TEXT = "ACL.CASH.TYPE.CLOSURE"
+            GOSUB DO.OVERRIDE
+        END ELSE
+            IF R.NEW(AC.ACL.TOTAL.ACC.AMT) AND NOT(TT.INSTALLED) THEN
+                AF = AC.ACL.SETTLEMENT.ACCT
+                TEXT = "ACL.TT.NOT.INSTALLED"
+                GOSUB DO.OVERRIDE
+            END
+        END
+    END
+
+* If the sum of the balances and the oustanding interest and charges
+* is -ve an overrride is required.
+*
+
+* Throw an override when the account is having a part of its amount locked.
+
+    YLOCKED.AMT.TOTAL = 0
+    AC.AMT.LOCKED.LIST = dasAcLockedEventsAccount
+    THE.ARGS = ID.NEW
+    TABLE.SUFFIX = ''
+    CALL DAS('AC.LOCKED.EVENTS',AC.AMT.LOCKED.LIST,THE.ARGS,TABLE.SUFFIX)
+
+    IF AC.AMT.LOCKED.LIST THEN
+        LOOP
+            REMOVE AC.LOCKED.ID FROM AC.AMT.LOCKED.LIST SETTING AMT.LOCKED.MARK
+        WHILE AC.LOCKED.ID:AMT.LOCKED.MARK
+            ER = ''
+            CALL F.READ(FN.AC.LOCKED.EVENTS,AC.LOCKED.ID,AC.LOCKED.REC,F.AC.LOCKED.EVENTS,ER)
+            IF NOT(ER) THEN
+                YLOCKED.AMT.TOTAL = YLOCKED.AMT.TOTAL + AC.LOCKED.REC<AC.LCK.LOCKED.AMOUNT>
+            END
+        REPEAT
+        TEXT = "ACL.AMOUNT.LOCKED":FM:R.ACCOUNT<AC.CURRENCY>:VM:YLOCKED.AMT.TOTAL
+        GOSUB DO.OVERRIDE
+    END
+
+*If any cheque exists for the account during closure system will raise an override
+    CHEQUE.ISSUE.ACCOUNT.ID = ID.NEW
+    READ.ERR = "" ; R.CHEQUE.ISSUE.ACCOUNT = ""
+    CALL F.READ(FN.CHEQUE.ISSUE.ACCOUNT,CHEQUE.ISSUE.ACCOUNT.ID,R.CHEQUE.ISSUE.ACCOUNT,F.CHEQUE.ISSUE.ACCOUNT,READ.ERR)
+    IF R.CHEQUE.ISSUE.ACCOUNT THEN
+        LOOP
+            REMOVE CHEQUE.ISSUE.ID FROM R.CHEQUE.ISSUE.ACCOUNT SETTING CHEQUE.POS
+        WHILE CHEQUE.ISSUE.ID:CHEQUE.POS
+            CHEQUE.REGISTER.ID = FIELD(CHEQUE.ISSUE.ID,'.',1,2)
+            READ.ERR = "" ; R.CHEQUE.REGISTER = ""
+            CALL F.READ(FN.CHEQUE.REGISTER,CHEQUE.REGISTER.ID,R.CHEQUE.REGISTER,F.CHEQUE.REGISTER,READ.ERR)
+            IF R.CHEQUE.REGISTER<CHEQUE.REG.NO.HELD> GT 0 THEN
+                CHEQUE.EXISTS = 1
+                EXIT
+            END
+        REPEAT
+    END
+    IF CHEQUE.EXISTS THEN
+        TEXT = "ACL.CHEQUE.EXISTS.FOR.THE.ACCOUNT"
+        GOSUB DO.OVERRIDE
+    END
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+
+*** <region name= FWD.ENTRIES.CHECK>
+FWD.ENTRIES.CHECK:
+*** <desc>Forward entries check </desc>
+
+    R.ACCT.ENT.FWD = ""
+    ERR = ""
+    NO.ACCT.ENT.FWD = 1
+    CALL F.READ(FN.ACCT.ENT.FWD, ID.ACCT.ENT.FWD, R.ACCT.ENT.FWD, F.ACCT.ENT.FWD, ERR)
+    IF NOT(ERR) THEN
+        NO.ACCT.ENT.FWD = 0
+        AF = AC.ACL.CAPITAL.DATE
+        TEXT = 'FORWARD.ENTRIES.EXIST'
+        GOSUB DO.OVERRIDE
+    END
+
+    RETURN
+
+*** </region>
+*
+************************************************************************
+CHECK.FUTURE.VD.ENTRIES:
+************************
+    YERR = ''
+    R.EB.CONTRACT.BALANCES = ''
+    CALL F.READ(FN.EB.CONTRACT.BALANCES,ECB.ID,R.EB.CONTRACT.BALANCES,F.EB.CONTRACT.BALANCES,YERR)
+    IF NOT(YERR) AND R.EB.CONTRACT.BALANCES THEN
+        TYPE.LIST = R.EB.CONTRACT.BALANCES<ECB.TYPE.SYSDATE>
+        LOOP
+            REMOVE TYPE.SYSDATE FROM TYPE.LIST SETTING DELIM
+        WHILE TYPE.SYSDATE:DELIM
+            Y.SYSDATE = TYPE.SYSDATE["-",2,1]
+            IF Y.SYSDATE NE '' AND Y.SYSDATE GT TODAY THEN
+                AF = AC.ACL.CAPITAL.DATE
+                TEXT = 'FORWARD.ENTRIES.EXIST'
+                GOSUB DO.OVERRIDE
+                RETURN
+            END
+        REPEAT
+    END
+
+    RETURN
+
+************************************************************************
+DO.OVERRIDE:
+************************************************************************
+
+    CALL STORE.OVERRIDE(CURR.NO)
+    IF TEXT = 'NO' THEN
+        GOTO PROGRAM.ABORT
+    END
+
+    RETURN
+
+************************************************************************
+INITIALISE:
+************************************************************************
+
+    APP.CODE = ""   ;* Set to product code ; e.g FT, FX
+    ACCT.OFFICER = ""         ;* Used in call to EXCEPTION. Should be relevant A/O
+    EXCEP.CODE = ""
+    CHEQUE.EXISTS = ""
+
+    POST.RESTRICT = ""
+    ETEXT = ""
+    CHECK.ARG = ''
+    CUS.NO = ''
+    CHECK.ARG<1> = 'ACCOUNT'
+    CHECK.ARG<2> = AC.POSTING.RESTRICT
+    CALL DBR(CHECK.ARG, R.NEW(AC.ACL.SETTLEMENT.ACCT), POST.RESTRICT)
+
+* Check that SC is installed as a product here
+*
+    LOCATE 'SC' IN R.COMPANY(EB.COM.APPLICATIONS)<1,1> SETTING TMP.POS THEN
+        SC.INSTALLED = 1
+        FN.SC.REF.ACCOUNT = 'F.SC.REF.ACCOUNT'
+        F.SC.REF.ACCOUNT = ''
+        CALL OPF(FN.SC.REF.ACCOUNT, F.SC.REF.ACCOUNT)
+
+        FN.SC.DEF.ANY.ACCOUNT = 'F.SC.DEF.ANY.ACCOUNT'
+        F.SC.DEF.ANY.ACCOUNT = ''
+        CALL OPF(FN.SC.DEF.ANY.ACCOUNT,F.SC.DEF.ANY.ACCOUNT)
+
+        FN.CUSTOMER.SECURITY = 'F.CUSTOMER.SECURITY'
+        F.CUSTOMER.SECURITY =''
+        CALL OPF(FN.CUSTOMER.SECURITY,F.CUSTOMER.SECURITY)
+    END ELSE
+        SC.INSTALLED = ''
+    END
+
+
+    FN.ACCT.ENT.FWD = "F.ACCT.ENT.FWD"
+    F.ACCT.ENT.FWD = ""
+    CALL OPF(FN.ACCT.ENT.FWD, F.ACCT.ENT.FWD)
+
+    FN.AC.LOCKED.EVENTS = 'F.AC.LOCKED.EVENTS'
+    F.AC.LOCKED.EVENTS = ''
+    CALL OPF(FN.AC.LOCKED.EVENTS,F.AC.LOCKED.EVENTS)
+
+    F.AC.AUTO.PAY.TRANS.FULL = "F.AC.AUTO.PAY.TRANS"
+    F.AC.AUTO.PAY.TRANS = ""
+    CALL OPF(F.AC.AUTO.PAY.TRANS.FULL,F.AC.AUTO.PAY.TRANS)
+
+    LOCATE 'TT' IN R.COMPANY(EB.COM.APPLICATIONS)<1,1> SETTING TT.POS THEN
+        TT.INSTALLED = 1
+    END ELSE
+        TT.INSTALLED = ''
+    END
+
+    FN.EB.CONTRACT.BALANCES = 'F.EB.CONTRACT.BALANCES'
+    F.EB.CONTRACT.BALANCES = ''
+    CALL OPF(FN.EB.CONTRACT.BALANCES, F.EB.CONTRACT.BALANCES)
+
+    FN.CHEQUE.ISSUE.ACCOUNT = 'F.CHEQUE.ISSUE.ACCOUNT'
+    F.CHEQUE.ISSUE.ACCOUNT = ''
+    CALL OPF(FN.CHEQUE.ISSUE.ACCOUNT,F.CHEQUE.ISSUE.ACCOUNT)
+
+    FN.CHEQUE.REGISTER = 'F.CHEQUE.REGISTER'
+    F.CHEQUE.REGISTER = ''
+    CALL OPF(FN.CHEQUE.REGISTER,F.CHEQUE.REGISTER)
+
+    RETURN
+
+************************************************************************
+EXCEPTION.MESSAGE:
+************************************************************************
+    CALL EXCEPTION.LOG("U",
+    APP.CODE,
+    APPLICATION,
+    APPLICATION,
+    EXCEP.CODE,
+    "",
+    FULL.FNAME,
+    ID.NEW,
+    R.NEW(V-7),
+    EXCEP.MESSAGE,
+    ACCT.OFFICER)
+    RETURN
+
+************************************************************************
+CHECK.AUTO.TRANS:
+************************************************************************
+    AC.AUTO.PAY.TRANS.LIST = DAS.AC.AUTO.PAY.TRANS$ACCOUNT.ID
+    THE.ARGS = ID.NEW
+    TABLE.SUFFIX = ''
+    CALL DAS ('AC.AUTO.PAY.TRANS',AC.AUTO.PAY.TRANS.LIST,THE.ARGS,TABLE.SUFFIX)
+
+    IF E THEN
+        TEXT = "ERROR IN SELECTION OF ":F.AC.AUTO.PAY.TRANS.FULL
+        GOTO PROGRAM.ABORT
+    END
+
+    RETURN
+************************************************************************
+CHK.CUST.SECURITY:
+************************************************************************
+*
+    DEP.ACC = "" ; DEP.CUR = "" ; MDEP.ACC = ""
+    CUST.SEC.KEY = R.ACCOUNT<AC.CUSTOMER>
+
+    R.CUSTOMER.SECURITY = ''
+    CALL F.READ(FN.CUSTOMER.SECURITY,CUST.SEC.KEY,R.CUSTOMER.SECURITY,F.CUSTOMER.SECURITY,'')
+    MDEP.ACC=R.CUSTOMER.SECURITY<SC.CSC.DEPOSITORY.ACC>
+
+    IF MDEP.ACC THEN
+        LOCATE ID.NEW IN MDEP.ACC<1,1> SETTING POS THEN
+            TEXT = 'ACL.ACCT.CUS.SECURITY':FM:MDEP.ACC<1,POS>
+            GOSUB DO.OVERRIDE
+        END
+    END
+*
+    RETURN
+
+*************************************************************************
+PROGRAM.ABORT:
+************************************************************************
+    RETURN TO PROGRAM.ABORT
+    RETURN
+*
+*************************************************************************
+*
+    END

@@ -1,0 +1,388 @@
+*-----------------------------------------------------------------------------
+*-----------------------------------------------------------------------------
+* <Rating>-148</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE DX.REP.POS.REBUILD.TOTALS(MAT R.REP.POS, RETURN.CODE)
+*-----------------------------------------------------------------------------
+* I/O Parameters
+* Param           Dir    Desc
+* MAT R.REP.POS - INOUT- The DX.REP.POSITION record to update
+* RETURN.CODE   - OUT  - Null for successful update contains -ve error code is
+*                      - any errors are encoutered during processing see
+*                      - TRANSLATE.RETURN.CODE
+*-----------------------------------------------------------------------------
+*MODIFICATION HISTORY
+*
+* 30/07/07 - BG_100014760
+*            Created
+*
+* 21/08/08 - BG_100019614 - aleggett@temenos.com
+*            Convert CACHE.READs and CACHE.DBRs for non-parameter tables to F.READs
+*            Cache should only be used for small tables of static data.  Overuse of
+*            cache adversely affects system performance.
+*
+* 27/09/11 - Defect 280749/Task 282690
+*            The service DX.CO.EXP.AUTO.SERVICE is running too long.
+*
+*-----------------------------------------------------------------------------
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.DX.REP.POSITION
+    $INSERT I_F.DX.CONTRACT.MASTER
+    $INSERT I_F.DX.CLOSEOUT
+    $INSERT I_DX.COMMON
+*================================================================================
+
+    GOSUB INITIALISE
+
+    GOSUB CALC.AVERAGE.PRICE
+
+*      TXN.PVD.DATE    - Transaction PREMIUM VALUE DATE
+
+* System rebuild the DX.REP.POSTION record for the current DX.TRADE
+* which involves in DX CLOSEOUT.
+
+    Y.TXN.ID = C$APP.ID
+    Y.TXN.IDS = FIELDS(R.REP.POS(DX.RP.TRANSACTION.IDS),'.',1,1)
+
+    LOCATE Y.TXN.ID IN Y.TXN.IDS<1,1> SETTING THIS.TXN.POS THEN
+        TXN.PVD.DATE = R.REP.POS(DX.RP.TX.PV.DATE)<1,THIS.TXN.POS>
+        GOSUB TRADE.INPUT.TOTALS
+        GOSUB CLOSEOUT.TIME.TOTALS
+    END
+
+    GOSUB CLOSEOUT.PVD.TOTALS
+
+    RETURN
+
+
+*-----------------------------------------------------------------------------
+CALC.AVERAGE.PRICE:
+* Calculate the average price based on the method stored in the DX.CONTRACT.MASTER record.
+
+    NO.TXNS = DCOUNT(R.REP.POS(DX.RP.TRANSACTION.IDS),VM)
+
+    BEGIN CASE
+        CASE AVERAGE.PRICE.METHOD = 'UNWEIGHTED'
+            GOSUB CALC.AVG.PRICE.UNWEIGHTED ;* Calculate the avg price unweighted.
+
+        CASE AVERAGE.PRICE.METHOD = 'PURCHASE'
+            GOSUB CALC.AVG.PRICE.PURCHASE   ;* Calculate the avg price based on the bought position.
+
+        CASE AVERAGE.PRICE.METHOD = 'OPENING'
+            GOSUB CALC.AVG.PRICE.OPENING    ;* Calculate the avg price based on the bought position and open trades.
+
+        CASE AVERAGE.PRICE.METHOD = 'NONE'
+            * No average price will be calculated.
+
+        CASE 1
+            GOSUB CALC.AVG.PRICE.NORMAL     ;* Calculate the avg price using a standard average.
+
+    END CASE
+* Store the returned value & retrieve the external price.
+
+    R.REP.POS(DX.RP.AVG.IPRICE) = FMT(TOT.IPRICE,"R":AVG.DPS)
+    CALL DX.PR.INT.TO.EXT(EXTERNAL.PRICE,R.REP.POS(DX.RP.AVG.IPRICE),R.REP.POS(DX.RP.CONTRACT),"",RETURN.CODE)
+    R.REP.POS(DX.RP.AVG.PRICE) = FMT(EXTERNAL.PRICE,"R":AVG.DPS)
+
+* EN_10002134 S
+    IF NOT(RETURN.CODE) THEN
+        GOSUB CALC.AVG.BUY.PRICE        ;* Calculate the Avg Buy Price.
+        R.REP.POS(DX.RP.AVG.BUY.IPRICE) = FMT(TOT.IPRICE,"R":AVG.DPS)
+        CALL DX.PR.INT.TO.EXT(EXTERNAL.PRICE,R.REP.POS(DX.RP.AVG.BUY.IPRICE),R.REP.POS(DX.RP.CONTRACT),"",RETURN.CODE)
+        R.REP.POS(DX.RP.AVG.BUY.PRICE) = FMT(EXTERNAL.PRICE,"R":AVG.DPS)
+    END
+
+    IF NOT(RETURN.CODE) THEN
+        GOSUB CALC.AVG.SELL.PRICE       ;* Calculate the Avg Sell Price.
+        R.REP.POS(DX.RP.AVG.SELL.IPRICE) = FMT(TOT.IPRICE,"R":AVG.DPS)
+        CALL DX.PR.INT.TO.EXT(EXTERNAL.PRICE,R.REP.POS(DX.RP.AVG.SELL.IPRICE),R.REP.POS(DX.RP.CONTRACT),"",RETURN.CODE)
+        R.REP.POS(DX.RP.AVG.SELL.PRICE) = FMT(EXTERNAL.PRICE,"R":AVG.DPS)
+    END
+* EN_10002134 E
+
+    RETURN
+
+*=================================================================================
+
+CALC.AVG.PRICE.UNWEIGHTED:
+* Unweighted
+* Total of all Prices / No Transaction
+    TOT.PRICE = 0
+    FOR THIS.TXN = 1 TO NO.TXNS
+        TOT.PRICE += R.REP.POS(DX.RP.TX.IPRICE)<1,THIS.TXN>
+    NEXT THIS.TXN
+    IF NO.TXNS = 0 THEN
+        TOT.IPRICE = 0
+    END ELSE
+        TOT.IPRICE = TOT.PRICE / NO.TXNS
+    END
+
+    RETURN
+*================================================================================
+
+CALC.AVG.PRICE.PURCHASE:
+* Calculate the avg price based on the bought position.
+* Purchase
+* Total of weighted buy price (No Lots*Buy Price)/No Lots
+
+    TOT.TX.LOTS = 0
+    TOT.VALUE = 0
+    FOR THIS.TXN = 1 TO NO.TXNS
+        IF R.REP.POS(DX.RP.TX.BUY.SELL)<1,THIS.TXN> = "BUY" THEN
+            TOT.TX.LOTS += R.REP.POS(DX.RP.TX.LOTS)<1,THIS.TXN>
+            TOT.VALUE += R.REP.POS(DX.RP.TX.LOTS)<1,THIS.TXN> * R.REP.POS(DX.RP.TX.IPRICE)<1,THIS.TXN>
+        END
+    NEXT THIS.TXN
+    IF TOT.TX.LOTS = 0 THEN
+        TOT.IPRICE = 0
+    END ELSE
+        TOT.IPRICE = TOT.VALUE / TOT.TX.LOTS
+    END
+
+    RETURN
+*================================================================================
+
+CALC.AVG.PRICE.NORMAL:
+* Calculate the avg price using a standard average.
+* Normal
+* Total of weighted price (No Lots*Price)/No Lots
+
+    TOT.TX.LOTS = 0
+    TOT.VALUE = 0
+    FOR THIS.TXN = 1 TO NO.TXNS
+        TOT.TX.LOTS += R.REP.POS(DX.RP.TX.LOTS)<1,THIS.TXN>
+        TOT.VALUE += R.REP.POS(DX.RP.TX.LOTS)<1,THIS.TXN> * R.REP.POS(DX.RP.TX.IPRICE)<1,THIS.TXN>
+    NEXT THIS.TXN
+    IF TOT.TX.LOTS = 0 THEN
+        TOT.IPRICE = 0
+    END ELSE
+        TOT.IPRICE = TOT.VALUE / TOT.TX.LOTS
+    END
+
+    RETURN
+*================================================================================
+CALC.AVG.PRICE.OPENING:
+* Calculate the avg price based on the bought position and opening trades
+*
+* Total of weighted buy price (No Lots*Buy Price)/No Lots
+
+    TOT.TX.LOTS = 0
+    TOT.VALUE = 0
+    FOR THIS.TXN = 1 TO NO.TXNS
+        IF  R.REP.POS(DX.RP.TX.OPEN.CLOSE)<1,THIS.TXN> = "OPEN" THEN  ;* BG_100006115 S AND BG_100006115 E
+            TOT.TX.LOTS += R.REP.POS(DX.RP.TX.ORIG.LOTS)<1,THIS.TXN>  ;* BG_100006036 S
+            TOT.VALUE += R.REP.POS(DX.RP.TX.ORIG.LOTS)<1,THIS.TXN> * R.REP.POS(DX.RP.TX.IPRICE)<1,THIS.TXN>   ;* BG_100006036 E
+        END
+    NEXT THIS.TXN
+    IF TOT.TX.LOTS = 0 THEN
+        TOT.IPRICE = 0
+    END ELSE
+        TOT.IPRICE = TOT.VALUE / TOT.TX.LOTS
+    END
+    RETURN
+
+*================================================================================
+* EN_10002134 S
+CALC.AVG.BUY.PRICE:
+* Calculate the avg price based on the bought position
+    TOT.TX.LOTS = 0
+    TOT.VALUE = 0
+    FOR THIS.TXN = 1 TO NO.TXNS
+        IF R.REP.POS(DX.RP.TX.BUY.SELL)<1,THIS.TXN> = "BUY" THEN
+            TOT.TX.LOTS += R.REP.POS(DX.RP.TX.LOTS)<1,THIS.TXN>
+            TOT.VALUE += R.REP.POS(DX.RP.TX.LOTS)<1,THIS.TXN> * R.REP.POS(DX.RP.TX.IPRICE)<1,THIS.TXN>
+        END
+    NEXT THIS.TXN
+    IF TOT.TX.LOTS = 0 THEN
+        TOT.IPRICE = 0
+    END ELSE
+        TOT.IPRICE = TOT.VALUE / TOT.TX.LOTS
+    END
+
+    RETURN
+*================================================================================
+CALC.AVG.SELL.PRICE:
+* Calculate the avg price based on the bought position
+    TOT.TX.LOTS = 0
+    TOT.VALUE = 0
+    FOR THIS.TXN = 1 TO NO.TXNS
+        IF R.REP.POS(DX.RP.TX.BUY.SELL)<1,THIS.TXN> = "SELL" THEN
+            TOT.TX.LOTS += R.REP.POS(DX.RP.TX.LOTS)<1,THIS.TXN>
+            TOT.VALUE += R.REP.POS(DX.RP.TX.LOTS)<1,THIS.TXN> * R.REP.POS(DX.RP.TX.IPRICE)<1,THIS.TXN>
+        END
+    NEXT THIS.TXN
+    IF TOT.TX.LOTS = 0 THEN
+        TOT.IPRICE = 0
+    END ELSE
+        TOT.IPRICE = TOT.VALUE / TOT.TX.LOTS
+    END
+
+    RETURN
+
+*================================================================================
+
+TRADE.INPUT.TOTALS:
+
+    IF TXN.PVD.DATE <= TODAY THEN
+        R.REP.POS(DX.RP.TX.PVD.LOTS)<1,THIS.TXN.POS> = R.REP.POS(DX.RP.TX.BASE.LOTS)<1,THIS.TXN.POS>
+
+        * EN_10001747
+        IF R.REP.POS(DX.RP.TX.BUY.SELL)<1,THIS.TXN.POS> = "BUY" THEN
+            R.REP.POS(DX.RP.TX.PVD.BUY.LT)<1,THIS.TXN.POS> = R.REP.POS(DX.RP.TX.PVD.LOTS)<1,THIS.TXN.POS>
+            R.REP.POS(DX.RP.TX.PVD.SIGN.LT)<1,THIS.TXN.POS> = R.REP.POS(DX.RP.TX.PVD.LOTS)<1,THIS.TXN.POS>
+        END ELSE
+            R.REP.POS(DX.RP.TX.PVD.SELL.LT)<1,THIS.TXN.POS> = R.REP.POS(DX.RP.TX.PVD.LOTS)<1,THIS.TXN.POS>
+            R.REP.POS(DX.RP.TX.PVD.SIGN.LT)<1,THIS.TXN.POS> = "-":R.REP.POS(DX.RP.TX.PVD.LOTS)<1,THIS.TXN.POS>
+        END
+
+    END ELSE
+
+        R.REP.POS(DX.RP.TX.PVD.LOTS)<1,THIS.TXN.POS> = 0
+
+    END
+
+* EN_10001747
+
+    R.REP.POS(DX.RP.FAR.PVD.DATE) = OCONV(MAXIMUM(R.REP.POS(DX.RP.TX.PV.DATE)), "MD0")
+    R.REP.POS(DX.RP.FST.PVD.DATE) = OCONV(MINIMUM(R.REP.POS(DX.RP.TX.PV.DATE)), "MD0")
+
+*      R.REP.POS(DX.RP.NXT.PVD.DATE)
+    IF TXN.PVD.DATE <= TODAY THEN
+        *      Skip
+    END ELSE
+
+        IF R.REP.POS(DX.RP.NXT.PVD.DATE) = "" THEN
+            R.REP.POS(DX.RP.NXT.PVD.DATE) = TXN.PVD.DATE
+        END ELSE
+            IF R.REP.POS(DX.RP.NXT.PVD.DATE) > TXN.PVD.DATE THEN
+                R.REP.POS(DX.RP.NXT.PVD.DATE) = TXN.PVD.DATE
+            END
+        END
+
+    END
+
+    IF R.REP.POS(DX.RP.NXT.PVD.DATE) = "" THEN
+        R.REP.POS(DX.RP.NXT.PVD.DATE) = R.REP.POS(DX.RP.FAR.PVD.DATE)
+    END
+    IF R.REP.POS(DX.RP.NXT.PVD.DATE) < TODAY THEN
+        R.REP.POS(DX.RP.NXT.PVD.DATE) = R.REP.POS(DX.RP.FAR.PVD.DATE)
+    END
+
+    RETURN
+*================================================================================
+
+CLOSEOUT.TIME.TOTALS:
+
+    NO.CO = DCOUNT(R.REP.POS(DX.RP.TX.CO.ID)<1,THIS.TXN.POS>,SM)
+
+    R.REP.POS(DX.RP.CO.LOTS)<1,THIS.TXN.POS> = 0
+    R.REP.POS(DX.RP.CO.PV.LOTS)<1,THIS.TXN.POS> = 0
+
+    FOR THIS.CO.POS = 1 TO NO.CO
+
+        CO.TYPE = R.REP.POS(DX.RP.TX.CO.TYPE)<1,THIS.TXN.POS,THIS.CO.POS>
+        *
+        * Don't reduce the lots if the closeout is done for swaption or an interest rate option.
+        *
+        IF CO.TYPE EQ 'FIXING' THEN
+            R.REP.POS(DX.RP.TX.CO.LOTS)<1,THIS.TXN.POS,THIS.CO.POS> = 0
+        END
+        CO.PVD.DATE = R.REP.POS(DX.RP.TX.CO.PV.DT)<1,THIS.TXN.POS,THIS.CO.POS>
+        CO.LOTS = R.REP.POS(DX.RP.TX.CO.LOTS)<1,THIS.TXN.POS,THIS.CO.POS>
+
+        IF CO.PVD.DATE <= TODAY THEN
+
+            R.REP.POS(DX.RP.TX.CO.PV.LT)<1,THIS.TXN.POS,THIS.CO.POS> = CO.LOTS
+            R.REP.POS(DX.RP.CO.PV.LOTS)<1,THIS.TXN.POS> += CO.LOTS
+            R.REP.POS(DX.RP.TX.PVD.LOTS)<1,THIS.TXN.POS> -= CO.LOTS
+            IF R.REP.POS(DX.RP.TX.BUY.SELL)<1,THIS.TXN.POS> = "BUY" THEN
+                R.REP.POS(DX.RP.TX.PVD.BUY.LT)<1,THIS.TXN.POS> -= CO.LOTS
+                R.REP.POS(DX.RP.TX.PVD.SIGN.LT)<1,THIS.TXN.POS> = R.REP.POS(DX.RP.TX.PVD.BUY.LT)<1,THIS.TXN.POS>
+            END ELSE
+                R.REP.POS(DX.RP.TX.PVD.SELL.LT)<1,THIS.TXN.POS> -= CO.LOTS
+                R.REP.POS(DX.RP.TX.PVD.SIGN.LT)<1,THIS.TXN.POS> = "-":R.REP.POS(DX.RP.TX.PVD.SELL.LT)<1,THIS.TXN.POS>
+            END
+
+        END ELSE
+
+            R.REP.POS(DX.RP.TX.CO.PV.LT)<1,THIS.TXN.POS,THIS.CO.POS> = 0
+
+        END
+
+        R.REP.POS(DX.RP.CO.LOTS)<1,THIS.TXN.POS> += CO.LOTS
+
+    NEXT THIS.CO.POS
+
+* EN_10001747
+
+    R.REP.POS(DX.RP.FAR.CO.DATE)<1,THIS.TXN.POS> = OCONV(MAXIMUM(R.REP.POS(DX.RP.TX.CO.DATE)<1,THIS.TXN.POS>), "MD0")
+    R.REP.POS(DX.RP.FAR.CO.PV.DATE)<1,THIS.TXN.POS> = OCONV(MAXIMUM(R.REP.POS(DX.RP.TX.CO.PV.DT)<1,THIS.TXN.POS>), "MD0")
+    IF R.REP.POS(DX.RP.FAR.CO.DATE)<1,THIS.TXN.POS> = 0 THEN
+        R.REP.POS(DX.RP.FAR.CO.DATE)<1,THIS.TXN.POS> = ""
+        R.REP.POS(DX.RP.FAR.CO.PV.DATE)<1,THIS.TXN.POS> = ""
+    END
+
+    RETURN
+*================================================================================
+CLOSEOUT.PVD.TOTALS:
+
+    TOT.PVD.LOTS = 0
+    FOR THIS.LT.POS = 1 TO DCOUNT(R.REP.POS(DX.RP.TX.PVD.BUY.LT),VM)
+        TOT.PVD.LOTS + = R.REP.POS(DX.RP.TX.PVD.BUY.LT)<1,THIS.LT.POS> + 0
+    NEXT THIS.LT.POS
+    R.REP.POS(DX.RP.PVD.BUY.LOTS) = TOT.PVD.LOTS
+
+    TOT.PVD.LOTS = 0
+    FOR THIS.LT.POS = 1 TO DCOUNT(R.REP.POS(DX.RP.TX.PVD.SELL.LT),VM)
+        TOT.PVD.LOTS + = R.REP.POS(DX.RP.TX.PVD.SELL.LT)<1,THIS.LT.POS> + 0
+    NEXT THIS.LT.POS
+    R.REP.POS(DX.RP.PVD.SELL.LOTS) = TOT.PVD.LOTS
+
+    R.REP.POS(DX.RP.PVD.NET.LOTS) = R.REP.POS(DX.RP.PVD.BUY.LOTS) - R.REP.POS(DX.RP.PVD.SELL.LOTS)
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+INITIALISE:
+
+    DIM R.REP.POS(C$SYSDIM)
+
+    FN.DX.CONTRACT.MASTER = 'F.DX.CONTRACT.MASTER'
+    F.DX.CONTRACT.MASTER = ''
+    CALL OPF(FN.DX.CONTRACT.MASTER,F.DX.CONTRACT.MASTER)
+
+    FN.DX.CLOSEOUT = 'F.DX.CLOSEOUT'
+    F.DX.CLOSEOUT = ''
+    CALL OPF(FN.DX.CLOSEOUT,F.DX.CLOSEOUT)
+
+    GOSUB GET.CONTRACT.DETAILS
+    THIS.TXN.POS = ""
+    Y.TXN.ID = ""
+    Y.TXN.IDS = ""
+    RETURN
+
+*================================================================================
+GET.CONTRACT.DETAILS:
+* Get the contract details for this position
+    DX.CONTRACT.MASTER.ID = R.REP.POS(DX.RP.CONTRACT)
+    R.DX.CONTRACT.MASTER = ""
+    YERR = ""
+
+    CALL F.READ(FN.DX.CONTRACT.MASTER, DX.CONTRACT.MASTER.ID,R.DX.CONTRACT.MASTER,F.DX.CONTRACT.MASTER,YERR)         ;*BG_100008242 S/E ; BG_100019614 S/E
+
+    IF YERR # '' THEN
+        E = YERR
+    END
+
+    AVERAGE.PRICE.METHOD = R.DX.CONTRACT.MASTER<DX.CM.AVERAGE.PRICE>
+    AVG.DPS = R.DX.CONTRACT.MASTER<DX.CM.AVERAGE.DPS>
+
+    IF E THEN
+        RETURN.CODE = "-31"
+    END
+
+    RETURN
+
+    END
+

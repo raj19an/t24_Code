@@ -1,0 +1,456 @@
+*-----------------------------------------------------------------------------
+* <Rating>364</Rating>
+*-----------------------------------------------------------------------------
+* Version 3 02/06/00  GLOBUS Release No. G11.0.00 29/06/00
+      SUBROUTINE SC.BUILD.CHG.LADDER(PARAMS.IN,K.SCAC,SECURITY.NO,DEPOT,K.SUB.ASSET,PRODUCT.CODE,PERIOD.START.DATE,PERIOD.END.DATE,DAY.BASIS,LADDER.DATES,LADDER.CHG.SCALES,LADDER.CHG.TYPES,LADDER.CHG.RATES)
+*-----------------------------------------------------------------------------
+* Program Description:
+* Construct list of effective dates and corresponding charge conditions,
+* reflecting changes to FT.COMMISSION.TYPE and/or to the charge sale
+* recorded on SEC.ACC.MASTER for the portfolio.
+*
+* Passed:     CHARGE.TYPE        'SC' Safekeeping, 'DP' Depository or 'IC' Advisory
+*             K.SCAC             Security account. Key to SEC.ACC.MASTER
+*             PERIOD.START.DATE  } Inclusive period that the charge is being
+*             PERIOD.END.DATE    } calculated for
+*
+* Maintained: LADDER.DATES       Multivalued list of effective change dates. Passed
+*                                in (based on number of relevant charge scales found
+*                                in SAM history) but may be added to.
+*             LADDER.CHG.SCALES  as retrieved from SAM history. Must be kept in sync.
+*                                with LADDER.DATES.
+*
+* Returned:   LADDER.CHG.TYPES   Multivalued FT Commission Types } Correspond with
+*             LADDER.CHG.RATES   Multivalued charge rates        } LADDER.DATES 
+*-----------------------------------------------------------------------------
+* Modification History :
+* 22/11/07 - EN_10003565 - dadkinson@temenos.com
+*            SAR-2007-09-03-0003 Custody Commissions
+*            Creation
+*
+* 06/01/08 - BG_100016528 - dadkinson@temenos.com
+*            Adjust month end dates if 360/360 day basis
+*
+* 15/01/08 - GLOBUS_BG_100016682 - dgearing@temenos.com
+*            incorrect interpretation of dbsa requirement, day basis should be
+*            366/360 not 360/360
+*
+* 27/02/08 - GLOBUS_BG_100017299 - dadkinson@temenos.com
+*            Re-introduce 360/360 day basis
+*
+* 23/07/08 - SAR-2008-05-30-0004 - dadkinson@temenos.com
+*            EN_10003770
+*            New Group Condition Setup (secondary calculation)
+*-----------------------------------------------------------------------------
+*** <region name= INSERTS>
+*** <desc>Inserts </desc>
+$INSERT I_COMMON
+$INSERT I_EQUATE
+$INSERT I_SC.BUILD.CHG.LADDER.COMMON
+$INSERT I_F.SEC.ACC.MASTER
+$INSERT I_F.SCSK.GROUP.CONDITION
+$INSERT I_F.SCPM.GROUP.CONDITION
+$INSERT I_F.FT.COMMISSION.TYPE
+$INSERT I_F.FT.COMM.TYPE.HISTORY
+$INSERT I_BATCH.FILES  ;* EN_10003565
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+     GOSUB INITIALISE
+      
+     GOSUB MAIN.PROCESS
+
+     RETURN
+
+*-----------------------------------------------------------------------------
+*** <region name= INITIALISE>
+*** <desc>Initialisation </desc>
+INITIALISE:
+
+    CHARGE.TYPE = PARAMS.IN<1>    ;* EN_10003770 S
+    SECONDARY.CALL = PARAMS.IN<2> ;* EN_10003770 E
+
+    THE.JOB.NAME = BATCH.INFO<3>  ;* EN_10003565 S/E
+
+    BEGIN CASE
+    CASE UNASSIGNED(SC.BUILD.CHG.LADDER.INIT.FLAG)
+        DO.INIT.FLAG = @TRUE
+    CASE SC.BUILD.CHG.LADDER.INIT.FLAG NE ID.COMPANY
+        DO.INIT.FLAG = @TRUE
+    CASE NOT(RUNNING.UNDER.BATCH)
+        DO.INIT.FLAG = @FALSE
+    CASE 1
+        DO.INIT.FLAG = @FALSE
+    END CASE
+
+    IF DO.INIT.FLAG THEN
+       GOSUB OPEN.FILES ;* Open files                   
+    END     
+
+    SC.BUILD.CHG.LADDER.INIT.FLAG = ID.COMPANY
+
+    GOSUB SET.SCAC.GROUP.FIELD.NOS  ;* Assign field numbers based on Charge Type 
+    
+    LADDER.CHG.TYPES = '' ;* } Initially null, but will be returned in sync.
+    LADDER.CHG.RATES = '' ;* } with LADDER.DATES
+    
+    NO.OF.EFF.DATES = DCOUNT(LADDER.DATES,@VM)
+    
+    MONTH.DAYS = FIELD(DAY.BASIS,"/",1) ;* BG_100017299 S
+    YEAR.DAYS = FIELD(DAY.BASIS,"/",2)  ;* BG_100017299 E
+      
+    RETURN
+    
+*** </region>
+
+*-----------------------------------------------------------------------------
+*** <region name= MAIN.PROCESS>
+*** <desc>Main processing </desc>
+MAIN.PROCESS:
+ 
+     GOSUB BUILD.CHG.TYPES.AND.RATES ;* Pass 1: Get base list of types to support CHECK.FT.COMM.TYPE
+     
+     GOSUB CHECK.FT.COMM.TYPE        ;* Check for relevant, historical rate changes
+     
+     GOSUB BUILD.CHG.TYPES.AND.RATES ;* Pass 2: Get correct type/rate for any newly inserted MV set(s)
+
+     RETURN
+      
+*** </region>
+
+*-----------------------------------------------------------------------------
+*** <region name= BUILD.CHG.TYPES.AND.RATES>
+*** <desc>Retrieve Chg Type and Rate for each Chg Scale for this holding</desc>
+BUILD.CHG.TYPES.AND.RATES:
+
+    FOR EFF.POS = 1 TO NO.OF.EFF.DATES
+    
+        EFF.DATE = LADDER.DATES<1,EFF.POS>
+        CUST.GROUP = LADDER.CHG.SCALES<1,EFF.POS>
+        
+        IF LADDER.CHG.TYPES<1,EFF.POS> = '' THEN
+* Pass 1, or a new MV set which requires the relevant type/rate to be retrieved (Pass 2)
+        
+            R.GROUP.SCAC = ''
+            ER = ''
+            IF CHARGE.TYPE = 'SC' OR CHARGE.TYPE = 'DP' THEN
+               CALL CACHE.READ('F.SCAC.SCSK.CONDITION',CUST.GROUP,R.GROUP.SCAC,ER)       
+            END ELSE
+               CALL CACHE.READ('F.SCAC.SCPM.CONDITION',CUST.GROUP,R.GROUP.SCAC,ER)
+            END
+            SCSK.GROUP.ID = ''
+            DATES.COUNT = DCOUNT(R.GROUP.SCAC,FM)
+            IF NOT(DATES.COUNT) THEN
+                DATES.COUNT = 1
+            END
+    
+* Now establish the xxxx.GROUP.CONDITION record which is effective on the day this charge
+* scale became effective.
+            CONCAT.FIELD = 1
+            GROUP.CALC.DATE = EFF.DATE
+            CALL CDT('',GROUP.CALC.DATE,'+01C')
+            FOR CT = 1 TO DATES.COUNT
+                IF R.GROUP.SCAC<CT> LE GROUP.CALC.DATE THEN
+                    CONCAT.FIELD = CT
+                END
+            NEXT CT
+            
+            R.GROUP.REC = ''
+            ER = ''
+            GROUP.ID = CUST.GROUP:'.':R.GROUP.SCAC<CONCAT.FIELD>
+            R.SCAC.GROUP.REC = ''
+            ER = ''
+            IF CHARGE.TYPE = 'SC' OR CHARGE.TYPE = 'DP' THEN
+               CALL CACHE.READ('F.SCSK.GROUP.CONDITION',GROUP.ID,R.SCAC.GROUP.REC,ER)
+            END ELSE
+               CALL CACHE.READ('F.SCPM.GROUP.CONDITION',GROUP.ID,R.SCAC.GROUP.REC,ER)
+            END
+                
+            GOSUB GET.SAFE.PARAM.KEY
+            
+            BEGIN CASE  ;* EN_10003770 S
+            
+            CASE SECONDARY.CALL = @TRUE
+            
+                LADDER.CHG.TYPES<1,EFF.POS> = R.SCAC.GROUP.REC<SECONDARY.COMM.CODE.FIELD>
+                LADDER.CHG.RATES<1,EFF.POS> = R.SCAC.GROUP.REC<SECONDARY.PERCENTAGE.FIELD>        
+            
+            CASE OTHERWISE
+            
+              IF POS THEN  ;* Update the corresponding lists of Charge Types & Rates
+                  IF R.SCAC.GROUP.REC<CALC.METHOD.FIELD> = 'DETAIL' THEN       
+                       LADDER.CHG.TYPES<1,EFF.POS> = R.SCAC.GROUP.REC<DET.COMM.CODE.FIELD,POS>
+                     LADDER.CHG.RATES<1,EFF.POS> = R.SCAC.GROUP.REC<DET.PERCENTAGE.FIELD,POS>
+                    END ELSE
+                        LADDER.CHG.TYPES<1,EFF.POS> = R.SCAC.GROUP.REC<TOT.COMM.CODE.FIELD>
+                     LADDER.CHG.RATES<1,EFF.POS> = R.SCAC.GROUP.REC<TOT.PERCENTAGE.FIELD>
+                    END
+             END
+             
+            END CASE  ;* EN_10003770 E
+            
+        END
+        
+    NEXT EFF.POS
+
+    RETURN
+      
+*** </region>
+
+*-----------------------------------------------------------------------------
+*** <region name= GET.SAFE.PARAM.KEY>
+GET.SAFE.PARAM.KEY:
+*** <desc>Get Safe Param Key </desc>
+    
+    IF THE.JOB.NAME EQ 'SC.CPMF.ADC.SINGLE.CALC' OR THE.JOB.NAME EQ 'SC.CPMF.ADC.PRATA.CALC' OR THE.JOB.NAME EQ 'SC.CPMF.SKF.SINGLE.CALC' OR THE.JOB.NAME EQ 'SC.CPMF.SKF.PRATA.CALC' THEN ;* Passed 'security.no' is actually the charge parameter
+        K.SAFE.PARAMS = SECURITY.NO
+        LOCATE K.SAFE.PARAMS IN R.SCAC.GROUP.REC<SECURITY.TYPE.FIELD,1> SETTING POS ELSE
+          POS = 1 ;* Locate shouldn't fail, but just in case
+        END
+    END ELSE
+        R.SECURITY.TYPES = R.SCAC.GROUP.REC<SECURITY.TYPE.FIELD>
+        PARAMS.IN = SECURITY.NO
+        PARAMS.IN<2> = PRODUCT.CODE ;* Product code SC or AC
+        CALL SC.GET.CHARGE.PARAM.KEY(CHARGE.TYPE,K.SUB.ASSET,PARAMS.IN,DEPOT,R.SECURITY.TYPES,K.SAFE.PARAMS,POS,ASSET.TYPE)
+    END
+    
+    RETURN
+    
+*** </region>
+
+*-----------------------------------------------------------------------------
+*** <region name= SET.SCAC.GROUP.FIELD.NOS>
+SET.SCAC.GROUP.FIELD.NOS:
+*** <desc>Assign field numbers based on charge Type </desc>
+
+    IF CHARGE.TYPE = 'SC' OR CHARGE.TYPE = 'DP' THEN
+       SECURITY.TYPE.FIELD = SK.SGC.SECURITY.TYPE
+       CALC.METHOD.FIELD = SK.SGC.CALC.METHOD
+       DET.COMM.CODE.FIELD = SK.SGC.DET.COMM.CODE
+       DET.PERCENTAGE.FIELD = SK.SGC.DET.PERCENTAGE
+       TOT.COMM.CODE.FIELD = SK.SGC.TOT.COMM.CODE
+       TOT.PERCENTAGE.FIELD = SK.SGC.TOT.PERCENT
+       SECONDARY.COMM.CODE.FIELD = SK.SGC.SECOND.FEE.CODE  ;* EN_10003770 S
+       SECONDARY.PERCENTAGE.FIELD = SK.SGC.SECOND.FEE.PERC ;* EN_10003770 E
+    END ELSE
+       SECURITY.TYPE.FIELD = PM.SGC.SECURITY.TYPE
+       CALC.METHOD.FIELD = PM.SGC.CALC.METHOD
+       DET.COMM.CODE.FIELD = PM.SGC.DET.COMM.CODE
+       DET.PERCENTAGE.FIELD = PM.SGC.DET.PERCENTAGE
+       TOT.COMM.CODE.FIELD = PM.SGC.TOT.COMM.CODE
+       TOT.PERCENTAGE.FIELD = PM.SGC.TOT.PERCENT
+       SECONDARY.COMM.CODE.FIELD = PM.SGC.SECOND.FEE.CODE  ;* EN_10003770 S
+       SECONDARY.PERCENTAGE.FIELD = PM.SGC.SECOND.FEE.PERC ;* EN_10003770 E
+    END
+    
+    RETURN
+    
+*** </region>
+
+*-----------------------------------------------------------------------------
+*** <region name= CHECK.FT.COMM.TYPE>
+*** <desc>Check whether FT Commission Type history needs processing </desc>
+CHECK.FT.COMM.TYPE:
+
+     CHG.POS = 1
+     HIST.ERR = ''
+     
+* Loop for each charge type stored in the ladder
+     LOOP
+
+     WHILE CHG.POS LE NO.OF.EFF.DATES AND HIST.ERR = '' DO
+     
+        CHG.FROM.DATE = LADDER.DATES<1,CHG.POS>
+        IF CHG.POS GE NO.OF.EFF.DATES THEN
+           CHG.TO.DATE = PERIOD.END.DATE
+        END ELSE
+           CHG.TO.DATE = LADDER.DATES<1,CHG.POS+1>
+           CALL CDT('',CHG.TO.DATE,'-01C')
+        END
+        CHG.TYPE = LADDER.CHG.TYPES<1,CHG.POS> ;* Forms part of FT Comm Type history key
+        
+* Establish first history key from current, live FT.COMMISSION.TYPE record
+        CALL CACHE.READ('F.FT.COMMISSION.TYPE',CHG.TYPE,R.FT.COMMISSION.TYPE,FTCT.ERR)
+        CHANGE.DATE = R.FT.COMMISSION.TYPE<FT4.DATE.TIME> ;* Date live record becomes active
+        GOSUB CONVERT.DATE
+        
+        IF CHANGE.DATE GT CHG.FROM.DATE THEN ;* We may need to pick up historical changes for this FT Comm Type 
+           GOSUB PROCESS.FT.COMM.TYPE.HISTORY ;* Retrieve any relevant changes from FT.COMM.TYPE.HISTORY (concat) file 
+        END
+         
+     CHG.POS += 1  ;* Process next effective date/charge
+     
+     REPEAT
+
+     RETURN
+      
+*** </region>
+
+*-----------------------------------------------------------------------------
+*** <region name= CONVERT.DATE>
+*** <desc>Convert date to standard T24 format, discarding time </desc>
+CONVERT.DATE:
+    
+    CHANGE.YYYY = CHANGE.DATE[1,2]+2000
+    CHANGE.MM = CHANGE.DATE[3,2]
+    CHANGE.DD = CHANGE.DATE[5,2]
+    CHANGE.DATE = (CHANGE.YYYY 'R%4'):(CHANGE.MM 'R%2'):(CHANGE.DD 'R%2')
+    GOSUB ADJUST.FOR.DAY.BASIS ;* Adjust 31st day of month if 360/360 day basis
+    
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+*** <region name= ADJUST.FOR.DAY.BASIS>
+ADJUST.FOR.DAY.BASIS:
+*** <desc>Adjust 31st day of month if 360/360 day basis </desc>
+
+    THIS.DD = CHANGE.DATE[7,2]
+    IF MONTH.DAYS = '360' AND THIS.DD > 30 THEN ;* Invalid date - go to first of next month
+       CALL CDT('',CHANGE.DATE,'+01C')
+    END
+
+    RETURN
+
+*** </region>
+
+*-----------------------------------------------------------------------------
+*** <region name= READ.FT.COMM.TYPE.HISTORY>
+READ.FT.COMM.TYPE.HISTORY:
+*** <desc>Read FT Commision Type History record </desc>
+* Requires CONCAT.YYYY and CHG.TYPE to be passed in
+    
+    K.CONCAT = CHG.TYPE:'*':CONCAT.YYYY 
+    R.CONCAT = ''
+    HIST.ERR = ''
+    CALL CACHE.READ('F.FT.COMM.TYPE.HISTORY',K.CONCAT,R.CONCAT,HIST.ERR)    
+
+    RETURN
+    
+*** </region>
+
+*-----------------------------------------------------------------------------
+*** <region name= PROCESS.FT.COMM.TYPE.HISTORY>
+PROCESS.FT.COMM.TYPE.HISTORY:
+*** <desc>Retrieve any relevant changes from FT.COMM.TYPE.HISTORY (concat) file </desc>
+
+    CONCAT.YYYY = CHANGE.DATE[1,4]     
+    GOSUB READ.FT.COMM.TYPE.HISTORY ;* Read first relevant FT Commision Type History record  
+    
+    IF HIST.ERR = '' THEN  ;* We have historical FT Commission type changes to check
+        
+        PREVIOUS.YEAR.POS = 0 
+        FOUND.EARLIEST.EFF.DATE = @FALSE
+        PREVIOUS.YEAR.LIST = R.CONCAT<FT.CTH.PREVIOUS.YEARS>
+        NO.OF.PREVIOUS.YEARS = DCOUNT(PREVIOUS.YEAR.LIST,@VM)
+             
+        LOOP           
+        UNTIL FOUND.EARLIEST.EFF.DATE OR PREVIOUS.YEAR.POS GT NO.OF.PREVIOUS.YEARS DO
+        
+            GOSUB INSERT.FT.COMM.CHANGE.DATES ;* Insert any relevant change dates into the 'LADDER.' set
+            
+            IF NOT(FOUND.EARLIEST.EFF.DATE) THEN
+               PREVIOUS.YEAR.POS += 1
+               CONCAT.YYYY = PREVIOUS.YEAR.LIST<1,PREVIOUS.YEAR.POS>
+               GOSUB READ.FT.COMM.TYPE.HISTORY ;* Read next oldest FT Commision Type History record
+            END
+            
+        REPEAT
+        
+     END
+     
+     RETURN
+     
+*** </region>
+
+*-----------------------------------------------------------------------------
+*** <region name= INSERT.FT.COMM.CHANGE.DATES>
+*** <desc>Process dates in a single FT Comm Type History record </desc>
+INSERT.FT.COMM.CHANGE.DATES:
+
+    DPOS = 1
+    LOOP
+       THIS.DATE = R.CONCAT<FT.CTH.EFFECTIVE.DATE,DPOS>
+    UNTIL THIS.DATE = '' OR FOUND.EARLIEST.EFF.DATE DO
+    
+        BEGIN CASE
+        CASE THIS.DATE LE CHG.FROM.DATE
+           THIS.DATE = CHG.FROM.DATE
+           FOUND.EARLIEST.EFF.DATE = @TRUE
+           DATE.RELEVANT = @TRUE
+        
+        CASE THIS.DATE GT CHG.TO.DATE
+           DATE.RELEVANT = @FALSE  ;* Becomes effective too late
+        
+        CASE OTHERWISE
+           DATE.RELEVANT = @TRUE   ;* effective date falls in the relevant period
+           
+        END CASE
+        
+        IF DATE.RELEVANT THEN
+            LOCATE THIS.DATE IN LADDER.DATES<1,1> BY 'AR' SETTING LADDER.POS ELSE
+               LADDER.DATES = INSERT(LADDER.DATES,1,LADDER.POS;THIS.DATE)
+               IF LADDER.POS LE 1 THEN
+                   COPY.POS = 1     
+               END ELSE
+                   COPY.POS = LADDER.POS - 1  
+               END
+               LADDER.CHG.SCALES = INSERT(LADDER.CHG.SCALES,1,LADDER.POS;LADDER.CHG.SCALES<1,COPY.POS>)
+* Associated type/rate will be added on second pass through BUILD.CHG.TYPES.AND.RATES.
+* This will ensure that the correct values are picked up, with reference to the effective
+* dates in the SCAC.xxxx.CONDITION Concat file
+               LADDER.CHG.TYPES = INSERT(LADDER.CHG.TYPES,1,LADDER.POS;'')
+               LADDER.CHG.RATES = INSERT(LADDER.CHG.RATES,1,LADDER.POS;'')
+                       
+               CHG.POS += 1          ;* } Keep parent loop in sync so we
+               NO.OF.EFF.DATES += 1  ;* } don't re-process this charge type
+            
+            END
+        END
+        
+        DPOS += 1  ;* Working through a descending date list
+
+    REPEAT
+    
+    RETURN
+
+*** </region>
+
+*-----------------------------------------------------------------------------
+*** <region name= OPEN.FILES>
+OPEN.FILES:
+*** <desc>Open files </desc>
+
+    FN.FT.COMMISSION.TYPE = 'F.FT.COMMISSION.TYPE'
+    F.FT.COMMISSION.TYPE = ''
+    CALL OPF(FN.FT.COMMISSION.TYPE,F.FT.COMMISSION.TYPE) 
+    
+    FN.FT.COMM.TYPE.HISTORY = 'F.FT.COMM.TYPE.HISTORY'
+    F.FT.COMM.TYPE.HISTORY = ''
+    CALL OPF(FN.FT.COMM.TYPE.HISTORY,F.FT.COMM.TYPE.HISTORY) 
+      
+    FN.SCAC.SCSK.CONDITION = 'F.SCAC.SCSK.CONDITION'
+    F.SCAC.SCSK.CONDITION = ''
+    CALL OPF(FN.SCAC.SCSK.CONDITION,F.SCAC.SCSK.CONDITION) 
+
+    FN.SCAC.SCPM.CONDITION = 'F.SCAC.SCPM.CONDITION'
+    F.SCAC.SCPM.CONDITION = ''
+    CALL OPF(FN.SCAC.SCPM.CONDITION,F.SCAC.SCPM.CONDITION) 
+
+    FN.SCSK.GROUP.CONDITION = 'F.SCSK.GROUP.CONDITION'
+    F.SCSK.GROUP.CONDITION = ''
+    CALL OPF(FN.SCSK.GROUP.CONDITION,F.SCSK.GROUP.CONDITION) 
+
+    FN.SCPM.GROUP.CONDITION = 'F.SCPM.GROUP.CONDITION'
+    F.SCPM.GROUP.CONDITION = ''
+    CALL OPF(FN.SCPM.GROUP.CONDITION,F.SCPM.GROUP.CONDITION)
+    
+    RETURN
+    
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+END
+

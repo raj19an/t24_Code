@@ -1,0 +1,432 @@
+*-----------------------------------------------------------------------------
+* <Rating>-29</Rating>
+*-----------------------------------------------------------------------------
+* Version 15 07/06/01  GLOBUS Release No. G12.0.00 29/06/01
+
+    SUBROUTINE NET.ACCOUNTING(PGM, TYPE, ENTRIES, FORWARD)
+
+*-----------------------------------------------------------------------------
+* Accounting sub-system routine for Payment netting.
+*
+* Arguments Description
+* ---------------------
+*
+*  Incoming:
+*
+*   PGM = Standard abbreviation of calling application
+*
+*   TYPE = Dynamic array, where first field is action type, and second
+*          field is optional to say 'STORE.OVERRIDES'
+*
+*          ACTION.TYPE can be :-
+*            ADD, AUT, ADD.AUT, CHG, REV, DEL, SNP   Where :-
+*
+*     "ADD" & "CHG"
+*            Backout cash flow for previous entries (if record in FWD.ENTRY.HOLD, ignoring any
+*            entries marked as 'REV'). If there is an authorised set of entries for the
+*            transaction, then read in thsese entries and generate opposite signed entries
+*            along with the new entries passed. Put all the new entries onto the hold file.
+*            The opposite signed entries should be marked as so by placing the message 'REV' on
+*            the STMT.ENTRY field 'SUSPENSE.CATEGORY', and the 'only call cashflow for debits
+*            to non-nostro accounts' rule should be ignored for these.
+*
+*     "AUT"
+*            Read in the hold record and any previously authorised records. Delete all previously
+*            authorised records and all entries from the hold record if marked as 'REV'.  Add
+*            the remaining entries on the hold record to the STMT.ENTRY, ACCT.ENT.FWD, and
+*            TRANS.FWD files.  Call cashflow for all non-debits to non-nostro accounts.
+*            Delete the hold record.
+*
+*     "ADD.AUT"
+*            Use entry array instead of FWD.ENTRY.HOLD and proceed as per ADD and AUT.
+*
+*     "REV"
+*            Use TRANS.FWD and backout all entries from cash flow.
+*
+*     "REV.AUT"
+*            Process as per 'REV' and delete the concats for the transaction.
+*
+*     "DEL"
+*            Use FWD.ENTRY.HOLD, backout cash flow & delete the FWD.ENTRY.HOLD record.
+*
+*     "SNP"
+*            Process as per ADD.AUT, but return to calling program if any error condition occurs.
+*            Any entries.already posted will be backed out. If the second field of the type is
+*            UNAUTH, the accounting will be written to FWD.ENTRY.HOLD if there are no overrides
+*
+*   R.MULTI.ENTRY = Multiple forward entries for a transaction in the form of an array (SM=VM,
+*                   VM=FM, and FM= record delimiters)
+*
+*   EB.ACCOUNTING - Set if called from EB.ACCOUNTING. This means that the entries will be passed
+*                   in STMT.ENTRY format and that the calling application can handle overrides.
+*
+*  Outgoing:
+*
+*   TEXT     - Set to "NO" on no to override, or error message if call TYPE is 'SNP'.
+*-----------------------------------------------------------------------------
+* M O D I F I C A T I O N S
+*-----------------------------------------------------------------------------
+* 22/07/97 - GB9700801
+*            READU locks being left and taking up memory.
+*
+* 22/05/03 - GLOBUS_EN_10001681 - REPO Netting
+*            The key for the NP.CONCAT file has been changed & is now updated accordingly.
+*
+* 20/10/04 - GLOBUS_BG_100007486
+*            Cache Read PGM.FILE and ACCOUNT.CLASS
+*
+* 15/10/08 - CI_10058257
+*            When FX contract is authorized the record does not exist in
+*            the NP.CONCAT file, and hence the common variable E is set with
+*            'RECORD NOT FOUND'. In this case  'E' is not cleared hence
+*            fatals out from FWD.ACCOUNTING.
+*
+* 08/01/10 - Defect: 11959, Task: 13192
+*            Performance fix by restricting the unwanted read on SS.
+*
+* 08/06/10 - Task 52321
+*            Performance changes-Remove explicit OPF in the routines as F.READ will do.
+*
+*-----------------------------------------------------------------------------
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+
+    $INSERT I_F.ACCOUNT
+    $INSERT I_F.ACCOUNT.CLASS
+    $INSERT I_F.COMPANY
+    $INSERT I_F.CONSOL.ENT.TODAY
+    $INSERT I_F.DATES
+    $INSERT I_F.INTERCO.PARAMETER
+    $INSERT I_F.FWD.ENTRY
+    $INSERT I_F.NETTING.AGREEMENT
+    $INSERT I_F.NETTING.ENTRY
+    $INSERT I_F.PGM.FILE      ;* EN_10001681
+    $INSERT I_F.STANDARD.SELECTION
+    $INSERT I_F.STMT.ENTRY
+    $INSERT I_F.USER
+    $INSERT I_BATCH.FILES
+*-----------------------------------------------------------------------------
+
+    GOSUB INITIALISE
+
+    GOSUB GET.FILE.POSITION
+
+    IF NETTING.FILE.POSITION # '' THEN
+
+        IF NOT(RUNNING.UNDER.BATCH) THEN
+            CALL F.READU(FN.NETTING.ENTRY, NTE.ID, R.NETTING.ENTRY, F.NETTING.ENTRY, ER, '')
+        END ELSE
+            CALL F.READ(FN.NETTING.ENTRY, NTE.ID, R.NETTING.ENTRY, F.NETTING.ENTRY, ER)
+        END
+        IF R.NEW(NETTING.FILE.POSITION) = 'Y' OR R.NETTING.ENTRY # '' THEN      ;* Netting required
+            IF FORWARD THEN
+                GOSUB FWD.NP.ACCOUNTING
+            END ELSE
+                GOSUB NP.ACCOUNTING
+            END
+        END
+
+        IF RUNNING.UNDER.BATCH THEN     ;* GB9700801
+            CALL F.RELEASE(FN.NETTING.ENTRY, NTE.ID, F.NETTING.ENTRY)
+        END
+
+    END
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+* S U B R O U T I N E S
+*-----------------------------------------------------------------------------
+INITIALISE:
+* Initialise variables
+
+    E = ''
+
+    STORE.OVER = TYPE<2> EQ 'STORE.OVERRIDES'
+    UNAUTH = TYPE<2> EQ "UNAUTH"
+    TYPE = TYPE<1>
+    START.BACKOUT = ''
+    TEXT = ''
+    TRUE = 1 ; FALSE = 0
+
+    NETTING.FILE.POSITION = ''
+    PERIOD.END = R.DATES(EB.DAT.PERIOD.END)
+    NTE.ID = ID.NEW
+    REV.TYPES = "RSAO REV.AUT REV"
+    CONVERT SPACE(1) TO VM IN REV.TYPES
+
+
+    FN.NETTING.AGREEMENT = 'F.NETTING.AGREEMENT'
+    F.NETTING.AGREEMENT = ''
+    
+    FN.NETTING.PARAMETERS = 'F.NETTING.PARAMETERS'
+    F.NETTING.PARAMETERS = ''
+    
+    FN.NETTING.ENTRY = 'F.NETTING.ENTRY'
+    F.NETTING.ENTRY = ''
+    
+    FN.NP.CONCAT = 'F.NP.CONCAT'
+    F.NP.CONCAT = ''
+    
+
+    R.ACCOUNT.CLASS = ""
+    YERR = ''
+    CALL CACHE.READ('F.ACCOUNT.CLASS','NETTING',R.ACCOUNT.CLASS,YERR)
+
+    AC.NET.CATE = R.ACCOUNT.CLASS<AC.CLS.CATEGORY>
+    AC.NET.CATE = AC.NET.CATE<1,1>
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+FWD.NP.ACCOUNTING:
+* Clear all netting entry records that are FWD but not net yet
+
+    NNTE = DCOUNT(R.NETTING.ENTRY<AC.NTE.VALUE.DATE>,VM) ; NCNT = 1
+    LOOP
+    WHILE NCNT <= NNTE
+        IF R.NETTING.ENTRY<AC.NTE.NP.REF,NCNT> = '' AND R.NETTING.ENTRY<AC.NTE.ENTRY.TYPE,NCNT>[1,1] = 'F' THEN
+            GOSUB DELETE.NP.CONCAT
+            FOR NTEN = AC.NTE.VALUE.DATE TO AC.NTE.NOSTRO.ACCOUNT
+                DEL R.NETTING.ENTRY<NTEN,NCNT>
+            NEXT NTEN
+            NNTE -= 1 ; NCNT -= 1
+        END
+        NCNT += 1
+    REPEAT
+
+* Build forward entries
+    FOR I = 1 TO DCOUNT(ENTRIES,FM)
+        R.NETTING.ENTRY.1 = ''
+        R.NETTING.ENTRY.1<AC.NTE.ENTRY.TYPE> = 'F'
+        CURR.ENT = RAISE(ENTRIES<I>)
+        IF CURR.ENT<AC.STE.SUSPENSE.CATEGORY> NE 'REV' AND CURR.ENT<AC.STE.ACCOUNT.NUMBER>[4,5] = AC.NET.CATE THEN
+            R.NETTING.ENTRY.1<AC.NTE.VALUE.DATE> = CURR.ENT<AC.STE.VALUE.DATE>
+            R.NETTING.ENTRY.1<AC.NTE.CURRENCY> = CURR.ENT<AC.STE.CURRENCY>
+            R.NETTING.ENTRY.1<AC.NTE.NETTING.ACCOUNT> = CURR.ENT<AC.STE.ACCOUNT.NUMBER>
+            R.NETTING.ENTRY.1<AC.NTE.COUNTERPARTY> = CURR.ENT<AC.STE.COUNTERPARTY>
+            IF CURR.ENT<AC.STE.CURRENCY> EQ LCCY THEN
+                AMT = CURR.ENT<AC.STE.AMOUNT.LCY>
+            END ELSE
+                AMT = CURR.ENT<AC.STE.AMOUNT.FCY>
+            END
+            R.NETTING.ENTRY.1<AC.NTE.AMOUNT> = AMT
+            SETTLE.NOSTRO = ''
+            GOSUB GET.ORIGINAL.NOSTRO
+            R.NETTING.ENTRY.1<AC.NTE.NOSTRO.ACCOUNT> = SETTLE.NOSTRO
+            FOR NTEN = AC.NTE.VALUE.DATE TO AC.NTE.NOSTRO.ACCOUNT
+                R.NETTING.ENTRY<NTEN,-1> = R.NETTING.ENTRY.1<NTEN>
+            NEXT NTEN
+        END
+    NEXT I
+
+    IF R.NETTING.ENTRY<1> # '' THEN
+        CALL F.WRITE(FN.NETTING.ENTRY, NTE.ID, R.NETTING.ENTRY)
+    END ELSE
+        CALL F.DELETE(FN.NETTING.ENTRY, NTE.ID)
+    END
+    GOSUB UPDATE.NP.CONCAT
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+NP.ACCOUNTING:
+* General value date
+
+    GOSUB MAKE.LTABLE
+
+* Compare concatenated details string FORWARD VALUE.DATE * ACCOUNT.NUMER * CURRENCY * AMOUNT * F
+* with a look-up table for existing NETTING entries. For existing forward entries toggle entry
+* type from F(WD) to S(TMT) Otherwise generate the S(STMT) entry
+
+    FOR I = 1 TO DCOUNT(ENTRIES,FM)
+        CURR.ENT = RAISE(ENTRIES<I>)
+        TENTRY = CURR.ENT<AC.STE.VALUE.DATE> : '*'
+        TENTRY := CURR.ENT<AC.STE.ACCOUNT.NUMBER> : '*'
+        IF CURR.ENT<AC.STE.CURRENCY> EQ LCCY THEN
+            AMT = CURR.ENT<AC.STE.AMOUNT.LCY>
+        END ELSE
+            AMT = CURR.ENT<AC.STE.AMOUNT.FCY>
+        END
+        TENTRY := AMT : '*'
+        TENTRY := 'F'
+        LOCATE TENTRY IN LTABLE<1,1> SETTING LPOS THEN
+            R.NETTING.ENTRY<AC.NTE.ENTRY.TYPE,LPOS> = 'S'
+        END ELSE
+            IF CURR.ENT<AC.STE.ACCOUNT.NUMBER>[4,5] = AC.NET.CATE THEN
+                R.NETTING.ENTRY.1 = ''  ;* Raise entry
+                R.NETTING.ENTRY.1<AC.NTE.ENTRY.TYPE> = 'S'
+                R.NETTING.ENTRY.1<AC.NTE.VALUE.DATE> = CURR.ENT<AC.STE.VALUE.DATE>
+                R.NETTING.ENTRY.1<AC.NTE.CURRENCY> = CURR.ENT<AC.STE.CURRENCY>
+                R.NETTING.ENTRY.1<AC.NTE.NETTING.ACCOUNT> = CURR.ENT<AC.STE.ACCOUNT.NUMBER>
+                R.NETTING.ENTRY.1<AC.NTE.COUNTERPARTY> = CURR.ENT<AC.STE.COUNTERPARTY>
+                IF CURR.ENT<AC.STE.CURRENCY> EQ LCCY THEN
+                    AMT = CURR.ENT<AC.STE.AMOUNT.LCY>
+                END ELSE
+                    AMT = CURR.ENT<AC.STE.AMOUNT.FCY>
+                END
+                SETTLE.NOSTRO = ''
+                GOSUB GET.ORIGINAL.NOSTRO
+                R.NETTING.ENTRY.1<AC.NTE.NOSTRO.ACCOUNT> = SETTLE.NOSTRO
+                R.NETTING.ENTRY.1<AC.NTE.AMOUNT> = AMT
+                FOR NTEN = AC.NTE.VALUE.DATE TO AC.NTE.NOSTRO.ACCOUNT
+                    R.NETTING.ENTRY<NTEN,-1> = R.NETTING.ENTRY.1<NTEN>
+                NEXT NTEN
+            END
+        END
+    NEXT I
+
+* Handle change to underlying details for forward entry that has been net. If a change has been
+* made and the entrie has been authorised in NETTING produce back-out entry
+    NNTE = DCOUNT(R.NETTING.ENTRY<AC.NTE.VALUE.DATE>,VM) ; NCNT = 1
+    LOOP
+    WHILE NCNT <= NNTE
+        IF R.NETTING.ENTRY<AC.NTE.ENTRY.TYPE,NCNT>[1,1] = 'F' AND R.NETTING.ENTRY<AC.NTE.VALUE.DATE,NCNT> <= PERIOD.END THEN
+            IF R.NETTING.ENTRY<AC.NTE.NP.REF,NCNT> THEN
+                GOSUB MAKE.BACKOUT
+            END
+        END
+        NCNT += 1
+    REPEAT
+
+    CALL F.WRITE(FN.NETTING.ENTRY, NTE.ID, R.NETTING.ENTRY)
+
+    GOSUB UPDATE.NP.CONCAT
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+MAKE.LTABLE:
+* Look-up table used to cross reference
+
+    LTABLE = ''     ;* Build look-up table
+    FOR I = 1 TO DCOUNT(R.NETTING.ENTRY<AC.NTE.VALUE.DATE>,VM)
+        LTABLE<1,I> = R.NETTING.ENTRY<AC.NTE.VALUE.DATE,I> : '*'
+        LTABLE<1,I> := R.NETTING.ENTRY<AC.NTE.NETTING.ACCOUNT,I> : '*'
+        LTABLE<1,I> := R.NETTING.ENTRY<AC.NTE.AMOUNT,I> : '*'
+        LTABLE<1,I> := R.NETTING.ENTRY<AC.NTE.ENTRY.TYPE,I>
+    NEXT
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+MAKE.BACKOUT:
+* Append entry Back-out
+
+    R.NETTING.ENTRY.1 = ''
+    R.NETTING.ENTRY.1<AC.NTE.ENTRY.TYPE> = 'B'    ;* Back-out
+    R.NETTING.ENTRY.1<AC.NTE.VALUE.DATE> = R.NETTING.ENTRY<AC.NTE.VALUE.DATE,NCNT>
+    R.NETTING.ENTRY.1<AC.NTE.CURRENCY> = R.NETTING.ENTRY<AC.NTE.CURRENCY,NCNT>
+    R.NETTING.ENTRY.1<AC.NTE.NETTING.ACCOUNT> = R.NETTING.ENTRY<AC.NTE.NETTING.ACCOUNT,NCNT>
+    R.NETTING.ENTRY.1<AC.NTE.COUNTERPARTY> = R.NETTING.ENTRY<AC.NTE.COUNTERPARTY,NCNT>
+    SETTLE.NOSTRO = ''
+    GOSUB GET.ORIGINAL.NOSTRO
+    R.NETTING.ENTRY.1<AC.NTE.NOSTRO.ACCOUNT> = SETTLE.NOSTRO
+    R.NETTING.ENTRY.1<AC.NTE.AMOUNT> = R.NETTING.ENTRY<AC.NTE.AMOUNT,NCNT> * -1 ;* Sign reversed for back-out
+    FOR NTEN = AC.NTE.VALUE.DATE TO AC.NTE.NOSTRO.ACCOUNT
+        R.NETTING.ENTRY<NTEN,-1> = R.NETTING.ENTRY.1<NTEN>
+    NEXT NTEN
+    R.NETTING.ENTRY<AC.NTE.ENTRY.TYPE,NCNT> = 'B'
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+DELETE.NP.CONCAT:
+
+    GOSUB GET.PRODUCT         ;* EN_10001681 S/E
+
+    CC.ID = R.NETTING.ENTRY<AC.NTE.CURRENCY,NCNT> : R.NETTING.ENTRY<AC.NTE.VALUE.DATE,NCNT>
+    CC.ID := R.NETTING.ENTRY<AC.NTE.COUNTERPARTY,NCNT>
+    CC.ID := '*': APPLICATION.ID        ;* EN_10001681 S/E
+
+    CALL F.READU(FN.NP.CONCAT, CC.ID, R.NP.CONCAT, F.NP.CONCAT, TERR, '')       ;* GB9700801 - Do READU only
+
+    LOCATE ID.NEW IN R.NP.CONCAT<1> SETTING POS THEN
+        R.NP.CONCAT = DELETE(R.NP.CONCAT,POS)
+    END
+    IF R.NP.CONCAT THEN
+        CALL F.WRITE(FN.NP.CONCAT, CC.ID, R.NP.CONCAT)
+    END ELSE
+        CALL F.DELETE(FN.NP.CONCAT, CC.ID)
+    END
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+UPDATE.NP.CONCAT:
+
+    GOSUB GET.PRODUCT         ;* EN_10001681 S/E
+
+    FOR I = 1 TO DCOUNT(R.NETTING.ENTRY<AC.NTE.VALUE.DATE>,VM)
+        CC.ID = R.NETTING.ENTRY<AC.NTE.CURRENCY,I> : R.NETTING.ENTRY<AC.NTE.VALUE.DATE,I>
+        CC.ID := R.NETTING.ENTRY<AC.NTE.COUNTERPARTY,I>
+        CC.ID := '*': APPLICATION.ID    ;* EN_10001681 S/E
+
+        CALL F.READU(FN.NP.CONCAT, CC.ID, R.NP.CONCAT, F.NP.CONCAT, TERR, '')   ;* GB9700801 - Do READU only
+
+        LOCATE NTE.ID IN R.NP.CONCAT<1,1> BY 'AL' SETTING LPOS ELSE
+            INS NTE.ID BEFORE R.NP.CONCAT<1,LPOS>
+        END
+        CALL F.WRITE(FN.NP.CONCAT, CC.ID, R.NP.CONCAT)
+    NEXT I
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+GET.ORIGINAL.NOSTRO:
+
+    NAR = CURR.ENT<AC.STE.NARRATIVE>
+    CONVERT VM TO SPACE(1) IN NAR
+    NAR1 = 'ORIGINAL ACCOUNT' ; NAR2 = 'NP ACCOUNT'
+    NAR1 = INDEX(NAR,NAR1,1) ; NAR2 = INDEX (NAR,NAR2,1)
+    IF NAR1 AND NAR2 THEN
+        NAR = NAR[NAR1,NAR2]
+        SETTLE.NOSTRO = FIELD(NAR,SPACE(1),3)
+    END
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+GET.FILE.POSITION:
+* Use the standard selection to find the netting status on the calling application. All
+* applications using NETTING must have this field another delivery could be produced twice.
+
+ * Avoid the unwanted read on SS to improve the performance.
+    R.STD = ''
+    IF RUNNING.UNDER.BATCH THEN
+        IF APPLICATION NE BATCH.INFO<3> THEN      ;* If APPLICATION is a job name no need to read SS
+            CALL GET.STANDARD.SELECTION.DETS(APPLICATION, R.STD)
+        END
+    END ELSE        ;* For on-line go as usual
+        CALL GET.STANDARD.SELECTION.DETS(APPLICATION, R.STD)
+    END
+
+    LOCATE 'NETTING.STATUS' IN R.STD<SSL.SYS.FIELD.NAME,1> SETTING NET.POS ELSE
+        NET.POS=''
+    END
+    IF NET.POS THEN
+        NETTING.FILE.POSITION = R.STD<SSL.SYS.FIELD.NO,NET.POS>
+    END
+
+    RETURN 
+
+*-----------------------------------------------------------------------------
+GET.PRODUCT:        * EN_10001681 S
+* This will determine the product ID to be used in the key of the NP.CONCAT.FILE
+
+    LOCATE PGM IN R.COMPANY(EB.COM.APPLICATIONS)<1, 1> SETTING APPLICATION.FOUND THEN
+        APPLICATION.ID = PGM
+    END ELSE
+        APPLICATION.ID = ''
+        R.PGM.FILE = ''
+        YERR = ''
+        CALL CACHE.READ('F.PGM.FILE', PGM.FILE.ID, R.PGM.FILE, YERR)
+        IF YERR = '' THEN
+            APPLICATION.ID = R.PGM.FILE<EB.PGM.PRODUCT>
+        END
+    END
+
+    RETURN          ;* EN_10001681 E
+
+*-----------------------------------------------------------------------------
+END

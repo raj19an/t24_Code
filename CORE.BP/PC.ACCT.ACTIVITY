@@ -1,0 +1,540 @@
+* Version 7 07/06/01  GLOBUS Release No. 200507 03/06/05
+*-----------------------------------------------------------------------------
+* <Rating>18</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE PC.ACCT.ACTIVITY(ID)
+
+* Arguments : 1. ID of the file PC.STMT.ADJUSTMENT
+*
+* Entries in STMT.ENTRY will be flagged as posted , per period to
+* prevent the same entry being applied to the PC database again
+
+* This routine will apply Post Closing movements to accounts in the
+* Post Closing database/s . May be run online(dry-run) or in EOD
+* Based on the standard routine : EOD.ACCT.ACTIVITY
+
+* 18/09/01 - GB0100350
+*            Fatal Error in Job EOD.RE.SUSP.HOLD - INVALID
+*            APPLICATION (RE.UPDATE.LINK.FILE).
+
+*-----------------------------------------------------------------*
+*
+* Modifications:
+* --------------
+*
+* 25/09/00 - GB0002268
+*            Rewrite this program to just raise consol entries
+*            and update position.
+*            Also set to 'B'atch mode temporary to effect the
+*            Position update immediately.
+*            The rest should be done at normal EOD batch.
+*
+* 02/10/01 - EN_10000056
+*            Phase II of non utilisation fee in limits
+*
+* 08/05/2002 - GLOBUS_EN_10000658
+*              1) Updates daily balances in BOOK.DATED.BALANCE file if
+*              BUILD.BD.BALANCES on MI.PARAMETER is set to 'Yes'
+*              2) YR.ENTRY earlier dimensioned as 79 now replaced with
+*              C$SYSDIM
+*
+* 21/09/02 - EN_10001196
+*            Conversion of error messages to error codes.
+* 22/11/02 - CI_10004844
+*          - Included the insert of STANDARD.SELECTION & DAO
+*06/01/2003 - EN_10001563
+*             I_RE.INIT.CON insert routine is made obsolete
+*             modifications are done to make a call to
+*             RE.INIT.CON
+*
+* 20/02/03 - GLOBUS_BG_100003483
+*            Converted '$' to '_' in routine name.
+*
+* 07/04/03 - GLOBUS_EN_10001655
+*            Value/trade date now by product and category range
+*
+* 04/06/03 - GLOBUS_BG_100004358
+*            Conversion "$" & "_"  to "."  in routine name.
+*            (overwrite/ignore the previous conversion of  "$" to "_").
+*            This is to ensure that routines will compile and work in
+*            jBASE 4.1 and on non ASCII platforms.
+*
+* 26/02/04 - BG_10006339
+*            Set RUNNING.UNDER.BATCH rather than OP.MODE to force updates
+*
+* 24/05/04 - CI_10020077
+*            Locking of Account record during PC.UPDATE.REQUEST is fixed.
+*
+* 24/06/05 - EN_10002593
+*            Now the argument of this routine is Id of the file PC.STMT.ADJUSTMENT
+*            (instead of PERIOD.END) should read STMT.ENTRY with the incoming Id and
+*            do the usual processing. The load and select portion have been moved to
+*            PC.ACCT.ACTIVITY.LOAD & PC.ACCT.ACTIVITY.SELECT respectively.
+*            Ref: SAR-2005-05-06-0014
+*
+* 15/05/06 - EN_10002924
+*            Use core routine and set the flag ENT.TODAY.UPDATE in
+*            in ACCOUNT.PARAMETER to get OPEN.ACTUAL.BAL and OPEN.CLEARED.BAL
+*            to avoid the usage of OPEN balances fields in ACCOUNT application
+*            and hence allow removal of ACCT.ENT.TODAY .
+*
+* 10/06/08 - CI_10055968
+*            Check made to update the correct asset type for contingent accounts.
+*
+* 24/11/09 - BG_100025885
+*            Code for Multiple currency markets, asset type determination & Consol key
+*            generation removed.
+*
+* 26/03/2011 - DEFECT 177467 / TASK 179443
+*              1. Skip the position account entry.
+*              2. Pass the value date, if value dated entry, to update POSITION
+*
+* 09/05/11 - Task 205595 / Defect 204164
+*            Process the entries which belongs to the current loaded company. Earlier it was
+*            done in PC.ACCT.ACTIVITY.SELECT Moved the logic to record routine to improve performance.
+*
+* 19/05/11 - Enhancement - 182581 / Task- 191536
+*            Moving Balances to ECB from Account Balance Fields.
+*
+* 16/11/11 - Defect - 296676 / Task - 306731
+*            Moved the job PC.ACCT.ACTIVITY to FIN level from FRP level.
+*
+*------------------------------------------------------------------------------
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_SCREEN.VARIABLES
+    $INSERT I_F.ACCOUNT
+    $INSERT I_F.DATES
+    $INSERT I_F.CONSOLIDATE.COND
+    $INSERT I_F.CATEG.ENTRY
+    $INSERT I_F.STMT.ENTRY
+    $INSERT I_F.USER
+    $INSERT I_F.COMPANY
+    $INSERT I_F.ACCOUNT.PARAMETER
+    $INSERT I_F.PC.STMT.ADJUSTMENT
+    $INSERT I_F.PC.PERIOD.XREF
+    $INSERT I_F.SPF
+    $INSERT I_F.MI.PARAMETER  ;* EN_10000658 S/E
+    $INSERT I_F.STANDARD.SELECTION      ;* CI_10004844
+    $INSERT I_F.DEPT.ACCT.OFFICER       ;* CI_10004844
+    $INSERT I_RE.INIT.COMMON  ;* EN_10001563 S/E
+    $INSERT I_PC.UPD.REQ.COMMON
+
+START.THE.UPDATE:
+
+* Process one entry at a time and process all databases that this entry
+* will hit in the PC database within the DBASE loop. There may be more
+* than just one ! The period being processed must be < PERIOD.END
+* in DATES , else we know that the DB does not exist yet
+
+* eg. entry 123456789.0001 affects periods 20000131,20000228
+
+*     process this entry and the related account in the PC database
+*     for both these open periods by opening the relevant PC files
+
+* in the loop that follows , we set C$PC.CLOSING.DATE to the period
+* being processed in DBASE.ARRAY . It is important that we set it back
+* to it's original value before we quit this routine
+
+* Let's start with the no of stmt entries to process
+
+
+    WRITE.FLG = ''  ;* GB0001559
+    MAT YR.ENTRY = ""         ;* Dimensioned in load
+
+    STMT.ADJ.LOOP  = ID
+    YID.ACCT = TRIM(FIELD(STMT.ADJ.LOOP,'-',1))   ;* get the account.id
+    YID.STMT = TRIM(FIELD(STMT.ADJ.LOOP,'-',3))   ;* get smmt.entry.id
+
+    GOSUB GET.STMT.REC        ;* read stmt record
+
+* Now , we process each period found in the <PC.PERIOD.END> field on the
+* stmt entry in question
+
+    FOR DBASE.LOOP = 1 TO DBASE.CNT     ;* no of open periods
+        DBASE.ID = DBASE.ARRAY<1,DBASE.LOOP>      ;* actual period
+
+        * Only if dbase exists do we process further
+
+        IF DBASE.ID LE R.DATES(EB.DAT.PERIOD.END) THEN      ;* GB0001559
+
+            * set common variable C$PC.CLOSING.DATE to DBASE.ID as this is the
+            * period we want to update. Look at entries that are not flagged as
+            * processed .
+
+            IF YR.ENTRY(AC.STE.PC.APPLIED)<1,DBASE.LOOP> NE 'Y' THEN
+                C$PC.CLOSING.DATE = DBASE.ID
+                *  EN_10000658 /S
+                LOCATE "MI" IN R.COMPANY(EB.COM.APPLICATIONS)<1,1> SETTING POS THEN
+                    * Check whether BUILD.PL.ENTRIES  is set to  ACCOUNTING in MI.PARAMETER.
+                    CALL DBR("MI.PARAMETER":FM:MI.PARAM.BUILD.PL.ENTRIES,"SYSTEM",BUILD.PL.ENTRIES)
+                    IF BUILD.PL.ENTRIES ='ACCOUNTING' THEN
+                        CALL BOOK.DATE.PC.ENTRIES.BUILD(MAT YR.ENTRY)
+                    END
+                END
+                * EN_10000658 /E
+                GOSUB OPEN.RELEVANT.FILES         ;* open files again to suit new C$PC.CLOSING.DATE
+                GOSUB DO.UPDATE
+                *
+                GOSUB UPDATE.POSITION   ;* GB0002063
+                *
+            END
+        END ELSE
+            EXIT    ;* dBASE cannot exist yet
+        END
+
+    NEXT DBASE.LOOP
+
+    IF WRITE.FLG THEN
+        GOSUB UPDATE.POST.FLAG          ;* write back stmt entry
+    END
+
+    C$PC.CLOSING.DATE = PERIOD.END      ;* set to original value
+
+    RETURN
+
+*-----------------------------------------------------------------*
+GET.STMT.REC:
+
+* generic check to see if initial DIM statement was sufficient
+
+    MAT YR.ENTRY = ''         ;* init
+    MATREAD YR.ENTRY FROM F.STMT.ENTRY, YID.STMT ELSE
+    E ='PC.RTN.STMT.ENTRY.MISS.':FM:YID.STMT  ;* if record not there
+    GOSUB FATAL.ERROR
+    END
+
+    DBASE.ARRAY = ''
+    DBASE.ARRAY = YR.ENTRY(AC.STE.PC.PERIOD.END)
+    DBASE.CNT = DCOUNT(DBASE.ARRAY,@VM)
+
+    RETURN
+
+*-----------------------------------------------------------------*
+
+UPDATE.POST.FLAG:
+
+* Stamp the periods processed in the stmt entry as complete
+
+    MATWRITE YR.ENTRY TO F.STMT.ENTRY,YID.STMT ON ERROR     ;* GB0001786
+    E = 'PC.RTN.ERROR.WRITING.STMT.ENTRY....ID':FM:YID.STMT
+    GOSUB FATAL.ERROR
+    END
+
+    RETURN
+
+*-----------------------------------------------------------------*
+DO.UPDATE:
+
+    GOSUB PROCESS.STMT.ENTRY
+
+* Finished with stmt entry and account for first open period here
+* Get another affected period if there is one from DBASE.ARRAY and
+* apply the same posting to that database after opening the relevant
+* database files
+
+    RETURN
+
+*-----------------------------------------------------------------*
+PROCESS.STMT.ENTRY:
+
+    WRITE.FLG = ''
+    STMT.FLAG = ""
+
+    MATREAD YR.ACCOUNT FROM F.ACCOUNT, YID.ACCT ELSE
+    APPLICATION = 'ACCOUNT'
+    HIST.NO = ";E"
+    ID.NEW = YID.ACCT
+    CALL RECORD.READ.HIST
+    MAT YR.ACCOUNT = MAT R.NEW
+    IF NOT(YR.ACCOUNT(1)) THEN
+        MAT YR.ACCOUNT = ''
+        E = "PC.RTN.MISS.FILE.F.ACCOUNT.ID":FM:YID.ACCT
+        GOSUB FATAL.ERROR
+    END
+    END
+* Get balances
+    GOSUB GET.ACCOUNT.BALANCES
+    YOPEN.ACTUAL.BAL = YBALANCE + 0
+*
+* process statement entry starts here
+*
+* extracts from I_GOSUB.ACCT.ACTIVITY
+*************************************
+*
+    IF YR.ACCOUNT(AC.CURRENCY) = LCCY THEN
+        YAMT = YR.ENTRY(AC.STE.AMOUNT.LCY)
+    END ELSE
+        YAMT = YR.ENTRY(AC.STE.AMOUNT.FCY)
+    END
+
+*** Default to ACCOUNT MKT if no market is passed - should not happen
+    IF YR.ENTRY(AC.STE.CURRENCY.MARKET) = '' THEN
+        YR.ENTRY(AC.STE.CURRENCY.MARKET) = YR.ACCOUNT(AC.CURRENCY.MARKET)
+    END
+*
+* Create entries for consolidation reporting
+
+    YKEY.CON = YR.ENTRY(AC.STE.CONSOL.KEY)
+
+    IF YOPEN.ACTUAL.BAL <> 0 THEN
+        ACC.BAL = YOPEN.ACTUAL.BAL
+    END ELSE
+        ACC.BAL = YAMT
+    END
+
+    YTYPE = ''
+    CALL AC.DETERMINE.INIT.ASSET.TYPE(YID.ACCT,R.ACCT,YTYPE,ACC.BAL)
+
+    YMKT.NO = FIELD(YKEY.CON,'.',2,1)
+
+    YR.CON.NEW =''
+    YR.CON.NEW<1> = YKEY.CON
+    YR.CON.NEW<2> = YR.ACCOUNT(AC.CURRENCY)
+    YR.CON.NEW<3> = YTYPE:'.':YMKT.NO
+
+    IF YAMT NE '' THEN
+        BEGIN CASE
+            CASE YAMT > 0
+                YR.CON.NEW<5> = YAMT
+                IF NOT(YR.ACCOUNT(AC.CURRENCY) = LCCY) THEN
+                    YR.CON.NEW<7> = YR.ENTRY(AC.STE.AMOUNT.LCY)
+                END
+            CASE YAMT < 0
+                YR.CON.NEW<4> = YAMT
+                IF NOT(YR.ACCOUNT(AC.CURRENCY) = LCCY) THEN
+                    YR.CON.NEW<6> = YR.ENTRY(AC.STE.AMOUNT.LCY)
+                END
+        END CASE
+    END
+
+    IF YOPEN.ACTUAL.BAL = 0 THEN     ;* Opening balance is zero.
+        YR.CON.NEW<15> = YID.ACCT
+    END
+
+    CALL RE.CONSOL.UPDATE(YR.CON.NEW,'','')
+
+    LOCAL7 = ''
+* Set flag to posted on the stmt entry record
+    YR.ENTRY(AC.STE.PC.APPLIED)<1,DBASE.LOOP> = 'Y'
+    WRITE.FLG = 1
+
+    RETURN
+*-----------------------------------------------------------------*
+OPEN.RELEVANT.FILES:
+*------------------
+    IF C$PC.CLOSING.DATE <> C$PC.CLOSING.DATE.PREV.STMT THEN          ;* only if pre PERIOD.END date diff from current PERIOD.END dat
+        C$PC.CLOSING.DATE.PREV.STMT  = C$PC.CLOSING.DATE    ;* set it here
+        CALL PC.ACCT.ACTIVITY.LOAD      ;* open the files with correct PC date
+    END
+
+    RETURN
+******************************************************************************************************
+GET.ACCOUNT.BALANCES:
+********************
+* Get OPEN.ACTUAL.BAL using the core routine
+    BALANCE.DATE = R.DATES(EB.DAT.LAST.WORKING.DAY)
+    YBALANCE = ""
+    CR.MVMT = ""
+    DR.MVMT = ""
+    ERR = ""
+    MATBUILD R.ACCT FROM YR.ACCOUNT
+    CALL EB.GET.ACCT.BALANCE(YID.ACCT,R.ACCT,"BOOKING",BALANCE.DATE,"",YBALANCE,CR.MVMT,DR.MVMT,ERR)
+*
+    RETURN
+****************************************************************************************************
+* GB0002063 S
+UPDATE.POSITION:
+*
+* Net positions by currency, mkt & value date action merker (ie '', or 'D'
+* for all entries (including
+* entries being backed out from the entry hold file (change on change).
+*
+    MATBUILD ENTRY FROM YR.ENTRY
+    ENTRY = LOWER(ENTRY)
+*
+    DD = ENTRY<1,AC.STE.DEALER.DESK>
+    IF NOT(DD) THEN
+        DD = '00'
+    END
+*
+    SYS.ID.IN = ENTRY<1,AC.STE.SYSTEM.ID>
+    MATBUILD ENTRY.IN FROM YR.ENTRY
+    BLANK.PARAM = ''
+    VD.SYS = ''
+    CALL AC.VALUE.DATED.ACCTNG(SYS.ID.IN, ENTRY.IN, '', '', BLANK.PARAM, VD.SYS)
+
+    CCY = ENTRY<1,AC.STE.CURRENCY>
+    MKT = ENTRY<1,AC.STE.CURRENCY.MARKET>
+    VAL = ENTRY<1,AC.STE.ACCOUNTING.DATE>
+    FGN = ENTRY<1,AC.STE.AMOUNT.FCY>
+    LCL = ENTRY<1,AC.STE.AMOUNT.LCY>
+    SYSID = ENTRY<1,AC.STE.SYSTEM.ID>
+    CRF.CCY = ENTRY<1,AC.STE.CRF.CURRENCY>
+    CRF.TYPE = ENTRY<1,AC.STE.CRF.TYPE>
+    SUPPRESS.FORCE = ENTRY<1,AC.STE.SUPPRESS.POSITION>      ;* Y=supp C=force
+    ORIG.CCY = ENTRY<1,AC.STE.ORIGINAL.CCY>       ;* May need position anyway
+    TRANS.REF.NO = ENTRY<1,AC.STE.OUR.REFERENCE>  ;* required by currency.position
+    PGM = TRANS.REF.NO[1,2]   ;* required by currency.position
+*
+    LIVE.CRF = ""   ;* Contingent crf movement
+    IF CRF.TYPE THEN
+        LOCATE CRF.TYPE IN CONTINGENT.TYPES<1> SETTING D ELSE
+            LIVE.CRF = 1      ;* Live crf movement
+        END
+    END
+*
+* Load positions if the entry is foreign. Not required if it's accounting
+* entry with a crf movement (ie one cancels the other) - the crf movement
+* must be live. You can suppress the a/c position with "Y" and force a P&L
+* position with "C". These little flags will eventually be dropped.
+*
+    BEGIN CASE
+        CASE NOT(NUM(ENTRY<1,AC.STE.ACCOUNT.NUMBER>[4,3]))
+            * Skip if it is POSITION ACCOUNT entry
+        CASE SUPPRESS.FORCE = 'Y' AND ORIG.CCY        ;* Raise position for conversion
+            IF ORIG.CCY NE LCCY THEN        ;* We need to reverse the position
+                CCY = ORIG.CCY
+                FGN = -ENTRY<1,AC.STE.ORIGINAL.AMOUNT>
+                IF ENTRY<1,AC.STE.ORIG.AMOUNT.LCY> NE '' THEN
+                    LCL = -ENTRY<1,AC.STE.ORIG.AMOUNT.LCY>      ;* Use the original local amount from the application
+                END ELSE
+                    LCL = -LCL
+                END
+                GOSUB CALL.CURRENCY.POSITION
+            END
+            *
+            IF NOT(ENTRY<1,AC.STE.CURRENCY> MATCHES "":VM:LCCY) THEN
+                CCY = ENTRY<1,AC.STE.CURRENCY>
+                FGN = ENTRY<1,AC.STE.AMOUNT.FCY>
+                LCL = ENTRY<1,AC.STE.AMOUNT.LCY>
+                GOSUB CALL.CURRENCY.POSITION
+            END
+            *
+        CASE ENTRY<1,AC.STE.ACCOUNT.NUMBER> AND LIVE.CRF AND ORIG.CCY     ;* Potential position
+            IF CCY NE LCCY THEN   ;* Raise position for the account
+                GOSUB CALL.CURRENCY.POSITION
+            END
+            *
+            IF ORIG.CCY NE LCCY THEN        ;* Raise position for the CRF
+                CCY = ORIG.CCY
+                FGN = -ENTRY<1,AC.STE.ORIGINAL.AMOUNT>
+                LCL = -LCL
+                GOSUB CALL.CURRENCY.POSITION
+            END
+            *
+        CASE CCY MATCHES "":VM:LCCY OR SUPPRESS.FORCE = "Y"     ;* No position for local or suppressed
+            NULL
+
+        CASE LIVE.CRF   ;* CRF only entry
+            GOSUB CALL.CURRENCY.POSITION
+            *
+        CASE ENTRY<1,AC.STE.ACCOUNT.NUMBER> ;* Accounting entry
+            IF NOT(LIVE.CRF) THEN ;* Live crf movement cancels out position
+                GOSUB CALL.CURRENCY.POSITION
+            END
+            *
+        CASE ENTRY<1,AC.STE.PL.CATEGORY>    ;* P&L entry
+            IF SUPPRESS.FORCE = "C" OR LIVE.CRF THEN
+                FGN = FGN *-1     ;* Other side for position
+                LCL = LCL *-1
+                GOSUB CALL.CURRENCY.POSITION
+            END
+    END CASE
+*
+    RETURN
+*
+*------------------------------------------------------------------------
+CALL.CURRENCY.POSITION:
+*======================
+*
+    IF MKT = "" THEN
+        MKT = 1
+    END
+*
+    IF FGN OR LCL THEN        ;* Foreign or Local amount so
+
+        * Change to 'B'atch to flush update immediately
+        * Otherwise Position will not agree with CAL
+        SAVE.RUB = RUNNING.UNDER.BATCH
+        RUNNING.UNDER.BATCH = 1
+
+        NARRATIVE = PGM
+        NARRATIVE<1,2> = SYSID
+        CALL CURRENCY.POSITION("",ACT.MARKER,"","",ID.COMPANY,"TR","TR",
+        DD,MKT,CCY,LCCY,FGN,-LCL,VAL,VAL,TRANS.REF.NO,"",LCL,-LCL,
+        NARRATIVE,"",ER)
+
+        * Restore variable back
+        RUNNING.UNDER.BATCH = SAVE.RUB
+
+        IF ER THEN
+            E = ER
+            GOTO FATAL.ERROR
+        END
+
+    END
+*
+    RETURN
+* GB0002063 E
+
+*-----------------------------------------------------------------*
+ERROR.PRINT.AND.LOG:
+
+* print balance error messages and write exception log records
+* before calling FATAL.ERROR.
+
+    YEXCEPT.TYPE="S"
+    YEXCEPT.APPLICATION = "PC"
+    YEXCEPT.ROUTINE = 'PC.ACCT.ACTIVITY'
+    YEXCEPT.MODULE = "PC.ACCT.ACTIVITY"
+    YEXCEPT.CODE="900"
+    YEXCEPT.FILE="F.ACCOUNT"
+    YEXCEPT.CURR.NO=""
+    YEXCEPT.OFFICER.DEPT = ""
+    YERR.STATIC = " BALANCES DO NOT AGREE"
+    LOOP
+    UNTIL YBAL.ERR.MESS = "" DO
+        YERR.ACCT = YBAL.ERR.MESS<1,1>
+        YERR.BAL = YBAL.ERR.MESS<1,2>
+        YEXCEPT.VALUE = YERR.BAL:YERR.STATIC
+        YERR.MESS = "ACCOUNT ":YERR.ACCT:" ":YERR.BAL:YERR.STATIC
+        IF YERR.BAL = "ACTUAL" THEN
+            YEXCEPT.MESSAGE = "ONLINE ACTL = ":YBAL.ERR.MESS<1,3>
+            YEXCEPT.MESSAGE = YEXCEPT.MESSAGE:" OPEN ACTL = ":YBAL.ERR.MESS<1,4>
+        END ELSE
+            IF YERR.BAL = "CLEARED" THEN
+                YEXCEPT.MESSAGE = "ONLINE CLRD = ":YBAL.ERR.MESS<1,3>
+                YEXCEPT.MESSAGE = YEXCEPT.MESSAGE:" OPEN CLRD = ":YBAL.ERR.MESS<1,4>
+            END ELSE
+                YEXCEPT.MESSAGE = "ONLINE CLRD = ":YBAL.ERR.MESS<1,3>
+                YEXCEPT.MESSAGE = YEXCEPT.MESSAGE:" WORKING = ":YBAL.ERR.MESS<1,4>
+            END
+        END
+        YEXCEPT.KEY = YERR.ACCT
+        CALL EXCEPTION.LOG(YEXCEPT.TYPE,
+        YEXCEPT.APPLICATION,
+        YEXCEPT.ROUTINE,
+        YEXCEPT.MODULE,
+        YEXCEPT.CODE,
+        YEXCEPT.VALUE,
+        YEXCEPT.FILE,
+        YEXCEPT.KEY,
+        YEXCEPT.CURR.NO,
+        YEXCEPT.MESSAGE,
+        YEXCEPT.OFFICER.DEPT)
+
+        YBAL.ERR.MESS = DELETE(YBAL.ERR.MESS,1,0,0)
+
+    REPEAT
+
+    RETURN
+
+FATAL.ERROR:
+
+    TEXT = E ; CALL FATAL.ERROR ("PC.ACCT.ACTIVITY")
+
+    RETURN
+
+    END
+

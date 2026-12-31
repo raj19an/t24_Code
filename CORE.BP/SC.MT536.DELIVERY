@@ -1,0 +1,719 @@
+*-----------------------------------------------------------------------------
+* <Rating>222</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE SC.MT536.DELIVERY(REV.FLAG, DELIV.REF)
+*------------------------------------------------------------------------------
+* Modification History :
+*-----------------------
+*
+* 19/07/07 - GLOBUS_EN_10003452
+*            Generation of Outbound MT536 Statement of Transactions
+*
+* 06/08/07 - GLOBUS_BG_100014833
+*            Trade Nominal is not updated in MT536 message and trade settled
+*            in multiple tranches is not properly reflected in MT536.
+*            Incorrect fomatting of MT536 when MT536.MAX.NO.OF.TXNS is set.
+*
+* 31/08/07 - GLOBUS_BG_100015085
+*            Optimisation of MT536 delivery message
+*
+* 27/09/08 - GLOBUS_EN_10003864
+*            Production of outbound MT536 stmt for multi recipients
+*
+* 15/06/09 - GLOBUS_CI_10063707
+*            Problem with format of message
+*            STAT missing a :
+*            STMT.NO and NO.OF.DAYS.ACCRD padded with zero's
+*            Give the security name in the CUSTOMER language
+*            Include a new link set RELA
+*            Do not use REC1
+*
+* 24/06/09 - GLOBUS_CI_10063961
+*            Display negative number of days accrued with a N preceding the number
+*
+* 03/08/09 - GLOBUS_CI_10065043
+*            SUBSAFE information not updated in MT536 message when a customer
+*            has positions in different security and any one Transaction
+*            is processed through service.
+*
+* 20/07/10 - 68871: Amend SC routines to use the Customer Service API's
+*
+*-----------------------------------------------------------------------------
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.COMPANY
+    $INSERT I_F.USER
+    $INSERT I_F.SC.TRANS.TYPE
+    $INSERT I_F.SC.DEL.INSTR
+    $INSERT I_F.SECURITY.MASTER
+    $INSERT I_F.SEC.ACC.MASTER
+    $INSERT I_F.SC.PARAMETER
+    $INSERT I_F.SC.MT536.INSTRUCT
+    $INSERT I_SC.GENERATE.MT536.COMMON
+    $INSERT I_DAS.COMMON
+    $INSERT I_DAS.SC.MT536.TRANS.DETAILS
+    $INSERT I_DAS.SC.MT536.TRANS.DETAILS.HIS
+    $INSERT I_CustomerService_Language    
+*------------------------------------------------------------------------------
+
+    GOSUB INITIALISE
+
+    GOSUB MAIN.PROCESS
+
+    RETURN
+
+*----------
+INITIALISE:
+*----------
+
+    CUSTOMER.NO = FIELD(PORT.NO,'-',1)
+ 
+* Get the customer language so we can present the security name in their language
+    customerKey = CUSTOMER.NO
+    customerLanguage = ''
+    CALL CustomerService.getLanguage(customerKey,customerLanguage)
+    IF ETEXT = '' THEN
+       CUST.LANG = customerLanguage<Language.language>
+    END ELSE ;* Don't fatal on language retrieval
+       CUST.LANG = ''
+       ETEXT = ''
+    END 
+         
+    MAX.NO.OF.TXNS = ''
+    MAX.NO.OF.TXNS = R.SC.PARAMETER<SC.PARAM.MT536.MAX.NO.TXNS>
+    REC1 = ''; REC2= ''; REC3 = ''; REC4= ''; REC5=''
+    REC6 = ''; REC7 = ''; REC8 = ''; REC9 = ''
+    R.SEC.MASTER = ''
+    SEC.CNT = 0 ; TXN.CNT = 0; TOTAL.TXN.CNT = 0
+    TOTAL.TXN.LENGTH = 0
+    TRANS.REF = '' ; TRANS.DATE.TIME = ''; TRAD.NOMINAL = ''
+    NO.OF.DAYS.ACCR = ''; TRAD.CCY = ''; TRAD.AMT = ''
+    TRANS.CODE = ''; DELIV.INSTR = ''; VALUE.DATE = ''
+    TRAD.REV.FLAG = ''; SAVE.REC6 = ''; SAVE.REC7 = ''; ORIG.REC6 = ''
+    PG.NO = 0; LAST.TXN = 0
+    GEN.TAG.LEN = ''; FIN.TAG.LEN = ''; TRAN.TAG.LEN = ''; OPT.TAG.LEN = ''
+    REC5.LEN = ''; REC6.LEN = ''; REC7.LEN = ''; REC8.LEN = ''
+    PREV.SEC.NO = ''
+
+    GEN.TAG.LEN = 147         ;* Extra character for General - 112 , Subsafe - 14 , Slash (/) - 21
+    FIN.TAG.LEN = 23          ;* Extra character for Fin + 2 char
+    TXN.TAG.LEN = 105         ;* Extra character for Transaction - 91 , Slash (/) - 14
+
+    RETURN
+
+*--------------
+MAIN.PROCESS:
+*--------------
+
+    BEGIN CASE
+
+    CASE REV.FLAG
+        GOSUB PRODUCE.CANC.ADVICE
+
+    CASE 1
+        GOSUB READ.SEC.ACC.MASTER
+
+        GOSUB UPDATE.HEADER.DETAILS
+
+        GOSUB UPDATE.GENL.INFO
+
+        BEGIN CASE
+        CASE STMT.TYPE = 'ADHOC'
+            GOSUB ADHOC.BASIS
+        CASE STMT.TYPE = 'SCHEDULE'
+            GOSUB SCHEDULE.BASIS
+        END CASE
+
+        MULTI.RECIPIENT = CUSTOMER.NO
+        RECIPIENT.CNT = DCOUNT(R.SEC.ACC.MASTER<SC.SAM.MT536.RECIPIENT>,VM)
+        FOR ICNT = 1 TO RECIPIENT.CNT
+            DE.SWIFT.ADDRESS.ID = R.SEC.ACC.MASTER<SC.SAM.MT536.RECIPIENT,ICNT>
+            CALL F.READ(FN.DE.SWIFT.ADDRESS,DE.SWIFT.ADDRESS.ID,R.DE.SWIFT.ADDRESS,F.DE.SWIFT.ADDRESS,ERR.ADDRESS)
+            CUSTOMER.ADDRESS = FIELD(R.DE.SWIFT.ADDRESS<1>,'.',2)
+            MULTI.RECIPIENT<-1> = FIELD(CUSTOMER.ADDRESS,'-',2)
+        NEXT ICNT
+
+        LOOP
+            REMOVE TRANS.DETAIL.KEY FROM THE.LIST SETTING MORE.LIST
+        WHILE TRANS.DETAIL.KEY:MORE.LIST
+
+            TRANS.DETAIL.KEY1 = FIELD(TRANS.DETAIL.KEY,'*',1)
+            IF NOT(TRANS.DETAIL.KEY1) THEN
+                CONTINUE
+            END
+
+            SEC.NO = FIELD(TRANS.DETAIL.KEY,'.',2)
+            TRANS.REF = FIELD(TRANS.DETAIL.KEY,'.',3)
+
+            IF SEC.NO <> PREV.SEC.NO THEN
+                GOSUB BUILD.NEW.SECURITY.BLOCK
+            END ELSE
+                GOSUB BUILD.TRANSACTION.DETAILS
+            END
+
+        REPEAT
+
+        LAST.TXN = 1
+
+        GOSUB CALL.APPLICATION.HANDOFF
+
+    END CASE
+
+    RETURN
+
+*----------------------
+UPDATE.HEADER.DETAILS:
+*----------------------
+* To update the mandatory header fields
+
+    REC8<2> = ID.COMPANY
+    REC8<3> = R.COMPANY(EB.COM.CUSTOMER.COMPANY)
+    REC8<4> = T.LANGUAGE<1>
+    REC8<5> = R.USER<EB.USE.DEPARTMENT.CODE>
+    REC8<6> = INSTRUCT.ID
+
+    REC8.LEN = REC8
+    CONVERT FM TO '' IN REC8.LEN
+    REC8.LEN = LEN(REC8.LEN)+ 26        ;*10 - Characters for customer + 11 Characters for override delivery address + 5 for Swift carrier
+
+    RETURN
+
+*------------------
+UPDATE.GENL.INFO:
+*------------------
+
+    REC5<1> = 'GENL'
+    REC5<2> = "00000"
+    REC5<3> = 'ONLY'
+    REC5<4> = ':STAT'
+    REC5<5> = STMT.NO
+    REC5<6> = ':SEME'
+    REC5<7> = INSTRUCT.ID
+    REC5<8> = 'NEWM'
+
+    CUR.DATE = ''; CUR.TIME = ''
+    CUR.DATE = TODAY
+    CUR.TIME = OCONV(TIME(),'MTS')
+    CONVERT ':' TO '' IN CUR.TIME
+
+    REC5<9> = ':PREP'
+    REC5<10> = CUR.DATE:CUR.TIME
+    REC5<11> = ':STAT'
+    REC5<12> = DATE.TIME.FROM:"59"
+    REC5<13> = DATE.TIME.TO:"59"
+
+    REC5<14,-1> = ':STBA'
+    REC5<15,-1> = 'SETT'
+
+    REC5<14,-1> = ':CODE'
+    REC5<15,-1> = 'COMP'
+
+    REC5<22> = ':SAFE'
+    REC5<23> = PORT.NO
+
+    REC5<24,-1> = ':ACTI'
+    REC5<25,-1> = 'Y'
+
+    REC5<24,-1> = ':CONS'
+    REC5<25,-1> = 'N'
+
+    REC5<26> = 'GENL'
+
+    REC5.LEN = REC5
+    CONVERT FM TO '' IN REC5.LEN
+    CONVERT VM TO '' IN REC5.LEN
+    CONVERT SM TO '' IN REC5.LEN
+
+    REC5.LEN = LEN(REC5.LEN)
+
+    RETURN
+
+*-----------
+ADHOC.BASIS:
+*-----------
+*For adhoc type statement, Retrieves trans details from history or live file
+*or from both the files based on the date compared with last sent date in SEC.ACC.MASTER.
+
+    LAST.SENT.DT = ''
+    LAST.SENT.DT = R.SEC.ACC.MASTER<SC.SAM.MT536.LAST.SENT.DT>
+    CONVERT ':' TO '' IN LAST.SENT.DT
+    CONVERT '-' TO '' IN LAST.SENT.DT
+
+    BEGIN CASE
+    CASE (DATE.TIME.FROM < LAST.SENT.DT) AND (DATE.TIME.TO <= LAST.SENT.DT)
+        GOSUB DAS.TRANS.DETAILS.HIS
+
+    CASE (DATE.TIME.FROM >= LAST.SENT.DT)
+        GOSUB DAS.TRANS.DETAILS
+
+    CASE (DATE.TIME.FROM < LAST.SENT.DT) AND (DATE.TIME.TO > LAST.SENT.DT)
+        THE.HIS.LIST = ''
+        THE.ORIG.LIST = ''
+        GOSUB DAS.TRANS.DETAILS.HIS
+        THE.HIS.LIST = SPLICE(THE.LIST,'*HIS','')
+        GOSUB DAS.TRANS.DETAILS
+        THE.ORIG.LIST = SPLICE(THE.LIST,'*LIV','')
+        THE.LIST = THE.HIS.LIST :FM: THE.ORIG.LIST
+        THE.LIST = SORT(THE.LIST)
+    END CASE
+
+    RETURN
+
+*--------------
+SCHEDULE.BASIS:
+*--------------
+*For schedule type statement, Retrieves trans details from live file based on the date
+*compared with last sent date in SEC.ACC.MASTER and updates the details in work file.
+
+    GOSUB DAS.TRANS.DETAILS
+
+    IF NOT(THE.LIST) THEN
+        RETURN
+    END
+
+    CALL F.WRITE(FN.SC.MT536.UPD.HIS.WORK,PORT.NO,THE.LIST)
+
+    RETURN
+
+*-------------------------
+BUILD.NEW.SECURITY.BLOCK:
+*-------------------------
+
+    TXN.CNT = 0
+    SEC.CNT += 1
+
+    SAVE.REC6 = REC6
+
+    REC6<1,1> = 'SUBSAFE'
+    REC6<6,1> = 'SUBSAFE'
+
+    REC6<2,SEC.CNT> = 'FIN'
+
+    CALL F.READ(FN.SECURITY.MASTER, SEC.NO, R.SEC.MASTER, F.SECURITY.MASTER, SEC.MAS.ER)
+    ISIN.NO = R.SEC.MASTER<SC.SCM.I.S.I.N.>
+
+    IF ISIN.NO THEN
+        ISIN.NO = 'ISIN ':ISIN.NO
+    END ELSE
+        ISIN.NO = SEC.NO
+    END
+
+    REC6<3,SEC.CNT> = ISIN.NO
+
+    SHORT.NAME = R.SEC.MASTER<SC.SCM.SHORT.NAME,CUST.LANG>
+* For this customer use the SHORT.NAME in their language.
+* If it is not set then use english
+    IF SHORT.NAME = '' THEN
+        SHORT.NAME = R.SEC.MASTER<SC.SCM.SHORT.NAME,1>
+    END
+    REC6<4,SEC.CNT> = SHORT.NAME
+
+    REC6<5,SEC.CNT> = 'FIN'
+
+* Get the number of transaction details for this particular list and loop
+
+    GOSUB BUILD.TRANSACTION.DETAILS
+
+    PREV.SEC.NO = SEC.NO
+
+    IF TXN.CNT = 0 THEN       ;* No transaction for the particular security falls b/w the date
+        PREV.SEC.NO = ''      ;* For the same security we need to build security details
+        REC6<2,SEC.CNT> = ''
+        REC6<3,SEC.CNT> = ''
+        REC6<4,SEC.CNT> = ''
+        REC6<5,SEC.CNT> = ''
+        IF TOTAL.TXN.CNT = 0 THEN
+            REC6<1,1> = ''
+            REC6<6,1> = ''
+        END
+        SEC.CNT -= 1
+    END
+
+    RETURN
+
+*-------------------------
+BUILD.TRANSACTION.DETAILS:
+*-------------------------
+
+    R.SC.MT536 = ''
+    FILE.SUFFIX = ''
+    FILE.SUFFIX = FIELD(TRANS.DETAIL.KEY,'*',2)
+    TRANS.DETAIL.KEY = FIELD(TRANS.DETAIL.KEY,'*',1)
+
+    BEGIN CASE
+    CASE ((STMT.TYPE = 'SCHEDULE') OR (DATE.TIME.FROM >= LAST.SENT.DT))
+        CALL F.READ(FN.SC.MT536.TRANS.DETAILS, TRANS.DETAIL.KEY, R.SC.MT536, F.SC.MT536.TRANS.DETAILS, ERR)
+
+    CASE ((STMT.TYPE = 'ADHOC') AND (DATE.TIME.FROM < LAST.SENT.DT) AND (DATE.TIME.TO <= LAST.SENT.DT))
+        CALL F.READ(FN.SC.MT536.TRANS.DETAILS.HIS, TRANS.DETAIL.KEY, R.SC.MT536, F.SC.MT536.TRANS.DETAILS.HIS, ERR)
+
+    CASE ((STMT.TYPE = 'ADHOC') AND (DATE.TIME.FROM < LAST.SENT.DT) AND (DATE.TIME.TO > LAST.SENT.DT))
+        IF FILE.SUFFIX = 'HIS' THEN
+            CALL F.READ(FN.SC.MT536.TRANS.DETAILS.HIS, TRANS.DETAIL.KEY, R.SC.MT536, F.SC.MT536.TRANS.DETAILS.HIS, ERR)
+        END ELSE
+            CALL F.READ(FN.SC.MT536.TRANS.DETAILS, TRANS.DETAIL.KEY, R.SC.MT536, F.SC.MT536.TRANS.DETAILS, ERR)
+        END
+    END CASE
+
+    TRANS.DETAIL.REC = ''
+    NO.OF.TRANS.DETAILS = DCOUNT(R.SC.MT536,FM)
+    BUILD.NEW.MSG = 0
+    TRANS.DETAIL.REC = R.SC.MT536
+
+    FOR INC.CTR = 1 TO NO.OF.TRANS.DETAILS
+
+        TXN.DATE.TIME = TRANS.DETAIL.REC<INC.CTR,1>
+        CONVERT ':' TO '' IN TXN.DATE.TIME
+        CONVERT '-' TO '' IN TXN.DATE.TIME
+
+        IF TXN.DATE.TIME > DATE.TIME.TO OR TXN.DATE.TIME < DATE.TIME.FROM THEN
+            CONTINUE
+        END
+
+        TXN.CNT += 1
+        TOTAL.TXN.CNT += 1
+
+        GOSUB GET.TRANS.DETAILS
+
+        SAVE.REC7 = REC7
+* The :20C: has a mandatory component, the :RELA qualifier
+* and an optional component, which we are using to show the T24 reference.
+* We can't get delivery to repeat this sequence (and we've run out of
+* depth) so the fields are repeated but named differently in de.message
+* to allow us to do this.
+* First build :RELA
+        REC7<1,SEC.CNT,TXN.CNT> = 'TRAN'
+        REC7<2,SEC.CNT,TXN.CNT> = 'LINK'
+        REC7<3,SEC.CNT,TXN.CNT> = ':RELA'
+        REC7<4,SEC.CNT,TXN.CNT> = 'NONREF'
+        REC7<5,SEC.CNT,TXN.CNT> = 'LINK'
+* now build :ASRF (account servicer reference)
+        REC7<31,SEC.CNT,TXN.CNT> = 'LINK'
+        REC7<32,SEC.CNT,TXN.CNT> = ':ASRF'
+        REC7<33,SEC.CNT,TXN.CNT> = TRANS.REF[1,16]
+        REC7<34,SEC.CNT,TXN.CNT> = 'LINK'
+
+        REC7<6,SEC.CNT,TXN.CNT> = 'TRANSDET'
+        REC7<7,SEC.CNT,TXN.CNT> = ':PSTA'
+        REC7<8,SEC.CNT,TXN.CNT> = 'UNIT'
+
+        SHORT.POS = ''
+        IF TRAD.NOMINAL LT 0 THEN
+            TRAD.NOMINAL = ABS(TRAD.NOMINAL)
+            SHORT.POS = 1
+        END
+
+        REC7<9,SEC.CNT,TXN.CNT> = TRAD.NOMINAL:','
+
+        IF NO.OF.DAYS.ACCR THEN
+            REC7<10,SEC.CNT,TXN.CNT> = ':DAAC'
+            IF NO.OF.DAYS.ACCR LT 0 THEN
+                REC7<11,SEC.CNT,TXN.CNT> = 'N':ABS(NO.OF.DAYS.ACCR) 'R%3'
+            END ELSE
+                REC7<11,SEC.CNT,TXN.CNT> = NO.OF.DAYS.ACCR 'R%3'
+            END
+            OPT.TAG.LEN += 9
+        END
+
+        CALL SC.FORMAT.CCY.AMT(TRAD.CCY, TRAD.AMT)
+        IF NOT(TRAD.AMT) THEN
+            TRAD.AMT = 0
+        END
+
+        REC7<12,SEC.CNT,TXN.CNT> = ':PSTA'
+
+        IF TRAD.AMT AND TRAD.AMT LT 0 THEN
+            REC7<13,SEC.CNT,TXN.CNT> = 'N':TRAD.CCY:TRAD.AMT[2,999]   ;* Amount effectively settled which will be credited/debited from the customer
+        END ELSE
+            REC7<13,SEC.CNT,TXN.CNT> = TRAD.CCY:TRAD.AMT
+        END
+
+        REC7<14,SEC.CNT,TXN.CNT> = ':TRAN'
+        IF TRANS.REF[1,4] EQ 'DIAR' THEN
+            REC7<15,SEC.CNT,TXN.CNT> = 'CORP'
+        END ELSE
+            REC7<15,SEC.CNT,TXN.CNT> = 'SETT'
+        END
+
+        REC7<16,SEC.CNT,TXN.CNT> = ':REDE'
+        GOSUB GET.DR.CR.CODE
+
+        IF TRANS.CODE EQ CR.CODE THEN
+            IF SHORT.POS THEN
+                REC7<17,SEC.CNT,TXN.CNT> = 'DELI'
+            END ELSE
+                REC7<17,SEC.CNT,TXN.CNT> = 'RECE'
+            END
+        END ELSE
+            IF SHORT.POS THEN
+                REC7<17,SEC.CNT,TXN.CNT> = 'RECE'
+            END ELSE
+                REC7<17,SEC.CNT,TXN.CNT> = 'DELI'
+            END
+        END
+
+        REC7<18,SEC.CNT,TXN.CNT> = ':PAYM'
+        CALL CACHE.READ('F.SC.DEL.INSTR', DELIV.INSTR, R.SC.DEL.INSTR, YERR)
+        PAY.CODE = R.SC.DEL.INSTR<SC.DLI.WITH.PAYMENT.FLAG>
+
+        IF PAY.CODE EQ 'Y' THEN
+            REC7<19,SEC.CNT,TXN.CNT> = 'APMT'
+        END ELSE
+            REC7<19,SEC.CNT,TXN.CNT> = 'FREE'
+        END
+
+        REC7<20,SEC.CNT,TXN.CNT> = ':ESET'
+        REC7<21,SEC.CNT,TXN.CNT> = VALUE.DATE
+
+        IF TRAD.REV.FLAG THEN
+            REC7<22,SEC.CNT,TXN.CNT> = ':MOVE'
+            REC7<23,SEC.CNT,TXN.CNT> = 'REVE'
+            OPT.TAG.LEN += 9
+        END
+
+        REC7<24,SEC.CNT,TXN.CNT> = 'TRANSDET'
+        REC7<25,SEC.CNT,TXN.CNT> = 'TRAN'
+
+        GOSUB CALC.TOTAL.TXN.LENGTH
+
+        IF (TOTAL.TXN.LENGTH GT 9000) OR (MAX.NO.OF.TXNS AND TOTAL.TXN.CNT > MAX.NO.OF.TXNS) THEN
+            BUILD.NEW.MSG = 1
+            GOSUB BUILD.NEW.MSG
+            CONTINUE
+        END
+
+        LOCATE TRANS.DETAIL.REC<INC.CTR> IN R.SC.MT536<1> SETTING MORE THEN
+            DEL R.SC.MT536<MORE>
+        END
+    NEXT INC.CTR
+
+    RETURN
+
+*------------------
+CALC.TOTAL.TXN.LENGTH:
+*--------------------
+
+    REC6.LEN = REC6
+    CONVERT FM TO '' IN REC6.LEN
+    CONVERT VM TO '' IN REC6.LEN
+    CONVERT SM TO '' IN REC6.LEN
+
+    REC6.LEN = LEN(REC6.LEN)
+
+    REC7.LEN = REC7
+    CONVERT FM TO '' IN REC7.LEN
+    CONVERT VM TO '' IN REC7.LEN
+    CONVERT SM TO '' IN REC7.LEN
+
+    REC7.LEN = LEN(REC7.LEN)
+
+    TOTAL.TXN.LENGTH = REC5.LEN + GEN.TAG.LEN     ;* General block + tag length of General & Subsafe
+    TOTAL.TXN.LENGTH += REC6.LEN + (FIN.TAG.LEN * SEC.CNT)  ;* Fin block + tag length of fin block
+    TOTAL.TXN.LENGTH += REC7.LEN + (TXN.TAG.LEN * TOTAL.TXN.CNT)      ;* Transaction block + tag length of transaction block
+    TOTAL.TXN.LENGTH += REC8.LEN + OPT.TAG.LEN    ;* Header block
+
+    RETURN
+
+*------------------
+GET.TRANS.DETAILS:
+*------------------
+
+* Get the values from SC.MT536.TRANS.DETAILS
+    TRAD.NOMINAL = TRANS.DETAIL.REC<INC.CTR,2>
+    NO.OF.DAYS.ACCR = TRANS.DETAIL.REC<INC.CTR,3>
+    TRAD.CCY = TRANS.DETAIL.REC<INC.CTR,4>
+    TRAD.AMT = TRANS.DETAIL.REC<INC.CTR,5>
+    TRANS.CODE = TRANS.DETAIL.REC<INC.CTR,6>
+    DELIV.INSTR = TRANS.DETAIL.REC<INC.CTR,7>
+    VALUE.DATE = TRANS.DETAIL.REC<INC.CTR,8>
+    TRAD.REV.FLAG = TRANS.DETAIL.REC<INC.CTR,9>
+
+    RETURN
+
+*--------------
+BUILD.NEW.MSG:
+*--------------
+
+    ORIG.REC6 = ''
+    ORIG.REC6 = REC6
+    OPT.TAG.LEN = ''
+    IF PREV.SEC.NO AND (PREV.SEC.NO NE SEC.NO) THEN
+        REC6 = SAVE.REC6      ;* Holds value till the previous security details
+    END
+
+    REC7 = SAVE.REC7          ;* Holds value till the previous transaction
+    GOSUB CALL.APPLICATION.HANDOFF
+
+    REC6 = ORIG.REC6          ;* Restore the original value
+
+    TOTAL.TXN.CNT = 0
+    REC7 = ''
+    IF INC.CTR <= NO.OF.TRANS.DETAILS THEN        ;* Some more txn within the same security
+        IF SEC.CNT > 1 THEN   ;* REC6 may hold multiple security information, but we need only the last one
+            REC6 = ''
+            REC6<1,1> = ORIG.REC6<1,1>
+            REC6<2,1> = ORIG.REC6<2,SEC.CNT>
+            REC6<3,1> = ORIG.REC6<3,SEC.CNT>
+            REC6<4,1> = ORIG.REC6<4,SEC.CNT>
+            REC6<5,1> = ORIG.REC6<5,SEC.CNT>
+            REC6<6,1> = ORIG.REC6<6,1>
+        END
+        SEC.CNT = 1
+        TXN.CNT = 0
+        INC.CTR = INC.CTR - 1
+    END ELSE        ;* Reset the previous security, need to rebuild the security block
+        PREV.SEC.NO = ''
+        SEC.CNT = 0
+        REC6 = ''
+    END
+
+    RETURN
+
+*---------------
+GET.DR.CR.CODE:
+*---------------
+* Check whether the Trans code is Credit or Debit code
+
+    DR.CODE = ''; CR.CODE = ''
+    CALL CACHE.READ('F.SC.TRA.CODE', TRANS.CODE, R.SC.TRA.CODE, YERR)
+
+    SC.TRANS.TYPE.ID = R.SC.TRA.CODE<1> ;* no file layout, this is a concat file
+    CALL CACHE.READ('F.SC.TRANS.TYPE',SC.TRANS.TYPE.ID,R.SC.TRANS.TYPE,ER)
+    DR.CODE = R.SC.TRANS.TYPE<SC.TRN.SECURITY.DR.CODE>
+    CR.CODE = R.SC.TRANS.TYPE<SC.TRN.SECURITY.CR.CODE>
+
+    RETURN
+
+*------------------------
+CALL.APPLICATION.HANDOFF:
+*------------------------
+* Call APPLICATION.HANDOFF to produce delivery advice
+
+    PG.NO += 1
+    PAGE.NO = FMT(PG.NO,'5"0"R')
+
+    BEGIN CASE
+
+    CASE PG.NO = 1 AND LAST.TXN
+* Single message
+        CONT.INDI = 'ONLY'
+
+    CASE NOT(LAST.TXN)
+* Multiple messages but not the last one
+        CONT.INDI = 'MORE'
+
+    CASE PG.NO > 1 AND LAST.TXN
+* Multiple messages but this is the last one
+        CONT.INDI = 'LAST'
+
+    END CASE
+
+    REC5<2> = PAGE.NO
+
+    REC5<3> = CONT.INDI
+
+    IF TOTAL.TXN.CNT > 0 THEN
+        REC5<25,1> = 'Y'
+    END ELSE
+        REC5<25,1> = 'N'
+    END
+
+*Updating the header details dynamically for both the portfolio customer and
+*the different recipients which is specified in the corresponding SAM record.
+*For multiple recipients, override delivery address and swift carrier is populated.
+
+    FOR CUST.CNT = 1 TO RECIPIENT.CNT+1
+        IF MULTI.RECIPIENT<CUST.CNT> = CUSTOMER.NO THEN
+            REC8<1> = CUSTOMER.NO
+            REC8<7> = ''
+            REC8<8> = ''
+        END ELSE
+            REC8<1> = MULTI.RECIPIENT<CUST.CNT>
+            REC8<7> = R.SEC.ACC.MASTER<SC.SAM.MT536.RECIPIENT,CUST.CNT-1>
+            REC8<8> = 'SWIFT'
+        END
+
+        DELIVERY.REF = ''
+        DELIV.ERR = ''
+        MAPPING.KEY = '536.SC.1'
+
+        CALL APPLICATION.HANDOFF(REC1, REC2, REC3, REC4, REC5, REC6, REC7, REC8, REC9, MAPPING.KEY, DELIVERY.REF, DELIV.ERR)
+        DELIV.REF<-1> = DELIVERY.REF
+    NEXT CUST.CNT
+
+    RETURN
+
+*--------------------
+READ.SEC.ACC.MASTER:
+*--------------------
+*Retrieves the record from SEC.ACC.MASTER for the corresponding portfolio.
+
+    ERR.SAM = ''
+    R.SEC.ACC.MASTER = ''
+    CALL F.READ(FN.SEC.ACC.MASTER,PORT.NO,R.SEC.ACC.MASTER,F.SEC.ACC.MASTER,ERR.SAM)
+
+    RETURN
+
+*-----------------
+DAS.TRANS.DETAILS:
+*-----------------
+*Retrieves the list of trans detail ids from the live file for the corresponding portfolio.
+
+    THE.LIST = ''
+    THE.ARGS = ''
+    THE.LIST = dasScMt536TransDetails
+    THE.ARGS = PORT.NO
+    TABLE.SUFFIX = ''
+
+    CALL DAS("SC.MT536.TRANS.DETAILS", THE.LIST, THE.ARGS, TABLE.SUFFIX)
+
+    RETURN
+
+*---------------------
+DAS.TRANS.DETAILS.HIS:
+*---------------------
+*Retrieves the list of trans detail ids from the history file for the corresponding portfolio.
+
+    THE.LIST = ''
+    THE.ARGS = ''
+    THE.LIST = dasScMt536TransDetailsHis
+    THE.ARGS = PORT.NO
+    TABLE.SUFFIX = ''
+
+    CALL DAS("SC.MT536.TRANS.DETAILS.HIS", THE.LIST, THE.ARGS, TABLE.SUFFIX)
+
+    RETURN
+
+*-------------------------
+PRODUCE.CANC.ADVICE:
+*-------------------------
+
+    LOOP
+        REMOVE MT536.DELIV.REF FROM PREV.MSG.REF SETTING MORE.DELIV
+    WHILE MT536.DELIV.REF:MORE.DELIV
+        CALL F.READ(FN.DE.O.HANDOFF, MT536.DELIV.REF, R.HANDOFF.REC, F.DE.O.HANDOFF, ERR)
+
+        REC5 = FIELD(R.HANDOFF.REC,@TM,6)
+        REC6 = FIELD(R.HANDOFF.REC,@TM,7)
+        REC7 = FIELD(R.HANDOFF.REC,@TM,8)
+        REC8 = FIELD(R.HANDOFF.REC,@TM,9)
+
+        REC5<8> = 'CANC'
+
+        REC5<16> = 'LINK'
+        REC5<19> = ':PREV//'
+        REC5<20> = FIELD(INSTRUCT.ID,';',1)
+        REC5<21> = 'LINK'
+
+        DELIVERY.REF = ''
+        DELIV.ERR = ''
+        MAPPING.KEY = '536.SC.1'
+
+        CALL APPLICATION.HANDOFF(REC1, REC2, REC3, REC4, REC5, REC6, REC7, REC8, REC9, MAPPING.KEY, DELIVERY.REF, DELIV.ERR)
+        DELIV.REF<-1> = DELIVERY.REF
+
+    REPEAT
+
+    RETURN
+
+END

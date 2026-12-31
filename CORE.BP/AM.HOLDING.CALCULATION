@@ -1,0 +1,312 @@
+*-----------------------------------------------------------------------------
+* <Rating>1878</Rating>
+*-----------------------------------------------------------------------------
+* Version 2 21/06/01  GLOBUS RELEASE No. G12.0.00 29/06/01
+
+    SUBROUTINE AM.HOLDING.CALCULATION(SAM.CODE,R.FILTER,H.FILTER,R.AMOUNT,R.CCY,R.AM.POS,R.AMT,H.AMT,VALUATION.CCY,AM.OPTIONS)
+
+*========================================================================
+* Calculate the portfolio valuation with filter
+* Example of filter : 'SEC EQ 100'
+* in     : SAM.CODE Customer portfolio number
+* in     : R.FILTER Restriction filter
+* in     : H.FILTER Holding filter
+* in     : R.AMOUNT Transaction amount
+* in     : R.CCY Currency of the transaction amount
+* in/out : R.AM.POS Portfolio valuation
+* out    : R.AMT Portfolio valuation following restriction filter
+* out    : H.AMT Portfolio valuation following holding filter
+* out    : VALUATION.CCY Portfolio valuation currency
+* in     : AM.OPTIONS<1> = AM.SCENARIO record
+* in     : AM.OPTIONS<2> = AM.PRICE.SET record
+*========================================================================
+* M O D I F I C A T I O N S
+*========================================================================
+*
+* 24/07/2002 - GLOBUS_BG_100001594 - Add AM.OPTIONS parameter
+*
+* 11/09/2002 - GLOBUS_BG_100001968 - Append operands GE LE and RG.
+*
+* 24/08/2005 - EN_10002645
+*              All Cash Basis calculation for Constraint SAR
+*
+* 12/04/2006 - EN_10002900
+*              SC Parameter records to be read using EB.READ.PARAMETER
+*
+* 29/07/2008 - EN_10003762
+*              Permissions and Restrictions
+*
+* 13/10/2010 - RTC 97458
+*              Holding Restriction does not consider SETTLEMENT 
+*              CCY for SEL orders.
+*
+*========================================================================
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.AM.PARAMETER
+    $INSERT I_F.AM.POS
+    $INSERT I_F.SC.PARAMETER
+    $INSERT I_F.SEC.ACC.MASTER
+
+    EQU TRUE TO 1, FALSE TO 0
+
+
+*========================================================================
+* Init. section
+*========================================================================
+
+    R.AMT = ''
+    H.AMT = ''
+    VALUATION.CCY = ''
+    IF SAM.CODE = '' THEN RETURN
+
+* Duplicate "in" parameters
+    YSAM.CODE = SAM.CODE
+    YR.FILTER = R.FILTER
+    YH.FILTER = H.FILTER
+
+    FN.SC.PARAMETER = 'F.SC.PARAMETER'
+    F.SC.PARAMETER = ''
+    CALL OPF(FN.SC.PARAMETER,F.SC.PARAMETER)
+
+    CALL EB.READ.PARAMETER(FN.SC.PARAMETER,'N','',R.SC.PARAMETER,'',F.SC.PARAMETER,'')
+    DEFAULT.CCY.MARKET = R.SC.PARAMETER<SC.PARAM.DEFAULT.CCY.MARKET>
+
+    CALL DBR('SEC.ACC.MASTER':FM:SC.SAM.VALUATION.CURRENCY,YSAM.CODE,VALUATION.CCY)
+    IF NOT(VALUATION.CCY) THEN
+        CALL DBR('SEC.ACC.MASTER':FM:SC.SAM.REFERENCE.CURRENCY,YSAM.CODE,VALUATION.CCY)
+    END
+
+    R.AM.SCENARIO = RAISE(AM.OPTIONS<1>)
+    R.AM.PRICE.SET = RAISE(AM.OPTIONS<2>)
+
+    SAVE.SECURITY.NUMBER = AM.OPTIONS<5,1>
+    SECURITY.INVOLVED = AM.OPTIONS<5,2>
+
+
+*===============================================================================
+* Main controlling section
+*===============================================================================
+    FIRST.RUN = @FALSE        ;* EN_10002645 S/E
+* Portfolio valuation
+    IF R.AM.POS = '' THEN
+        FIRST.RUN = @TRUE     ;* EN_10002645 S/E
+        OPTION = ''
+        CALL DBR('AM.PARAMETER':FM:AM.PAR.SET.POS.RTN,ID.COMPANY,LIST.RTN)
+        CONVERT VM TO FM IN LIST.RTN
+        NB.RTN = DCOUNT(LIST.RTN,FM)
+        FOR RTN = 1 TO NB.RTN
+            RTN.NAME = LIST.RTN<RTN>
+            CALL @RTN.NAME(YSAM.CODE,OPTION,R.AM.SCENARIO,R.AM.PRICE.SET,R.AM.POS)        ;* Call indirectly the subroutine cataloged as RTN.NAME
+        NEXT RTN
+    END
+
+* EN_10002645 S
+* Exposure amount is calculated if valuation basis is all cash basis
+    VALUATION.BASIS = AM.OPTIONS<4>
+    IF VALUATION.BASIS EQ "ALLCASH" AND FIRST.RUN THEN
+        CALL DBR('AM.PARAMETER':FM:AM.PAR.CONS.POS.RTN,ID.COMPANY,LIST.RTN)
+        CONVERT VM TO FM IN LIST.RTN
+        NB.RTN = DCOUNT(LIST.RTN,FM)
+        FOR RTN = 1 TO NB.RTN
+            RTN.NAME = LIST.RTN<RTN>
+            CALL @RTN.NAME(YSAM.CODE,"","","",R.AM.POS)
+        NEXT RTN
+    END
+* EN_10002645 E
+
+    FILTER = YR.FILTER
+    allLogicalOperator = YR.FILTER<5>              ; * EN_10003762 - S
+    andOperatorUsed = @FALSE
+    orOperatorUsed = @FALSE
+    nullUsed = @FALSE
+    GOSUB checkMixedCondition
+    GOSUB CALC.AMOUNT
+    R.AMT = GROUP.AMOUNT
+
+    FILTER = YH.FILTER
+    allLogicalOperator = YH.FILTER<5>
+    andOperatorUsed = @FALSE
+    orOperatorUsed = @FALSE
+    nullUsed = @FALSE
+    GOSUB checkMixedCondition                      ; * EN_10003762 - E
+    GOSUB CALC.AMOUNT
+    H.AMT = GROUP.AMOUNT
+
+    AM.OPTIONS<5> = SAVE.SECURITY.NUMBER:VM:SECURITY.INVOLVED
+
+    RETURN
+
+
+*========================================================================
+* Subroutines
+*========================================================================
+
+CALC.AMOUNT:
+* R.AM.POS and FILTER must be initialised
+* Return AMOUNT
+
+    GROUP.AMOUNT = ''
+    GROUP.INDEX = ''
+    POS.AMOUNT = 0
+    NB.POS = DCOUNT(R.AM.POS<AM.POS.APPLICATION>,@VM)
+
+    FOR I = 1 TO NB.POS
+
+        IF VALUATION.BASIS EQ 'ALLCASH' AND R.AM.POS<AM.POS.TYPE,I> NE 'EXPOSURE' THEN CONTINUE     ;* EN_10002645 S
+        IF VALUATION.BASIS EQ 'ACTUAL' AND R.AM.POS<AM.POS.TYPE,I> EQ 'EXPOSURE' THEN CONTINUE      ;* EN_10002645 E
+        IS.OK = TRUE
+        NB.FILTER = DCOUNT(FILTER<1>,@VM)
+        CRITERIA.MET = 0
+        FOR J = 1 TO NB.FILTER
+
+            CALL AM.GET.ELEMENT('',R.AM.POS<AM.POS.APPLICATION,I>,'',R.AM.POS<AM.POS.CODE,I>,FILTER<1,J>,ELEMENT)
+            BEGIN CASE
+            CASE FILTER<2,J> = 'EQ'
+                TOT.SM = DCOUNT (FILTER<3,J>, SM) ;* EN_10002645 S
+                IF TOT.SM > 1 THEN
+                    LOCATE ELEMENT IN FILTER<3,J, 1> SETTING CRITERIA.NO THEN
+                        CRITERIA.MET = 1
+                    END ELSE
+                        IS.OK = FALSE
+                    END
+                END  ELSE
+                    IF ELEMENT EQ FILTER<3,J> THEN
+                        CRITERIA.MET = 1
+                    END ELSE
+                        IS.OK = FALSE
+                    END
+                END ;* EN_10002645 E
+
+            CASE FILTER<2,J> = 'NE'
+                IF ELEMENT NE FILTER<3,J> THEN
+                    CRITERIA.MET = 1
+                END ELSE
+                    IS.OK = FALSE
+                END
+
+            CASE FILTER<2,J> = 'GT'
+                IF ELEMENT GT FILTER<3,J> THEN
+                    CRITERIA.MET = 1
+                END ELSE
+                    IS.OK = FALSE
+                END
+
+            CASE FILTER<2,J> = 'GE'
+                IF ELEMENT GE FILTER<3,J> THEN
+                    CRITERIA.MET = 1
+                END ELSE
+                    IS.OK = FALSE
+                END
+
+            CASE FILTER<2,J> = 'LT'
+                IF ELEMENT LT FILTER<3,J> THEN
+                    CRITERIA.MET = 1
+                END ELSE
+                    IS.OK = FALSE
+                END
+
+            CASE FILTER<2,J> = 'LE'
+                IF ELEMENT LE FILTER<3,J> THEN
+                    CRITERIA.MET = 1
+                END ELSE
+                    IS.OK = FALSE
+                END
+
+            CASE FILTER<2,J> = 'RG'
+                VALUE.1 = FILTER<3,J,1>
+                VALUE.2 = FILTER<3,J,2>
+                IF (ELEMENT >= VALUE.1) AND (ELEMENT <= VALUE.2) THEN
+                    CRITERIA.MET = 1
+                END ELSE
+                    IS.OK = FALSE
+                END
+
+            CASE OTHERWISE
+                IS.OK = FALSE
+            END CASE
+        NEXT J
+        POS.AMOUNT = R.AM.POS<AM.POS.VALUATION,I>
+
+        IF (IS.OK AND andOperatorUsed) OR (CRITERIA.MET AND orOperatorUsed) OR (IS.OK AND nullUsed) THEN      ; * EN_10003762 - S/E
+            IF R.AM.POS<AM.POS.CURRENCY,I> NE VALUATION.CCY THEN
+                SELL.AMT = POS.AMOUNT
+                SELL.CCY = R.AM.POS<AM.POS.CURRENCY,I>
+                BUY.CCY = VALUATION.CCY
+                GOSUB EXCHANGE
+                POS.AMOUNT = BUY.AMT
+            END
+            IF FILTER<4> THEN
+                CALL AM.GET.ELEMENT('',R.AM.POS<AM.POS.APPLICATION,I>,'',R.AM.POS<AM.POS.CODE,I>,FILTER<4>,ELEMENT)
+                IF ELEMENT THEN
+                    CRITERIA.MET = 1
+                    LOCATE ELEMENT IN GROUP.INDEX<1> SETTING POS.INDEX THEN
+                        GROUP.AMOUNT<POS.INDEX> += POS.AMOUNT
+                    END ELSE
+                        GROUP.INDEX<-1> = ELEMENT
+                        GROUP.AMOUNT<-1> = POS.AMOUNT
+                    END
+                END
+            END ELSE
+                GROUP.AMOUNT += POS.AMOUNT
+            END
+        END
+        IF R.AM.POS<AM.POS.CODE,I> EQ SAVE.SECURITY.NUMBER OR CRITERIA.MET THEN
+            SECURITY.INVOLVED = 1
+        END
+    NEXT I
+
+    IF GROUP.AMOUNT<1> = '' THEN
+        DEL GROUP.AMOUNT<1>
+    END
+    IF GROUP.INDEX<1> = '' THEN
+        DEL GROUP.INDEX<1>
+    END
+
+    RETURN
+
+*--------
+EXCHANGE:
+*--------
+
+    CCY.MKT = DEFAULT.CCY.MARKET
+    BUY.AMT = ''
+    BASE.CCY = ''
+    EXCHANGE.RATE = ''
+    DIFFERENCE = ''
+    LCY.AMT = ''
+    RET.CODE = ''
+    CALL EXCHRATE(CCY.MKT,BUY.CCY,BUY.AMT,SELL.CCY,SELL.AMT,BASE.CCY,EXCHANGE.RATE,DIFFERENCE,LCY.AMT,RET.CODE)
+    IF ETEXT THEN
+        E = ETEXT
+        GOTO FATAL.ERROR
+    END
+
+    RETURN
+
+*--------------------------------------------------------------------------------     ; * EN_10003762 - S
+checkMixedCondition:
+*-------------------
+
+* dont allow mixed cases
+   LOCATE 'AND' IN allLogicalOperator<1,1> SETTING operPos THEN
+       andOperatorUsed = @TRUE
+   END
+
+   LOCATE 'OR' IN allLogicalOperator<1,1> SETTING operPos THEN
+       orOperatorUsed = @TRUE
+   END
+
+   IF NOT(andOperatorUsed) AND NOT(orOperatorUsed) THEN
+       nullUsed = @TRUE
+   END
+   RETURN                                                                              ; * EN_10003762 - E
+
+*-----------
+FATAL.ERROR:
+*-----------
+
+    TEXT = E
+    CALL FATAL.ERROR('AM.HOLDING.CALCULATION')
+
+END

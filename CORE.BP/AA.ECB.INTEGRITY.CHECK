@@ -1,0 +1,377 @@
+*-----------------------------------------------------------------------------
+* <Rating>-275</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE AA.ECB.INTEGRITY.CHECK(arrangementId, arrangementStatus, accountId, productLine, problemCategory, problemDetails)
+
+*=====================================================================
+* Routine to identify if ECB is all fine for AA contracts.
+* Identifies whether any amounts are present in CREDIT, SETTLED(!) asset types.
+* Identifies whether any amounts are in positive when they should be negative and vice-versa
+*======================================================================
+
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_AA.INTEGRITY.CHECK.COMMON
+    $INSERT I_F.EB.CONTRACT.BALANCES
+    $INSERT I_F.AA.ARRANGEMENT
+    $INSERT I_F.AA.PROPERTY
+    $INSERT I_F.AC.BALANCE.TYPE
+    $INSERT I_F.AA.INTEREST.ACCRUALS
+    $INSERT I_F.ACCT.ACTIVITY
+
+    GOSUB initialise
+    GOSUB getECB
+    GOSUB doChecks
+
+    RETURN
+
+initialise:
+
+    activityDate = TODAY
+
+    RETURN
+
+getInterestproperties:
+
+    propertyList = ""
+    CALL AA.GET.ARRANGEMENT.PRODUCT(arrangementId, activityDate, "", "", propertyList)    ;** Get Product record
+
+    propertyClassList = ""
+    CALL AA.GET.PROPERTY.CLASS(propertyList, propertyClassList)
+
+    interestProperties = ""
+    LOOP
+        LOCATE "INTEREST" IN propertyClassList<1,1> SETTING classPos THEN
+            interestProperties<1,-1> = propertyList<1,classPos>
+            propertyClassList<1,classPos> = ""
+            propertyClassList = propertyClassList
+        END ELSE
+            EXIT
+        END
+    REPEAT
+
+    RETURN
+
+getECB:
+
+    CALL F.READ(fileNameECB, accountId, ECBrecord, filePathECB, "")
+
+    RETURN
+
+doChecks:
+
+    CALL AA.CONSOLIDATE.ECB.AMOUNTS(ECBrecord)    ;* Add the movements and the opening balance to arrive at the current balance
+
+    GOSUB getoverduestatus
+
+    totalBalances = DCOUNT(ECBrecord<ECB.CURR.ASSET.TYPE>,VM)
+
+    FOR balanceTypepos = 1 TO totalBalances
+        balanceType = ECBrecord<ECB.TYPE.SYSDATE,balanceTypepos>
+        reqdBalanceType = balanceType
+        GOSUB getbalanceAmount
+        balanceAmount = returnAmount + 0
+        IF balanceAmount THEN
+            GOSUB getBalanceType
+            GOSUB checkIgnoreTypes
+            IF NOT(IgnoreType) THEN
+                GOSUB checkbalanceType
+                GOSUB checkbalanceAmount
+                GOSUB checkstatusbalanceAmount
+                GOSUB checksuspenseAmount
+                GOSUB checkInterestAccruals
+            END
+        END
+    NEXT balanceTypepos
+
+    RETURN
+
+getoverduestatus:
+
+    overduestatus = "AA.OVERDUE.STATUS"
+    CALL EB.LOOKUP.LIST(overduestatus)
+    overduestatus = overduestatus<2>
+    CONVERT "_" TO VM IN overduestatus
+
+    RETURN
+
+getBalanceType:
+
+    tableError = ""
+    CALL CACHE.READ("F.AC.BALANCE.TYPE", balanceType, balanceRecord, tableError)
+
+    RETURN
+
+checkInterestAccruals:
+
+    accInterestProperty = ""
+    balSuffix = ""
+    IF balanceType[1,3] EQ "ACC" THEN
+        balanceTypeLength = LEN(balanceType)
+        balProperty = balanceType[4,balanceTypeLength-3]
+        totalAccruedAmt = 0
+        GOSUB checkValidInterest
+        IF accInterestProperty THEN     ;*If this is Interest property, check if ECB matches TOT.ACCR.AMT. This will ensure that we don't rely on AA.ACTIVITY.BALANCES alone.
+            GOSUB getInterestAccruals
+            GOSUB getAccruedAmount
+            IF ignoreECBValidation ELSE ;*Currently we ignore Suspend type validation. It will be integrated later
+                GOSUB validateAccrualsECB
+            END
+        END
+    END
+
+    RETURN
+
+checkValidInterest:
+
+    LOCATE balProperty IN interestProperties<1,1> SETTING balPos THEN
+        accInterestProperty = 1
+    END ELSE
+        IF suspenseType THEN
+            balProperty = balanceType[4,balanceTypeLength-5]
+            LOCATE balProperty IN interestProperties<1,1> SETTING balPos THEN
+                accInterestProperty = 1
+            END
+        END
+    END
+
+    RETURN
+
+getInterestAccruals:
+
+    accrualId = arrangementId:"-":balProperty
+    interestAccrualsrecord = ""
+    CALL AA.GET.INTEREST.ACCRUALS("VAL", arrangementId, balProperty, "", "", interestAccrualsrecord)
+
+    RETURN
+
+getAccruedAmount:
+
+    ignoreECBValidation = ""
+    IF balSuffix EQ "SP" AND NOT(suspOverdue) THEN          ;*This is a bit tricky as we can't be sure if the Repayment has happened prior to suspension or after. This requires more analysis.
+        GOSUB getSuspendAmount
+        ignoreECBValidation = 1
+    END ELSE
+        totalAccruedAmt = SUM(interestAccrualsrecord<AA.INT.ACC.TOT.ACCR.AMT>) - SUM(interestAccrualsrecord<AA.INT.ACC.TOT.RPY.AMT>) - SUM(interestAccrualsrecord<AA.INT.ACC.TOT.DUE.AMT>)
+    END
+
+    RETURN
+
+getSuspendAmount:
+*Loop for each of the period and find the details.
+    suspendDetails = interestAccrualsrecord<AA.INT.ACC.TOT.SUSP.AMT>
+    repayDetails = interestAccrualsrecord<AA.INT.ACC.TOT.RPY.AMT>
+    dueDetails = interestAccrualsrecord<AA.INT.ACC.TOT.DUE.AMT>
+    LOOP
+        REMOVE suspAmt FROM suspendDetails SETTING SuspPos
+        REMOVE repayAmt FROM repayDetails SETTING RpyPos
+        REMOVE dueAmt FROM dueDetails SETTING duePos
+    WHILE suspAmt:SuspPos
+        totalAccruedAmt += suspAmt - repayAmt - dueAmt
+    REPEAT
+
+    RETURN
+
+validateAccrualsECB:
+
+    IF ABS(balanceAmount) NE ABS(totalAccruedAmt) THEN      ;*Compare ECB & Interest Accruals
+        pcategory = "System Accruals and ECB Mismatch"
+        pdetails = balanceType:"~":balanceAmount
+        GOSUB updateErrordetails
+    END
+
+    RETURN
+
+checkbalanceType:
+
+    GOSUB exceptionTypes
+
+    IF tableError THEN
+        pcategory = "Invalid BalanceType"
+        pdetails = balanceType:"~":balanceAmount
+        GOSUB updateErrordetails
+    END
+
+    RETURN
+
+exceptionTypes:
+
+    BEGIN CASE
+        CASE productLine = "ACCOUNTS" AND balanceType MATCHES "CREDIT":VM:"DEBIT"
+            tableError = ''
+
+    END CASE
+
+    RETURN
+
+checkbalanceAmount:
+
+    GOSUB checkbalanceAmountSign
+
+    RETURN
+
+checkIgnoreTypes:
+
+    IgnoreType = 1
+
+    BEGIN CASE
+        CASE RIGHT(balanceType,2) = 'BL'
+        CASE balanceType[1,3] = "TOT"
+        CASE balanceRecord<AC.BT.REPORTING.TYPE> = "INTERNAL"
+        CASE 1
+            IgnoreType = ""
+    END CASE
+
+    RETURN
+
+checkbalanceAmountSign:
+
+    signmismatch = 1
+    balanceprefix = balanceType[1,3]
+
+    property = balanceType[4,99]
+    propertyClass = ""
+    CALL AA.GET.PROPERTY.CLASS(property,propertyClass)
+
+    overdueType = ""
+    IF productLine = "LENDING" THEN
+        GOSUB checkoverduestatus
+    END
+
+    suspenseType = ""
+    GOSUB checksuspenseType
+
+    amortType = ''
+    GOSUB checkchargeAmortType
+
+    BEGIN CASE
+        CASE amortType
+            IF balanceAmount GE 0 THEN
+                signmismatch = ''
+            END
+        CASE suspenseType
+            IF balanceAmount GE 0 THEN
+                signmismatch = ''
+            END
+        CASE overdueType  AND balanceAmount GT 0
+        CASE balanceprefix = "ACC" AND productLine = "LENDING" AND balanceAmount GT 0
+        CASE balanceprefix = "ACC" AND productLine = "DEPOSITS" AND balanceAmount LT 0
+        CASE balanceprefix = "UNC" AND balanceAmount LT 0
+        CASE balanceprefix = "DUE" AND balanceAmount GT 0
+        CASE balanceprefix = "PAY" AND balanceAmount LT 0
+        CASE balanceprefix = "CUR" AND productLine = "LENDING" AND propertyClass NE "TERM.AMOUNT" AND balanceAmount GT 0
+        CASE balanceprefix = "CUR" AND productLine = "DEPOSITS" AND propertyClass NE "TERM.AMOUNT" AND balanceAmount LT 0
+        CASE balanceprefix = "EXP" AND balanceAmount GT 0
+        CASE 1
+            signmismatch = ""
+    END CASE
+
+    IF signmismatch THEN
+        pcategory = "ECB Sign Mismatch"
+        pdetails = balanceType:"~":balanceAmount
+        GOSUB updateErrordetails
+    END
+
+    RETURN
+
+checkoverduestatus:
+
+    LOCATE balanceprefix IN overduestatus<1,1> SETTING overduepos THEN
+        overdueType = 1
+    END
+
+    RETURN
+
+checkchargeAmortType:
+
+    IF balanceprefix = 'ACC' THEN
+        balancesuffix = RIGHT(balanceType, 2)
+        IF balancesuffix NE "SP" THEN
+            IF propertyClass EQ "CHARGE" THEN
+                amortType = 1
+            END
+        END
+    END
+
+    RETURN
+
+checksuspenseType:
+
+    balancesuffix = RIGHT(balanceType, 2)
+    IF balancesuffix = "SP" THEN
+        suspenseType = 1
+    END
+
+    RETURN
+
+checkstatusbalanceAmount:
+
+    nillbalanceAmount = ""
+
+    BEGIN CASE
+        CASE arrangementStatus = "PENDING.CLOSURE"
+            nillbalanceAmount = 1
+        CASE 1
+    END CASE
+
+    IF nillbalanceAmount AND balanceAmount THEN
+        pcategory = "Closed Arrangement Balances outstanding"
+        pdetails = balanceType:"~":balanceAmount
+        GOSUB updateErrordetails
+    END
+
+    RETURN
+
+checksuspenseAmount:
+
+    suspenseType = ""
+    suspOverdue = ""
+    GOSUB checksuspenseType
+    IF suspenseType THEN
+        property = balanceType[4,LEN(balanceType)]
+        property = property[1,LEN(property)-2]
+        CALL CACHE.READ("F.AA.PROPERTY", property, propertyRecord, "")
+        LOCATE "SUSPEND.OVERDUES" IN propertyRecord<AA.PROP.PROPERTY.TYPE, 1> SETTING suspoverdues THEN
+            suspOverdue = 1
+            checkbalanceType = balanceType[1,LEN(balanceType)-2]
+            reqdBalanceType = checkbalanceType
+            GOSUB getbalanceAmount
+            checkbalanceTypeAmount = returnAmount + 0 
+
+            IF ABS(balanceAmount) NE ABS(checkbalanceTypeAmount) THEN
+                pcategory = "Accrual and Suspense balance mismatch"
+                pdetails = balanceType:"~":balanceAmount:"~":checkbalanceType:"~":checkbalanceTypeAmount
+                GOSUB updateErrordetails
+            END
+        END
+    END
+
+    RETURN
+
+getbalanceAmount:
+
+    returnAmount = 0
+    requestType = ""
+    requestType<2> = "ALL"
+    requestType<4> = "ECB"
+    balanceDetails = ""
+    CALL AA.GET.PERIOD.BALANCES(accountId, reqdBalanceType, requestType, TODAY, "", "", balanceDetails, retErr)
+    
+    returnAmount = balanceDetails<IC.ACT.BALANCE>
+
+    RETURN
+
+updateErrordetails:
+
+    LOCATE pcategory IN problemCategory<1,1> SETTING lastPos THEN
+        problemDetails<1,lastPos,-1> = pdetails
+    END ELSE
+        lastPos = DCOUNT(problemCategory, VM)+1
+        problemCategory<1,lastPos> = pcategory
+        problemDetails<1,lastPos,1> = pdetails
+    END
+
+    RETURN
+
+    END
+

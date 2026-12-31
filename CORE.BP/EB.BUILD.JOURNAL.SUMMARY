@@ -1,0 +1,336 @@
+* Version 5 18/05/01  GLOBUS Release No. 200507 03/06/05
+*-----------------------------------------------------------------------------
+* <Rating>-102</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE EB.BUILD.JOURNAL.SUMMARY
+*
+** This subroutine build the extract file EB.JOURNAL.SUMMARY
+** for the previous working day. It should be run in the start
+** of day of the batch
+*
+* Modification History
+*
+* Pif GB9801017 Add check for PDxx entries which should appear in
+* the application that raised them. NB only the CRT type.
+*
+* 20/10/00   -   GB0002716
+*                The changes were effected to nullify the Debit/Credit movements in relevant
+*                CRF entries for reversal transactions where the Reversal flag has been
+*                set.It is determined by calling the subroutine EB.CHECK.REVERSAL.POSTING.
+*
+*
+* 22/10/01 - EN_10000220
+*            - the asset types 5nOFF & 5nOFFSP are replaced
+*            - by NNNNNOFF & NNNNNOFFSP for checking against
+*            - RE.TYPES.
+*
+* 13/04/05 - EN_10002474
+*            Building of EB.JOURNAL.SUMMARY online
+*
+* 05/05/05 - CI_10029906
+*            Changes to initialise unassiged variable - R.MAIN.SUMMARY
+*
+* 16/09/05 - CI_10034749
+*            Stop records being overwritten in multi-company
+*
+* 16/09/06 - BG_100010285
+*            Records not produced for all books in a multi-book
+*            set up
+* 31/01/02 - EN_10003112
+*            Cater for PL.CLOSE.OUT, it has 'CL' attached to the date part.
+* 23/04/07 - CI_100013447
+*            Change of field name
+* 14/06/07 - CI_10049801
+*            undefined variables get rid of the close out return in the init section
+* 13/04/09 - EN_10004040 Ref: SAR-2008-09-18-0003
+*            Multi GAAP Reporting
+*            EB.BUILD.JOURNAL.SUMMARY must be selected and processed
+*            for each company and position type.
+*
+* 13/08/2010 - DEFECT 76061 / TASK 76520
+*              Include the Work id having processing date less than period end date.
+*
+* 14/12/10 - Defect 116830 / Task 118729
+*            Run EB.BUILD.JOURNAL.SUMMARY at MASTER company level if GP not installed.
+*****************************************************************
+
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.EB.JOURNAL.SUMMARY
+    $INSERT I_F.STMT.ENTRY
+    $INSERT I_F.RE.CONSOL.SPEC.ENTRY
+    $INSERT I_F.DATES
+    $INSERT I_F.ACCOUNT.PARAMETER
+    $INSERT I_F.COMPANY
+    $INSERT I_DAS.EB.JOURNAL.SUMMARY.WORK
+    $INSERT I_DAS.EB.JOURNAL.SUMMARY.WORK.NOTES
+    $INSERT I_F.PL.CLOSE.PARAMETER
+    $INSERT I_DAS.COMMON
+    $INSERT I_BATCH.FILES
+    $INSERT I_F.COMPANY.CHECK
+    $INSERT I_F.SPF
+
+*
+    GOSUB INITIALISE
+
+* Check to run at MASTER level or FIN level if 'GP' installed.
+    IF GP.INSTALLED OR (ID.COMPANY EQ MASTER.COMPANY AND NOT(GP.INSTALLED)) THEN
+        GOSUB MAIN.PROCESS
+    END
+
+    RETURN
+
+MAIN.PROCESS:
+*============
+
+* If is run as part of the PL.CLOSE.OUT process and the close.out run is not set then do not proceed further
+    IF INDEX(BATCH.INFO<1>,"PL.MOVE.TO.AL",1) AND R.PLC.PARAM<PL.PAR.CLOSE.OUT.RUN> NE 'Y' THEN
+        RETURN
+    END
+
+    GOSUB SELECT.RECORDS
+    GOSUB BUILD.RECORD
+    GOSUB WRITE.SUMMARY
+*
+    RETURN
+*
+*--------------------------------------------------------
+INITIALISE:
+*=========
+*
+    F.DATES = ''
+    CALL OPF("F.DATES", F.DATES)
+*
+    F.COMPANY = ''
+    CALL OPF("F.COMPANY", F.COMPANY)
+*
+    F.EB.JOURNAL.SUMMARY.WORK = ''
+    FN.EB.JOURNAL.SUMMARY.WORK = 'F.EB.JOURNAL.SUMMARY.WORK'
+    CALL OPF(FN.EB.JOURNAL.SUMMARY.WORK, F.EB.JOURNAL.SUMMARY.WORK)
+*
+    F.EB.JOURNAL.SUMMARY = ''
+    FN.EB.JOURNAL.SUMMARY = 'F.EB.JOURNAL.SUMMARY'
+    CALL OPF(FN.EB.JOURNAL.SUMMARY, F.EB.JOURNAL.SUMMARY)
+
+    R.PLC.PARAM = ""
+    ERR.MSG = ""
+    CALL RE.GET.PL.CLOSE.PARAMETER(ID.COMPANY,R.PLC.PARAM,ERR.MSG)
+*
+    R.COMP.CHECK = ''
+    ERR.MSG = ''
+    CALL CACHE.READ('F.COMPANY.CHECK', 'MASTER', R.COMP.CHECK, ERR.MSG)
+    MASTER.COMPANY = R.COMP.CHECK<EB.COC.COMPANY.CODE>
+*
+    LOCATE 'GP' IN R.SPF.SYSTEM<SPF.PRODUCTS,1> SETTING GP.INSTALLED ELSE
+        GP.INSTALLED = ''
+    END
+*
+** Array of summary records to be kept
+** SUMMARY.STORE<x> = ID
+** SUMMARY.RECS<x> = lowered record
+*
+    SUMMARY.STORE = ''
+    SUMMARY.RECS = ''
+*
+** Company info for a multi-book environment
+** COMP.DETS<1,x> = Company code
+** COMP.DETS<2,x> = Local Currency
+** COMP.DETS<3,x> = Last working day
+*
+
+    COMP.DETS = ''  ;* Want to build all first in SETUP.COMP.DETAILS
+    LAST.COMP.POS.TYPE = ''   ;* Contains the last company id with position type
+    CPOS = 1
+    LAST.COMP.POS = 1         ;* Contains the last company details position
+    R.MAIN.SUMMARY = ''
+    COMP.LWK.DAY = ""
+    POSN.TYPE = ''
+*
+    RETURN
+*
+*------------------------------------------------------------------
+SELECT.RECORDS:
+*==============
+** Select the EB.JOURNAL.SUMMARY with a user number there
+
+    SEL.LIST = ""
+    BEGIN CASE
+        CASE  INDEX(BATCH.INFO<1>,"PL.MOVE.TO.AL",1)
+
+            * The Das routine will return the select statement that will then be passed
+            * to Batch.Build.List.
+
+            IF R.PLC.PARAM<PL.PAR.CLOSE.OUT.RUN> EQ 'Y' THEN
+                SEL.LIST = DAS.EB.JOURNAL.SUMMARY.WORK$ID.CONTAINS        ;* with processing date from PL.CLOSE.PARAMETER
+                REQD.ARGS =R.PLC.PARAM<PL.PAR.PROCESSING.DATE>
+                CALL DAS('EB.JOURNAL.SUMMARY.WORK',SEL.LIST,REQD.ARGS,"")
+
+            END
+        CASE OTHERWISE
+
+            REQD.ARGS = ""
+            SEL.LIST = DAS$ALL.IDS
+            CALL DAS('EB.JOURNAL.SUMMARY.WORK',SEL.LIST,REQD.ARGS,"")
+    END CASE
+
+
+    RETURN
+*
+*------------------------------------------------------------------
+BUILD.RECORD:
+*===========
+** Extract totals and build record
+*
+
+    WRK.POS = ""
+    LOOP
+        REMOVE ENT.ID FROM SEL.LIST SETTING WRK.POS
+    WHILE ENT.ID:WRK.POS
+
+        *
+        ** Build the main key as the company could be different in a multi-book
+        ** environment
+        *
+        COMP.CODE = ENT.ID["-",1,1]
+        PROCESS.DATE = ENT.ID["-",2,1]
+        POSN.TYPE = ENT.ID["-",4,1]
+        IF NOT(POSN.TYPE) THEN
+            POSN.TYPE = 'TR'
+        END
+        *
+        LOCATE COMP.CODE IN C$COMP.EOD.LIST<1,1> SETTING COMP.POS THEN
+            *
+            COMP.POS.TYPE = COMP.CODE:'-':POSN.TYPE         ;* Form as comapnyid-position type
+            IF COMP.POS.TYPE NE LAST.COMP.POS.TYPE THEN
+                GOSUB SETUP.COMP.DETAILS
+            END
+            *
+            IF PROCESS.DATE <= COMP.DETS<4,CPOS> THEN       ;* For NS ignore todays entries
+                GOSUB UPDATE.RECORD
+                *
+            END
+            *
+        END
+
+    REPEAT
+*
+    IF R.MAIN.SUMMARY THEN    ;* Only if there were records processed
+        GOSUB SETUP.COMP.DETAILS        ;* Make sure last update is stored
+    END
+*
+    RETURN
+****************************************************************************************
+UPDATE.RECORD:
+**************
+*
+    R.SUMMARY = ''
+    CALL F.READU(FN.EB.JOURNAL.SUMMARY.WORK, ENT.ID, R.SUMMARY, F.EB.JOURNAL.SUMMARY.WORK, "", "")
+*
+** Non Contingent updates
+*
+    APP.CNT = DCOUNT(R.SUMMARY<EB.JS.NON.CONT.APP>,VM)
+    FOR APP.IND = 1 TO APP.CNT
+        LOCATE R.SUMMARY<EB.JS.NON.CONT.APP, APP.IND> IN R.MAIN.SUMMARY<EB.JS.NON.CONT.APP,1> BY "AR" SETTING APP.POS ELSE
+            INS R.SUMMARY<EB.JS.NON.CONT.APP,APP.IND> BEFORE R.MAIN.SUMMARY<EB.JS.NON.CONT.APP,APP.POS>
+            INS "" BEFORE R.MAIN.SUMMARY<EB.JS.NC.DEBIT.TOT,APP.POS>
+            INS "" BEFORE R.MAIN.SUMMARY<EB.JS.NC.CREDIT.TOT,APP.POS>
+        END
+        FOR IDX = EB.JS.NC.DEBIT.TOT TO EB.JS.NC.CREDIT.TOT
+            R.MAIN.SUMMARY<IDX,APP.POS> += R.SUMMARY<IDX,APP.IND>
+        NEXT IDX
+    NEXT APP.IND
+*
+** Contingent updates
+*
+    APP.CNT = DCOUNT(R.SUMMARY<EB.JS.CONT.APP>,VM)
+    FOR APP.IND = 1 TO APP.CNT
+        LOCATE R.SUMMARY<EB.JS.CONT.APP, APP.IND> IN R.MAIN.SUMMARY<EB.JS.CONT.APP,1> BY "AR" SETTING APP.POS ELSE
+            INS R.SUMMARY<EB.JS.CONT.APP,APP.IND> BEFORE R.MAIN.SUMMARY<EB.JS.CONT.APP,APP.POS>
+            INS "" BEFORE R.MAIN.SUMMARY<EB.JS.CONT.DEBIT.TOT,APP.POS>
+            INS "" BEFORE R.MAIN.SUMMARY<EB.JS.CONT.CREDIT.TOT,APP.POS>
+        END
+
+        FOR IDX = EB.JS.CONT.DEBIT.TOT TO EB.JS.CONT.CREDIT.TOT
+            R.MAIN.SUMMARY<IDX,APP.POS> += R.SUMMARY<IDX,APP.IND>
+        NEXT IDX
+    NEXT APP.IND
+*
+    CALL F.DELETE("F.EB.JOURNAL.SUMMARY.WORK", ENT.ID)      ;* Get rid of the work record
+
+    RETURN
+*------------------------------------------------------------------
+SETUP.COMP.DETAILS:
+*==================
+** Get the company and dates record and read the local currency and
+** store it. Retrieve the wrking MAIN.SUMMARY record for the company
+*
+** Store away the last set of details that have been built
+*
+    IF R.MAIN.SUMMARY THEN
+        R.MAIN.SUMMARY<EB.JS.LOCAL.CURRENCY> = COMP.DETS<2,CPOS>
+        SUMMARY.RECS<LAST.COMP.POS> = LOWER(R.MAIN.SUMMARY)
+    END
+*
+    LOCATE COMP.POS.TYPE IN COMP.DETS<1,1> SETTING CPOS ELSE
+        COMP.REC = ''
+        CALL CACHE.READ("F.COMPANY", COMP.CODE, COMP.REC, "")
+        COMP.DATES = ''       ;* Use the main record as it must be the same as COB
+        CALL CACHE.READ("F.DATES", COMP.CODE, COMP.DATES, "")
+        IF R.PLC.PARAM<PL.PAR.CLOSE.OUT.RUN> EQ 'Y' THEN
+            COMP.LWK.DAY = R.PLC.PARAM<PL.PAR.PROCESSING.DATE>
+            COMP.LAST.PERIOD.END = R.PLC.PARAM<PL.PAR.PROCESSING.DATE>
+
+        END ELSE
+            COMP.LWK.DAY = COMP.DATES<EB.DAT.LAST.WORKING.DAY>
+            COMP.LAST.PERIOD.END = COMP.DATES<EB.DAT.LAST.PERIOD.END>
+
+        END
+
+        COMP.DETS<1,CPOS> = COMP.POS.TYPE
+        COMP.DETS<2,CPOS> = COMP.REC<EB.COM.LOCAL.CURRENCY>
+        COMP.DETS<3,CPOS> = COMP.LWK.DAY
+        COMP.DETS<4,CPOS> = COMP.LAST.PERIOD.END
+    END
+*
+    SUM.ID = COMP.CODE:"-":COMP.DETS<3,CPOS>:"-":POSN.TYPE
+    LOCATE SUM.ID IN SUMMARY.STORE<1> SETTING SPOS ELSE
+        SUMMARY.STORE<SPOS> = SUM.ID
+    END
+    R.MAIN.SUMMARY = RAISE(SUMMARY.RECS<SPOS>)
+    LAST.COMP.POS = SPOS      ;* Store the last summary detail position
+    LAST.COMP.POS.TYPE = COMP.POS.TYPE
+*
+    RETURN
+*
+*------------------------------------------------------------------
+WRITE.SUMMARY:
+*=============
+** Flush out the records built in memory
+*
+    SUM.CNT = DCOUNT(SUMMARY.STORE,FM)  ;* BG_100010285
+    FOR SCNT = 1 TO SUM.CNT
+        *
+        SUMMARY.ID = SUMMARY.STORE<SCNT>
+        R.SUMMARY = RAISE(SUMMARY.RECS<SCNT>)
+        IF R.SUMMARY THEN
+            APP.CNT = DCOUNT(R.SUMMARY<EB.JS.NON.CONT.APP>,VM)
+            FOR YI = 1 TO APP.CNT
+                R.SUMMARY<EB.JS.NON.CONT.TOT,YI> = R.SUMMARY<EB.JS.NC.CREDIT.TOT,YI> + R.SUMMARY<EB.JS.NC.DEBIT.TOT,YI>
+            NEXT YI
+            *
+            APP.CNT = DCOUNT(R.SUMMARY<EB.JS.CONT.APP>,VM)
+            FOR YI = 1 TO APP.CNT
+                R.SUMMARY<EB.JS.CONT.TOT,YI> = R.SUMMARY<EB.JS.CONT.CREDIT.TOT,YI> + R.SUMMARY<EB.JS.CONT.DEBIT.TOT,YI>
+            NEXT YI
+            *
+            R.SUMMARY<EB.JS.NON.CONT.BALANCE> = SUM(R.SUMMARY<EB.JS.NON.CONT.TOT>)
+            R.SUMMARY<EB.JS.CONT.BALANCE> = SUM(R.SUMMARY<EB.JS.CONT.TOT>)
+            *
+            CALL F.WRITE("F.EB.JOURNAL.SUMMARY", SUMMARY.ID, R.SUMMARY)
+        END
+        *
+    NEXT SCNT
+*
+    RETURN
+*
+    END

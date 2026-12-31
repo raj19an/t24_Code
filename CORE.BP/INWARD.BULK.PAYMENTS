@@ -1,0 +1,1415 @@
+*-----------------------------------------------------------------------------
+* <Rating>5968</Rating>
+*-----------------------------------------------------------------------------
+* Version n dd/mm/yy  GLOBUS Release No. 200511 31/10/05
+*********************************************************************
+    SUBROUTINE INWARD.BULK.PAYMENTS(CONTRACT.ID)
+*********************************************************************
+*
+* Modification History:
+* =====================
+*
+* 26/07/02 - EN_10000814
+*            Modifications done to this routine
+*            to enable the process of Multi-Threading.
+*
+* 02/09/02 - CI_10003452
+*            If the ordering acct is a PL category, then the system
+*            crashed as the FT is created on HLD, but accounting entries
+*            and delivery gets produced.
+
+* 23/09/02 - GLOBUS_EN_10001180
+*          Conversion Of all Error Messages to Error Codes
+*
+* 08/10/03 - BG_100005241
+*            If Generic PM is set-up then do not call the PM.CONTROL.FT
+*            Block the call from this template.
+*
+* 10/12/03 - GLOBUS_BG_100005795
+*            PM.TRAN.ACTIVITY for FT thru STO is not raised with correct
+*            Application ID due to which there is a COB crash in PM.ACTIVITY.ONITE
+*            when the same tries to read the Transaction record from the application that was
+*            derived from PTA
+*
+* 11/01/05 - CI_10026215
+*            FUNDS.TRANFER record not created from STANDING.ORDER COB.
+*
+* 20/07/10 - Task 66080
+*            Change the reads to Customer to use the Customer
+*            Service api calls
+*
+* 26/05/11 - Enhancement - 182581 / Task- 191536
+*            Moving Balances to ECB from Account Balance Fields.
+*
+* 08/08/11 - CI_10073838
+*            Ref : Defect 252499
+*            Added new argument to FT.BUILD.NORATES, since changed the id of the FT.FWD.DATE
+*            because of the performance .
+*
+*********************************************************************
+*
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.ACCOUNT
+    $INSERT I_F.FUNDS.TRANSFER
+    $INSERT I_F.CUSTOMER.CHARGE
+    $INSERT I_F.FT.BULK.CREDIT
+    $INSERT I_F.SINGLE.INWARD.BULK
+    $INSERT I_F.DATES
+    $INSERT I_F.USER
+    $INSERT I_F.COMPANY
+    $INSERT I_F.SPF
+    $INSERT I_F.FT.BC.PARAMETER
+    $INSERT I_F.FT.LOCAL.CLEARING
+    $INSERT I_FT.LOCAL.COMMON
+    $INSERT I_F.ACCOUNT.CLASS
+    $INSERT I_F.PM.PARAMETER
+    $INSERT I_F.CUSTOMER
+    $INSERT I_F.FT.APPL.DEFAULT
+    $INSERT I_F.FT.GROUP.CONDITION
+    $INSERT I_F.FT.TXN.TYPE.CONDITION
+    $INSERT I_F.AGENCY
+    $INSERT I_F.FT.COMMISSION.TYPE
+    $INSERT I_F.FT.CHARGE.TYPE
+    $INSERT I_F.FTCOM
+    $INSERT I_INWARD.BULK.PAYMENTS.COMMON
+    $INSERT I_CustomerService_NameAddress
+    $INSERT I_CustomerService_Language
+    $INSERT I_AccountService_OnlineClearedBalance
+    $INSERT I_AccountService_OnlineActualBalance
+    $INSERT I_AccountService_WorkingBalance
+****************************************************************
+**An initial display only for online validations
+    IF NOT(RUNNING.UNDER.BATCH) THEN
+        TEXT = 'OK TO RUN INWARD BULK PAYMENTS ?'
+        CALL OVE
+        IF TEXT EQ "NO" THEN RETURN
+        CALL INWARD.BULK.PAYMENTS.LOAD
+    END
+**
+**
+**INITIALISE
+    GOSUB GLOBAL.INITIALISE
+**
+    IF SINGLE.PAYMENT = 1 THEN
+        NO.IDS = DCOUNT(IDS.REC,VM)
+        FOR Z = 1 TO NO.IDS
+            BULK.PAYMENT = IDS.REC<1,Z>
+            BULK.ACCT.NO = FIELD(BULK.PAYMENT,'.',1)
+            SINGLE.PAYMENT = 1
+            FIRST.FLAG = 1
+            AUTO.PROCESSING.IND = ''
+            ERROR.FLAG = ''
+            SET.UP.SINGLE.FLAG = ''
+            GOSUB PROCESS.PAYMENTS
+        NEXT Z
+    END ELSE
+        IF CONTRACT.ID EQ "" THEN
+            TEXT = "DURING BATCH MODE THIS ROUTINE EXPECTS CONTRACT.ID AS ARGUMENT"
+            CALL FATAL.ERROR("INWARD.BULK.PAYMENTS")
+        END
+        CONTRACT.ID = FIELD(CONTRACT.ID,CHARX(38),1)
+        FIRST.FLAG = 1
+        ERROR.FLAG = ''
+        SET.UP.SINGLE.FLAG = ''
+        BULK.PAYMENT = CONTRACT.ID
+        GOSUB PROCESS.PAYMENTS
+    END
+    RETURN                             ; **FINAL RETURN TO THE CALLING PROGRAM.
+************************************************************************
+PROCESS.PAYMENTS:
+*************************************************************************
+
+    PYMNT.NO = ''
+*
+* Read the LOCKING.COUNT record from F.LOCKING. If present the system
+* has been restored.
+*
+    IF NOT(RUNNING.UNDER.BATCH) THEN
+        LOCKING.KEY = 'BULK.NO-':BULK.PAYMENT
+        LOCKING.COUNT = ''
+        CALL F.READ('F.LOCKING',LOCKING.KEY,LOCKING.COUNT,F.LOCKING,'')
+    END
+
+*
+* Read record from bulk sto file
+*
+    MAT R.FT.BULK.CREDIT = ''
+    ETEXT = ''
+    CALL F.MATREAD(FT.BULK.CREDIT.FILE.NAME.TMP,BULK.PAYMENT,MAT R.FT.BULK.CREDIT,FT.BULK.CREDIT.SIZE,F.FT.BULK.CREDIT,ETEXT)
+    IF ETEXT THEN
+        E ='FT.RTN.FATAL.ERROR.NO.BULK.REC.KEY':FM:BULK.PAYMENT
+        CALL ERR
+        EXECUTE 'SLEEP 2'
+    END
+
+*
+* Clear override and process error fields
+*
+    R.FT.BULK.CREDIT(FBC.OVERRIDE) = ''
+    R.FT.BULK.CREDIT(FBC.PROCESS.ERROR) = ''
+
+*
+* Set YDATE if coming from SINGLE.INWARD.BULK
+*
+    IF SINGLE.PAYMENT = 1 THEN
+        * EN_10000589 S
+
+        IF R.FT.BULK.CREDIT(FBC.SINGLE.PYMNT.DATE) NE '' THEN
+            YDATE = R.FT.BULK.CREDIT(FBC.SINGLE.PYMNT.DATE)
+        END ELSE
+            YDATE = R.FT.BULK.CREDIT(FBC.CURRENT.FREQUENCY)[1,8]
+            *         YDATE = FIELD(BULK.PAYMENT,'-',2)
+        END
+    END
+
+*
+
+* Determine if there will be future payments
+*
+    END.CURRENT.STO = FALSE
+    IF R.FT.BULK.CREDIT(FBC.CURRENT.FREQUENCY) NE '' THEN
+        IF R.FT.BULK.CREDIT(FBC.CURRENT.END.DATE) NE '' THEN
+            IF R.FT.BULK.CREDIT(FBC.CURRENT.FREQUENCY)[1,8] GE R.FT.BULK.CREDIT(FBC.CURRENT.END.DATE) THEN
+                END.CURRENT.STO = TRUE
+            END
+        END ELSE
+            END.CURRENT.STO = FALSE
+        END
+    END ELSE
+        IF R.FT.BULK.CREDIT(FBC.SINGLE.PYMNT.DATE) NE '' THEN
+            END.CURRENT.STO = TRUE
+        END
+    END
+
+* EN_10000589 E
+
+*
+* Process standing orders
+*
+    FIRST.FLAG = 1
+    PYMNT.NO += 1
+    MAIN.CHARGES = ''
+* EN_10000589 S
+    IF R.FT.BULK.CREDIT(FBC.CURRENT.FREQUENCY) NE '' OR R.FT.BULK.CREDIT(FBC.SINGLE.PYMNT.DATE) NE '' THEN
+        GOSUB SETUP.MAIN.FT
+        MAIN.CHARGES = R.NEW(FT.LOC.POS.CHGS.AMT)
+        IF RUNNING.UNDER.BATCH THEN
+            GOSUB WRITE.RECORD
+        END ELSE
+            IF PYMNT.NO GT LOCKING.COUNT THEN
+                GOSUB WRITE.RECORD
+            END
+        END
+    END
+* EN_10000589 E
+
+    IF ERROR.FLAG = '' THEN
+        FIRST.FLAG = ''
+        AUTO.PROCESSING.IND = 'Y'
+        SINGLE.PAYMENT = ''
+        CURR.RECORD = ''
+        DEBIT.ACCTS = ''
+        DEBIT.AMTS = ''
+        TOT.CHG = 0
+        IF R.FT.BULK.CREDIT(FBC.CR.CHARGES.ACCOUNT) = ACT.NO THEN
+            IF R.FT.BULK.CREDIT(FBC.CR.CHARGE.CODE)[1,1] = 'C' OR R.FT.BULK.CREDIT(FBC.CR.COMMSN.CODE) = 'C' THEN
+                TOT.CHG += MAIN.CHARGES
+            END
+        END
+        NO.PAY.METHODS = DCOUNT(R.FT.BULK.CREDIT(FBC.PAY.METHOD),VM)
+        FOR CURR.RECORD = 1 TO NO.PAY.METHODS
+            PYMNT.NO += 1
+            GOSUB BUILD.FT.RECORD
+            GOSUB SET.DEBITS
+            IF RUNNING.UNDER.BATCH THEN
+                GOSUB WRITE.RECORD
+            END ELSE
+                IF PYMNT.NO GT LOCKING.COUNT THEN
+                    GOSUB WRITE.RECORD
+                END
+            END
+        NEXT CURR.RECORD
+
+        GOSUB PRINT.ADVICE
+    END
+
+* EN_10000589 S
+*
+* Set up single bulk sto if the first main Credit  failed
+*
+    IF SET.UP.SINGLE.FLAG = 1 THEN
+        GOSUB SET.UP.SINGLE.BULK
+    END
+
+*
+* Call CFQ to update record with next due date
+*
+    COMI = ''
+    IF END.CURRENT.STO = FALSE THEN
+        IF R.FT.BULK.CREDIT(FBC.CURRENT.FREQUENCY) NE '' THEN
+            COMI = R.FT.BULK.CREDIT(FBC.CURRENT.FREQUENCY)
+        END
+    END
+
+    IF COMI NE '' THEN CALL CFQ
+    NEXT.DUE.DATE = COMI[1,8]
+
+    IF R.FT.BULK.CREDIT(FBC.CURRENT.END.DATE) NE '' THEN
+        IF NEXT.DUE.DATE GT R.FT.BULK.CREDIT(FBC.CURRENT.END.DATE) THEN
+            END.CURRENT.STO = TRUE
+        END
+    END
+
+    R.FT.BULK.CREDIT(FBC.CURRENT.FREQUENCY) = COMI
+
+*
+* If there are future payments and current sto has ended then move
+* next future entries to current, otherwise delete record.
+* In any case write to history
+*
+
+    IF END.CURRENT.STO = TRUE THEN
+        GOSUB DELETE.RECORD
+    END ELSE
+        CALL F.MATWRITE(FT.BULK.CREDIT.FILE.NAME.TMP,BULK.PAYMENT, MAT R.FT.BULK.CREDIT,FT.BULK.CREDIT.SIZE)
+    END
+
+* EN_10000589 E
+
+
+
+    IF NOT(RUNNING.UNDER.BATCH) THEN
+        CALL F.DELETE('F.LOCKING',LOCKING.KEY)
+        CALL JOURNAL.UPDATE(YDATE)
+    END
+
+    RETURN
+
+*************************************************************************
+DELETE.RECORD:
+*************************************************************************
+*
+* No more bulk payments - write to bulk credits history file
+* and delete from live file
+*
+    IF FIRST.FLAG = 1 THEN
+        CALL F.MATWRITE(FT.BULK.CREDIT.UNAU.FILE.NAME,BULK.PAYMENT,MAT R.FT.BULK.CREDIT,FT.BULK.CREDIT.SIZE)
+        CALL F.DELETE(FT.BULK.CREDIT.FILE.NAME.TMP,BULK.PAYMENT)
+
+    END ELSE
+        * EN_10000589 S
+        IF R.FT.BULK.CREDIT(FBC.MOVE.TO.HISTORY) = 'NO' THEN
+            R.FT.BULK.CREDIT(FBC.SINGLE.PYMNT.DATE) = ''
+            R.FT.BULK.CREDIT(FBC.DR.VALUE.DATE) = ''
+            CALL F.MATWRITE(FT.BULK.CREDIT.FILE.NAME.TMP,BULK.PAYMENT,MAT R.FT.BULK.CREDIT,FT.BULK.CREDIT.SIZE)
+        END ELSE
+            HIST.KEY = BULK.PAYMENT:';':R.FT.BULK.CREDIT(FBC.CURR.NO)
+            R.FT.BULK.CREDIT(FBC.RECORD.STATUS) = 'MAT'
+            CALL F.MATWRITE(FT.BULK.CREDIT.HIST.FILE.NAME,HIST.KEY,MAT R.FT.BULK.CREDIT,FT.BULK.CREDIT.SIZE)
+            CALL F.DELETE(FT.BULK.CREDIT.FILE.NAME.TMP,BULK.PAYMENT)
+
+        END
+    END
+
+
+    RETURN
+
+*************************************************************************
+SETUP.MAIN.FT:
+*************************************************************************
+
+    STORE.CR.OVERRIDE = ''
+    STORE.DR.OVERRIDE = ''
+    STORE.CHG.OVERRIDE = ''
+    MAT R.NEW = ''
+    MAT R.ACCT = ''
+*
+* Get the next sequential funds transfer id
+*
+    APP.IND = 'SAV' ; ID = ''
+    INIT.FT.ID = ''
+    ETEXT = ''
+    CALL FT.GENERATE.ID(APP.IND,ID)
+    INIT.FT.ID = ID
+    IF ETEXT NE '' THEN E = ETEXT ; GOTO FATAL.ERROR
+
+* EN_10000589 S
+*      Y = INDEX(BULK.PAYMENT,'-',1)
+    Y = INDEX(BULK.PAYMENT,'.',1)
+* EN_10000589 E
+*
+* Pay method = Transaction type
+*
+    R.NEW(FT.TRANSACTION.TYPE) = 'AC'
+*
+* Get credit acct no
+*
+*      ACT.NO = BULK.PAYMENT[1,Y-1]
+* EN_10000589 S
+
+    ACCT.DATE = FIELD(BULK.PAYMENT,'.',1)
+    ACT.NO = FIELD(ACCT.DATE,'-',1)
+    STO.NO = FIELD(BULK.PAYMENT,'.',2,1)
+* EN_10000589 E
+    R.NEW(FT.CREDIT.ACCT.NO) = ACT.NO
+
+*      STO.NO = BULK.PAYMENT[Y+1,99]
+* EN_10000589 S
+    R.NEW(FT.INWARD.PAY.TYPE) = 'INWARD.BULK':'-':ACCT.DATE:'-':STO.NO
+* EN_10000589 E
+*
+* Set ccy market to 1
+*
+    R.NEW(FT.CURRENCY.MKT.CR) = '1'
+    R.NEW(FT.CURRENCY.MKT.DR) = '1'
+*
+* Set debit ccy to local ccy
+*
+    R.NEW(FT.DEBIT.CURRENCY) = R.FT.BULK.CREDIT(FBC.CURRENCY)
+    R.NEW(FT.CREDIT.CURRENCY) = R.FT.BULK.CREDIT(FBC.CURRENCY)
+*
+* Move null to credit and debit value dates
+*
+    R.NEW(FT.DEBIT.VALUE.DATE) = YDATE
+    R.NEW(FT.CREDIT.VALUE.DATE) = ''
+    R.NEW(FT.PROCESSING.DATE) = YDATE
+*
+* EN_10000589 S
+* Set up EXPOSURE DATE
+    IF R.FT.BULK.CREDIT(FBC.CR.EXPOSURE.DATE) THEN
+        EXP.DATE = R.FT.BULK.CREDIT(FBC.CR.EXPOSURE.DATE)
+        IF EXP.DATE[1,1] = '+' OR EXP.DATE[1,1] = '-' THEN
+            YCALC = EXP.DATE
+            EXP.DATE = YDATE
+            CALL CDT(YREGION,EXP.DATE,YCALC)
+        END
+        R.NEW(FT.EXPOSURE.DATE) = EXP.DATE
+    END
+* EN_10000589 E
+* Set common ref
+*
+    IF R.FT.BULK.CREDIT(FBC.COMMON.REFERENCE) NE '' THEN
+        R.NEW(FT.CREDIT.THEIR.REF) = R.FT.BULK.CREDIT(FBC.COMMON.REFERENCE)
+    END
+*
+* Set up debit acct
+*
+    R.NEW(FT.DEBIT.ACCT.NO) = R.FT.BULK.CREDIT(FBC.CREDIT.ACCOUNT)
+*
+* Set sto amount
+*
+    STO.AMOUNT = R.FT.BULK.CREDIT(FBC.TOTAL.CREDIT.AMT)
+
+    IF STO.AMOUNT LE FALSE THEN
+        ETEXT ='FT.RTN.NO.CR/DR.AMT'
+        RETURN
+    END
+*
+* Set credit amount
+*
+    R.NEW(FT.CREDIT.AMOUNT) = STO.AMOUNT
+*
+* Set charge code & commission code
+*
+    IF R.FT.BULK.CREDIT(FBC.CR.CHARGE.CODE) = 'W' THEN
+        R.NEW(FT.CHARGE.CODE) = 'WAIVE'
+    END ELSE
+        IF R.FT.BULK.CREDIT(FBC.CR.CHARGE.CODE) = 'D' THEN
+            R.NEW(FT.CHARGE.CODE) = 'DEBIT PLUS CHARGES'
+        END
+        IF R.FT.BULK.CREDIT(FBC.CR.CHARGE.CODE) = 'C' THEN
+            R.NEW(FT.CHARGE.CODE) = 'CREDIT LESS CHARGES'
+        END
+        NO.CHARGE.TYPES = DCOUNT(R.FT.BULK.CREDIT(FBC.CR.CHARGE.TYPE),VM)
+        FOR CNT = 1 TO NO.CHARGE.TYPES
+            IF R.FT.BULK.CREDIT(FBC.CR.CHARGE.TYPE)<1,CNT> NE '' THEN
+                R.NEW(FT.CHARGE.TYPE)<1,CNT> = R.FT.BULK.CREDIT(FBC.CR.CHARGE.TYPE)<1,CNT>
+            END
+            IF R.FT.BULK.CREDIT(FBC.CR.CHARGE.AMT)<1,CNT> NE '' THEN
+                R.NEW(FT.CHARGE.AMT)<1,CNT> = R.FT.BULK.CREDIT(FBC.CURRENCY):R.FT.BULK.CREDIT(FBC.CR.CHARGE.AMT)<1,CNT>
+            END
+        NEXT CNT
+    END
+
+    IF R.FT.BULK.CREDIT(FBC.CR.COMMSN.CODE) = 'W' THEN
+        R.NEW(FT.COMMISSION.CODE) = 'WAIVE'
+    END ELSE
+        IF R.FT.BULK.CREDIT(FBC.CR.COMMSN.CODE) = 'D' THEN
+            R.NEW(FT.COMMISSION.CODE) = 'DEBIT PLUS CHARGES'
+        END
+        IF R.FT.BULK.CREDIT(FBC.CR.COMMSN.CODE) = 'C' THEN
+            R.NEW(FT.COMMISSION.CODE) = 'CREDIT LESS CHARGES'
+        END
+        NO.COMMISSION.TYPES = DCOUNT(R.FT.BULK.CREDIT(FBC.CR.COMMSN.TYPE),VM)
+        FOR CNT = 1 TO NO.COMMISSION.TYPES
+            IF R.FT.BULK.CREDIT(FBC.CR.COMMSN.TYPE)<1,CNT> NE '' THEN
+                R.NEW(FT.COMMISSION.TYPE)<1,CNT> = R.FT.BULK.CREDIT(FBC.CR.COMMSN.TYPE)<1,CNT>
+            END
+            IF R.FT.BULK.CREDIT(FBC.CR.COMMSN.AMT)<1,CNT> NE '' THEN
+                R.NEW(FT.COMMISSION.AMT)<1,CNT> = R.FT.BULK.CREDIT(FBC.CURRENCY):R.FT.BULK.CREDIT(FBC.CR.COMMSN.AMT)<1,CNT>
+            END
+        NEXT CNT
+    END
+*
+* Set charges account number
+*
+    IF R.FT.BULK.CREDIT(FBC.CR.CHARGE.CODE) = 'D' OR R.FT.BULK.CREDIT(FBC.CR.COMMSN.CODE) = 'D' THEN
+        R.NEW(FT.CHARGES.ACCT.NO) = R.FT.BULK.CREDIT(FBC.CR.CHARGES.ACCOUNT)
+    END
+*
+* Suppress debit and credit advice
+*
+    R.NEW(FT.DR.ADVICE.REQD.Y.N) = 'N'
+    R.NEW(FT.CR.ADVICE.REQD.Y.N) = 'N'
+*
+* Set ordering cust
+*
+* ORD.ACCT = BULK.PAYMENT[1,Y-1]
+    ORD.ACCT = ACT.NO                  ; * EN_10000589 S/E
+
+    CALL DBR('ACCOUNT':FM:AC.CUSTOMER,ORD.ACCT,ORD.CUST)
+    IF ORD.CUST NE '' THEN
+        R.NEW(FT.ORDERING.CUST) = ORD.CUST
+    END ELSE
+        R.NEW(FT.ORDERING.CUST) = R.COMPANY(EB.COM.COMPANY.NAME)
+    END
+*
+* Set profit center cust/dept
+*
+*      ORD.ACCT = BULK.PAYMENT[1,Y-1]
+    ORD.ACCT = ACT.NO                  ; * EN_10000589 S/E
+    IF NUM(ORD.ACCT) THEN
+        CALL DBR('ACCOUNT':FM:AC.CUSTOMER,ORD.ACCT,ORD.CUST)
+        R.NEW(FT.PROFIT.CENTRE.CUST) = ORD.CUST
+    END ELSE
+        IF ORD.ACCT[1,7] MATCHES 'PL5N' THEN      ; *GB9901031S/E
+            R.NEW(FT.PROFIT.CENTRE.DEPT) = R.USER<EB.USE.DEPARTMENT.CODE>
+        END ELSE
+            CALL DBR('ACCOUNT':FM:AC.ACCOUNT.OFFICER,ORD.ACCT,ORD.DEPT)          ; * GB0101674 Start
+            R.NEW(FT.PROFIT.CENTRE.DEPT) = ORD.DEPT          ; * GB0101674 End
+        END
+    END
+
+* EN_10000589 S
+    IF NOT(NUM(ACT.NO)) THEN
+        ORDER.CUST = ID.COMPANY
+    END ELSE
+        ORDER.CUST = R.NEW(FT.ORDERING.CUST)
+    END
+* EN_10000589 E
+
+
+
+    TRANS.REF.NO = R.NEW(FT.INWARD.PAY.TYPE)
+    VAL.DATE = R.NEW(FT.DEBIT.VALUE.DATE)
+    PROC.DATE = R.NEW(FT.PROCESSING.DATE)
+
+    GOSUB COMPLETE.XVAL
+
+    RETURN
+
+*************************************************************************
+BUILD.FT.RECORD:
+*************************************************************************
+
+    STORE.CR.OVERRIDE = ''
+    STORE.DR.OVERRIDE = ''
+    STORE.CHG.OVERRIDE = ''
+    MAT R.NEW = ''
+    MAT R.ACCT = ''
+*
+* Get the next sequential funds transfer id
+*
+    APP.IND = 'SAV' ; ID = ''
+    ETEXT = ''
+    CALL FT.GENERATE.ID(APP.IND,ID)
+    IF ETEXT NE '' THEN E = ETEXT ; GOTO FATAL.ERROR
+
+* EN_10000589 S
+*      Y = INDEX(BULK.PAYMENT,'-',1)
+    Y = INDEX(BULK.PAYMENT,'.',1)
+    ACCT.DATE = FIELD(BULK.PAYMENT,'.',1)
+    ACT.NO = FIELD(ACCT.DATE,'-',1)
+    STO.NO = FIELD(BULK.PAYMENT,'.',2)
+* EN_10000589 S
+*
+* Pay method = Transaction type
+*
+    R.NEW(FT.TRANSACTION.TYPE) = R.FT.BULK.CREDIT(FBC.PAY.METHOD)<1,CURR.RECORD>
+*
+* Set inward pay type
+*
+*      STO.NO = BULK.PAYMENT[Y+1,99]
+
+* EN_10000589 S
+*      R.NEW(FT.INWARD.PAY.TYPE) = 'INWARD.BULK':'-':BULK.PAYMENT[1,Y-1]:'-':STO.NO
+    R.NEW(FT.INWARD.PAY.TYPE) = 'INWARD.BULK':'-':ACCT.DATE:'-':STO.NO
+* EN_10000589 E
+*
+* Set ccy market to 1
+*
+    R.NEW(FT.CURRENCY.MKT.CR) = '1'
+    R.NEW(FT.CURRENCY.MKT.DR) = '1'
+*
+* Set debit ccy to local ccy
+*
+    R.NEW(FT.DEBIT.CURRENCY) = R.FT.BULK.CREDIT(FBC.CURRENCY)
+*
+* Move null to credit and debit value dates
+*
+    R.NEW(FT.DEBIT.VALUE.DATE) = YDATE
+    R.NEW(FT.CREDIT.VALUE.DATE) = ''
+    R.NEW(FT.PROCESSING.DATE) = YDATE
+*
+* Credit wash account
+*
+    R.NEW(FT.CREDIT.ACCT.NO) = R.FT.BULK.CREDIT(FBC.CREDIT.ACCOUNT)
+*
+* If pay method = AC then debit ordering account
+*
+    IF R.FT.BULK.CREDIT(FBC.PAY.METHOD)<1,CURR.RECORD>[1,2] = 'AC' THEN
+        * EN_10000589 S
+        * It is possible to have +/- combinations in DR.VALUE.DATE. In such cases
+        * find the debit value date .
+
+        DR.VAL.DATE = R.FT.BULK.CREDIT(FBC.DR.VALUE.DATE)<1,CURR.RECORD>
+        IF DR.VAL.DATE[1,1] = '+' OR DR.VAL.DATE[1,1] = '-' THEN
+            YCALC = DR.VAL.DATE
+            DR.VAL.DATE = YDATE
+            CALL CDT(YREGION,DR.VAL.DATE,YCALC)
+        END
+
+
+        R.NEW(FT.DEBIT.ACCT.NO) = R.FT.BULK.CREDIT(FBC.ORDERING.ACCT)<1,CURR.RECORD>
+        R.NEW(FT.DEBIT.VALUE.DATE) = DR.VAL.DATE
+        * R.FT.BULK.CREDIT(FBC.DR.VALUE.DATE)<1,CURR.RECORD>
+        CURR.E.DATE = R.FT.BULK.CREDIT(FBC.CURRENT.END.DATE)
+        IF CURR.E.DATE AND CURR.E.DATE < DR.VAL.DATE THEN
+            R.FT.BULK.CREDIT(FBC.DR.VALUE.DATE)<1,CURR.RECORD> = ''
+        END
+        * EN_10000589 E
+    END
+*
+* Set credit ccy to local ccy
+*
+    R.NEW(FT.CREDIT.CURRENCY) = R.FT.BULK.CREDIT(FBC.CURRENCY)
+*
+* Set sto amount
+*
+    STO.AMOUNT = R.FT.BULK.CREDIT(FBC.AMOUNT)<1,CURR.RECORD>
+
+    IF STO.AMOUNT LE FALSE THEN
+        ETEXT ='FT.RTN.NO.CR/DR.AMT'
+        RETURN
+    END
+*
+* Set credit amount
+*
+    R.NEW(FT.CREDIT.AMOUNT) = STO.AMOUNT
+*
+* Set charge code & commission code
+*
+    IF R.FT.BULK.CREDIT(FBC.CHARGE.CODE)<1,CURR.RECORD> NE '' THEN
+        IF R.FT.BULK.CREDIT(FBC.CHARGE.CODE)<1,CURR.RECORD> = 'D' THEN
+            NO.CHARGE.TYPES = DCOUNT(R.FT.BULK.CREDIT(FBC.CHARGE.TYPE)<1,CURR.RECORD>,SM)
+            FOR CNT = 1 TO NO.CHARGE.TYPES
+                IF R.FT.BULK.CREDIT(FBC.CHARGE.TYPE)<1,CURR.RECORD,CNT> NE '' THEN
+                    R.NEW(FT.CHARGE.TYPE)<1,CNT> = R.FT.BULK.CREDIT(FBC.CHARGE.TYPE)<1,CURR.RECORD,CNT>
+                END
+                IF R.FT.BULK.CREDIT(FBC.CHARGE.AMT)<1,CURR.RECORD,CNT> NE '' THEN
+                    R.NEW(FT.CHARGE.AMT)<1,CNT> = R.FT.BULK.CREDIT(FBC.CURRENCY):R.FT.BULK.CREDIT(FBC.CHARGE.AMT)<1,CURR.RECORD,CNT>
+                END
+            NEXT CNT
+            R.NEW(FT.CHARGE.CODE) = 'DEBIT PLUS CHARGES'
+            IF R.FT.BULK.CREDIT(FBC.CHARGE.ACCOUNT)<1,CURR.RECORD> NE '' THEN
+                R.NEW(FT.CHARGES.ACCT.NO) = R.FT.BULK.CREDIT(FBC.CHARGE.ACCOUNT)<1,CURR.RECORD>
+            END
+        END ELSE
+            R.NEW(FT.CHARGE.CODE) = 'WAIVE'
+        END
+    END ELSE
+        R.NEW(FT.CHARGE.CODE) = 'WAIVE'
+    END
+
+    IF R.FT.BULK.CREDIT(FBC.COMMISSION.CODE)<1,CURR.RECORD> NE '' THEN
+        IF R.FT.BULK.CREDIT(FBC.COMMISSION.CODE)<1,CURR.RECORD> = 'D' THEN
+            NO.COMMSN.TYPES = DCOUNT(R.FT.BULK.CREDIT(FBC.COMMSN.TYPE)<1,CURR.RECORD>,SM)
+            FOR CNT = 1 TO NO.COMMSN.TYPES
+                IF R.FT.BULK.CREDIT(FBC.COMMSN.TYPE)<1,CURR.RECORD,CNT> NE '' THEN
+                    R.NEW(FT.COMMISSION.TYPE)<1,CNT> = R.FT.BULK.CREDIT(FBC.COMMSN.TYPE)<1,CURR.RECORD,CNT>
+                END
+                IF R.FT.BULK.CREDIT(FBC.COMMSN.AMT)<1,CURR.RECORD,CNT> NE '' THEN
+                    R.NEW(FT.COMMISSION.AMT)<1,CNT> = R.FT.BULK.CREDIT(FBC.CURRENCY):R.FT.BULK.CREDIT(FBC.COMMSN.AMT)<1,CURR.RECORD,CNT>       ; * GB0000612  / * GB0101793
+                END
+            NEXT CNT
+            R.NEW(FT.COMMISSION.CODE) = 'DEBIT PLUS CHARGES'
+            IF R.FT.BULK.CREDIT(FBC.CHARGE.ACCOUNT)<1,CURR.RECORD> NE '' THEN
+                R.NEW(FT.CHARGES.ACCT.NO) = R.FT.BULK.CREDIT(FBC.CHARGE.ACCOUNT)<1,CURR.RECORD>
+            END
+        END ELSE
+            R.NEW(FT.COMMISSION.CODE) = 'WAIVE'
+        END
+    END ELSE
+        R.NEW(FT.COMMISSION.CODE) = 'WAIVE'
+    END
+*
+* Set charges account no. if present
+*
+    IF R.FT.BULK.CREDIT(FBC.CHARGE.ACCOUNT)<1,CURR.RECORD> NE '' THEN
+        IF R.NEW(FT.COMMISSION.CODE)[1,1] = 'D' OR R.NEW(FT.CHARGE.CODE)[1,1] = 'D' THEN
+            R.NEW(FT.CHARGES.ACCT.NO) = R.FT.BULK.CREDIT(FBC.CHARGE.ACCOUNT)<1,CURR.RECORD>
+        END
+    END
+*
+* Suppress debit and credit advice unless pay method is an 'AC'
+* in which case only produce the debit advice
+*
+    R.NEW(FT.CR.ADVICE.REQD.Y.N) = 'N'
+    IF R.FT.BULK.CREDIT(FBC.PAY.METHOD)<1,CURR.RECORD>[1,2] = 'AC' THEN
+        R.NEW(FT.DR.ADVICE.REQD.Y.N) = 'Y'
+    END ELSE
+        R.NEW(FT.DR.ADVICE.REQD.Y.N) = 'N'
+    END
+*
+* Move common and debit references to FT record
+*
+    IF R.FT.BULK.CREDIT(FBC.COMMON.REFERENCE) NE '' THEN
+        R.NEW(FT.CREDIT.THEIR.REF) = R.FT.BULK.CREDIT(FBC.COMMON.REFERENCE)
+    END
+
+    IF R.FT.BULK.CREDIT(FBC.REFERENCE)<1,CURR.RECORD> NE '' THEN
+        R.NEW(FT.DEBIT.THEIR.REF) = R.FT.BULK.CREDIT(FBC.REFERENCE)<1,CURR.RECORD>
+    END
+*
+* EN_10000589 S
+*
+* Set ordering cust
+*
+* ORD.ACCT = BULK.PAYMENT[1,Y-1]
+    ORD.ACCT = ACT.NO                  ; * EN_10000589 S/E
+
+    CALL DBR('ACCOUNT':FM:AC.CUSTOMER,ORD.ACCT,ORD.CUST)
+    IF ORD.CUST NE '' THEN
+        R.NEW(FT.ORDERING.CUST) = ORD.CUST
+    END ELSE
+        R.NEW(FT.ORDERING.CUST) = R.COMPANY(EB.COM.COMPANY.NAME)
+    END
+* EN_10000589 E
+* Set profit center cust/dept
+*
+* ORD.ACCT = BULK.PAYMENT[1,Y-1]
+    ORD.ACCT = ACT.NO                  ; * EN_10000589 S/E
+    IF NUM(ORD.ACCT) THEN
+        CALL DBR('ACCOUNT':FM:AC.CUSTOMER,ORD.ACCT,ORD.CUST)
+        R.NEW(FT.PROFIT.CENTRE.CUST) = ORD.CUST
+    END ELSE
+        IF ORD.ACCT[1,7] MATCHES 'PL5N' THEN      ; *GB9901031S/E
+            R.NEW(FT.PROFIT.CENTRE.DEPT) = R.USER<EB.USE.DEPARTMENT.CODE>
+        END ELSE
+            CALL DBR('ACCOUNT':FM:AC.ACCOUNT.OFFICER,ORD.ACCT,ORD.DEPT)          ; * GB0101674 Start
+            R.NEW(FT.PROFIT.CENTRE.DEPT) = ORD.DEPT          ; * GB0101674 End
+        END
+    END
+*
+* Move payment details to FT record
+*
+    IF R.FT.BULK.CREDIT(FBC.PYMNT.DTAILS)<1,CURR.RECORD> NE '' THEN
+        NO.LINES = COUNT(R.FT.BULK.CREDIT(FBC.PYMNT.DTAILS)<1,CURR.RECORD>,SM) + (R.FT.BULK.CREDIT(FBC.PYMNT.DTAILS)<1,CURR.RECORD> NE '')
+        FOR AV = 1 TO NO.LINES
+            R.NEW(FT.PAYMENT.DETAILS)<1,AV> = R.FT.BULK.CREDIT(FBC.PYMNT.DTAILS)<1,CURR.RECORD,AV>
+        NEXT AV
+    END
+*
+* Move ordering customer to FT record and return
+*
+    IF R.FT.BULK.CREDIT(FBC.ORDERING.CUS)<1,CURR.RECORD> NE '' THEN
+        NO.LINES = DCOUNT(R.FT.BULK.CREDIT(FBC.ORDERING.CUS)<1,CURR.RECORD>,SM)
+        FOR AV = 1 TO NO.LINES
+            R.NEW(FT.ORDERING.CUST)<1,AV> = R.FT.BULK.CREDIT(FBC.ORDERING.CUS)<1,CURR.RECORD,AV>
+        NEXT AV
+        * EN_10000589 S
+        * Set ordering customer .
+    END ELSE                           ; * EN_10000589 S
+        IF NUM(ORD.ACCT) THEN
+            CALL DBR('ACCOUNT':FM:AC.CUSTOMER,ORD.ACCT,ORD.CUST)
+            IF ORD.CUST NE '' THEN
+                R.NEW(FT.ORDERING.CUST) = ORD.CUST
+            END ELSE
+                R.NEW(FT.ORDERING.CUST) = R.COMPANY(EB.COM.COMPANY.NAME)
+            END
+        END
+        * EN_10000589 E
+    END
+
+
+    GOSUB COMPLETE.XVAL
+
+    RETURN
+
+*************************************************************************
+COMPLETE.XVAL:
+*************************************************************************
+*
+* Call Funds transfer cross-validation
+*
+    END.ERROR = "" ; ETEXT = "" ; TEXT = ""
+    CHARGES.INPUT.IND = "" ; COMM.INPUT.IND = ""
+    CURR.NO = 0 ; R.COMM.DEFAULT = "" ; R.CHARGE.DEFAULT = ""
+    ID.NEW=ID
+
+* CI_10026215 S
+* BG_100005795 s
+    SAVE.APPLICATION = APPLICATION
+    APPLICATION = "FUNDS.TRANSFER"
+* BG_100005795 e
+* CI_10026215 E
+
+* GB9801507s (Deletion of INPUT and CRT statments)
+    CALL FT.COMPLETE.XVALIDATION(CURR.NO,R.COMM.DEFAULT,R.CHARGE.DEFAULT)
+* GB9801507e
+    IF RUNNING.UNDER.BATCH THEN
+        NULL
+    END ELSE
+        IF PYMNT.NO GT LOCKING.COUNT THEN
+            NULL
+        END ELSE
+            RETURN
+        END
+    END
+    ERROR.MESSAGE = ""
+    EXCEP.LOG.DONE = 0
+    IF SINGLE.PAYMENT = 1 THEN
+        IF TEXT = 'NO' THEN
+            ERROR.FLAG = 1
+            CALL TRANSACTION.ABORT
+            RETURN
+        END ELSE
+            GOSUB UPDATE.OVERRIDE
+            GOSUB UPDATE.OVERRIDE.EXCEPTION
+        END
+    END ELSE
+        IF TEXT <> "" THEN
+            GOSUB UPDATE.OVERRIDE
+            GOSUB UPDATE.OVERRIDE.EXCEPTION
+            R.NEW(FT.RECORD.STATUS) = "IHLD" ; RETURN
+        END
+    END
+    IF END.ERROR <> "" OR ETEXT <> "" THEN
+        GOSUB UPDATE.EXCEPTION.LOG
+        EXCEP.LOG.DONE = 1
+        R.NEW(FT.RECORD.STATUS) = "IHLD" ; RETURN
+    END
+*
+* Update auto processed fields
+*
+    GOSUB PARA.FORMATTER:
+*
+    IF R.NEW(FT.CREDIT.COMP.CODE) = "" THEN R.NEW(FT.CREDIT.COMP.CODE) = ID.COMPANY
+    IF R.NEW(FT.DEBIT.COMP.CODE) = "" THEN R.NEW(FT.DEBIT.COMP.CODE) = ID.COMPANY
+    R.NEW(FT.DEPT.CODE) = R.USER<EB.USE.DEPARTMENT.CODE>
+    R.NEW(FT.CO.CODE)= ID.COMPANY
+    IF R.NEW(FT.POSITION.TYPE) = "" THEN
+        R.NEW(FT.POSITION.TYPE) = "TR"
+    END
+*
+    IF ETEXT <> "" THEN
+        R.NEW(FT.RECORD.STATUS) = "IHLD" ; RETURN
+    END
+
+
+
+    IF ETEXT = "" AND END.ERROR = "" AND TEXT = "" THEN
+        GOSUB UPDATE.ACCT.POS
+    END ELSE
+        RETURN
+    END
+*
+    APPLICATION = SAVE.APPLICATION     ; * BG_100005795 s/e
+*
+    IF NOT(RUNNING.UNDER.BATCH) THEN   ; * Online we will need authorise
+        CALL EB.ACCOUNTING("FT","AUT","","")
+    END
+*************************************************************************
+****                                                                  ***
+*****                  D E L I V E R Y                               ****
+****                                                                  ***
+*************************************************************************
+    IF ERROR.FLAG = '' THEN
+        IF FIRST.FLAG = '' THEN
+
+            DELIVERY.OK=TRUE
+********
+            IF R.NEW(FT.RECORD.STATUS)="" THEN
+********
+                IF R.NEW(FT.STATUS) = "INORATE" THEN
+                    IF R.NEW(FT.DELIVERY.MKR) = "D" THEN
+                        CALL FT.DELIVERY
+                        IF ETEXT THEN
+                            DELIVERY.OK=FALSE
+                        END ELSE
+                            R.NEW(FT.DELIVERY.MKR)="S"
+                        END
+                    END
+                    IF DELIVERY.OK THEN
+                        R.NEW(FT.STATUS)="ANORATE"
+                        CALL FT.BUILD.NORATES("INORATE","DELETE",ID.NEW,R.NEW(FT.PROCESSING.DATE))
+                        CALL FT.BUILD.NORATES("ANORATE","INSERT",ID.NEW,R.NEW(FT.PROCESSING.DATE))
+                    END
+                END ELSE
+                    CALL FT.DELIVERY
+                    IF ETEXT THEN
+                        DELIVERY.OK=FALSE
+                    END ELSE
+                        IF R.NEW(FT.STATUS) = "IFWD" THEN
+                            R.NEW(FT.STATUS) = "AFWD"
+                        END
+                    END
+                END
+********
+            END
+********
+            IF DELIVERY.OK = FALSE THEN
+                R.NEW(FT.RECORD.STATUS) = "IHLD"
+            END
+            *
+        END
+    END
+
+    RETURN
+
+*************************************************************************
+UPDATE.OVERRIDE:
+*************************************************************************
+
+    OVERRIDE.CNT = DCOUNT(R.NEW(FT.OVERRIDE),VM)
+    YGEN.DATA = FIELD(TEXT,FM,2)       ; * Following code from STORE.OVERRIDE
+    IF YGEN.DATA <> "" THEN
+        YGEN.TEXT = FIELD(TEXT,FM,1)
+        DA.CO = 1
+        LOOP
+            DATA.MARK.POS = INDEX(YGEN.TEXT,"&",1)
+        UNTIL DATA.MARK.POS = 0
+            YGEN.TEXT = YGEN.TEXT[1,DATA.MARK.POS-1]:YGEN.DATA<1,DA.CO>:YGEN.TEXT[DATA.MARK.POS+1,99]
+            DA.CO += 1
+        REPEAT
+        TEXT = YGEN.TEXT
+    END
+*
+* Above caters for any errors
+*
+    CONVERT FM TO VM IN TEXT           ; * In case more than 1 override
+    IF OVERRIDE.CNT = 1 THEN
+        R.NEW(FT.OVERRIDE)<1,1> = TEXT
+    END ELSE
+        R.NEW(FT.OVERRIDE) = R.NEW(FT.OVERRIDE):VM:TEXT
+    END
+    TEXT = ""
+
+    RETURN
+
+*************************************************************************
+WRITE.RECORD:
+*************************************************************************
+*
+* Call FT to set up params
+*
+
+    FIRST.FAIL.FLAG = ''
+    SET.UP.SINGLE.FLAG = ''            ; * EN_10000589 S/E
+    R.NEW(FT.INPUTTER) = TNO:'_':OPERATOR
+    TIME.STAMP = TIMEDATE()
+    X = OCONV(DATE(),"D-")
+    X = X[9,2]:X[1,2]:X[4,2]:TIME.STAMP[1,2]:TIME.STAMP[4,2]
+    R.NEW(FT.DATE.TIME) = X
+
+    RECORD.WRITTEN = FALSE
+    IF ETEXT = "" AND END.ERROR = "" AND ERROR.FLAG = "" AND R.NEW(FT.RECORD.STATUS) = "" THEN
+        R.NEW(FT.OVERRIDE) = ""
+        R.NEW(FT.CURR.NO) = 1
+        R.NEW(FT.AUTHORISER) = TNO:'_':OPERATOR
+
+        * BG_100005241 - PM module is invoked from EB.ACCOUNTING iff there is a setup in generic mode.
+        *         GOSUB CALL.PM                   ; * GB9700179
+
+        CALL F.MATWRITE(FT.FILE.NAME.TMP,ID,MAT R.NEW,FT.REC.SIZE)
+        *
+        IF NOT(RUNNING.UNDER.BATCH) THEN
+            LOCKING.COUNT = PYMNT.NO * 1
+            CALL F.WRITE('F.LOCKING',LOCKING.KEY,LOCKING.COUNT)
+            CALL JOURNAL.UPDATE(YDATE)
+        END
+        *
+        RECORD.WRITTEN = TRUE
+    END
+    IF RECORD.WRITTEN = FALSE THEN
+        IF END.ERROR NE "" THEN
+            R.NEW(FT.RECORD.STATUS) = "IHLD"
+        END
+        IF ETEXT NE "" THEN
+            R.NEW(FT.RECORD.STATUS) = "IHLD"
+        END
+        IF R.NEW(FT.OVERRIDE) NE "" THEN
+            IF FIRST.FLAG = 1 THEN
+                NO.OVERRIDES = DCOUNT(R.NEW(FT.OVERRIDE),VM)
+                FOR COUNTER = 1 TO NO.OVERRIDES
+                    R.FT.BULK.CREDIT(FBC.PROCESS.ERROR)<1,-COUNTER> = R.NEW(FT.OVERRIDE)<1,COUNTER>
+                NEXT COUNTER
+                ERROR.FLAG = 1
+                * EN_10000589 S
+
+                IF R.FT.BULK.CREDIT(FBC.CURRENT.FREQUENCY) NE '' AND R.FT.BULK.CREDIT(FBC.SINGLE.PYMNT.DATE) = '' THEN
+                    SET.UP.SINGLE.FLAG = 1
+                END
+                * EN_10000589 E
+                FIRST.FAIL.FLAG = 1
+            END ELSE
+                R.NEW(FT.RECORD.STATUS)= 'IHLD'
+            END
+        END
+        IF FIRST.FLAG = '' THEN
+            CALL F.MATWRITE(FT.NAU.FILE.NAME.TMP,ID,MAT R.NEW,FT.REC.SIZE)
+            *
+            IF NOT(RUNNING.UNDER.BATCH) THEN
+                LOCKING.COUNT = PYMNT.NO * 1
+                CALL F.WRITE('F.LOCKING',LOCKING.KEY,LOCKING.COUNT)
+                CALL JOURNAL.UPDATE(YDATE)
+            END
+            *
+        END
+        *
+        * Set up an error message for exception log file
+        * Determine which of END.ERROR, ETEXT, TEXT, T.ETEXT is not null
+        *
+*********************
+UPDATE.EXCEPTION.LOG:
+*********************
+        *
+        ERROR.NOTE=""
+        ERROR.MESSAGE=""
+        IF ETEXT NE "" THEN
+            ERROR.MESSAGE=ETEXT
+        END ELSE
+            IF TEXT NE "" THEN
+                ERROR.MESSAGE=TEXT
+            END ELSE
+                IF T.ETEXT NE "" THEN
+                    ERROR.MESSAGE=T.ETEXT
+                END ELSE
+                    IF END.ERROR NE "" THEN
+                        LOC.MSG=INDEX(END.ERROR,":",1)
+                        IF LOC.MSG NE 0 THEN
+                            ERROR.MESSAGE=END.ERROR[LOC.MSG+2,99]
+                        END ELSE
+                            ERROR.MESSAGE=END.ERROR
+                        END
+                    END
+                END
+            END
+        END
+        *
+        IF ERROR.MESSAGE <> "" THEN
+            TEXT = ERROR.MESSAGE
+            GOSUB UPDATE.OVERRIDE
+        END
+        IF NOT(EXCEP.LOG.DONE) THEN
+            *
+**************************
+UPDATE.OVERRIDE.EXCEPTION:
+**************************
+            *
+            IF ERROR.MESSAGE="" THEN
+                IF R.NEW(FT.OVERRIDE) NE "" THEN
+                    ERROR.NOTE="OVERRIDE CONDITION"
+                    ERROR.MESSAGE=R.NEW(FT.OVERRIDE)
+                END
+            END
+            *
+            IF ERROR.MESSAGE <> "" THEN
+                YTEMP.ERROR.MESSAGE = ERROR.MESSAGE
+                YCOUNT.FM = COUNT(YTEMP.ERROR.MESSAGE,FM)
+                IF YCOUNT.FM > 1 THEN
+                    CONVERT FM TO VM IN YTEMP.ERROR.MESSAGE
+                END
+                IF FIRST.FAIL.FLAG = 1 THEN
+                    YTEMP.ERROR.MESSAGE<1,-1> = 'UNABLE TO PROCESS THIS INWARD BULK STO'
+                    YTEMP.ERROR.MESSAGE<1,-1> = 'NO FTS HAVE BEEN PRODUCED'
+                    YTEMP.ERROR.MESSAGE<1,-1> = 'THE INWARD BULK STO IS ON THE FT.BULK.CREDIT UNAU FILE'
+                END
+                CALL EXCEPTION.LOG("U", "FT", "INWARD.BULK.PAYMENTS",
+                "FT.BULK.CREDIT", "112", ERROR.NOTE,
+                FT.BULK.CREDIT.FILE.NAME.TMP, BULK.PAYMENT, R.FT.BULK.CREDIT(FBC.CURR.NO),
+                YTEMP.ERROR.MESSAGE,
+                R.FT.BULK.CREDIT(FBC.DEPT.CODE))
+            END
+        END
+    END
+*
+    RETURN
+
+*************************************************************************
+UPDATE.ACCT.POS:
+*************************************************************************
+*
+* Call input accounting
+*
+    SAVE.FUNCTION = V$FUNCTION         ; *  BG_100005241  - S
+    V$FUNCTION = "I"                   ; *  BG_100005241  - E
+
+    CALL FT.INPUT.ACCOUNTING (STORE.CR.OVERRIDE,STORE.DR.OVERRIDE,STORE.CHG.OVERRIDE)
+    V$FUNCTION = SAVE.FUNCTION         ; * BG_100005241  - S/E
+    IF SINGLE.PAYMENT = 1 THEN
+        IF TEXT = 'NO' THEN
+            ERROR.FLAG = 1
+            CALL TRANSACTION.ABORT
+            RETURN
+        END ELSE
+            GOSUB UPDATE.OVERRIDE
+            RETURN
+        END
+    END ELSE
+        IF TEXT NE "" THEN
+            GOSUB UPDATE.OVERRIDE
+            R.NEW(FT.RECORD.STATUS) = "IHLD"
+            RETURN
+        END
+    END
+    IF ETEXT = "" AND END.ERROR = "" AND TEXT = "" THEN
+        *
+        * Update positions
+        *
+        IF R.NEW(FT.CREDIT.CURRENCY) <> R.COMPANY(EB.COM.LOCAL.CURRENCY) OR R.NEW(FT.DEBIT.CURRENCY) <> R.COMPANY(EB.COM.LOCAL.CURRENCY) OR (R.NEW(FT.CHARGES.ACCT.NO) NE "" AND CHARGE.CURRENCY <> R.COMPANY(EB.COM.LOCAL.CURRENCY)) THEN
+            POS.COMP.CODE = ""
+            NARR = ""
+            *
+            * Call build norates
+            *
+            IF R.NEW(FT.STATUS) = 'INORATE' OR R.NEW(FT.STATUS) = 'ANORATE' THEN
+                FUNCTION.IND = 'INSERT' ; V$KEY = R.NEW(FT.STATUS)
+                CALL FT.BUILD.NORATES(V$KEY,FUNCTION.IND,ID.NEW,R.NEW(FT.PROCESSING.DATE))
+            END ELSE
+                IF R.NEW(FT.STATUS)[2,3] = "FWD" THEN
+                    FUNCTION.IND = 'INSERT' ; V$KEY = 'DATE'
+                    CALL FT.BUILD.NORATES(V$KEY,FUNCTION.IND,ID.NEW,R.NEW(FT.PROCESSING.DATE))
+                END
+            END
+        END
+    END
+
+    RETURN
+
+*************************************************************************
+PARA.FORMATTER:
+*************************************************************************
+
+    ETEXT = ''
+
+*TOTAL DR
+    IF R.NEW(FT.AMOUNT.DEBITED) <> "" THEN
+        TMP.CCY = R.NEW(FT.AMOUNT.DEBITED)[1,3]
+        TMP.AMT = R.NEW(FT.AMOUNT.DEBITED)[4,22]
+        CALL SC.FORMAT.CCY.AMT(TMP.CCY,TMP.AMT)
+        IF ETEXT = "" THEN
+            R.NEW(FT.AMOUNT.DEBITED) = TMP.CCY:TMP.AMT
+        END
+    END
+* TOTAL CR
+    IF R.NEW(FT.AMOUNT.CREDITED) <> "" THEN
+        TMP.CCY = R.NEW(FT.AMOUNT.CREDITED)[1,3]
+        TMP.AMT = R.NEW(FT.AMOUNT.CREDITED)[4,22]
+        CALL SC.FORMAT.CCY.AMT(TMP.CCY,TMP.AMT)
+        IF ETEXT = "" THEN
+            R.NEW(FT.AMOUNT.CREDITED) = TMP.CCY:TMP.AMT
+        END
+    END
+* LOCAL TOTAL DR
+    IF R.NEW(FT.LOC.AMT.DEBITED) <> "" THEN
+        TMP.CCY = R.COMPANY(EB.COM.LOCAL.CURRENCY)
+        TMP.AMT = R.NEW(FT.LOC.AMT.DEBITED)
+        CALL SC.FORMAT.CCY.AMT(TMP.CCY,TMP.AMT)
+        IF ETEXT = "" THEN
+            R.NEW(FT.LOC.AMT.DEBITED) = TMP.AMT
+        END
+    END
+* LOCAL TOTAL CR
+    IF R.NEW(FT.LOC.AMT.CREDITED) <> "" THEN
+        TMP.CCY = R.COMPANY(EB.COM.LOCAL.CURRENCY)
+        TMP.AMT = R.NEW(FT.LOC.AMT.CREDITED)
+        CALL SC.FORMAT.CCY.AMT(TMP.CCY,TMP.AMT)
+        IF ETEXT = "" THEN
+            R.NEW(FT.LOC.AMT.CREDITED) = TMP.AMT
+        END
+    END
+* LOCAL MKTG.EXCH PROFIT
+    IF R.NEW(FT.MKTG.EXCH.PROFIT) <> "" THEN
+        TMP.CCY = R.COMPANY(EB.COM.LOCAL.CURRENCY)
+        TMP.AMT = R.NEW(FT.MKTG.EXCH.PROFIT)
+        CALL SC.FORMAT.CCY.AMT(TMP.CCY,TMP.AMT)
+        IF ETEXT = "" THEN
+            R.NEW(FT.MKTG.EXCH.PROFIT) = TMP.AMT
+        END
+    END
+
+    ETEXT = ''
+
+    RETURN
+
+*************************************************************************
+SET.DEBITS:
+*************************************************************************
+
+    IF R.FT.BULK.CREDIT(FBC.PAY.METHOD)<1,CURR.RECORD>[1,2] = 'IM' THEN
+        DEBIT.ACCTS<1,CURR.RECORD> = R.FT.BULK.CREDIT(FBC.ORDERING.CUS)<1,CURR.RECORD,1>
+    END ELSE
+        IF R.FT.BULK.CREDIT(FBC.PAY.METHOD)<1,CURR.RECORD>[1,2] = 'AC' THEN
+            * CI_10003452 S
+            * If Ordering account is a PL category, then we have to hard code the
+            * AC.TITLE as P/L account. Otherwise, the system will find ETEXT set
+            * and hence crash by transfering FT on hold.
+            IF NUM(R.FT.BULK.CREDIT(FBC.ORDERING.ACCT)<1,CURR.RECORD>) THEN
+                CALL DBR('ACCOUNT':FM:AC.CUSTOMER,R.FT.BULK.CREDIT(FBC.ORDERING.ACCT)<1,CURR.RECORD>,ACT.CUST.NO)
+                IF ACT.CUST.NO NE '' THEN
+                    customerKey = ACT.CUST.NO
+                    customerNameAddress = ''
+                    prefLang = LNGG
+                    CALL CustomerService.getNameAddress(customerKey,prefLang,customerNameAddress)
+                    DEBIT.ACCTS<1,CURR.RECORD> = customerNameAddress<NameAddress.shortName>
+                END
+            END ELSE
+                IF R.FT.BULK.CREDIT(FBC.ORDERING.ACCT)<1,CURR.RECORD> MATCHES 'PL5N' THEN
+                    AC.TITLE ='P/L Account'
+                    DEBIT.ACCTS<1,CURR.RECORD> = AC.TITLE
+                END ELSE
+                    AC.TITLE = ''
+                    CALL DBR('ACCOUNT':FM:AC.ACCOUNT.TITLE.1,R.FT.BULK.CREDIT(FBC.ORDERING.ACCT)<1,CURR.RECORD>,AC.TITLE)
+                    DEBIT.ACCTS<1,CURR.RECORD> = AC.TITLE
+                END
+            END
+        END
+
+    END
+* CI_10003452 E
+    DEBIT.AMTS<1,CURR.RECORD> = R.NEW(FT.CREDIT.AMOUNT)
+
+    IF R.FT.BULK.CREDIT(FBC.CHARGE.CODE)<1,CURR.RECORD> = 'D' OR R.FT.BULK.CREDIT(FBC.COMMISSION.CODE)<1,CURR.RECORD> = 'D' THEN
+        IF R.FT.BULK.CREDIT(FBC.CHARGE.ACCOUNT)<1,CURR.RECORD> = ACT.NO THEN
+            TOT.CHG += R.NEW(FT.LOC.POS.CHGS.AMT)
+        END
+    END
+
+    RETURN
+
+*************************************************************************
+PRINT.ADVICE:
+*************************************************************************
+
+    YLANG = LNGG
+    CUST.NO = ORDER.CUST
+    LANGUAGE = ''
+    customerKey = CUST.NO
+    customerLanguage = ''
+    CALL CustomerService.getLanguage(customerKey,customerLanguage)
+    LANGUAGE = customerLanguage<Language.language>
+
+* GB0101674 If not found then it's an internal or P/L account
+    IF ETEXT THEN
+        LANGUAGE = R.COMPANY(EB.COM.LANGUAGE.CODE)
+        ETEXT = ''
+        LNGG = LANGUAGE
+    END ELSE
+        LNGG = LANGUAGE
+    END
+
+    R.PRINT.RECORD = ''
+    R.PRINT.RECORD<1> = ACT.NO
+    R.PRINT.RECORD<2> = PROC.DATE
+    NO.DEBIT.ACCTS = DCOUNT(DEBIT.ACCTS,VM)
+    FOR X = 1 TO NO.DEBIT.ACCTS
+        R.PRINT.RECORD<3,X> = DEBIT.ACCTS<1,X>
+        R.PRINT.RECORD<4,X> = DEBIT.AMTS<1,X>
+        TMP.VAL = R.PRINT.RECORD<4,X>
+        CALL SC.FORMAT.CCY.AMT(R.FT.BULK.CREDIT(FBC.CURRENCY),TMP.VAL)
+        R.PRINT.RECORD<4,X> = TMP.VAL
+        R.PRINT.RECORD<21,X> = R.FT.BULK.CREDIT(FBC.CURRENCY)
+    NEXT X
+    R.PRINT.RECORD<5> = TOT.CHG
+    TMP.VAL = R.PRINT.RECORD<5>
+    CALL SC.FORMAT.CCY.AMT(R.FT.BULK.CREDIT(FBC.CURRENCY),TMP.VAL)
+    R.PRINT.RECORD<5> = TMP.VAL
+    R.PRINT.RECORD<6> = R.FT.BULK.CREDIT(FBC.TOTAL.CREDIT.AMT) + TOT.CHG
+    TEMP.VAL = R.PRINT.RECORD<6>
+    CALL SC.FORMAT.CCY.AMT(R.FT.BULK.CREDIT(FBC.CURRENCY),TEMP.VAL)
+    R.PRINT.RECORD<6> = TEMP.VAL
+    R.PRINT.RECORD<7> = NO.DEBIT.ACCTS
+    R.PRINT.RECORD<8> = VAL.DATE
+    NO.LINES.NARR = COUNT(R.FT.BULK.CREDIT(FBC.NARRATIVE),VM) + (R.FT.BULK.CREDIT(FBC.NARRATIVE) NE '')
+    FOR Z = 1 TO NO.LINES.NARR
+        R.PRINT.RECORD<9,Z> = R.FT.BULK.CREDIT(FBC.NARRATIVE)<1,Z>
+    NEXT Z
+    R.PRINT.RECORD<10> = TRANS.REF.NO
+    IF ORDER.CUST = '' THEN ORDER.CUST = ID.COMPANY        ; * GB0101674 Start/End
+    R.PRINT.RECORD<11> = ORDER.CUST
+    R.PRINT.RECORD<12> = LANGUAGE
+    R.PRINT.RECORD<13> = ID.COMPANY
+    R.PRINT.RECORD<14> = R.COMPANY(EB.COM.CUSTOMER.COMPANY)
+    R.PRINT.RECORD<15> = R.USER<EB.USE.DEPARTMENT.CODE>
+    R.PRINT.RECORD<16> = R.FT.BULK.CREDIT(FBC.COMMON.REFERENCE)
+*
+    accountKey = ACT.NO
+*
+    response.Details = '' ;   onlineActualBal = ''
+    CALL AccountService.getOnlineActualBalance(accountKey,onlineActualBal,response.Details)
+    ACTUAL.BAL = onlineActualBal<Balance.onlineActualBal>
+*
+    R.PRINT.RECORD<17> = ACTUAL.BAL
+    TEMP.VAL = R.PRINT.RECORD<17>
+    CALL SC.FORMAT.CCY.AMT(R.FT.BULK.CREDIT(FBC.CURRENCY),TEMP.VAL)
+    R.PRINT.RECORD<17> = TEMP.VAL
+*
+    response.Details = '' ;  onlineClearedBal = ''
+    CALL AccountService.getOnlineClearedBalance(accountKey,onlineClearedBal,response.Details)
+    CLEARED.BAL = onlineClearedBal<Balance.onlineClearedBal>
+*
+    R.PRINT.RECORD<18> = CLEARED.BAL
+    TEMP.VAL = R.PRINT.RECORD<18>
+    CALL SC.FORMAT.CCY.AMT(R.FT.BULK.CREDIT(FBC.CURRENCY),TEMP.VAL)
+    R.PRINT.RECORD<18> = TEMP.VAL
+*
+    response.Details = '' ; workingBal = ''
+    CALL AccountService.getWorkingBalance(accountKey,workingBal,response.Details)
+    WORKING.BAL = workingBal<Balance.workingBal>
+*
+    R.PRINT.RECORD<19> = WORKING.BAL
+    TEMP.VAL = R.PRINT.RECORD<19>
+    CALL SC.FORMAT.CCY.AMT(R.FT.BULK.CREDIT(FBC.CURRENCY),TEMP.VAL)
+    R.PRINT.RECORD<19> = TEMP.VAL
+    IF ORD.CUST = '' THEN ORD.CUST = ID.COMPANY  ; * GB0101674 Start/End
+    R.PRINT.RECORD<20> = ORD.CUST      ; * @@@@@
+    R.PRINT.RECORD<21> = R.FT.BULK.CREDIT(FBC.CURRENCY)    ; * GB0101674 Start/End
+    R.PRINT.RECORD<22> = INIT.FT.ID
+
+    MAPPING.KEY = '1998.FT.1'
+    V$KEY = ''
+    ERR.MSG = ''
+    CALL APPLICATION.HANDOFF(R.PRINT.RECORD,'','','','','','','','',MAPPING.KEY,V$KEY,ERR.MSG)
+    IF ERR.MSG NE '' THEN
+        ETEXT = ERR.MSG
+        RETURN
+    END
+    R.FT.BULK.CREDIT(FBC.DELIVERY.OUTREF)<1,-1> = V$KEY
+
+    RETURN
+
+
+*************************************************************************
+SET.UP.SINGLE.BULK:
+*************************************************************************
+* EN_10000589 S
+
+*
+* Call FBC.GENERATE.ID to get the next sequential bulk credit  no.
+*
+    R.BC.ACCT.LIST = ''
+    ID = ''
+    ACCOUNT.KEY = ACT.NO
+    ETEXT = ''
+    STO.NO = ''
+    BULK.ID = ''
+*
+    CALL FBC.GENERATE.ID(ACCOUNT.KEY,ID,R.BC.ACCT.LIST)
+    IF ETEXT NE '' THEN
+        E = ETEXT
+        GOTO FATAL.ERROR
+    END
+*
+    STO.NO = ID
+    BULK.ID = ACCOUNT.KEY:'.':STO.NO
+*
+    DIM R.NEW.SINGLE.BULK(FBC.AUDIT.DATE.TIME)
+    NEW.SINGLE.BULK.SIZE = FBC.AUDIT.DATE.TIME
+    MAT R.NEW.SINGLE.BULK = ''
+*
+* Copy the old bulk record
+*
+    MAT R.NEW.SINGLE.BULK = MAT R.FT.BULK.CREDIT
+*
+* Clear out the CURRENT.FREQUENCY and CURRENT.END.DATE fields, and change
+* SINGLE.PAYMENT to 'YES'. Also add today's date to SINGLE.PYMNT.DATE.
+* The old bulk credit  ID is also added to the RELATED.REF field.
+* The OVERRIDE and PROCESS.ERROR fields are also cleared out.
+*
+    R.NEW.SINGLE.BULK(FBC.CURRENT.FREQUENCY) = ''
+    R.NEW.SINGLE.BULK(FBC.CURRENT.END.DATE) = ''
+    R.NEW.SINGLE.BULK(FBC.SINGLE.PAYMENT) = 'YES'
+    R.NEW.SINGLE.BULK(FBC.SINGLE.PYMNT.DATE) = TODAY
+    OLD.DATE = R.FT.BULK.CREDIT(FBC.CURRENT.FREQUENCY)[1,8]
+    I.OLD.DATE = ICONV(OLD.DATE,'D')
+    O.OLD.DATE = OCONV(I.OLD.DATE,'D2')
+    R.NEW.SINGLE.BULK(FBC.RELATED.REF) = BULK.PAYMENT:'-':O.OLD.DATE
+    R.NEW.SINGLE.BULK(FBC.OVERRIDE) = ''
+    R.NEW.SINGLE.BULK(FBC.PROCESS.ERROR) = ''
+*
+* Set the INPUTTER, CURR.NO, RECORD.STATUS and DATE.TIME fields
+* Clear the AUTHORISER field
+*
+    R.NEW.SINGLE.BULK(FBC.AUTHORISER) = ''
+    R.NEW.SINGLE.BULK(FBC.INPUTTER) = 'SY_BULK.AUTO'
+    R.NEW.SINGLE.BULK(FBC.CURR.NO) = 1
+    R.NEW.SINGLE.BULK(FBC.RECORD.STATUS) = 'INAU'
+    TIME.STAMP = TIMEDATE()
+    V$DATE=OCONV(ICONV(FIELD(TIME.STAMP,' ',2,3),'D'),'D2/E')
+    DATE.TIME=V$DATE[7,2]:V$DATE[4,2]:V$DATE[1,2]:TIME.STAMP[1,2]:TIME.STAMP[4,2]
+    R.NEW.SINGLE.BULK(FBC.DATE.TIME) = DATE.TIME
+*
+* Write this new single bulk sto to the unauthorised bulk file
+*
+    CALL F.MATWRITE(FT.BULK.CREDIT.UNAU.FILE.NAME,BULK.ID,MAT R.NEW.SINGLE.BULK,NEW.SINGLE.BULK.SIZE)
+*
+* Write to the STO.ACCOUNT.LIST file
+*
+    IF R.BC.ACCT.LIST NE '' THEN
+        CALL F.WRITE("F.FBC.ACCOUNT.LIST",ACCOUNT.KEY,R.BC.ACCT.LIST)
+    END
+
+    RETURN
+
+*************************************************************************
+* BG_100005241 - Deleted the para CHECK.IF.PM.ACTIVE and CALL.PM as PM module is invoked
+*                from EB.ACCOUNTING iff there is a setup in generic mode.
+
+* GB9700179
+* GB9700179
+*************************************************************************
+FATAL.ERROR:
+*************************************************************************
+*
+* Come here if an error exists - Flush the deferred write cache
+*
+    CALL TRANSACTION.ABORT
+    CALL ERR
+
+    RETURN
+
+*************************************************************************
+***********************************************************************
+GLOBAL.INITIALISE:
+    V$FUNCTION = 'INWARD.BULK.PAYMENTS'
+    IF SINGLE.PAYMENT = 1 THEN
+        AUTO.PROCESSING.IND = ''
+    END ELSE
+        AUTO.PROCESSING.IND = 'Y'
+    END
+    RECORD.WRITTEN = FALSE
+    NEXT.DUE.DATE = ''
+    ERROR.FLAG = ''
+    SET.UP.SINGLE.FLAG = ''
+*      YDATE = '' ; YDATE = R.DATES(EB.DAT.LAST.WORKING.DAY)
+    LOCKING.COUNT = ''
+    PYMNT.NO = ''
+    YDAYS = ''
+    YDAYS = APP.REC(FT1.STO.PROCESS.GAP)
+    FIRST.FAIL.FLAG = ''
+    RETURN
+************************************************************************
+    END
+

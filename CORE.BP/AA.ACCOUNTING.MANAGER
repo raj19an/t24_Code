@@ -1,0 +1,567 @@
+*-----------------------------------------------------------------------------
+* <Rating>-310</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE AA.ACCOUNTING.MANAGER(TYPE, ACCT.PROPERTY, ACCT.ACTION, ACCT.DATE, ACCT.EVENT.ARRAY, RET.ERROR)
+
+*** <region name= Description>
+*** <desc>Task of the sub-routine</desc>
+* Program Description
+*
+* Central routine to build and process accounting entries for AA.
+* It builds the accounting entries for the action routine
+* a. Using the base information passed from the action routine
+* b. Accounting information returned from soft accounting
+*
+* Note - Mandatory information:
+* This routine expects, TYPE and ACCT.ACTION to be passed from the
+* calling routine. And in ACCT.EVENT.ARRAY amount is mandatory.
+*
+*-----------------------------------------------------------------------------
+*
+*-----------------------------------------------------------------------------
+* @uses I_AA.APP.COMMON
+* @package retaillending.AA
+* @stereotype subroutine
+* @link AA.GET.ACCOUNTING.DETAILS
+* @link AC.SOFT.ACCOUNTING
+* @author ramkeshav@temenos.com
+*-----------------------------------------------------------------------------
+*
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= Arguments>
+*** <desc>Input and out arguments required for the sub-routine</desc>
+* Arguments
+*
+* Input
+*
+* @param TYPE         Action type - Options, VAL, DEL, CHG, AUT, REV, COB
+* @param Property     Property
+* @param Action       Action
+* @param ActivityDate Effective date
+* @param EventArray   ACCT.EVENT.ARRAY - Accounting event history, basically contains the
+*                     mandatory information required from the calling routine.
+*
+* Output
+*
+* @return ReturnError Any errors encountered during processing.
+*
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= Modification History>
+*** <desc>Modifications done in the sub-routine</desc>
+* Modification History
+*
+* 14/07/07 - EN_10003448
+*            Store details of accounting entries by calling AA.STORE
+*            ACCOUNTING
+*            Don't call EB.ACCOUNTING directly this will now be done
+*            in the Arrangement Activity Post Process routine
+*
+* 08/11/09 - EN_10004427
+*            Ref : SAR-2008-10-30-0001
+*            Use the property class level accounting definition as
+*            default if property level definition is not available.
+*
+* 28/02/11 - Task 158498
+*            Information carried over into AA Accounting Entries for AR.
+*            Block suspense entries for arrangement retail accounts.
+*
+* 09/04/11 - Task 194624 / Defect 193820
+*            When  activities, for which DIRECT.ACCOUNTING is set, are simulated,
+*            system does not raise any accounting entries.
+*
+* 10/10/11  - D 94244/ T - 220278
+*             Changes done to populate the Narrative in Accounting Entries for the Arrangements
+*
+* 22/09/2011 - ENHANCEMENT 250040 / TASK 256493
+*              Shadow account, 'Await Response' mode and Response Handling
+*
+* 28/09/2011 - ENHANCEMENT 250077/ TASK 250084
+*              Include type ADD for calls for fwd accounting. 
+*
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= Inserts>
+*** <desc>File inserts and common variables used in the sub-routine</desc>
+* Inserts
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_AA.APP.COMMON
+    $INSERT I_ACCOUNTING.HANDOFF
+    $INSERT I_AA.ACCOUNTING.COMMON
+    $INSERT I_F.AA.ARRANGEMENT
+    $INSERT I_AA.ACTION.CONTEXT
+    $INSERT I_F.AA.DEBUG.LOG.DETAILS
+    $INSERT I_F.AA.ARRANGEMENT.ACTIVITY
+
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= Main control>
+*** <desc>main control logic in the sub-routine</desc>
+
+    GOSUB INITIALISE          ;* Initialise local variables
+
+    GOSUB CHECK.ARGUMENTS     ;* Check for mandatory arguments
+
+    IF NOT(RET.ERROR) THEN
+        GOSUB PROCESS.ACCOUNTING        ;* Process entries
+    END
+
+    GOSUB UPDATE.LOG
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= Initialise>
+*** <desc>File variables and local variables</desc>
+INITIALISE:
+
+    MULTI.EVENT.ENTRIES = ""  ;* Full list of event entries
+    MULTI.FULL.ENTRIES = ""   ;* Full list of complete entrise
+
+    RET.ERROR = ""  ;* Set on any error condition
+
+    AAA.ID = c_arrActivityId
+    ARRANGEMENT.ID = AA$ARR.ID
+    PROPERTY.ID = ID.NEW      ;* Id of current property
+
+    ACCT.RULE = ""  ;* One of the key values for softaccounting, ensure this is logged
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= Check incoming arguments>
+*** <desc>Check if mandatory arguments are passed in</desc>
+CHECK.ARGUMENTS:
+
+    IF NOT(TYPE) THEN         ;* Cannot proceed without type
+        RET.ERROR = "TYPE MANDATORY"
+    END
+
+    IF NOT(RET.ERROR) THEN
+        IF NOT(ACCT.PROPERTY) THEN      ;* Default property from the id
+            ACCT.PROPERTY = AA$PROPERTY.ID
+        END
+
+        IF NOT(ACCT.ACTION) THEN        ;* Current action being processed
+            ACCT.ACTION = AA$CURR.ACTION
+        END
+
+        IF NOT(ACCT.DATE) THEN          ;* Default date from the id
+            ACCT.DATE = AA$PROP.EFF.DATE
+        END
+    END
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= Main control logic>
+*** <desc>main processing block in the sub-routine</desc>
+PROCESS.ACCOUNTING:
+
+    BEGIN CASE
+        CASE TYPE MATCHES "VAL":VM:"CHG":VM:"REV":VM:"COB":VM:"SAO":VM:"ADD"      ;* Input or New entries processing
+            GOSUB BUILD.ENTRIES   ;* Build the new entries
+
+        CASE TYPE MATCHES "DEL":VM:"AUT"    ;* Deletion and Authorisation does not need entries
+
+        CASE 1
+            RET.ERROR = "INVALID TYPE"      ;* Not a valid type, return with error, no processing required
+    END CASE
+
+    IF NOT(RET.ERROR) THEN
+        GOSUB CALL.ACCOUNTING ;* Update the entries
+    END
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= Build entry information>
+*** <desc>Loop through event array and build full entries</desc>
+BUILD.ENTRIES:
+
+    NEW.ENTRY = ""
+
+** Loop through each event entry and try to build the complete
+** entry by using contract base information and soft accounting
+** rules
+
+    YI = 1
+    LOOP
+        NEW.ENTRY = RAISE(ACCT.EVENT.ARRAY<YI>)
+    WHILE NEW.ENTRY AND NOT(RET.ERROR)
+        GOSUB CHECK.EVENT.INFO          ;* Check mandatory event information
+
+        IF NOT(RET.ERROR) THEN          ;* Madatory information missing, return with error
+            GOSUB BUILD.EVENT.INFO      ;* Build event related information, amount, date, etc
+
+            GOSUB BUILD.BASE.INFO       ;* Build basic information, system, txn reference, etc
+
+            GOSUB GET.ACCOUNTING.DETAILS          ;* Get allocation rule, PL category and transaction codes
+
+            IF NOT(RET.ERROR) THEN
+                GOSUB UPDATE.ACCOUNTING.DETAILS   ;* Get the details in the entry
+            END
+
+            IF NOT(RET.ERROR) THEN
+                GOSUB ADD.ENTRIES       ;* Consolidate entries
+            END
+
+        END
+        YI+= 1
+    REPEAT
+
+    IF MULTI.EVENT.ENTRIES THEN
+        GOSUB CALL.SOFT.ACCOUNTING      ;* Complete the entries, update, balance type, info from posting rules
+    END ELSE
+        RET.ERROR = "EVENT ENTRY MISSING"
+    END
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= Check event information>
+*** <desc>Check if amount and sign are passed</desc>
+CHECK.EVENT.INFO:
+
+    BEGIN CASE
+        CASE NEW.ENTRY<E_AMOUNT> EQ ""
+            RET.ERROR = "AMOUNT MISSING ":YI          ;* Amount always mandatory
+
+        CASE NEW.ENTRY<E_SIGN> EQ ""
+            RET.ERROR = "SIGN MISSING ":YI  ;* Sign mandatory
+
+        CASE AA$ARR.CURRENCY NE LCCY
+            IF NEW.ENTRY<E_AMOUNT.LCY> EQ "" AND NEW.ENTRY<E_EXCHRATE> EQ "" THEN   ;* Can be null, currently uses mid-rate
+                * Raise error message, if it is required in future. Currently mid rate would be used in this case
+            END
+
+        CASE NEW.ENTRY<E_EVENT.TYPE> EQ ""  ;* Event type can be null - ??
+    END CASE
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= Build default event information>
+*** <desc>Build default event information</desc>
+BUILD.EVENT.INFO:
+
+    IF AA$ARR.CURRENCY NE LCCY THEN
+        IF NEW.ENTRY<E_AMOUNT.LCY> EQ "" THEN
+            GOSUB GET.LOCAL.EQUIVALENT  ;* Get the local amount, mid-rate would be used
+        END
+    END
+
+    IF NEW.ENTRY<E_VALUE.DATE> EQ "" THEN
+        NEW.ENTRY<E_VALUE.DATE> = AA$PROP.EFF.DATE          ;* Effective date from the id
+    END
+
+    IF NEW.ENTRY<E_EXPOSURE.DATE> EQ "" THEN
+        NEW.ENTRY<E_EXPOSURE.DATE> = AA$PROP.EFF.DATE       ;* Effective date from the id
+    END
+
+    IF NEW.ENTRY<E_BAL.SUB.TYPE> EQ "" THEN       ;* Sub-type nothing to default
+
+    END
+
+    IF NEW.ENTRY<E_REVERSAL.IND> EQ "" THEN       ;* Reversal - ??
+
+    END
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= Get local amounts>
+*** <desc>Get local currency amounts</desc>
+GET.LOCAL.EQUIVALENT:
+
+* Get the local currency amount
+
+    IF NEW.ENTRY<E_EXCHRATE> THEN       ;* Use the exchange rate if passed in
+        EXCH.RATE = NEW.ENTRY<E_EXCHRATE>
+    END ELSE
+        EXCH.RATE = ""
+    END
+
+    EXCH.MKT = ""   ;* Will be defaulted from Loan details
+    IF NOT(EXCH.MKT) THEN
+        EXCH.MKT = 1
+    END
+
+    AMT.FCY = NEW.ENTRY<E_AMOUNT>
+    AMT.LCY = ""
+
+    CALL MIDDLE.RATE.CONV.CHECK(AMT.FCY, AA$ARR.CURRENCY, EXCH.RATE, EXCH.MKT, AMT.LCY, "", "")
+
+    NEW.ENTRY<E_AMOUNT.LCY> = AMT.LCY
+    NEW.ENTRY<E_EXCHRATE> = EXCH.RATE
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= Build basic information>
+*** <desc>Build basic contract level information</desc>
+BUILD.BASE.INFO:
+
+    IF NEW.ENTRY<E_EVENT.CCY> EQ "" THEN          ;* Currency should be arrangement currency always
+        NEW.ENTRY<E_EVENT.CCY> = AA$ARR.CURRENCY
+    END
+
+    IF NEW.ENTRY<E_TRANSACTION.ID> EQ "" THEN
+        NEW.ENTRY<E_TRANSACTION.ID> = AA$TXN.REFERENCE      ;* Arrangement activity id
+    END
+
+    IF NEW.ENTRY<E_TRANSACTION.SYS.ID> EQ "" THEN
+        NEW.ENTRY<E_TRANSACTION.SYS.ID> = "AAAA"  ;* Currently "AA", should be property class ??
+    END
+
+
+***Always map original id from the AAA record fields TXN.ID and TXN.SYS.ID
+
+    IF NEW.ENTRY<E_ORIG.TXN.ID> = '' THEN
+        NEW.ENTRY<E_ORIG.TXN.ID> = c_arrActivityRec<AA.ARR.ACT.TXN.CONTRACT.ID>
+    END
+
+    IF NEW.ENTRY<E_ORIG.TXN.SYS.ID> = '' THEN
+        NEW.ENTRY<E_ORIG.TXN.SYS.ID> = c_arrActivityRec<AA.ARR.ACT.TXN.SYSTEM.ID>
+    END
+
+    IF NEW.ENTRY<E_CONTRACT.ID> EQ "" THEN
+        NEW.ENTRY<E_CONTRACT.ID> = AA$LINKED.ACCOUNT        ;* Account number, temp code
+    END
+
+    IF NEW.ENTRY<E_CONTRACT.SYS.ID> EQ "" THEN
+        NEW.ENTRY<E_CONTRACT.SYS.ID> = "AA"       ;* Hard-coded to "AA" at the moment
+    END
+
+    IF c_arrActivityRec<AA.ARR.ACT.TXN.SYSTEM.ID>[1,2] EQ "AA" THEN
+        NEW.ENTRY<E_DIRECT.ACCT> = ""
+    END
+
+    VARIABLE.VALUE = ''
+    CALL AA.GET.NARRATIVE(NEW.ENTRY, VARIABLE.VALUE)
+    VAL.CNT = DCOUNT(VARIABLE.VALUE,@VM)
+    FOR ENT.CNT = 1 TO VAL.CNT
+        NEW.ENTRY<E_VARIABLE.VALUE,ENT.CNT> = VARIABLE.VALUE<1,ENT.CNT>
+    NEXT ENT.CNT
+
+    IF NEW.ENTRY<E_VARIABLE.NAME> EQ '' THEN
+        NEW.ENTRY<E_VARIABLE.NAME> = "ARRANGEMENT.ACTIVITY" :@VM: "ACTIVITY" :@VM: "PROPERTY"
+    END
+
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= Get Accounting rules and other details>
+*** <desc>Get accounting rule, PL categories and txn codes</desc>
+GET.ACCOUNTING.DETAILS:
+
+** The Accouting rule and other conditions are defined in AA.ACCOUNTING property.
+** Accounting rule can be specified based on the property class, proeprty and Action
+
+    R.ACCOUNTING.DETAILS = ""
+    CALL AA.GET.ACCOUNTING.DETAILS(ARRANGEMENT.ID, ACCT.PROPERTY, ACCT.ACTION, ACCT.DATE, R.ACCOUNTING.DETAILS, RET.ERROR)
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= Update Accounting details>
+*** <desc>Update allocation rule, PL category, etc</desc>
+UPDATE.ACCOUNTING.DETAILS:
+
+** Updates the following,
+** 1. Allocation rule (Rule Id)
+** 2. If the Event name is CM, PM, PY, CMAD then updates the PL defined in Accounting
+**    property
+
+** Update allocation rule
+
+    LOCATE ACCT.PROPERTY IN R.ACCOUNTING.DETAILS<AA$ACCOUNTING.PROPERTY, 1> SETTING PROP.POS THEN   ;* In case multiple values are stored
+
+        GOSUB UPDATE.RULE.ID
+
+        GOSUB CHECK.CATEGORY
+
+        GOSUB CHECK.TRANSACTION.CODES
+
+    END
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= Update Rule Id>
+*** <desc>Updates Allocation rule</desc>
+UPDATE.RULE.ID:
+
+** Update the Rule Id for the Action
+
+    LOCATE ACCT.ACTION IN R.ACCOUNTING.DETAILS<AA$ACCOUNTING.ACTION, PROP.POS, 1> SETTING ACT.POS THEN
+        ACCT.RULE = R.ACCOUNTING.DETAILS<AA$ACCOUNTING.ACCT.RULE, PROP.POS, ACT.POS>
+        NEW.ENTRY<E_RULE.ID> = ACCT.RULE          ;* Update allocation rule
+    END ELSE
+        RET.ERROR = "ACCOUNTING RULE ID NOT FOUND FOR ":ACCT.ACTION
+    END
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= Update PL - Internal Accounts>
+*** <desc>Update PL / Internal Accounts etc defined in Accounting condition</desc>
+CHECK.CATEGORY:
+
+** If the contra target (or movement target in future) has the keywords - CM, PM, PY
+** use the corresponding PL categories from Accounting property class
+
+    CONTRA.TARGET = NEW.ENTRY<E_CONTRA.TARGET>
+
+    BEGIN CASE
+        CASE NEW.ENTRY<E_CONTRA.TARGET> = "CM"
+            IF R.ACCOUNTING.DETAILS<AA$ACCOUNTING.BOOKING.CM, PROP.POS> THEN
+                CONTRA.TARGET = "PL*": R.ACCOUNTING.DETAILS<AA$ACCOUNTING.BOOKING.CM, PROP.POS>
+            END ELSE
+                CONTRA.TARGET = ""
+            END
+
+        CASE NEW.ENTRY<E_CONTRA.TARGET> = "PM"
+            IF R.ACCOUNTING.DETAILS<AA$ACCOUNTING.BOOKING.CM, PROP.POS> THEN
+                CONTRA.TARGET = "PL*": R.ACCOUNTING.DETAILS<AA$ACCOUNTING.BOOKING.PM, PROP.POS>
+            END ELSE
+                CONTRA.TARGET = ""
+            END
+
+        CASE NEW.ENTRY<E_CONTRA.TARGET> = "PY"
+            IF R.ACCOUNTING.DETAILS<AA$ACCOUNTING.BOOKING.CM, PROP.POS> THEN
+                CONTRA.TARGET = "PL*": R.ACCOUNTING.DETAILS<AA$ACCOUNTING.BOOKING.PY, PROP.POS>
+            END ELSE
+                CONTRA.TARGET = ""
+            END
+
+        CASE NEW.ENTRY<E_CONTRA.TARGET> = "CMAD"
+            IF R.ACCOUNTING.DETAILS<AA$ACCOUNTING.BOOKING.CM, PROP.POS> THEN
+                CONTRA.TARGET = "PL*": R.ACCOUNTING.DETAILS<AA$ACCOUNTING.ADJUST.CM, PROP.POS>
+            END ELSE
+                CONTRA.TARGET = ""
+            END
+
+    END CASE
+
+    NEW.ENTRY<E_CONTRA.TARGET> = CONTRA.TARGET
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= Update Transaction Codes>
+*** <desc>Update Transaction and Re Txn codes</desc>
+CHECK.TRANSACTION.CODES:
+
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= Consolidate entries>
+*** <desc>Consolidate the new entries</desc>
+ADD.ENTRIES:
+
+    IF NOT(RET.ERROR) THEN
+        MULTI.EVENT.ENTRIES<-1> = LOWER(NEW.ENTRY)
+        NEW.ENTRY = ""
+    END
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= Call soft accounting engine>
+*** <desc>Call soft accounting engine to build the missing bits based on allocation and posting rules</desc>
+CALL.SOFT.ACCOUNTING:
+
+* Soft accounting routine will update balance types based on allocation rules
+* and other missing bits based on posting rules
+
+    MULT.FULL.ENTRIES = ""
+    CALL AC.SOFT.ACCOUNTING(MULTI.EVENT.ENTRIES, MULTI.FULL.ENTRIES, RET.ERROR)
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= Perform final checks>
+*** <desc>Do any final checks here</desc>
+PERFORM.FINAL.CHECKS:
+
+* Do any final checks here
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= Call core accounting>
+*** <desc>Call core accounting to raise the entries, i.e. to update consol, stmt, category entries</desc>
+CALL.ACCOUNTING:
+
+* This will actually store the entries now in a cache of entries maintained for
+* the AAA currently being processed
+* The real call to EB.ACCOUNTING will happen in the AAA POST process ACTION
+*
+    BEGIN CASE
+        CASE TYPE = "COB"
+            ACCT.TYPE = "VAL"
+        CASE 1
+            ACCT.TYPE = TYPE
+    END CASE
+
+    CALL AA.STORE.ACCOUNTING(AAA.ID, ARRANGEMENT.ID, PROPERTY.ID, ACCT.TYPE, MULTI.FULL.ENTRIES)
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= Update log>
+*** <desc>Update debug information</desc>
+UPDATE.LOG:
+
+** This section updates debug log with key variable values during processing
+
+    LOG.INFO = ""
+
+    LOG.INFO<AA.DL.ROUTINE> = "AA.ACCOUNTING.MANAGER"
+    LOG.INFO<AA.DL.KEY.NAME,-1> = "RETURN.ERROR"
+    LOG.INFO<AA.DL.KEY.VALUE,-1> = RET.ERROR
+
+    LOG.INFO<AA.DL.KEY.NAME,-1> = "PROPERTY"
+    LOG.INFO<AA.DL.KEY.VALUE,-1> = ACCT.PROPERTY
+
+    LOG.INFO<AA.DL.KEY.NAME,-1> = "ACTION"
+    LOG.INFO<AA.DL.KEY.VALUE,-1> = ACCT.ACTION
+
+    LOG.INFO<AA.DL.KEY.NAME,-1> = "ALLOCATION RULE"
+    LOG.INFO<AA.DL.KEY.VALUE,-1> = ACCT.RULE
+
+    CALL AA.LOG.MANAGER("UPDATE", "DEBUG", LOG.INFO, "")
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+    END
+

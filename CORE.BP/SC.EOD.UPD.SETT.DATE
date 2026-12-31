@@ -1,0 +1,331 @@
+*
+*-----------------------------------------------------------------------------
+* <Rating>-150</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE SC.EOD.UPD.SETT.DATE(REC.ID)
+*-----------------------------------------------------------------------------
+* This routine updates the NEXT.SETT.DATE and LAST.SETT.DATE fields in
+* the SECURITY.POSITION record of the Customer and the
+* SC.STOCK.POSITION record of the Broker.
+*-----------------------------------------------------------------------------
+* Modification History:
+*
+* 10/01/03 - GLOBUS_CI_10006169
+*            For pending free receipts do not use the VALUE.DATE as this is a dummy
+*            field, get the date from the SC.SETTLEMENT record.
+*            Use LOOP...REMOVE for improved performance.
+* 15/12/04 - EN_10002382
+*            SC Phase I Non stop Processing.
+*
+* 12/07/06 - GLOBUS_BG_100011650
+*            performance changes
+*
+* 05/09/06 - GLOBUS_EN_10003034
+*            Change in processing for functions that use 777/999 positions
+*
+* 13/12/06 - GLOBUS_CI_10046084
+*            Undefined variable
+*
+* 21/06/07 - CI_10049908
+*            Ignoring Process of Depo ID
+*-----------------------------------------------------------------------------
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_SC.EOD.UPD.SETT.DATE.COMMON
+    $INSERT I_F.SECURITY.POSITION
+    $INSERT I_F.SC.STOCK.POSITION
+    $INSERT I_F.SECURITY.TRANS
+    $INSERT I_F.DATES
+    $INSERT I_F.SC.PARAMETER
+    $INSERT I_F.SC.SETTLEMENT
+    $INSERT I_F.SECURITY.TRANSFER
+
+    SECURITY.ACCOUNT = FIELD(REC.ID,'.',1)
+    PORTFOLIO.SUFFIX = FIELD(SECURITY.ACCOUNT,'-',2)
+*CI_10049908 S
+    IF PORTFOLIO.SUFFIX = '999' THEN
+        RETURN
+    END
+*CI_10049908 E
+    GOSUB GET.TRANS.IDS.LIST
+    GOSUB MAIN.PROCESS
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+MAIN.PROCESS:
+* main processing loop,
+
+    IF TRANS.ID.LIST NE '' THEN
+        GOSUB GET.SETT.DATES
+        IF PORTFOLIO.SUFFIX <> '777' THEN
+            GOSUB PROCESS.CUSTOMER
+        END ELSE
+            GOSUB PROCESS.BROKER
+        END
+    END
+
+    RETURN
+*----------------------------------------------------------------------------
+PROCESS.CUSTOMER:
+* Process the next and last settlement date for customer
+
+    ERR.POS = ''
+    RETRY = ''
+    GOSUB READ.SEC.POSITION
+    R.SEC.POS = SP.RECORD
+    R.SEC.POS.ORG = SP.RECORD.ORG
+    ERR.POS = READ.ERROR
+    IF ERR.POS THEN
+        TEXT = ERR.POS : REC.ID
+        CALL FATAL.ERROR('SC.EOD.UPD.SETT.DATE : SECURITY.POSITION')
+    END
+* keep track of the fields we are changing, because if they don't change
+* then we don't need to write, so can save on the io.
+    ORIG.NEXT.SETT.DATE = R.SEC.POS<SC.SCP.NEXT.SETT.DATE>
+    ORIG.LAST.SETT.DATE = R.SEC.POS<SC.SCP.LAST.SETT.DATE>
+    GOSUB UPDATE.SETT.DATE
+    WRITE.REQD = @TRUE
+    IF ORIG.NEXT.SETT.DATE = R.SEC.POS<SC.SCP.NEXT.SETT.DATE> AND ORIG.LAST.SETT.DATE = R.SEC.POS<SC.SCP.LAST.SETT.DATE> THEN
+* no change, set flag to ignore the write
+        WRITE.REQD = @FALSE
+    END
+    IF NS.PROCESS THEN
+        SAVE.R.SEC.POS = R.SEC.POS
+        R.SEC.POS = R.SEC.POS.ORG
+        GOSUB UPDATE.SETT.DATE
+        R.SEC.POS.ORG = R.SEC.POS
+        R.SEC.POS = SAVE.R.SEC.POS
+    END
+    SP.ID = REC.ID
+    SP.RECORD = R.SEC.POS
+    SP.RECORD.ORG = R.SEC.POS.ORG
+    LOCK.AND.READ = 1
+    IF WRITE.REQD = @FALSE THEN
+* there has been no update to the record so all we need to do is release
+* the locks, we do this through the api by setting the records to null
+        SP.RECORD = ''
+        SP.RECORD.ORG = ''
+    END
+    GOSUB WRITE.SEC.POSITION
+
+    RETURN
+
+*---------------------------------------------------------------------------------------
+PROCESS.BROKER:
+* Process next and last settlement date for broker
+
+    ERR.STK.POS = ''
+    RETRY = ''
+    CALL F.READU(FN.SC.STOCK.POSITION,REC.ID,R.STK.POS,F.SC.STOCK.POSITION,ERR.STK.POS,RETRY)
+    IF NOT(ERR.STK.POS) THEN
+        GOSUB UPD.STOCK.POSITION        ;* Update stock.position record
+    END ELSE
+        CALL F.RELEASE(FN.SC.STOCK.POSITION,REC.ID,F.SC.STOCK.POSITION)
+    END
+    RETURN
+
+*---------------------------------------------------------------------------------------------
+GET.TRANS.IDS.LIST:
+* get the trans list from TRN.CON.DATE, if customer else from SC.GET.SECURITY.TRANS.LIST, if broker
+
+    IF PORTFOLIO.SUFFIX NE '777' THEN
+        TRN.CON.ERR = ''
+        CALL SC.READ.TRN.CON.DATE(REC.ID,TRANS.ID.LIST,TRN.CON.ERR)
+        IF TRN.CON.ERR THEN
+            TEXT = TRN.CON.ERR : REC.ID
+            CALL FATAL.ERROR('SC.EOD.UPD.SETT.DATE : TRN.CON.DATE')
+        END
+    END ELSE
+        TYPE = 'BROKER'
+        SEL.ARGUMENTS = ''
+        SEL.ARGUMENTS<1> = SECURITY.ACCOUNT ; SEL.ARGUMENTS<2> = FIELD(REC.ID,'.',2) ; SEL.ARGUMENTS<3> = FIELD(REC.ID,'.',3)
+        CALL SC.GET.SECURITY.TRANS.LIST(TYPE,SEL.ARGUMENTS,TRANS.ID.LIST)
+    END
+
+    RETURN
+*-----------------------------------------------------------------------------
+GET.LAST.SETT.DATES:
+* get the last settlement dates,
+
+    IF REF.NO.SEQUENCE[1,6] = 'SECTSC' THEN
+* For security transfers identify the pending free receipts and get the value date from sc.settlement
+        R.SECURITY.TRANSFER = ''
+        YERR = ''
+        CALL F.READ(FN.SECURITY.TRANSFER,REF.NO.SEQUENCE,R.SECURITY.TRANSFER,F.SECURITY.TRANSFER,YERR)
+        TXN.CODE = R.SECURITY.TRANSFER<SC.STR.TRANSACTION.TYPE>
+        LOCATE TXN.CODE IN R.SC.PARAMETER<SC.PARAM.SC.TRANS.NAME,1> SETTING CODE.FOUND ELSE
+            CODE.FOUND = 0
+        END
+    END ELSE
+        CODE.FOUND = 0
+    END
+
+    IF NOT(CODE.FOUND) THEN
+        LAST.SETT.DATE.CUST = VALUE.DATE
+        LAST.SETT.DATE.BROKER = VALUE.DATE
+    END ELSE
+        R.SC.SETTLEMENT = '' ; SC.SETTLEMENT.ID = FIELD(TRANS.REF,'.',1)
+        YERR = ''
+        CALL F.READ(FN.SC.SETTLEMENT,SC.SETTLEMENT.ID,R.SC.SETTLEMENT,F.SC.SETTLEMENT,YERR)
+        HIST.SEQ = R.SC.SETTLEMENT<SC.SETT.CURR.NO> - 1
+        GOSUB READ.FROM.HISTORY
+    END
+
+    RETURN
+*-----------------------------------------------------------------------------
+READ.FROM.HISTORY:
+* get the last dates the broker & customer settled some nominal
+
+    LOOP
+    WHILE HIST.SEQ > 0
+        R.SC.SETTLEMENT$HIS = '' ; SC.SETTLEMENT$HIS.ID = SC.SETTLEMENT.ID:';':HIST.SEQ
+        YERR = ''
+        CALL F.READ(FN.SC.SETTLEMENT$HIS,SC.SETTLEMENT$HIS.ID,R.SC.SETTLEMENT$HIS,F.SC.SETTLEMENT$HIS,YERR)
+        IF R.SC.SETTLEMENT$HIS<SC.SETT.BR.NOM.RECD.DEL> NE '' AND LAST.SETT.DATE.BROKER = '' THEN
+            LAST.SETT.DATE.BROKER = R.SC.SETTLEMENT$HIS<SC.SETT.BR.NOM.VAL.DATE>
+        END
+        IF R.SC.SETTLEMENT$HIS<SC.SETT.CU.NOM.RECD.DEL> NE '' AND LAST.SETT.DATE.CUST = '' THEN
+            LAST.SETT.DATE.CUST = R.SC.SETTLEMENT$HIS<SC.SETT.CU.NOM.VAL.DATE>
+        END
+        HIST.SEQ -= 1
+        IF LAST.SETT.DATE.CUST NE '' AND LAST.SETT.DATE.BROKER NE '' THEN
+* everything done so no more looking.
+            HIST.SEQ = 0
+        END
+    REPEAT
+
+    RETURN
+*-----------------------------------------------------------------------------
+READ.SEC.POSITION:
+
+    REV1 = ''
+    REV2 = ''
+    REV3 = ''
+    REV4 = ''
+    READ.ERROR = ''
+    SP.ID = REC.ID
+    SP.RECORD = ''
+    SP.RECORD.ORG = ''
+    NS.PROCESS = 0
+    LOCK.RECORD = 1 ; PROCESS.MAIN.SP = 1
+
+    CALL SC.READ.POSITION(SP.ID,LOCK.RECORD,PROCESS.MAIN.SP,REV1,REV2,SP.RECORD,SP.RECORD.ORG,READ.ERROR,REV3,REV4)
+
+    IF SP.RECORD.ORG NE '' THEN
+        NS.PROCESS = 1
+    END
+
+    RETURN
+*-----------------------------------------------------------------------------
+UPDATE.SETT.DATE:
+* Update next and last settlement dates
+
+    R.SEC.POS<SC.SCP.NEXT.SETT.DATE> = NEXT.SETT.DATE
+    IF LAST.SETT.DATE.CUST > R.SEC.POS<SC.SCP.LAST.SETT.DATE> THEN
+        R.SEC.POS<SC.SCP.LAST.SETT.DATE> = LAST.SETT.DATE.CUST
+    END
+
+    RETURN
+*-----------------------------------------------------------------------------
+WRITE.SEC.POSITION:
+
+    REV1 = ''
+    REV2 = ''
+    REV3 = ''
+    REV4 = ''
+    MSG = ''
+    CALL SC.WRITE.POSITION(SP.ID,SP.RECORD,SP.RECORD.ORG,LOCK.AND.READ,REV1,REV2,MSG,REV3,REV4)
+
+    RETURN
+*-----------------------------------------------------------------------------
+*** <region name= SET.NEXT.SETT.DATE>
+SET.NEXT.SETT.DATE:
+*** <desc>Set next settlement date</desc>
+
+    IF NOT(NEXT.SETT.DATE) THEN
+        NEXT.SETT.DATE = VALUE.DATE
+    END
+    IF NEXT.SETT.DATE > VALUE.DATE THEN
+        NEXT.SETT.DATE = VALUE.DATE
+    END
+    IF NEXT.SETT.DATE = NEXT.DATE THEN
+        FINISHED.NEXT = 1
+    END
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= UPD.STOCK.POSITION>
+UPD.STOCK.POSITION:
+*** <desc>Update stock.position record</desc>
+
+    ORIG.LAST.SETT.DATE = R.STK.POS<SC.SPK.LAST.SETT.DATE>
+    ORIG.NEXT.SETT.DATE = R.STK.POS<SC.SPK.NEXT.SETT.DATE>
+    IF LAST.SETT.DATE.BROKER > R.STK.POS<SC.SPK.LAST.SETT.DATE> THEN
+        R.STK.POS<SC.SPK.LAST.SETT.DATE> = LAST.SETT.DATE.BROKER
+    END
+    R.STK.POS<SC.SPK.NEXT.SETT.DATE> = NEXT.SETT.DATE
+    IF ORIG.LAST.SETT.DATE = R.STK.POS<SC.SPK.LAST.SETT.DATE> AND ORIG.NEXT.SETT.DATE = R.STK.POS<SC.SPK.NEXT.SETT.DATE> THEN
+* there has been no change so just release the lock.
+        CALL F.RELEASE(FN.SC.STOCK.POSITION,REC.ID,F.SC.STOCK.POSITION)
+    END ELSE
+        CALL F.WRITE(FN.SC.STOCK.POSITION,REC.ID,R.STK.POS)
+    END
+
+    RETURN
+*** </region>
+*------------------------------------------------------------------------------
+*** <region name= GET.SETT.DATES>
+GET.SETT.DATES:
+*** <desc>Get next and last settlement dates</desc>
+
+    FINISHED.NEXT = 0 ; FINISHED.LAST = 0
+    NEXT.SETT.DATE = ''
+    LAST.SETT.DATE.CUST = ''
+    LAST.SETT.DATE.BROKER = ''
+    ALL.DONE = 0
+
+    LOOP
+        REMOVE THIS.FIELD FROM TRANS.ID.LIST SETTING MORE.DATA
+    WHILE THIS.FIELD:MORE.DATA AND ALL.DONE = 0
+        IF PORTFOLIO.SUFFIX NE '777' THEN
+            TRANS.REF = FIELD(THIS.FIELD,'.',11,2)
+        END ELSE
+            TRANS.REF = THIS.FIELD
+        END
+        R.SECURITY.TRANS = ''
+        YERR = ''
+        CALL F.READ(FN.SECURITY.TRANS,TRANS.REF,R.SECURITY.TRANS,F.SECURITY.TRANS,YERR)
+        VALUE.DATE = R.SECURITY.TRANS<SC.SCT.VALUE.DATE>
+        REVERSAL.FLAG = R.SECURITY.TRANS<SC.SCT.REVERSAL.DATE>
+        REF.NO.SEQUENCE = R.SECURITY.TRANS<SC.SCT.REF.NO.SEQUENCE>
+        BEGIN CASE
+        CASE REVERSAL.FLAG NE ''
+* do nothing,
+
+        CASE VALUE.DATE >= NEXT.DATE
+* If value date is greater than today process NEXT.SETT.DATE.
+            GOSUB SET.NEXT.SETT.DATE    ;* Set next settlement date
+
+        CASE 1
+* If value date is lesser than or equal to TODAY process for LAST.SETT.DATE
+            GOSUB GET.LAST.SETT.DATES
+            IF LAST.SETT.DATE.CUST = TODAY AND LAST.SETT.DATE.BROKER = TODAY THEN
+                FINISHED.LAST = 1
+            END
+
+        END CASE
+*
+* Since NEXT.SETT.DATE can have a min value as NEXT.WORKING.DAY and
+* LAST.SETT.DATE can have a max value as TODAY's date , we stop the
+* process once these conditions are satisfied.
+        IF FINISHED.NEXT AND FINISHED.LAST THEN
+            ALL.DONE = 1
+        END
+    REPEAT
+
+    RETURN
+***</region>
+
+END

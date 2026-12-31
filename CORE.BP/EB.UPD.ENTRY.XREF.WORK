@@ -1,0 +1,302 @@
+*-----------------------------------------------------------------------------
+* <Rating>-20</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE EB.UPD.ENTRY.XREF.WORK(ENTRY.TYPE, ENTRY.ID, ENTRY.REC, PROCESSING.DATE, CONTRACT.BAL.ID, CONSOL.KEY, ASSET.TYPE.CCY, MAT.DATE)
+*
+** For P&L it will also update the PROFIT.LOSS.WORK file and
+** CATEG.ACTIVITY work file
+** For SPEC.ENTRY it will update the RE.CONSOL.SPEC.ENT.KEY.WORK file
+** For accounts it will update ACCT.STMT.ENTRY for pending statements
+** Details:
+**    ENTRY.TYPE IN - Stmt, Categ or Re spec entry
+**              <2> - May contain a REV value to indicate the the entry is from a CRB reversal
+**                    process (e.g. recreate of P&L) or REGEN value.
+**                    in these cases we only need to update RE.CONSOL.PROFIT.FILE
+**    ENTRY.ID   IN - Allocated entry key
+**    ENTRY.REC  IN - Entry record
+**    PROCESSING.DATE IN - Date that the system will process the entry
+**    CONTRACT.BAL.ID  IN - ID of the related contract
+**    CONSOL.KEY IN - The consol key related to the entry
+**    ASSET.TYPE.CCY IN - The asset type for S and R types , Currency for P&L
+**    MAT.DATE   IN - The maturity date for R types
+*
+*-----------------------------------------------------------------------------
+*
+*
+* 01/12/04 - EN_10002375
+*            New routine
+*
+* 15/02/05 - EN_10002428
+*            Update RE.SPEC.ENT.KEY.WORK when entry type is 'R'
+*            Add update of RE.STMT.ENT.KEY.WORK for type 'S'
+*
+* 29/03/05 - EN_10002464
+*            Update CATEG.ENT.ACTIVIY and RE.CONSOL.PROFIT.WORK
+*            when entry type is 'C'
+*
+* 27/06/05 - BG_100008958
+*            Consolidated entries update xref files every time the
+*            record is changed.
+*
+* 30/06/05 - BG_100009003
+*            Consolidated entries still updating xref files
+*
+* 22/05/06 - EN_10002915
+*            For REGEN process we need no to update CATEG.ENT.ACTIVITY.
+*            So changes were done to update only RE.CONSOL.PROFIT.WORK file.
+*
+* 17/10/06 - BG_100012257
+*            Update work files with out session number if indicator is set.
+*
+* 01/10/06 - BG_100012339
+*            Don't update ACCT.ACTIVITY is ENTRY.REC. is null
+*
+* 13/12/06 - BG_100012565
+*            Changes done to avoid locking for CATEG.ENT.ACTIVITY in IC.COB job
+*
+*
+* 08/06/10 - Task 52321
+*            Performance changes-Remove explicit OPF in the routines as F.READ will do.
+*
+* 24/01/11 - Enhancement 42594 / Task 123845
+*            Update the file CATEG.ENT.ACTIVITY, only when the field UPDATE.PL.ACTIVITY of
+*            ACCOUNT.PARAMETER is set.
+*
+* 11/04/11 - CI_10073052
+*            Changes made to explicitly release the lock for the previous seq number
+*            records.
+*
+* 09/08/2011 - ENHANCEMENT 211041 / TASK 211313
+*              ACCT.ENT.TODAY and STMT.VAL.ENTRY update and merger for high volume accounts
+*-----------------------------------------------------------------------------
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.STMT.ENTRY
+    $INSERT I_F.CATEG.ENTRY
+    $INSERT I_F.ACCOUNT.PARAMETER
+    $INSERT I_F.CONSOLIDATE.COND
+*-----------------------------------------------------------------------------
+
+    GOSUB INITIALISE
+    IF (ENTRY.TYPE = "S" OR ENTRY.TYPE = 'R'  OR ENTRY.TYPE = 'C') AND NOT(UPDATE.OF.XREF)  THEN
+        GOSUB UPDATE.PROFIT.LOSS.WORK   ;* Probably need to move these
+        GOSUB UPDATE.SPEC.ENT.KEY.WORK  ;* Into a separate routine if keys are consolidated
+    END
+    IF ENTRY.TYPE = "S" AND ENTRY.REC # '' THEN
+        GOSUB UPDATE.ACCT.ACTIVITY      ;* Accounts only
+    END
+
+    RETURN
+
+*---------------------------------------------------------------------------
+INITIALISE:
+*==========
+    REGEN.IND = ''
+    REV.IND = ''
+    IF ENTRY.TYPE<2> THEN
+        IF ENTRY.TYPE<2> EQ 'REGEN' THEN
+            REGEN.IND = ENTRY.TYPE<2>
+        END ELSE
+            REV.IND = ENTRY.TYPE<2>
+        END
+    END
+    HVT.ACCOUNT.ID = ENTRY.ID<2>
+    ENTRY.ID = ENTRY.ID<1>
+    UPDATE.OF.XREF = ENTRY.TYPE<3>
+    UPD.WITHOUT.SESSION = ENTRY.TYPE<4>
+    ENTRY.TYPE = ENTRY.TYPE<1>
+    F.WORK.FILE = ''
+    BEGIN CASE
+        CASE ENTRY.TYPE = "C"
+            FN.CATEG.ENT.ACTIVITY = "F.CATEG.ENT.ACTIVITY"
+            F.CATEG.ENT.ACTIVITY = ''
+
+            F.RE.CONSOL.PROFIT.WORK = ''
+            FN.RE.CONSOL.PROFIT.WORK = "F.RE.CONSOL.PROFIT.WORK"
+
+            CALL CACHE.READ("F.CONSOLIDATE.COND", "PROFIT&LOSS", R.CONSOLIDATE.COND, "")
+
+        CASE ENTRY.TYPE = "S"
+            FN.RE.STMT.ENT.KEY.WORK = 'F.RE.STMT.ENT.KEY.WORK'
+            F.RE.STMT.ENT.KEY.WORK = ''
+
+            CALL CACHE.READ("F.CONSOLIDATE.COND", "ASSET&LIAB", R.CONSOLIDATE.COND, "")
+
+        CASE ENTRY.TYPE = "R"
+            FN.RE.SPEC.ENT.KEY.WORK = 'F.RE.SPEC.ENT.KEY.WORK'
+            F.RE.SPEC.ENT.KEY.WORK = ''
+
+            CALL CACHE.READ("F.CONSOLIDATE.COND", "ASSET&LIAB", R.CONSOLIDATE.COND, "")
+
+    END CASE
+
+    TERMNO = ABS(TNO)
+    MAX.REC = 200   ;* Number of splits for RE.CONSOL.PROFIT
+
+    RETURN
+
+*---------------------------------------------------------------------------
+UPDATE.PROFIT.LOSS.WORK:
+*=======================
+** Update the P&L work records here if required by parameter
+** Records are split every 200 to keep them small
+*
+    IF ENTRY.TYPE = "C" THEN
+        PL.CATEG = ENTRY.REC<AC.STE.PL.CATEGORY>
+        ASSET.TYPE.CCY = ENTRY.REC<AC.STE.CURRENCY>
+        IF ASSET.TYPE.CCY = '' THEN
+            ASSET.TYPE.CCY = LCCY
+        END
+
+        IF R.CONSOLIDATE.COND<RE.CON.UPDT.CONSOL.PROFIT> <> 'NONE' THEN
+            IF R.CONSOLIDATE.COND<RE.CON.CATEG.START> THEN
+                GOSUB CHECK.CONSOLIDATE.COND ; * Check COND for category's ranges
+            END ELSE
+                IN.RANGE = 1
+            END
+
+            IF IN.RANGE THEN
+                IF UPD.WITHOUT.SESSION THEN
+                    MAIN.ID = CONSOL.KEY:"*":ASSET.TYPE.CCY:"**":PROCESSING.DATE:"*"
+                END ELSE
+                    MAIN.ID = CONSOL.KEY:"*":ASSET.TYPE.CCY:"**":PROCESSING.DATE:"*":TERMNO
+                END
+                SEP = ";"     ;* Separator for split records
+                FN.CATEG.XREF.FILE = FN.RE.CONSOL.PROFIT.WORK
+                F.CATEG.XREF.FILE = F.RE.CONSOL.PROFIT.WORK
+                GOSUB UPDATE.XREF
+            END
+        END
+        *
+        ** Update the CATEG.ENT.ACTIVITY records here
+        ** Not required for reversed P&L movements these are only requried
+        ** for the RE.CONSOL.PROFIT file
+        *
+        IF R.ACCOUNT.PARAMETER<AC.PAR.UPDATE.PL.ACTIVITY> EQ 'YES' AND NOT(REV.IND) AND NOT(REGEN.IND) THEN
+            MAIN.ID = PL.CATEG:".":PROCESSING.DATE:".":ID.COMPANY:".":TERMNO
+            SEP = ";"
+            FN.CATEG.XREF.FILE = FN.CATEG.ENT.ACTIVITY
+            F.CATEG.XREF.FILE = F.CATEG.ENT.ACTIVITY
+            GOSUB UPDATE.XREF
+        END
+    END
+
+    RETURN
+
+*-----------------------------------------------------------------------------------------------
+UPDATE.XREF:
+*===========
+** The same code structure can update RE.CONSOL.PROFIT.WORK and CATEG.ENT.ACTIVITY
+** and RE.CONSOL.SPEC.ENT.KEY.WORK
+** both hold key details split every 200 ids in a main record by user number
+*
+    WORK.ID = MAIN.ID         ;* Initial starting record
+    R.WORK = ''
+    CALL F.READU(FN.CATEG.XREF.FILE, WORK.ID, R.WORK, F.CATEG.XREF.FILE, "","")
+    IF R.WORK NE '' THEN
+
+        SEQ.NO = R.WORK<1>    ;* Number of splits to date
+        IF SEQ.NO THEN        ;* Update a split record
+            WORK.ID = MAIN.ID:SEP:SEQ.NO
+            SEQ.REC = ''
+            CALL F.READU(FN.CATEG.XREF.FILE, WORK.ID, SEQ.REC, F.CATEG.XREF.FILE, "", "")
+        END ELSE
+            SEQ.REC = R.WORK
+        END
+        IF DCOUNT(SEQ.REC,FM) GE MAX.REC THEN     ;* Create a new sequence to be used for the NEXT update
+            SEQ.NO += 1
+            R.WORK<1> = SEQ.NO
+            CALL F.WRITE(FN.CATEG.XREF.FILE, MAIN.ID, R.WORK)
+            SEQ.REC = ''
+            CALL F.RELEASE(FN.CATEG.XREF.FILE,WORK.ID,F.CATEG.XREF.FILE)   ;* Released the previous seq. number WORK.ID
+            WORK.ID = MAIN.ID:SEP:SEQ.NO
+        END
+        R.WORK = SEQ.REC      ;* Now ready to update the current sequence record
+    END ELSE        ;* First time create new record
+        R.WORK<1> = "0"       ;* Always the number of splits
+    END
+    IF REV.IND THEN ;* Store the backed out record with a reversal indicatore appended to the key
+        ADD.ID = ENTRY.ID:"*":REV.IND
+    END ELSE
+        ADD.ID = ENTRY.ID
+    END
+    R.WORK<-1> = ADD.ID       ;* Append to the latest record and write back
+    CALL F.WRITE(FN.CATEG.XREF.FILE, WORK.ID, R.WORK)
+    IF MAIN.ID # WORK.ID THEN
+        CALL F.RELEASE(FN.CATEG.XREF.FILE,MAIN.ID,F.CATEG.XREF.FILE)
+    END
+
+    RETURN
+
+*----------------------------------------------------------------------------------------------
+UPDATE.SPEC.ENT.KEY.WORK:
+*========================
+** For special entries update the Spec ent key work file
+** Used to build a historic link to entries by date and type
+*
+    BEGIN CASE
+
+        CASE ENTRY.TYPE = 'R'
+            IF R.CONSOLIDATE.COND<RE.CON.UPDT.CONSOL.PROFIT> <> 'NONE' THEN
+                IF UPD.WITHOUT.SESSION THEN
+                    MAIN.ID = CONSOL.KEY:"*":ASSET.TYPE.CCY:"*":PROCESSING.DATE:"*"
+                END ELSE
+                    MAIN.ID = CONSOL.KEY:"*":ASSET.TYPE.CCY:"*":PROCESSING.DATE:"*":TERMNO
+                END
+                SEP = "."
+                FN.CATEG.XREF.FILE = FN.RE.SPEC.ENT.KEY.WORK
+                F.CATEG.XREF.FILE = F.RE.SPEC.ENT.KEY.WORK
+                GOSUB UPDATE.XREF
+            END
+
+        CASE ENTRY.TYPE = 'S'
+            IF R.CONSOLIDATE.COND<RE.CON.UPDT.CONSOL.PROFIT> <> 'NONE' THEN
+                IF UPD.WITHOUT.SESSION THEN
+                    MAIN.ID = CONSOL.KEY:"*":ASSET.TYPE.CCY:"*":PROCESSING.DATE:"*"
+                END ELSE
+                    MAIN.ID = CONSOL.KEY:"*":ASSET.TYPE.CCY:"*":PROCESSING.DATE:"*":TERMNO
+                END
+                SEP = "."
+                FN.CATEG.XREF.FILE = FN.RE.STMT.ENT.KEY.WORK
+                F.CATEG.XREF.FILE = F.RE.STMT.ENT.KEY.WORK
+                GOSUB UPDATE.XREF
+            END
+
+    END CASE
+
+    RETURN
+
+*---------------------------------------------------------------------------------------------
+UPDATE.ACCT.ACTIVITY:
+*====================
+
+    IF ENTRY.TYPE = "S" THEN
+        ENTRY.ID<2> = HVT.ACCOUNT.ID
+        CALL EB.UPDATE.AC.XREF(ENTRY.ID, ENTRY.REC, PROCESSING.DATE)
+    END
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+*** <region name= CHECK.CONSOLIDATE.COND>
+CHECK.CONSOLIDATE.COND:
+*======================
+** See if we need to update this at all - check the category range
+** on CONSOLIDATE.COND
+*
+    IN.RANGE = ''
+    LOCATE PL.CATEG IN R.CONSOLIDATE.COND<RE.CON.CATEG.START,1> BY "AL" SETTING CAT.POS THEN
+        IN.RANGE = 1        ;* Specifically requested
+    END ELSE
+        IF CAT.POS GT 1 THEN
+            IF PL.CATEG LE R.CONSOLIDATE.COND<RE.CON.CATEG.END,CAT.POS-1> AND PL.CATEG GE R.CONSOLIDATE.COND<RE.CON.CATEG.START,CAT.POS-1> THEN
+                IN.RANGE = 1
+            END
+        END
+    END
+
+    RETURN
+
+*** </region>
+    END
+

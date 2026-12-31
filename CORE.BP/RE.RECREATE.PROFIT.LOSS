@@ -1,0 +1,320 @@
+*-----------------------------------------------------------------------------
+* <Rating>-166</Rating>
+*-----------------------------------------------------------------------------
+* Version 33 07/06/01  GLOBUS Release No. 200512 09/12/05
+* Version 9.49.2 released on 07/04/90
+
+    SUBROUTINE RE.RECREATE.PROFIT.LOSS(ID)
+*-----------------------------------------------------------------------------
+* Re-create Profit & Loss entries
+*
+* Modification log:
+* -----------------
+* 16/05/06 - GLOBUS_EN_10002915
+*            The REGEN procees for P&L has been multithreaded.
+*
+* 20/08/06 - EN_10003043 / REF:SAR-2006-05-30-0001
+*            Remove the reference of RE.OLD.CONSOL.KEY
+*
+* 28/09/07 - CI_10051623 / REF:HD0716878
+*            P&L CRF records were not recreated after regen of CRF base
+*
+* 02/04/09 - CI_10061847
+*            The AL component in the CPL key is not formed as CAL key
+*            is not generated for the LD commitment contract.
+**
+* 3/6/09  - CI_10063375
+*           Inputting  CONSOLIDATE.COND applications PROFIT&LOSS record when we specify the CRF
+*           key contains CUSTOMER application @ID then we inputting the fields CONSOL.ON.FILE,
+*           CONSOL.ON.FIELD and CONSOL.START An error message "Array subscript out of range" is produced.
+*           CROSS COMPILATION   I_GOSUB.RE.GEN.PL.KEY
+*
+* 26/06/09 - EN_10004040 Ref: SAR-2008-09-18-0003
+*            Multi GAAP Reporting.
+*            To remove hard coding of CPL key prefix and its retrieved from pos.type record.
+*
+* 30/06/09 - EN_10004178 / Ref : SAR-2009-04-20-0001.
+*            PL key generation to be independent of AL consol key update in ECB.
+*
+* 08/09/09 - CI_10066030
+*            Skip the updation of RE.CONSOL.PROFIT.WORK from here, so that dummy
+*            categ entries with TRANS.REFERENCE starts with "SESSION" will be raised
+*            during EOD.CRF.PL.UPDATE for the corresponding amount.
+*
+* 18/11/2010 - DEFECT 100890 /TASK 109038
+*              Performance changes on PL key regeneration for P&L products.
+*
+* 25/04/2011 - DEFECT 126613 / TASK 178659
+*              Changes done to pick the PROCESSING.DATE from the contingent profit categ entry.
+*-----------------------------------------------------------------------------
+
+*** <region name= Insert File>
+
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.CONSOLIDATE.COND
+    $INSERT I_F.CATEG.ENTRY
+    $INSERT I_F.COMPANY
+    $INSERT I_F.USER
+    $INSERT I_F.STMT.ENTRY
+    $INSERT I_F.CUSTOMER
+    $INSERT I_F.EU.PARAMETER
+    $INSERT I_RE.INIT.COMMON
+    $INSERT I_F.DEALER.DESK
+    $INSERT I_BATCH.FILES
+    $INSERT I_RE.RECREATE.CRF.COMMON
+    $INSERT I_F.EB.CONTRACT.BALANCES
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= Main>
+    ENTRY.ID = ""
+    ENTRY.REC = ''
+    CONSOL.KEY = ''
+    Y.PROD = CONTROL.LIST<1,1>['-',2,1]
+    BEGIN CASE
+        CASE Y.PROD = 'PL'
+            GOSUB PROCESS.PL
+        CASE Y.PROD = 'RAISE.EU.ADJ'
+            GOSUB RAISE.EU.ADJUSTMENT
+    END CASE
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= PROCESS.PL>
+PROCESS.PL:
+*----------
+    CATEG.ENT.ACTIVITY.ID = ID
+
+    CATEG.MTH.REC = ''
+    YERR = ''
+    CALL F.READ('F.CATEG.ENT.ACTIVITY',CATEG.ENT.ACTIVITY.ID,CATEG.MTH.REC,F.CATEG.ENT.ACTIVITY,YERR)
+
+    IF CATEG.MTH.REC THEN
+        GOSUB UPDATE.PL.CRF
+    END
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= UPDATE.PL.CRF>
+UPDATE.PL.CRF:
+*-------------
+*-- Process through the list of Categ entry ids
+
+    YPREV.CHECK = ""
+    LOOP
+        REMOVE CATEG.ENTRY.ID FROM CATEG.MTH.REC SETTING YDELIM2
+    UNTIL CATEG.ENTRY.ID = "" DO
+        IF LEN(CATEG.ENTRY.ID) LE 5 THEN
+            * Sequence part in CATEG.ENT.ACTIVITY
+            CONTINUE
+        END
+        R.CATEG.ENTRY = ""
+        YERR = ''
+        CALL F.READU(FN.CATEG.ENTRY, CATEG.ENTRY.ID,R.CATEG.ENTRY,F.CATEG.ENTRY,YERR,"")
+
+        IF CATEG.ENTRY.ID[1,2] EQ 'C!' THEN
+
+            DETAILED.IDS = "" ; DETAILED.ENTRIES = ""
+            TYPE = CATEG.ENTRY.ID[1,1]
+            CALL EB.GET.ENTRY.DETAILS(CATEG.ENTRY.ID, R.CATEG.ENTRY, TYPE, DETAILED.IDS, DETAILED.ENTRIES)
+            GOSUB PROCESS.NET.ENTRY     ;* Process net entries
+        END ELSE
+            *
+            *-- For contracts like LD COMMITMENT no CAL will be generated, for this case during regeneration of PL key
+            *-- the AL components will be missing. So generate CAL now and it will be passed to generate CPL key.
+            GOSUB GEN.CAL.IF.NOT.PRESENT
+            *
+            ENTRY.REC = R.CATEG.ENTRY   ;* Assign the entry record to be passed for PL key generation.
+            CATEG.CODE = R.CATEG.ENTRY<AC.CAT.PL.CATEGORY>
+            ENTRY.ID = CATEG.ENTRY.ID
+
+            *--         Now ensure we are processing for the right company
+            IF R.CATEG.ENTRY<AC.CAT.COMPANY.CODE> EQ ID.COMPANY THEN  ;* Not last year's PL
+                GOSUB PROCESS.CATEG.ENTRY         ;* Process each CATEG.ENTRY here
+            END ELSE
+                CALL F.RELEASE(FN.CATEG.ENTRY,CATEG.ENTRY.ID,F.CATEG.ENTRY)
+            END
+        END
+    REPEAT
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= PROCESS.NET.ENTRY>
+PROCESS.NET.ENTRY:
+*** <desc>Process net entries</desc>
+
+*--   Now ensure we are processing for the right company
+    IF R.CATEG.ENTRY<AC.CAT.COMPANY.CODE> NE ID.COMPANY THEN          ;* Not last year's PL
+        CALL F.RELEASE(FN.CATEG.ENTRY,CATEG.ENTRY.ID,F.CATEG.ENTRY)
+        RETURN
+    END
+
+    R.CATEG.ENTRY.SAVE = R.CATEG.ENTRY
+    DETAILED.IDS = DETAILED.IDS         ;* Reset pointers!!!
+    CE.CNT = 0
+    LOOP
+        REMOVE CATEG.ENTRY.DETAIL.ID FROM DETAILED.IDS SETTING CED.POS
+    WHILE CATEG.ENTRY.DETAIL.ID:CED.POS
+        CE.CNT += 1
+        R.CATEG.ENTRY.DETAIL = RAISE(DETAILED.ENTRIES<CE.CNT>)
+
+        ENTRY.REC = R.CATEG.ENTRY.DETAIL          ;* Assign the entry record to be passed for PL key generation.
+
+        CATEG.CODE = R.CATEG.ENTRY.DETAIL<AC.CAT.PL.CATEGORY>
+        ENTRY.ID = CATEG.ENTRY.DETAIL.ID
+        GOSUB GEN.PL.KEY
+        R.CATEG.ENTRY.DETAIL<AC.CAT.CONSOL.KEY> = CONSOL.KEY    ;* Put key back on entry
+        CALL F.WRITE(FN.CATEG.ENTRY.DETAIL,CATEG.ENTRY.DETAIL.ID,R.CATEG.ENTRY.DETAIL)
+
+        R.CATEG.ENTRY = R.CATEG.ENTRY.DETAIL
+        GOSUB UPD.CONSOL.UPDATE.WORK    ;* Updates PL.CONSOL.UPDATE.WORK file
+    REPEAT
+
+    IF CONSOL.KEY THEN
+        R.CATEG.ENTRY.SAVE<AC.CAT.CONSOL.KEY> = CONSOL.KEY      ;* Put key back on entry
+        CALL F.WRITE(FN.CATEG.ENTRY,CATEG.ENTRY.ID,R.CATEG.ENTRY.SAVE)
+    END
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= PROCESS.CATEG.ENTRY>
+PROCESS.CATEG.ENTRY:
+*** <desc>Process each CATEG.ENTRY here</desc>
+
+    GOSUB GEN.PL.KEY
+    R.CATEG.ENTRY<AC.CAT.CONSOL.KEY> = CONSOL.KEY ;* Put key back on entry
+    CALL F.WRITE(FN.CATEG.ENTRY,CATEG.ENTRY.ID,R.CATEG.ENTRY)
+    GOSUB UPD.CONSOL.UPDATE.WORK    ;* Updates PL.CONSOL.UPDATE.WORK file
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= UPD.CONSOL.UPDATE.WORK>
+UPD.CONSOL.UPDATE.WORK:
+*---------------------
+*** <desc>Updates PL.CONSOL.UPDATE.WORK file</desc>
+    ASSET.TYPE.CCY = R.CATEG.ENTRY<AC.CAT.CURRENCY>         ;* Currency of movement
+    IF ASSET.TYPE.CCY = "" THEN
+        ASSET.TYPE.CCY = LCCY ;* Default is local
+    END
+    ENTRY.TYPE = 'C'
+
+* Y.PL.PREFIXES.LIST common veriable is pupulated in the RE.GEN.PL.KEY, called before this para
+
+    POSITION.TYPE = R.CATEG.ENTRY<AC.STE.POSITION.TYPE>
+
+* Retrieve the Position type record.
+    LOCATE POSITION.TYPE IN Y.PL.PREFIXES.LIST<1,1> SETTING PL.POS ELSE
+        TEXT = "RE-FX.POS.TYPE.MISS":FM:POSITION.TYPE
+        GOSUB FATAL.ERROR
+    END
+
+    ENTRY.SYSTEM.ID = R.CATEG.ENTRY<AC.STE.SYSTEM.ID>
+    IF ENTRY.SYSTEM.ID[2] = "BL" AND LEN(ENTRY.SYSTEM.ID) > 2 THEN     ;* Self balancing
+        ENTRY.SYSTEM.ID = ENTRY.SYSTEM.ID[1, LEN(ENTRY.SYSTEM.ID)-2]
+    END
+
+    BEGIN CASE
+        CASE R.CATEG.ENTRY<AC.CAT.SUSPNSE.VALUE.DATE> ; * Future processing date real PL entry
+            PROCESSING.DATE = R.CATEG.ENTRY<AC.CAT.SUSPNSE.VALUE.DATE>
+        CASE ENTRY.SYSTEM.ID MATCHES Y.PL.PREFIXES.LIST<3,PL.POS> ;* contingent PL
+            PROCESSING.DATE = R.CATEG.ENTRY<AC.CAT.VALUE.DATE>
+        CASE 1
+            PROCESSING.DATE = R.CATEG.ENTRY<AC.CAT.BOOKING.DATE>
+    END CASE
+
+    CALL EB.UPD.CONSOL.UPDATE.WORK(ENTRY.TYPE, CATEG.ENTRY.ID, R.CATEG.ENTRY, PROCESSING.DATE, '', CONSOL.KEY, ASSET.TYPE.CCY, '')
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= RAISE.EU.ADJUSTMENT>
+***
+RAISE.EU.ADJUSTMENT:
+*------------------
+*-- If the local currency has been modified there may be a difference between
+*-- the pre and post local ccy totals due to rounding when converting entries
+*-- and the consoldated figures
+
+    LOCATE 'EU' IN R.COMPANY(EB.COM.APPLICATIONS)<1,1> SETTING EUPOS THEN
+        F.EU.PARAMETER = ''
+        CALL OPF('F.EU.PARAMETER', F.EU.PARAMETER)
+
+        R.EU.PARAMETER = ''
+        CALL F.READU("F.EU.PARAMETER", ID.COMPANY, R.EU.PARAMETER, F.EU.PARAMETER, "", "")
+        IF R.EU.PARAMETER<EUP.AL.CCY> THEN
+
+            CO.CODE = ID.COMPANY
+            CALL EU.STORE.PL.DETS('RECREATE', CO.CODE, R.EU.PARAMETER)
+
+            BEF.AMT = R.EU.PARAMETER<EUP.ORIG.PL.BAL,1>     ;* Latest always 1st
+            AFT.AMT = R.EU.PARAMETER<EUP.REBUILD.PL.BAL,1>
+
+            ADJUST.AMT = BEF.AMT - AFT.AMT
+            INS ADJUST.AMT BEFORE R.EU.PARAMETER<EUP.PL.ADJUST.AMT,1>
+            CALL F.WRITE('F.EU.PARAMETER', ID.COMPANY, R.EU.PARAMETER)
+
+            IF ADJUST.AMT THEN
+                YR.ENTRY = ''
+                YR.ENTRY<AC.STE.ACCOUNT.NUMBER> = LCCY:R.EU.PARAMETER<EUP.CONV.LCY.SUSP.CAT>:'0001'
+                YR.ENTRY<AC.STE.COMPANY.CODE> = ID.COMPANY
+                YR.ENTRY<AC.STE.TRANSACTION.CODE> = R.EU.PARAMETER<EUP.CONV.LCY.TXN.CODE>
+                YR.ENTRY<AC.STE.CURRENCY> = LCCY
+                YR.ENTRY<AC.STE.PRODUCT.CATEGORY> = R.EU.PARAMETER<EUP.CONV.LCY.SUSP.CAT>
+                YR.ENTRY<AC.STE.BOOKING.DATE> = TODAY
+                YR.ENTRY<AC.STE.AMOUNT.LCY> = ADJUST.AMT
+                YR.ENTRY<AC.STE.SYSTEM.ID> = 'RV'
+                YR.ENTRY<AC.STE.NARRATIVE> = 'P&L RECREATE ADJUSTMENT'
+                YR.ENTRY<AC.STE.TRANS.REFERENCE> = 'PL-RECREATE-':TODAY
+
+                YR.MULTI.STMT = LOWER(YR.ENTRY)
+                ACC.TYPE = 'SAO':FM:FM:'UPDATE.ACTIVITY'
+                CALL EB.ACCOUNTING('PL', ACC.TYPE, YR.MULTI.STMT, '')
+            END
+        END ELSE
+            CALL F.RELEASE('F.EU.PARAMETER', ID.COMPANY, F.EU.PARAMETER)
+        END
+    END
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+GEN.PL.KEY:
+*----------
+    ERROR.MESS = ""
+*
+*-- Passed CONSOL.KEY contain the CAL key generated now, if its not present in ECB.
+*-- The CPL key generated will be returned in the same variable CONSOL.KEY.
+*
+    CALL RE.GEN.PL.KEY(ENTRY.ID,ENTRY.REC,"",CONSOL.KEY,ERROR.MESS)
+    RETURN
+*------------------------------------------------------------------------------
+GEN.CAL.IF.NOT.PRESENT:
+*---------------------
+    BALANCES.ID = R.CATEG.ENTRY<AC.CAT.OUR.REFERENCE>       ;* Expected to be executed only on the first cob
+    R.CONTRACT.BALANCES = ''
+    CALL F.READ('F.EB.CONTRACT.BALANCES', BALANCES.ID, R.CONTRACT.BALANCES, F.EB.CONTRACT.BALANCES,'')
+    CONSOL.KEY = R.CONTRACT.BALANCES<ECB.CONSOL.KEY>
+    APPLIC.ID = R.CONTRACT.BALANCES<ECB.PRODUCT>
+    IF NOT(R.CONTRACT.BALANCES<ECB.CONSOL.KEY>) AND APPLIC.ID THEN
+        CALL RE.GEN.AL.KEY(APPLIC.ID,"",R.CONTRACT.BALANCES,BALANCES.ID,CONSOL.KEY,"")
+    END
+    RETURN
+*-----------------------------------------------------------------------------
+FATAL.ERROR:
+*-----------
+    TEXT = E ; CALL FATAL.ERROR("RE.RECREATE.PROFIT.LOSS")
+
+    END
+

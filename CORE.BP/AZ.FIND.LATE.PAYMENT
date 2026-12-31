@@ -1,0 +1,574 @@
+* Version n dd/mm/yy  GLOBUS Release No. G12.1.00 30/10/01
+*-----------------------------------------------------------------------------
+* <Rating>-76</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE AZ.FIND.LATE.PAYMENT(ACCT.ID)
+
+* This is the batch programs for finding the deferred payment in case of
+* recurring deposits and if the number of late payments exceeds the
+* tolerance specified in AZ.PRODUCT.PARAMETER then a penalty charge
+* is collected .It updates the AZ.PENAL.CHARGE for the penalty amount
+* to be applied due to deferred charges .
+
+***********************************************************
+* MODIFICATIONS
+
+* 28/01/2002 - CI_10000718
+* Process the contract even for holidays .
+* 28/08/02 - CI_10003366
+*            When PENALTY.COLL.AT is null AZ.PENAL.CHARGE is updated
+*            without PEN.DATE.So Penal charges are not calculated
+*            properly
+*
+* 30/11/03 - EN_10002091
+*            Setting field EXCEEDS TOLERANCE to yes is now based
+*            on the field BONUS.ON.ARREARS.
+*
+* 05/12/03 - EN_10002101
+*            Extending of Maturity Date based on EXTEND.MAT.DATE field in APP.
+*            and Changes done for processing the ACCOUNT.IDS thru CONTROL.LIST.
+*
+* 31/01/04 - EN_10002139
+*            Company level parameters in a MB environment.
+*            Used EB.READ.PARAMETER routine to read the AZ.PRODUCT.PARAMETER file
+*
+* 22/03/04 - BG_100006496
+*            Call a new routine, It use to write a schedules record in AZ.SCHEDULES.HIST file
+*
+* 25/03/04 - BG_100007665
+*            When penal charge is applied on missing the payment, the charges has to be taken
+*            from the repay account, instead of debiting the AZ ACCOUNT.
+*
+* 10/02/05 - CI_10027257
+*            Bonus payment is not credited to nominated account, when payments have been missed.
+*
+* 21/02/05 - CI_10027573
+*            Dont write AZ.ACCOUNT to AZ.ACCOUNT$HIS during schedule cycling.
+*            Use  F.WRITE to update the AZ.ACCOUNT record with scheduled frequency date.
+*
+* 18/11/05 - CI_10036557
+*            Variable PEN.AMT is initialised.
+*
+* 22/11/05 - CI_10036650
+*            Eventhough there is no defaulted installments the AZS>EXCEED.TOLERANCE is updated as 'Y'.
+*            The same has been corrected now.
+*
+* 20/04/07 - EN_10003299
+*            Penalty information is now moved from AZ.PENAL.CHARGE to AZ.ACCT.BAL. So,
+*            AZ.UPDATE.ACCT.BAL is called to insert penalty details for the payment defaults.
+*            SAR Ref: SAR-2005-02-10-0002
+*
+* 17/05/07 - For every charge code, one FT on HLD has to be created when needed.
+*
+* 26/06/07 - EN_10003402
+*            When B,I & N schedules exist on a date, ACT.I.AMT is added to B.AMOUNTS to check against
+*            the Working Balance to find the defaulting of payment. As interest is paid out due to N schedule,
+*            Working balance is always less than B.AMOUNTS + ACT.I.AMT thus resulting in the honoured payment
+*            is wrongly treated as defaulted.
+*            SAR Ref:SAR-2006-10-19-0004
+*
+* 27/05/11 - Task: 216893
+*            Defect: 215282 & Ref: PACS00063035
+*            AZ.SCHEDULES file LAST.PAY.DATE & AMOUNT.DUE fields are updated, even the repayment is processed.
+*
+* 28/05/11 - Enhancement - 182581 / Task- 191536
+*            Moving Balances to ECB from Account Balance Fields.
+**************************************************************
+*
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_AZ.COMMON
+    $INSERT I_F.DATES
+    $INSERT I_F.ACCOUNT
+    $INSERT I_F.AZ.ACCOUNT
+    $INSERT I_F.AZ.PRODUCT.PARAMETER
+    $INSERT I_F.AZ.SCHEDULES
+    $INSERT I_BATCH.FILES     ;** EN_10002101 - S/E
+    $INSERT I_AccountService_WorkingBalance
+
+    EQU TRUE TO 1 ; EQU FALSE TO 0
+    DIFF.AMT = ''   ;*BG_100007665 S/E
+    PEN.AMT = ''    ;*CI_10036557 - S/E
+    Y.PEN.AMT = ''  ;*EN_10003299 - S/E
+    TOT.I.AMT = 0
+*
+PROCESS.DETAILS:
+*---------------
+* EN_10002101 - S
+* CI_10000718 S
+*   PROCESS.DATE = TODAY
+*   PROCESS.DATE = FIELD(LIST.ID.AC.ID,'-',1)
+*   AC.ID = FIELD(LIST.ID.AC.ID,'-',2)
+* CI_10000718 E
+* EN_10002101 - E
+
+    PROCESS.DATE = CONTROL.LIST<1,1>    ;** EN_10002101 - S/E
+
+    GOSUB ACCOUNT.DETAILS
+    GOSUB AZ.ACCOUNT.DETAILS
+    GOSUB APP.DETAILS
+    GOSUB COMPARE.WITH.SCHEDULES
+
+    IF ARREARS THEN
+        GOSUB UPDATE.SCHEDULES
+        GOSUB CHECK.TOLERANCE
+        GOSUB CHECK.PENALTY
+        CALL F.WRITE(FN.AZ.SCHEDULES,ACCT.ID,AZ.SCH.REC)
+        IF EXT.MAT.DATE AND LIAB.TO.PENALTY AND SCH.FREQU THEN
+            GOSUB CHECK.MATURITY.DATE
+        END
+    END
+    RETURN
+*
+COMPARE.WITH.SCHEDULES:
+*----------------------
+* Compare the scheduled balance with the accounts actual working balance
+* to arrive at the arrears amount. If there is a deferred payment then
+* calculate the penalty charges and update AZ.PENAL.CHARGE file.
+* Also update late payment information on AZ.SCHEDULES record.
+
+    TOT.LAST.DUE.AMT = ''
+    B.AMOUNTS = FALSE ; ARREARS = FALSE
+    CALL F.READ(FN.AZ.SCHEDULES,ACCT.ID,AZ.SCH.REC,FV.AZ.SCHEDULES,AZ.SCH.READ.ERR)
+    NO.OF.TIMES = DCOUNT(AZ.SCH.REC<AZ.SLS.DATE>,VM)
+    FOR NO.TIMES = 1 TO NO.OF.TIMES
+        SCH.DATE = AZ.SCH.REC<AZ.SLS.DATE,NO.TIMES>
+        IF SCH.DATE LE PROCESS.DATE THEN          ;*CI_10027257 S/E
+            B.AMOUNTS + = AZ.SCH.REC<AZ.SLS.TYPE.B,NO.TIMES>
+            B.AMOUNTS + = AZ.SCH.REC<AZ.SLS.TYPE.B.SYS,NO.TIMES>      ;* EN_10002091 - S/E
+            * Add ACT.I.AMT amount to the B.AMOUNTS instead of TYPE.I as TYPE.I shows only the projected value, not  ;*CI_10036650 S
+            * the original value, that IC calculates.
+            *
+            IF NOT(INT.LIQ.AC) AND AZ.SCH.REC<AZ.SLS.ACT.I.AMT,NO.TIMES> NE '' THEN
+                TOT.I.AMT += AZ.SCH.REC<AZ.SLS.ACT.I.AMT,NO.TIMES>
+            END
+
+            IF NOT(INT.LIQ.AC) AND AZ.SCH.REC<AZ.SLS.TYPE.N,NO.TIMES> NE '' THEN
+                TOT.I.AMT = 0
+            END
+
+            LAST.B.SCH = SCH.DATE       ;* EN_10002101 - S/E
+        END ELSE
+            IF AZ.SCH.REC<AZ.SLS.TYPE.I,NO.TIMES> AND NOT(AZ.SCH.REC<AZ.SLS.TYPE.P,NO.TIMES>) AND NEXT.CAP.DATE = '' THEN
+                NEXT.CAP.DATE = SCH.DATE
+            END
+            IF AZ.SCH.REC<AZ.SLS.TYPE.I,NO.TIMES> OR AZ.SCH.REC<AZ.SLS.TYPE.B,NO.TIMES> AND NEXT.INSTALL.DATE = '' THEN
+                NEXT.INSTALL.DATE = SCH.DATE
+            END
+        END
+    NEXT NO.TIMES
+* EN_10002091 - S
+    IF MULTI THEN
+        CALL AZ.TOTAL.PRINCIPAL(WORK.BALANCE,ACCT.ID)
+    END
+* EN_10002091 - E
+
+    B.AMOUNTS += TOT.I.AMT
+
+** Find the current period "B" schedule amount and paid "B" schedule amount and then compare that amount to AZ working balance
+    TOT.LAST.DUE.AMT = SUM(AZ.SCH.REC<AZ.SLS.AMOUNT.DUE>)
+    B.AMOUNTS -= TOT.LAST.DUE.AMT
+
+    IF B.AMOUNTS GT WORK.BALANCE THEN
+        ARREARS = TRUE
+    END
+    RETURN
+*
+UPDATE.SCHEDULES:
+*-----------------
+* EN_10002101 - S
+    LOCATE LAST.B.SCH IN AZ.SCH.REC<AZ.SLS.DATE,1> SETTING BPOS THEN
+        AMOUNT.DUE = AZ.SCH.REC<AZ.SLS.TYPE.B,BPOS>
+    END
+* EN_10002101 - E
+    NO.OF.LATE.PAYMENTS = DCOUNT(AZ.SCH.REC<AZ.SLS.LAST.PAY.DATE>,VM)
+    LOCATE PROCESS.DATE IN AZ.SCH.REC<AZ.SLS.LAST.PAY.DATE,1> SETTING AZ.POS ELSE
+        AZ.POS = 0
+    END
+    IF NOT(AZ.POS) THEN
+        NO.OF.LATE.PAYMENTS + = 1
+        AZ.SCH.REC<AZ.SLS.LAST.PAY.DATE,NO.OF.LATE.PAYMENTS> = PROCESS.DATE
+        AZ.SCH.REC<AZ.SLS.AMOUNT.DUE,NO.OF.LATE.PAYMENTS> = AMOUNT.DUE          ;* EN_10002101 - S/E
+    END
+* EN_10002101 - S
+    FOR I = 1 TO NO.OF.LATE.PAYMENTS
+        PEN.AMT +=  AZ.SCH.REC<AZ.SLS.AMOUNT.DUE,I>
+    NEXT I
+* EN_10002101 - E
+    RETURN
+*
+* EN_10002091 - S
+CHECK.TOLERANCE:
+*---------------
+* If BONUS.ON.ARREARS is NULL even if one installment is not paid properly
+* then Bobus will not be given otherwise If BONUS.ON.ARREARS is YES then
+* if no.of Late Payments exceeds Liab.to.Penalty then Bonus will not be given.
+
+* LAST.PAY.DATE in AZ.SCHEDULES will get updated online according to the helptext  ;*CI_10027257 S
+* (which says, this is the date on which the B sch is last honoured). During COB, LAST.PAY.DATE is
+* updated differently, i.e., it is the date on which the payment have been missed. So to credit the
+* bonus to customer account, go by the amount.due field in AZS, instead of LAST.PAY.DATE field.
+*
+* NO.OF.ARREARS = DCOUNT(AZ.SCH.REC<AZ.SLS.LAST.PAY.DATE>,VM)
+    NO.OF.ARREARS = COUNT(EQS(AZ.SCH.REC<AZ.SLS.AMOUNT.DUE>,''),'0')  ;*CI_10027257 S/E
+
+    IF AZ.SCH.REC<AZ.SLS.LAST.PAY.DATE,1> AND NOT(BONUS.ON.ARREARS) THEN
+        AZ.SCH.REC<AZ.SLS.EXCEEDS.TOLERANCE> = 'Y'
+    END
+    IF AZ.SCH.REC<AZ.SLS.LAST.PAY.DATE,1> AND BONUS.ON.ARREARS EQ 'YES' THEN
+        IF LIAB.TO.PENALTY THEN
+            IF NO.OF.ARREARS GT LIAB.TO.PENALTY THEN
+                AZ.SCH.REC<AZ.SLS.EXCEEDS.TOLERANCE> = 'Y'
+            END
+        END ELSE
+            AZ.SCH.REC<AZ.SLS.EXCEEDS.TOLERANCE> = 'Y'
+        END
+    END
+    RETURN
+* EN_10002091 - E
+*
+* EN_10002101 - S
+*-------------------
+CHECK.MATURITY.DATE:
+*-------------------
+* If No.of Late payments is less than Liab.to.Penalty then
+* Extend maturity date for SFX depsoits.
+*
+    IF NO.OF.LATE.PAYMENTS LE LIAB.TO.PENALTY THEN
+        NEW.MAT.DATE = FALSE
+        SAVE.COMI = COMI
+        COMI = MATURITY.DATE:SCH.FREQU
+        CALL CFQ
+        NEW.MAT.DATE = COMI
+        COMI = SAVE.COMI
+        NEW.MAT.DATE = NEW.MAT.DATE[1,8]
+        GOSUB EXTEND.MAT.DATE
+    END ELSE
+        GOSUB PROCESS.RESTRICT
+    END
+    RETURN
+* EN_10002101 - E
+*
+* EN_10002101 - S
+*---------------
+EXTEND.MAT.DATE:
+*---------------
+* Update New Maturity date in AZ Account and Update AZ Schedules
+* for Single, Main and Sub accounts.
+*
+    R.AZ.ACCOUNT<AZ.MATURITY.DATE> = NEW.MAT.DATE
+    IF NOT(ORIG.MAT.DATE) THEN
+        R.AZ.ACCOUNT<AZ.ORIG.MAT.DATE> = MATURITY.DATE
+    END
+*    CALL AZ.AUTH.AND.HIST.WRITE('AZ.ACCOUNT',ACCT.ID,R.AZ.ACCOUNT)  ;*CI_10027573 S
+    CALL F.WRITE(FN.AZ.ACCOUNT,ACCT.ID,R.AZ.ACCOUNT)        ;*CI_10027573 E
+    HIST.ID = ACCT.ID
+    GOSUB WRITE.SCH.HIST
+    IF MULTI THEN
+        GOSUB PROCESS.SUB.ACCT          ;* Rebuild Sub-Accts Schedules
+    END ELSE
+        GOSUB REBUILD.SCHEDULE          ;* Rebuild Main-Acct Schedules
+    END
+    RETURN
+* EN_10002101 - E
+*
+* EN_10002101 - S
+*-----------------
+REBUILD.SCHEDULE:
+*-----------------
+* Rebuild schedules for Single Accts.
+*
+    LOCATE MATURITY.DATE IN AZ.SCH.REC<AZ.SLS.DATE,1> SETTING MPOS THEN
+        AZ.SCH.REC<AZ.SLS.SCHEDULE.BAL,BPOS> -= AZ.SCH.REC<AZ.SLS.TYPE.B,BPOS>
+        AZ.SCH.REC<AZ.SLS.TYPE.B,BPOS> = 0.00
+        AZ.SCH.REC<AZ.SLS.DATE,MPOS> = NEW.MAT.DATE
+        CALL AZ.REBUILD.DEPOSIT.SCHEDULES(ACCT.ID,AZ.SCH.REC,LAST.B.SCH,AC.SCH.REC)
+        IF NOT(AC.SCH.REC) THEN         ;* BG_100006496 - S // It is not rebuild the record, Write the exception log file
+            AC.SCH.REC = AZ.SCH.REC
+            GOSUB EXCEPTION.MESSAGE
+        END
+        AC.SCH.REC<AZ.SLS.CURR.HIST.NO> = YCURR.HIST.NO     ;* BG_100006496 - E Current History number updated in AZ.SCHEDULES file
+        CALL F.WRITE(FN.AZ.SCHEDULES,ACCT.ID,AC.SCH.REC)
+    END
+    RETURN
+* EN_10002101 - E
+*
+* EN_10002101 - S
+*----------------
+PROCESS.SUB.ACCT:
+*----------------
+* When there is missing credit for B schedules then set TYPE.B to zero
+* in Main account schedule and Rebuild schedules for Sub Accts.
+*
+    AZ.SCH.REC<AZ.SLS.TYPE.B,BPOS> = 0.00
+    AZ.SCH.REC<AZ.SLS.CURR.HIST.NO> = YCURR.HIST.NO         ;* BG_100006496 - S/E // Current History number updated in AZ.SCHEDULES file
+    CALL F.WRITE(FN.AZ.SCHEDULES,ACCT.ID,AZ.SCH.REC)
+    IF NOT( SUB.ACCTS.LIST) THEN
+        RETURN
+    END
+    LOOP
+        SUB.AC.ID = '' ; R.AZ.ACCOUNT = '' ; AZ.SCH.REC = ''
+        REMOVE SUB.AC.ID FROM SUB.ACCTS.LIST SETTING SUB.POS
+    WHILE SUB.AC.ID:SUB.POS
+        CALL F.READ(FN.AZ.ACCOUNT,SUB.AC.ID,R.AZ.ACCOUNT,FV.AZ.ACCOUNT,AZ.SUB.ERR)
+        IF R.AZ.ACCOUNT THEN
+            R.AZ.ACCOUNT<AZ.MATURITY.DATE> = NEW.MAT.DATE
+            IF NOT(ORIG.MAT.DATE) THEN
+                R.AZ.ACCOUNT<AZ.ORIG.MAT.DATE> = MATURITY.DATE
+            END
+            CALL AZ.AUTH.AND.HIST.WRITE('AZ.ACCOUNT',SUB.AC.ID,R.AZ.ACCOUNT)
+            CALL F.READ(FN.AZ.SCHEDULES,SUB.AC.ID,AZ.SCH.REC,FV.AZ.SCHEDULES,AZ.SUB.ERR)
+            HIST.ID = SUB.AC.ID
+            GOSUB WRITE.SCH.HIST
+        END
+        LOCATE MATURITY.DATE IN AZ.SCH.REC<AZ.SLS.DATE,1> SETTING MPOS THEN
+            AZ.SCH.REC<AZ.SLS.DATE,MPOS> = NEW.MAT.DATE
+            CALL AZ.REBUILD.DEPOSIT.SCHEDULES(SUB.AC.ID,AZ.SCH.REC,PROCESS.DATE,AC.SCH.REC)
+            IF NOT(AC.SCH.REC) THEN     ;* BG_100006496 - S // It is not rebuild the record, Write the exception log file
+                AC.SCH.REC = AZ.SCH.REC
+                GOSUB EXCEPTION.MESSAGE
+            END
+            AC.SCH.REC<AZ.SLS.CURR.HIST.NO> = YCURR.HIST.NO ;* BG_100006496 - E Current History number updated in AZ.SCHEDULES file
+            CALL F.WRITE(FN.AZ.SCHEDULES,SUB.AC.ID,AC.SCH.REC)
+        END
+    REPEAT
+
+    RETURN
+* EN_10002101 - E
+*
+* EN_10002101 - S
+WRITE.SCH.HIST:
+*--------------
+* Move the existing schedules to Shedules Hist file.
+*
+* BG_100006496 - S
+* Remove the Select Statement for performance Issue
+*    SLS.HIST.REC = '' ; NO.HIS = 0 ; SEQU.NO = '1'
+*    SEL.HIST = 'SELECT ':FN.AZ.SCHEDULES.HIST:' WITH @ID LIKE ':HIST.ID:'-':TODAY:'...'
+*    CALL EB.READLIST(SEL.HIST,SLS.HIST.REC,'',NO.HIS,HIS.ERR)
+*    IF NO.HIS THEN SEQU.NO + = NO.HIS
+*    SLS.HIST.ID = HIST.ID:'-':TODAY:'-':SEQU.NO
+    AZ.SCH.REC<AZ.SLS.NOTES> = 'RESCHEDULED DUE TO CHANGE IN MATURITY DATE'
+*    CALL F.WRITE(FN.AZ.SCHEDULES.HIST,SLS.HIST.ID,AZ.SCH.REC)
+    YCURR.HIST.NO = ''
+    CALL AZ.UPDATE.HIST.FILE(FN.AZ.SCHEDULES.HIST,HIST.ID,AZ.SCH.REC,'SCH',YCURR.HIST.NO)
+* BG_100006496 - E
+    RETURN
+*
+* EN_10002101 - E
+*
+* EN_10002101 - S
+PROCESS.RESTRICT:
+*----------------
+* When there is a missing credits for B schedules and No.of.Late payments
+* exceeds Liab.to.Penalty then set Posting Restict in account.
+*
+    AC.POST.REST = R.ACCOUNT<AC.POSTING.RESTRICT>
+    IF NOT(AC.POST.REST) AND AZ.POST.REST THEN
+        R.ACCOUNT<AC.POSTING.RESTRICT> = AZ.POST.REST
+        CALL AZ.AUTH.AND.HIST.WRITE('F.ACCOUNT',ACCT.ID,R.ACCOUNT)
+    END
+    RETURN
+* EN_10002101 - E
+*
+CHECK.PENALTY:
+*--------------
+* There is a possiblity that Liab to penalty may be null. In such case we
+* have to apply penalty .
+* CI_10000718 S
+*   IF NO.OF.LATE.PAYMENTS GT MAX.TOL.LIMIT THEN
+    IF NOT(LATE.PYMT.FEE.CODES) THEN
+        RETURN      ;* EN_10002091 - S/E
+    END
+    IF (NO.OF.LATE.PAYMENTS GT LIAB.TO.PENALTY ) OR LIAB.TO.PENALTY = '' THEN
+        * CI_10000718 E
+        CROSS.RATE = ''
+        CROSS.CURRENCY = ''
+        DRAWDOWN.CURRENCY = ''
+        T.DATA = LATE.PYMT.FEE.CODES
+        CUST.CONDITION = ''
+        TOTAL.CHARGE.LOCAL = ''
+        TOTAL.CHARGE.FOREIGN = ''
+        CCY.MKT = R.ACCOUNT<AC.CURRENCY.MARKET>
+        CALL CALCULATE.CHARGE (CUSTOMER,
+        PEN.AMT,
+        AC.CCY,
+        CCY.MKT,
+        CROSS.RATE,
+        CROSS.CURRENCY,
+        DRAWDOWN.CURRENCY,
+        T.DATA,
+        CUST.CONDITION,
+        TOTAL.CHARGE.LOCAL,
+        TOTAL.CHARGE.FOREIGN)
+
+        BEGIN CASE
+            CASE PENALTY.COLL.AT = 'IMMEDIATE'
+                PEN.DATE = PROCESS.DATE
+            CASE PENALTY.COLL.AT = 'NEXT-INSTALLMENT'
+                PEN.DATE = NEXT.INSTALL.DATE
+            CASE PENALTY.COLL.AT = 'NEXT-INT-DUE'
+                PEN.DATE = NEXT.CAP.DATE
+            CASE PENALTY.COLL.AT = 'MATURITY'
+                PEN.DATE = MATURITY.DATE
+            CASE PENALTY.COLL.AT = ''       ;* CI_10003366 S
+                PEN.DATE = PROCESS.DATE     ;* CI_10003366 E
+        END CASE
+        GOSUB UPDATE.PENAL.CHARGE
+    END
+    RETURN
+*
+UPDATE.PENAL.CHARGE:
+*-------------------
+*EN_10003299 - S
+    SAVE.ACCT.ID = ACCT.ID
+    IF AC.CCY EQ LCCY THEN
+        Y.PEN.AMT<1> = T.DATA<4>
+    END ELSE
+        Y.PEN.AMT<1> = T.DATA<5>
+    END
+    Y.PEN.AMT<2> = T.DATA<1>
+    DIFF.AMT<4> = Y.PEN.AMT<1>
+*EN_10003299 - E
+
+    IF REPAY.ACCT THEN        ;*Debit the charges from Repay acct instead of debiting from the AZ account.
+        IF REP.WORK.BAL  GT 0 THEN      ;* if repay.acct is not present then create FT ON HOLD with no debit acct,
+            CALL AZ.UPDATE.ACCT.BAL(ACCT.ID,'',Y.PEN.AMT,PEN.DATE,'ADD','PENAL')          ;*EN_10003299 - S/E
+        END ELSE
+            ACCT.ID<2> = REPAY.ACCT
+            GOSUB CREATE.FT.ON.HOLD
+        END         ;*BG_100007665 E
+    END ELSE
+        GOSUB CREATE.FT.ON.HOLD
+    END   ;*BG_100007665 E
+    ACCT.ID = SAVE.ACCT.ID
+
+    RETURN
+*
+ACCOUNT.DETAILS:
+*---------------
+* Get the account details.
+
+    CALL F.READ(FN.ACCOUNT,ACCT.ID,R.ACCOUNT,FV.ACCOUNT,AC.READ.ERR)
+    IF NOT(R.ACCOUNT) THEN
+        GOTO FATAL.ERROR
+    END
+    accountKey = ACCT.ID
+    GOSUB GET.WORKING.BALANCE
+    WORK.BALANCE = workingBal<Balance.workingBal>
+    INT.LIQ.AC = R.ACCOUNT<AC.INTEREST.LIQU.ACCT>
+    AIO.PRODUCT = R.ACCOUNT<AC.ALL.IN.ONE.PRODUCT>
+    IF NOT(AIO.PRODUCT) THEN
+        GOSUB FATAL.ERROR     ;* EN_10002139 - S/E
+    END
+    NOM.AC.ID = R.ACCOUNT<AZ.NOMINATED.ACCOUNT>
+    RETURN
+*
+AZ.ACCOUNT.DETAILS:
+*------------------
+* Get all in one account details.
+
+    CALL F.READ(FN.AZ.ACCOUNT,ACCT.ID,R.AZ.ACCOUNT,FV.AZ.ACCOUNT,AZ.ERR)
+
+    IF NOT(R.AZ.ACCOUNT) THEN
+        GOTO FATAL.ERROR
+    END
+    NOM.ACCT = R.AZ.ACCOUNT<AZ.NOMINATED.ACCOUNT>
+    REPAY.ACCT = R.AZ.ACCOUNT<AZ.REPAY.ACCOUNT>   ;*BG_100007665 S/E
+    AC.CCY = R.AZ.ACCOUNT<AZ.CURRENCY>
+    CUSTOMER = R.AZ.ACCOUNT<AZ.CURRENCY>
+    MATURITY.DATE = R.AZ.ACCOUNT<AZ.MATURITY.DATE>
+    NEXT.CAP.DATE = ''
+    NEXT.INSTALL.DATE = ''
+* EN_10002091 - S
+    ACCOUNT.TYPE = '' ; MULTI = FALSE ; SCH.FREQU = FALSE
+    ORIG.MAT.DATE = R.AZ.ACCOUNT<AZ.ORIG.MAT.DATE>
+    CALL AZ.ACCOUNT.TYPE(ACCT.ID,'',ACCOUNT.TYPE)
+    IF ACCOUNT.TYPE<1> EQ 1 THEN
+        MULTI = TRUE
+        SUB.ACCTS.LIST = ACCOUNT.TYPE<7>
+    END
+    LOCATE 'B' IN R.AZ.ACCOUNT<AZ.TYPE.OF.SCHDLE,1> SETTING AZ.POS THEN
+        SCH.FREQU = R.AZ.ACCOUNT<AZ.FREQUENCY,AZ.POS>[9,5]
+    END
+*EN_10002091 - E
+    accountKey = REPAY.ACCT
+    GOSUB GET.WORKING.BALANCE
+    REP.WORK.BAL = workingBal<Balance.workingBal>
+*BG_100007665 S/E
+    RETURN
+*
+APP.DETAILS:
+*------------
+* Get APP details.
+* EN_10002139 - S
+*    CALL F.READ(FN.AZ.PRODUCT.PARAMETER,AIO.PRODUCT,APP.REC,FV.AZ.PRODUCT.PARAMETER,APP.READ.ERR)
+    CALL EB.READ.PARAMETER(FN.AZ.PRODUCT.PARAMETER,'N','',APP.REC,AIO.PRODUCT,FV.AZ.PRODUCT.PARAMETER,APP.READ.ERR)     ;* record stored in dynamic array
+* EN_10002139 - E
+    LIAB.TO.PENALTY = APP.REC<AZ.APP.LIAB.TO.PENALTY>
+    LATE.PYMT.FEE.CODES = APP.REC<AZ.APP.LATE.PYMT.FEE>
+    PENALTY.COLL.AT = APP.REC<AZ.APP.PENALTY.COLL.AT>
+    BONUS.ON.ARREARS = APP.REC<AZ.APP.BONUS.ON.ARREARS>     ;* EN_10002091 - S/E
+* EN_10002101 - S
+    EXT.MAT.DATE = APP.REC<AZ.APP.EXTEND.MAT.DATE>
+    IF EXT.MAT.DATE EQ 'FREQUENCY' OR EXT.MAT.DATE EQ 'BOTH' THEN
+        EXT.MAT.DATE = TRUE
+    END ELSE
+        EXT.MAT.DATE = FALSE
+    END
+    AZ.POST.REST = APP.REC<AZ.APP.POSTING.RESTRICT>
+* EN_10002101 - E
+    PD.AZ.FLAG = APP.REC<AZ.APP.PD.LINK.TO.AZ>    ;*BG_100007665 S
+    PD.EOD = APP.REC<AZ.APP.CREATE.PD.EOD>        ;*BG_100007655 E
+
+    RETURN
+*
+* BG_100006496 - S
+EXCEPTION.MESSAGE:
+*=================
+    EXCEP.MESSAGE = 'ERROR WHILE RE-BUILDING SCEHDULES'
+    CALL EXCEPTION.LOG("S",
+    "AZ",
+    "AZ.FIND.LATE.PAYMENT",
+    "AZ",
+    "",
+    "",
+    FULL.FNAME,
+    ACCT.ID,
+    R.AZ.ACCOUNT<AZ.CURR.NO>,
+    EXCEP.MESSAGE,
+    R.AZ.ACCOUNT<AZ.DEPT.CODE>)
+    RETURN
+* BG_100006496 - E
+*
+FATAL.ERROR:
+*------------
+    CALL FATAL.ERROR('AZ.FIND.LATE.PAYMENT')
+    RETURN
+*
+CREATE.FT.ON.HOLD:  *BG_100007665 S
+*-----------------
+    TOT.CHG = DCOUNT(DIFF.AMT<4>,VM)
+    FOR CHG.CNT = 1 TO TOT.CHG
+        Y.AC.ID = ''
+        Y.DIFF.AMT = ''
+        Y.AC.ID = ACCT.ID
+        Y.AC.ID<3> = T.DATA<3,CHG.CNT>
+        *Y.AC.ID<3> will pass the credit side PL category or Internal account
+        Y.DIFF.AMT<4> = DIFF.AMT<4,CHG.CNT>
+        *Y.DIFF.AMT<4> will pass the Charge amount
+        CALL AZ.CREATE.OD.PD.FT(PD.AZ.FLAG,EOD.FLAG,Y.AC.ID,'CH',Y.DIFF.AMT,'','',PEN.DATE)
+    NEXT CHG.CNT
+    RETURN          ;*BG_100007665 E
+*
+*****************************************************************************
+GET.WORKING.BALANCE:
+**************************
+*get balance using service routine.
+    response.Details = ''
+    workingBal = ''
+    CALL  AccountService.getWorkingBalance(accountKey, workingBal, response.Details)
+    RETURN
+*******************************************************************************
+    END
+

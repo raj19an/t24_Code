@@ -1,0 +1,753 @@
+*-----------------------------------------------------------------------------
+* <Rating>-40</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE SC.EOD.TRAIL.FEES.ACCRUAL(REC.ID)
+
+* Routine to calculate the trailer fee amount based on the CALC.FORMULA set in
+* the SC.TRAIL.FEES.ARRANGEMENT and to update the SC.TRAIL.FEES.EXTRACT and
+* SC.TRAIL.FEES.WORK file to post the accrual entries.
+*
+*------------------------------------------------------------------------------
+* Modification History:
+* ---------------------
+*
+* 14/09/07 - EN_10003498 / SAR-2006-11-30-0018
+*            Trailer Fees
+*
+* 04/10/07 - GLOBUS_BG_100015207
+*            Incorrect calculation of accrual amount
+*
+* 14/11/07 - GLOBUS_CI_10052448
+*            Log file and EB.EOD.ERROR is not updated when certain required
+*            fields is missing in SECURITY.MASTER
+*
+* 05/01/08 - GLOBUS_CI_10053222
+*            System should consider the PRICE.TYPE while calculating the
+*            asset value for trailer fee calculation
+*
+* 18/03/08 - GLOBUS_CI_10054187
+*            Client level accrual
+*
+* 16/06/08 - EN_10003676
+*            All changes integrated in Dev from R08 &
+*            For AVERAGE if current.calc.date is greater than today consider
+*            today nominal will be retain for the end of the period & calc.preriod
+*            should be assign with freq if accrual.method is yes.
+*
+* 29/09/08 - GLOBUS_CI_10057960
+*            Trailer fee accrual should happen only from the calculation
+*            start date
+*
+* 20/11/08 - GLOBUS_CI_10058999
+*            System fatals out in CDT when FREQ.BASIS is set to Fixed in
+*            arrangement record
+*
+* 15/04/09 - GLOBUS_CI_10062192
+*            The accrual entries are raised till the period end date (One day less
+*            than the Next working day) when there is a holiday after the payment date.
+*            To avoid this the end of the calulation is stored in the workfile.
+*
+* 22/06/09 - GLOBUS_CI_10063973
+*            The workfile SC.TRAIL.FEES.WORK need to be updated only on the
+*            calculation date
+*
+* 06/05/09 - Task -34340(Sar ref:SAR-2009-05-19-0005)
+*           Enhancement to cater to amendment to trailer fee accrual process on
+*           account of performance impact
+*
+* 24/02/11 - DEFECT:154776 GLOBUS_CI_10072715
+*            FLSDB-COB crash in the job SC.EOD.TRAIL.FEES.ACCRUAL
+*
+*-------------------------------------------------------------------------
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.SC.TRAIL.FEES.ARRANGEMENT
+    $INSERT I_F.SC.TRAIL.FEES.EXTRACT
+    $INSERT I_SC.EOD.TRAIL.FEES.ACCRUAL.COMMON
+    $INSERT I_F.SECURITY.MASTER
+    $INSERT I_BATCH.FILES
+    $INSERT I_F.DATES
+    $INSERT I_F.FT.COMMISSION.TYPE
+    $INSERT I_F.SC.TR.FEE.PARAMETER
+    $INSERT I_F.SEC.ACC.MASTER
+
+*-------------------------------------------------------------------------------
+
+    IF FIELD(REC.ID,'.',5) THEN
+        * Skip the Extract ID with Payment date
+        RETURN
+    END
+
+    GOSUB INITIALISE
+    GOSUB PROCESS
+
+    RETURN
+
+*-----------
+INITIALISE:
+*-----------
+
+    SEC.NO = FIELD(REC.ID,'.',1)
+    CUS.NO = FIELD(REC.ID,'.',2)
+    PORT.SUFFIX = FIELD(REC.ID,'.',3)
+    CALC.DATE = ''; CALC.END.DATE = ''
+    TRAIL.FEE = ''
+    RETRY = ''
+    R.SC.TR.FEE.WORK = ''
+    EXCH.RATE = ''
+    SEC.CCY = ''; PRICE.CCY = ''
+    TR.FEE.RATE = ''; CALC.PERIOD = ''
+    CALC.CCY = ''; PAY.CCY = ''; NEXT.PAY.DATE = ''
+    EXIT.ACCRUAL = ''; CALC.DATE.CNT = ''
+
+    SPLIT.EXT = 0
+    IF BATCH.INFO<3> EQ "SC.TRAIL.FEES.BACKUP.EXTRACT" THEN
+        SPLIT.EXT = 1
+        CALL SC.EOD.TRAIL.FEES.ACCRUAL.LOAD
+    END
+
+    ACCR.METHOD = ''
+    ACCR.METHOD = R.SC.TR.FEE.PARAMETER<SC.TRAIL.ACCRUAL.METHOD>
+    TR.FEE.PAY.CCY = ''
+
+    FN.FT.COMMISSION.TYPE = 'F.FT.COMMISSION.TYPE'
+    F.FT.COMMISSION.TYPE = ''
+    CALL OPF (FN.FT.COMMISSION.TYPE, F.FT.COMMISSION.TYPE)
+    START.PAY.DATE = ''
+
+
+    RETURN
+
+*---------
+PROCESS:
+*---------
+
+    GOSUB GET.ISSUER
+    GOSUB READ.ARRANGEMENT
+    IF ER OR CALC.DATE LT TODAY OR (CALC.END.DATE AND CALC.END.DATE LE TODAY) THEN
+        RETURN
+    END
+
+    CALCULATION.DAY = ''
+    IF (CALC.DATE GE TODAY AND CALC.DATE LT R.DATES(EB.DAT.NEXT.WORKING.DAY)) OR SPLIT.EXT THEN
+        CALCULATION.DAY = 1
+    END
+
+    GOSUB CALC.ACCRUED.AMT
+    IF EXIT.ACCRUAL THEN
+        RETURN
+    END
+
+    GOSUB UPDATE.EXTRACT
+
+    IF (TRAIL.FEE NE '' OR ACCR.METHOD EQ "DAILY") AND NOT(SPLIT.EXT) AND CALCULATION.DAY THEN
+        GOSUB UPDATE.WORK.FILE
+    END
+
+    IF (TRAIL.FEE NE '' OR ACCR.METHOD EQ "DAILY") THEN
+        * Updating SC.TRAIL.FEES.DAILY.ACCR work file if there is Trail fee and ACCR.METHOD set to DAILY
+        GOSUB UPDATE.SC.TRAIL.FEES.DAILY.ACCR ; *To update SC.TRAIL.FEES.DAILY.ACCR
+    END
+
+    RETURN
+
+*------------
+GET.ISSUER:
+*------------
+* Get the details of the Issuer, Index, Trail Ref level, Init Ref level , Security
+* Currency and Price currency for this Security
+
+    CALL F.READ(FN.SECURITY.MASTER, SEC.NO, R.SEC.MAS, F.SECURITY.MASTER, SEC.ER)
+
+    ISSUER = R.SEC.MAS<SC.SCM.TR.ISSUER>
+    TR.INDEX = R.SEC.MAS<SC.SCM.INDEX>
+    TRAIL.REF.LEVEL = R.SEC.MAS<SC.SCM.TRAIL.REF.LEVEL>
+    INIT.REF.LEVEL = R.SEC.MAS<SC.SCM.INIT.REF.LEVEL>
+    SEC.CCY = R.SEC.MAS<SC.SCM.SECURITY.CURRENCY>
+    PRICE.CCY = R.SEC.MAS<SC.SCM.PRICE.CURRENCY>
+
+    RETURN
+
+*-----------------
+READ.ARRANGEMENT:
+*-----------------
+* First try to read the SC.TRAIL.FEES.ARRANGEMENT record at Security level, if it doesnot exist
+* then read the Issuer level Arrangement record
+
+    TR.FEE.ARR.ID = ISSUER:'.':SEC.NO
+    CALL F.READ(FN.SC.TFEES.ARRANGEMENT, TR.FEE.ARR.ID, R.SC.TR.FEE.ARR, F.SC.TFEES.ARRANGEMENT, ER)
+
+    IF ER THEN
+        * Issuer Level Arrangement
+        TR.FEE.ARR.ID = ISSUER
+        CALL F.READ(FN.SC.TFEES.ARRANGEMENT, ISSUER, R.SC.TR.FEE.ARR, F.SC.TFEES.ARRANGEMENT, ER)
+        NEXT.PAY.DATE = R.ISSUER<SC.TFA.NEXT.PAY.DATE>
+        PAY.CCY = R.SC.TR.FEE.ARR<SC.TFA.PAYMENT.CCY>
+    END
+    R.ISSUER = ''; ER = ''
+    CALL F.READ(FN.SC.TFEES.ARRANGEMENT, ISSUER, R.ISSUER, F.SC.TFEES.ARRANGEMENT, ER)
+    IF NOT(PAY.CCY) THEN
+        * For Security level arrangement, Payment Currency should be taken from the Issuer level Arrangement
+        PAY.CCY = R.ISSUER<SC.TFA.PAYMENT.CCY>
+        NEXT.PAY.DATE = R.ISSUER<SC.TFA.NEXT.PAY.DATE>
+    END
+
+    START.PAY.DATE = R.ISSUER<SC.TFA.START.PAY.DATE>
+    CALC.DATE = R.SC.TR.FEE.ARR<SC.TFA.CALC.DATE>
+    CALC.END.DATE = R.SC.TR.FEE.ARR<SC.TFA.CALC.END.DATE>
+    FT.COMM.ID = R.SC.TR.FEE.ARR<SC.TFA.FEE.CODE>
+    PAY.DATE = R.SC.TR.FEE.ARR<SC.TFA.PAY.DATE>
+
+    RETURN
+
+*------------------
+CALC.ACCRUED.AMT:
+*------------------
+* To calculate the trailer fees accrual amount
+    FREQ = ''
+    CALC.FORMULA = R.SC.TR.FEE.ARR<SC.TFA.CALC.FORMULA>
+    CALC.FREQ = R.SC.TR.FEE.ARR<SC.TFA.CALC.FREQ>
+    CALC.TYPE = CALC.FREQ[9,1]
+
+    CALC.CCY = R.SC.TR.FEE.ARR<SC.TFA.CALC.CCY>
+    FEE.CODE = R.SC.TR.FEE.ARR<SC.TFA.FEE.CODE>
+    TRADE.OR.SETT = R.SC.TR.FEE.ARR<SC.TFA.TRADE.SETT.DATE>
+    FREQ.BASIS = R.SC.TR.FEE.ARR<SC.TFA.FREQ.BASIS>
+    IF CALC.TYPE EQ "B" OR FREQ.BASIS EQ "FIXED" THEN
+        FREQ = 1
+    END ELSE
+        FREQ = CALC.FREQ[10,2]
+    END
+
+    R.FT.COMM.REC = ''; ER = ''
+    CALL F.READ(FN.FT.COMMISSION.TYPE, FT.COMM.ID, R.FT.COMM.REC, F.FT.COMMISSION.TYPE, ER)
+
+    EXT.CNT = ''
+    CALL F.READ(FN.SC.TRAIL.FEES.EXTRACT, REC.ID, R.SC.TR.FEE.EXTRACT, F.SC.TRAIL.FEES.EXTRACT, EXT.ER)
+    EXT.CNT = DCOUNT(R.SC.TR.FEE.EXTRACT<SC.TFE.EXTRACT.DATE>, VM)
+    FROM.DATE = ''; TO.DATE = ''
+
+    IF NOT(SPLIT.EXT) THEN
+        GOSUB GET.LAST.CALC.DATE
+        IF EXIT.ACCRUAL THEN
+            RETURN
+        END
+    END
+
+    FOR LAST.EXT.DATE = 1 TO EXT.CNT
+        IF R.SC.TR.FEE.EXTRACT<SC.TFE.EXT.ACCR.AMT,LAST.EXT.DATE> EQ '' THEN
+            CALC.PERIOD = 1
+
+            FROM.DATE = R.SC.TR.FEE.EXTRACT<SC.TFE.EXTRACT.DATE,LAST.EXT.DATE>
+            IF LAST.EXT.DATE = EXT.CNT THEN
+                TO.DATE = R.DATES(EB.DAT.NEXT.WORKING.DAY)  ;* For the currenct extract, accrue till Next Working day
+            END ELSE
+                TO.DATE = R.SC.TR.FEE.EXTRACT<SC.TFE.EXTRACT.DATE,LAST.EXT.DATE+1>
+            END
+
+            GOSUB CALCULATE.ACCR.AMOUNT
+
+            CALL SC.FORMAT.CCY.AMT(CALC.CCY,TRAIL.FEE)
+            R.SC.TR.FEE.EXTRACT<SC.TFE.EXT.ACCR.AMT,LAST.EXT.DATE> = TRAIL.FEE
+            R.SC.TR.FEE.EXTRACT<SC.TFE.TR.FEE.RATE,LAST.EXT.DATE> = TR.FEE.RATE
+            R.SC.TR.FEE.EXTRACT<SC.TFE.EX.RATE.CALC.LCY,LAST.EXT.DATE> = EXCH.RATE
+
+            CALL SC.FORMAT.CCY.AMT(PAY.CCY,TR.FEE.PAY.CCY)
+            R.SC.TR.FEE.EXTRACT<SC.TFE.ACCR.AMT.PAY.CCY,LAST.EXT.DATE> = TR.FEE.PAY.CCY
+            R.SC.TR.FEE.EXTRACT<SC.TFE.EX.RATE.CALC.PAY,LAST.EXT.DATE> = EX.RATE.CALC.PAY
+        END
+    NEXT LAST.EXT.DATE
+
+    IF (CALC.DATE GT TODAY AND CALC.DATE LT R.DATES(EB.DAT.NEXT.WORKING.DAY)) THEN
+        * If the Calculation date falls on a Holdiay, then build the multivalue set in SC.TRAIL.FEES.EXTRACT for the actual calculation date
+        * with the same details as updated for today.
+
+        R.SC.TR.FEE.EXTRACT<SC.TFE.EXTRACT.DATE,EXT.CNT+1> = CALC.DATE
+        FOR FLD.POS = SC.TFE.NO.NOMINAL TO SC.TFE.EX.RATE.CALC.PAY
+            R.SC.TR.FEE.EXTRACT<FLD.POS,EXT.CNT+1> = R.SC.TR.FEE.EXTRACT<FLD.POS,EXT.CNT>
+        NEXT FLD.POS
+
+        EXT.CNT += 1
+    END
+
+    IF CALCULATION.DAY THEN
+        R.SC.TR.FEE.EXTRACT<SC.TFE.TOT.ACCR.AMT.CALC.CCY> += TRAIL.FEE
+        R.SC.TR.FEE.EXTRACT<SC.TFE.TOT.ACCR.AMT.PAY.CCY> += TR.FEE.PAY.CCY
+        IF CALC.DATE.CNT THEN
+            R.SC.TR.FEE.EXTRACT<SC.TFE.CALC.DATE,-1> =  R.SC.TR.FEE.EXTRACT<SC.TFE.EXTRACT.DATE,EXT.CNT>
+        END ELSE
+            R.SC.TR.FEE.EXTRACT<SC.TFE.CALC.DATE> = R.SC.TR.FEE.EXTRACT<SC.TFE.EXTRACT.DATE,EXT.CNT>
+        END
+    END
+
+    RETURN
+
+*-------------------
+GET.LAST.CALC.DATE:
+*-------------------
+* To get the previous calculation date
+
+    TOTAL.CALC.AMOUNT = 0     ;* Total calculated amount till the last calculation date
+    TOTAL.CALC.AMOUNT = SUM(R.SC.TR.FEE.EXTRACT<SC.TFE.TOT.ACCR.AMT.CALC.CCY>)
+
+    LAST.CALC.DATE = ''
+    CALC.DATE.CNT = DCOUNT(R.SC.TR.FEE.EXTRACT<SC.TFE.CALC.DATE>,VM)
+    IF CALC.DATE.CNT THEN
+        LAST.CALC.DATE = R.SC.TR.FEE.EXTRACT<SC.TFE.CALC.DATE,CALC.DATE.CNT>
+    END
+
+    CALC.FREQ = R.SC.TR.FEE.ARR<SC.TFA.CALC.FREQ>
+    CALC.TYPE = CALC.FREQ[9,1]
+
+    IF NOT(LAST.CALC.DATE) AND CALC.TYPE NE "B" AND FREQ.BASIS NE "FIXED" THEN
+        * From the Current date, go back to the previous month n times(n - no of month in the frequency) and
+        * arrive at the previous calculation date
+
+        TMP.CALC.DATE = CALC.FREQ[12,2]
+        TMP.CALC.MONTH = CALC.DATE[5,2]
+        TMP.CALC.YEAR = CALC.DATE[1,4]
+        MONTH.IN.FREQ = CALC.FREQ[10,2]
+
+        TMP.CALC.MONTH = TMP.CALC.MONTH - MONTH.IN.FREQ
+        IF TMP.CALC.MONTH LE 0 THEN
+            TMP.CALC.MONTH = TMP.CALC.MONTH + 12
+            TMP.CALC.YEAR = TMP.CALC.YEAR - 1
+        END
+
+        TMP.CALC.MONTH = FMT(TMP.CALC.MONTH,"R%2")
+        TMP.CALC.DATE = TMP.CALC.YEAR:TMP.CALC.MONTH:TMP.CALC.DATE
+
+        COMI = TMP.CALC.DATE; ETEXT = ''
+        CALL IN2D("11","D")
+
+        IF ETEXT THEN
+            * If it is not a valid date, add 1 Calendar day and subtract 1 Calendar day, to get a valid date
+            CALL CDT('',TMP.CALC.DATE,'+1C')
+            CALL CDT('',TMP.CALC.DATE,'-1C')
+        END ELSE
+            LAST.CALC.DATE = COMI
+        END
+
+        IF LAST.CALC.DATE GE TODAY THEN
+            * The accrual should happen only from the current calculation start period and not before that.
+            EXIT.ACCRUAL = 1
+            RETURN
+        END
+
+        LAST.CALC.DATE = TMP.CALC.DATE
+    END
+
+    IF CALC.TYPE EQ "B" OR FREQ.BASIS EQ "FIXED" THEN
+        LAST.CALC.DATE = CALC.DATE
+    END
+
+* Get the next calculation start period
+    CALL CDT('',LAST.CALC.DATE,'+1C')
+
+    RETURN
+
+*--------------------
+CALCULATE.ACCR.AMOUNT:
+*--------------------
+* Security Holdings should be taken based on Trade / Settlement basis
+    BEGIN CASE
+        CASE TRADE.OR.SETT EQ "TRADE"
+            NOM.FIELD = SC.TFE.NO.NOMINAL
+        CASE TRADE.OR.SETT EQ "VALUE"
+            NOM.FIELD = SC.TFE.V.DATE.NOMINAL
+    END CASE
+
+    NOMINAL = R.SC.TR.FEE.EXTRACT<NOM.FIELD, LAST.EXT.DATE>
+
+    IF FREQ.BASIS EQ "AVERAGE" AND ((CALC.DATE GE TODAY AND CALC.DATE LT R.DATES(EB.DAT.NEXT.WORKING.DAY)) OR ACCR.METHOD EQ "DAILY") THEN
+        * Only on the calculation date
+        GOSUB GET.NOMINAL
+    END
+
+    PRICE = R.SC.TR.FEE.EXTRACT<SC.TFE.PRICE, LAST.EXT.DATE>
+
+* Need to calculate the accrued amt based on the Calculation Formula set in Arrangement
+
+    CHG.AMT = ''
+    CALC.CHG = ''
+    TRAIL.FEE = ''
+    TEXT = ''
+
+    IF (CALC.DATE GE TODAY AND CALC.DATE LT R.DATES(EB.DAT.NEXT.WORKING.DAY)) OR ACCR.METHOD EQ "DAILY" THEN
+        CALC.PERIOD = FREQ
+    END
+
+    GOSUB CALCULATE.CHARGE
+
+    RETURN
+
+*-------------------
+CALCULATE.CHARGE:
+*-------------------
+
+    BEGIN CASE
+
+        CASE CALC.FORMULA EQ 1
+            * Asset value * Rate * Period
+            * Asset value = Asset Holding * Price
+            GOSUB CALC.ASSET.VALUE
+
+            BEGIN CASE
+                CASE CALC.TYPE = 'B' OR FREQ.BASIS EQ "FIXED"
+                    * Calculation frequency Daily basis
+                    NO.OF.DAYS = "C"
+                    IF TO.DATE GT NEXT.PAY.DATE AND NOT(SPLIT.EXT) THEN
+                        * Accrual should happen only for the current payment period
+                        TO.DATE = NEXT.PAY.DATE
+                        CALL CDT('',TO.DATE,'+1C')
+                    END
+
+                    CALL CDD("", FROM.DATE, TO.DATE, NO.OF.DAYS)
+                    CHG.AMT = ASSET.VALUE * (NO.OF.DAYS / 365)
+
+                CASE CALC.TYPE = 'M'
+                    * Calculation frequency Monthly basis
+                    CHG.AMT = ASSET.VALUE * (CALC.PERIOD / 12)
+            END CASE
+
+        CASE CALC.FORMULA EQ 2
+            * Asset Holding * Index * Rate
+            IF TR.INDEX THEN
+                CHG.AMT = NOMINAL * TR.INDEX
+            END ELSE
+                TEXT = "TR.INDEX IS MISSING IN SECURITY.MASTER - ":SEC.NO
+            END
+
+        CASE CALC.FORMULA EQ 3
+            * Asset Holding * Rate * Trailer ref level / Initial ref level
+            IF TRAIL.REF.LEVEL AND INIT.REF.LEVEL THEN
+                CHG.AMT = NOMINAL * (TRAIL.REF.LEVEL / INIT.REF.LEVEL)
+            END ELSE
+                BEGIN CASE
+                    CASE NOT(TRAIL.REF.LEVEL) AND NOT(INIT.REF.LEVEL)
+                        TEXT = "TRAIL.REF.LEVEL AND INIT.REF.LEVEL MISSING ":VM:"IN SECURITY.MASTER - ":SEC.NO
+                    CASE NOT(TRAIL.REF.LEVEL)
+                        TEXT = "TRAIL.REF.LEVEL MISSING IN SECURITY.MASTER - ":VM:SEC.NO
+                    CASE NOT(INIT.REF.LEVEL)
+                        TEXT = "INIT.REF.LEVEL MISSING IN SECURITY.MASTER - ":VM:SEC.NO
+                END CASE
+            END
+
+        CASE CALC.FORMULA EQ 4
+            * Asset Holding * Rate * Price
+            GOSUB CALC.ASSET.VALUE
+            CHG.AMT = ASSET.VALUE
+
+        CASE CALC.FORMULA EQ 5
+            * Asset Holding * Rate * 100
+            CHG.AMT = NOMINAL * 100
+
+        CASE CALC.FORMULA EQ 6
+            * Asset Holding * Rate
+            CHG.AMT = NOMINAL
+
+    END CASE
+
+    IF TEXT = '' THEN
+        GOSUB GET.CALC.CHG
+
+        GOSUB CALC.TR.FEE.RATE
+
+        TRAIL.FEE = CALC.CHG
+
+        * Convert the Accrual amount to Pay ccy equivalent
+        TR.FEE.PAY.CCY = ''; EX.RATE.CALC.PAY = ''
+        IF CALC.CCY NE PAY.CCY THEN
+            CALL EXCHRATE('1',CALC.CCY,TRAIL.FEE,PAY.CCY,TR.FEE.PAY.CCY,'',EX.RATE.CALC.PAY,'','','')
+        END ELSE
+            TR.FEE.PAY.CCY = TRAIL.FEE
+            EX.RATE.CALC.PAY = 1
+        END
+    END
+
+    RETURN
+
+*-------------
+GET.NOMINAL:
+*-------------
+
+    CURR.CALC.MONTH = CALC.DATE[5,2]
+
+    BEGIN CASE
+        CASE CALC.FREQ[10,2] EQ "01"
+            * Bi monthly - average of the previous two month closing balance
+            NOMINAL = 0
+            *-2, -4 ,-6 is required because go back then call cfq will give u the exact month end date.
+            CURR.CALC.MONTH -= 2
+            GOSUB CHECK.LAST.EXT.DATE
+            *should to be assign again for 2nd time
+            CURR.CALC.MONTH = CALC.DATE[5,2]
+            CURR.CALC.MONTH -= 3
+            GOSUB CHECK.LAST.EXT.DATE
+
+        CASE CALC.FREQ[10,2] EQ "06"
+            * Bi quartely - average of 3rd and 6th month closing balance
+
+            CURR.CALC.MONTH -= 4
+            GOSUB CHECK.LAST.EXT.DATE
+
+        CASE CALC.FREQ[10,2] EQ "12"
+            * Semi annually - average of 6th and 12th month closing balance
+
+            CURR.CALC.MONTH -= 7
+            GOSUB CHECK.LAST.EXT.DATE
+
+    END CASE
+    NOMINAL = NOMINAL / 2     ;* Average closing balance
+
+    RETURN
+
+*------------------
+CHECK.LAST.EXT.DATE:
+*------------------
+
+    IF CURR.CALC.MONTH LE 0 THEN
+        CURR.CALC.YEAR = CALC.DATE[1,4] - 1
+        CURR.CALC.MONTH = 12 + CURR.CALC.MONTH
+    END ELSE
+        CURR.CALC.YEAR = CALC.DATE[1,4]
+    END
+    IF CURR.CALC.MONTH < 10 THEN
+        CURR.CALC.MONTH = '0':CURR.CALC.MONTH
+    END
+    COMI = CURR.CALC.YEAR:CURR.CALC.MONTH:'31':'M0131'
+    CALL CFQ
+    CURRENT.CALC.DATE = COMI[1,8]
+
+*For AVERAGE if current.calc.date is greater than today consider today nominal
+*will be retain for the end of the period.
+
+    IF CURRENT.CALC.DATE > R.SC.TR.FEE.EXTRACT<SC.TFE.EXTRACT.DATE,EXT.CNT> THEN
+        NOMINAL += NOMINAL
+        RETURN
+    END
+
+*if there is no pay.date in arrangement record & current.calc.date is less then zero then nominal will be zero.
+    IF CURRENT.CALC.DATE < R.SC.TR.FEE.EXTRACT<SC.TFE.EXTRACT.DATE,1> AND NOT(PAY.DATE<1,1>) THEN
+        NOMINAL += 0
+        RETURN
+    END
+    GOSUB GET.LAST.EXT.NOM
+
+    RETURN
+*----------------
+GET.LAST.EXT.NOM:
+*----------------
+
+    R.SC.TF.EXT = ''
+    EXT.ERR = ''
+
+*find the date belong to which extract record form the id of that record 7 read.
+    LOCATE CURRENT.CALC.DATE IN PAY.DATE<1,1> BY 'AR' SETTING PAY.DATE.POS THEN
+    END
+    CUR.EXT.PAY.DATE = PAY.DATE<1,PAY.DATE.POS>
+
+    IF DCOUNT(PAY.DATE,@VM) EQ PAY.DATE.POS AND CUR.EXT.PAY.DATE GE TODAY THEN
+        EXT.ID = FIELD(REC.ID,'.',1,4)
+    END ELSE
+        EXT.ID = FIELD(REC.ID,'.',1,4):'.':CUR.EXT.PAY.DATE
+    END
+
+    IF REC.ID = EXT.ID THEN
+        *no need of read same extract record which we are processing
+        R.SC.TF.EXT = R.SC.TR.FEE.EXTRACT
+    END ELSE
+        CALL F.READ(FN.SC.TRAIL.FEES.EXTRACT,EXT.ID,R.SC.TF.EXT,F.SC.TRAIL.FEES.EXTRACT,EXT.ERR)
+    END
+
+    IF EXT.ERR THEN
+        NOMINAL += 0
+    END ELSE
+        LOCATE CURRENT.CALC.DATE IN R.SC.TF.EXT<SC.TFE.EXTRACT.DATE,1> BY 'AR' SETTING CALC.DATE.POS ELSE
+            *if last.working.day not located means its a holiday so to read last.working.day go back to one position.
+            CALC.DATE.POS = CALC.DATE.POS - 1
+        END
+        IF CALC.DATE.POS THEN
+            NOMINAL += R.SC.TF.EXT<NOM.FIELD,CALC.DATE.POS>
+        END
+    END
+
+    RETURN
+*------------
+GET.CALC.CHG:
+*------------
+
+    CUST.CONDITION = ""
+    T.DATA = ""
+    T.DATA<1> = FEE.CODE
+    T.DATA<2> = ""  ;* CHG or COM
+    CCY.MKT = 1
+
+* Charge amount is in Security Currency
+
+    IF SEC.CCY NE CALC.CCY THEN
+        * Convert the Charge amount to Calculation currency
+        CCY1 = SEC.CCY
+        CCY2 = CALC.CCY
+        Y1 = CHG.AMT
+        Y2 = ''; Y4 = ''; RET.CODE = ''
+        CALL EXCHRATE('1',CCY1,Y1,CCY2,Y2,'',Y4,'','',RET.CODE)
+        CHG.AMT = Y2
+    END
+
+    CALL CALCULATE.CHARGE("",CHG.AMT,CALC.CCY,CCY.MKT,"","",CALC.CCY,T.DATA,CUST.CONDITION,"","")
+    IF CALC.CCY EQ LCCY THEN
+        CALC.CHG = T.DATA<4,1>
+        EXCH.RATE = 1
+    END ELSE
+        CALC.CHG = T.DATA<5,1>
+        EXCH.RATE = T.DATA<6,1>
+    END
+
+    RETURN
+
+*-----------------
+CALC.TR.FEE.RATE:
+*-----------------
+
+    CCY.POS = ''; DEF.CCY = ''
+    LOCATE CALC.CCY IN R.FT.COMM.REC<FT4.CURRENCY,1> SETTING CCY.POS THEN
+        TR.FEE.RATE = R.FT.COMM.REC<FT4.PERCENTAGE,CCY.POS,1>
+    END ELSE
+        DEF.CCY = R.FT.COMM.REC<FT4.DEFAULT.CCY>
+        IF NOT(DEF.CCY) THEN
+            DEF.CCY = LCCY
+        END
+        CCY.POS = ''
+        LOCATE DEF.CCY IN R.FT.COMM.REC<FT4.CURRENCY,1> SETTING CCY.POS THEN
+            TR.FEE.RATE = R.FT.COMM.REC<FT4.PERCENTAGE,CCY.POS,1>
+        END
+    END
+
+    RETURN
+
+*-----------------
+CALC.ASSET.VALUE:
+*-----------------
+* To calculate the asset value in Security Currency
+
+    CALL SC.CALC.CONSID(SEC.NO, NOMINAL, PRICE, TODAY, ASSET.VALUE, '', '', '')
+    IF PRICE.CCY NE SEC.CCY THEN
+        CCY1 = PRICE.CCY; CCY2 = SEC.CCY
+        Y1 = ASSET.VALUE
+        Y2 = ''; Y4 = ''; RET.CODE = ''
+        CALL EXCHRATE('1',CCY1,Y1,CCY2,Y2,'',Y4,'','',RET.CODE)
+        ASSET.VALUE = Y2
+    END
+
+    RETURN
+
+*---------------
+UPDATE.EXTRACT:
+*---------------
+
+* Update SC.TRAIL.FEES.EXTRACT
+    CALL F.WRITE(FN.SC.TRAIL.FEES.EXTRACT, REC.ID, R.SC.TR.FEE.EXTRACT)
+
+*Update SC.TRAIL.FEES.EXCEPTION.LOG
+    IF TEXT ELSE
+        RETURN
+    END
+
+* Update the work file to avoid writing to the exception log file multiple times
+    R.EXCEP = ''; SOURCE.INFO = ""
+    CALL F.READ(FN.SC.TRAIL.FEES.EXCEPTION.LOG, SEC.NO, R.EXCEP, F.SC.TRAIL.FEES.EXCEPTION.LOG, ER)
+    IF ER THEN
+        CALL F.WRITE(FN.SC.TRAIL.FEES.EXCEPTION.LOG, SEC.NO, "")
+
+        SOURCE.INFO<1> = "SC.EOD.TRAIL.FEES.ACCRUAL"
+        SOURCE.INFO<2> = REC.ID
+        SOURCE.INFO<4> = TEXT
+        CALL FATAL.ERROR(SOURCE.INFO)
+    END
+
+    RETURN
+
+*-----------------
+UPDATE.WORK.FILE:
+*-----------------
+
+* Update SC.TRAIL.FEES.WORK with ArrangementId*First 3 Component of Extract (Without the Depository ID)
+    TR.FEE.WORK = TR.FEE.ARR.ID:'*':FIELD(REC.ID,'.',1,3)
+    CALL F.READU(FN.SC.TRAIL.FEES.WORK, TR.FEE.WORK, R.SC.TR.FEE.WORK, F.SC.TRAIL.FEES.WORK, ER, RETRY)
+
+* Field<1,1> - Accrual of trailer fee in Calculation currency
+* Field<1,2> - Accrual of trailer fee in Payment ccy equivalent
+
+    R.SC.TR.FEE.WORK<1,1> += TRAIL.FEE
+    R.SC.TR.FEE.WORK<1,2> += TR.FEE.PAY.CCY
+    R.SC.TR.FEE.WORK<3> += TOTAL.CALC.AMOUNT
+    IF R.SC.TR.FEE.WORK<4> EQ '' THEN
+        R.SC.TR.FEE.WORK<4> = LAST.CALC.DATE
+    END
+    R.SC.TR.FEE.WORK<5> = CALC.DATE
+    CALL F.WRITE(FN.SC.TRAIL.FEES.WORK, TR.FEE.WORK, R.SC.TR.FEE.WORK)
+
+    RETURN
+
+
+
+*-----------------------------------------------------------------------------
+
+*** <region name= UPDATE.SC.TRAIL.FEES.DAILY.ACCR>
+UPDATE.SC.TRAIL.FEES.DAILY.ACCR:
+*** <desc>To update SC.TRAIL.FEES.DAILY.ACCR </desc>
+* Updating SC.TRAIL.FEES.DAILY.ACCR work file at Product and Account Officer level
+
+    CUST.SAM.ID = '' ; ACC.OFF = '' ; R.SAM = '' ; SAM.ER = ''
+    CUST.SAM.ID = CUS.NO : "-" :PORT.SUFFIX
+    CALL F.READ(FN.SEC.ACC.MASTER, CUST.SAM.ID, R.SAM , F.SEC.ACC.MASTER, SAM.ER)
+    ACC.OFF = R.SAM<SC.SAM.ACCOUNT.OFFICER>
+
+    TR.FEE.ACCR.WORK = ISSUER :'*': SEC.NO : '*' : ACC.OFF : '*' : START.PAY.DATE
+    CALL F.READU(FN.SC.TRAIL.FEES.DAILY.ACCR, TR.FEE.ACCR.WORK , R.SC.TR.FEE.ACCR.WORK , F.SC.TRAIL.FEES.DAILY.ACCR, ER, RETRY)
+
+* Field 1 – Total trailer fees in Calculation currency equivalent
+* Field 2 – Total trailer fees in Payment currency equivalent
+* Field 3 – Sum of the trailer fees accrued on each calculation date
+* Field 4 – Previous calculation date of the trailer fees
+* Field 5 – Current calculation date of the trailer fees
+
+
+    R.SC.TR.FEE.ACCR.WORK<1,1> += TRAIL.FEE
+    R.SC.TR.FEE.ACCR.WORK<1,2> += TR.FEE.PAY.CCY
+    R.SC.TR.FEE.ACCR.WORK<3> += TOTAL.CALC.AMOUNT
+    IF R.SC.TR.FEE.ACCR.WORK<4> EQ '' THEN
+        R.SC.TR.FEE.ACCR.WORK<4> = LAST.CALC.DATE
+    END
+    R.SC.TR.FEE.ACCR.WORK<5> = CALC.DATE
+    CALL F.WRITE(FN.SC.TRAIL.FEES.DAILY.ACCR, TR.FEE.ACCR.WORK,R.SC.TR.FEE.ACCR.WORK)
+
+* Updating SC.TRAIL.FEES.DAILY.ACCR Work file at Issuer level
+
+    CAPITALISATION.DATE = R.ISSUER<SC.TFA.PAYMENT.FREQ>[1,8]
+    IF TODAY NE CAPITALISATION.DATE THEN
+        TR.FEE.ACCR.WORK = ''
+        TR.FEE.ACCR.WORK = ISSUER
+        CALL F.READU(FN.SC.TRAIL.FEES.DAILY.ACCR, TR.FEE.ACCR.WORK ,R.SC.TR.FEE.ACCR.WORK , F.SC.TRAIL.FEES.DAILY.ACCR, ER, RETRY)
+
+        TOT.TRAIL.FEE.AMT = TRAIL.FEE + R.SC.TR.FEE.EXTRACT<SC.TFE.TOT.ACCR.AMT.CALC.CCY>
+
+        * Field 1 – Total trailer fees amount in payment currency that will be debited from the Receivable account
+
+        IF CALC.CCY NE PAY.CCY THEN
+            TR.FEE.PAY.CCY = '' ; EX.RATE.CALC.PAY = ''
+            CALL EXCHRATE('1',CALC.CCY,TOT.TRAIL.FEE.AMT,PAY.CCY,TR.FEE.PAY.CCY,'',EX.RATE.CALC.PAY,'','','')
+            R.SC.TR.FEE.ACCR.WORK<1> += TR.FEE.PAY.CCY
+        END ELSE
+            R.SC.TR.FEE.ACCR.WORK<1> += TOT.TRAIL.FEE.AMT
+        END
+        CALL F.WRITE(FN.SC.TRAIL.FEES.DAILY.ACCR, TR.FEE.ACCR.WORK,R.SC.TR.FEE.ACCR.WORK)
+    END
+
+    RETURN
+*** </region>
+
+
+    END
+

@@ -1,0 +1,171 @@
+*-----------------------------------------------------------------------------
+* <Rating>49</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE LIMIT.AC.UPDATE(MAT YR.ACCOUNT,STMT.ENTRY,RESERVED1,RESERVED2)
+**************************
+* This routine is to Reduce Limits for Accounts. This is called either from ACCOUNTING.AUT
+* of EOD.ACCOUNTNG at authorisation level to call LIMIT.CHECK for crdit entries,
+* only for reducing the limit amount.IC entries and Reversal
+* entries has to be ignored in this case
+*********************************************************************************
+* 19/04/07 - EN_1003327
+*            New version.
+*
+* 20/06/07 - BG_100014333 - TTS0706373
+*            When there is a future dated credit for an account, the limit has
+*            to be reduced on the trade date (booking date) , but the balance
+*            of the account has to be checked for that value date(available balance
+*            on the value date)
+*            In this case , pass the value date of entry to the AF.DATE and set
+*            the available marker (VDATE.BAL.CHECK) while calling the GET.WORKING.AVIL.BAL
+*            to check the account balance and previous balance
+*            And while calling LIMIT.CHECK pass the entry value date in the third multi value
+*            of the parameter PTXN.DATE
+*
+* 17/10/09 - CI_10066885
+*            LIMIT.CHECK routine has to trigger for the reducing limits only.
+* 20/10/10 - Task - 84420
+*            Replace the enterprise(customer service api)code into  Banking framework related
+*            routines which reads CUSTOMER.
+*
+* 11/03/11 - DEFECT 128594 // TASK 161539
+*            Limit reduction should happen for reducing limits only at authorisation stage
+*            i.e When LIMIT.AC.UPDATE is called from ACCOUNTING.AUT and EOD.ACCOUNTING(at post entries stage)
+*            Pass a flag "REDUCE.LIMIT" to LIMIT.CHECK to avoid double reduction of limit
+*            first at unauth and next at auth stage in case of non-revolving/reducing limits.
+*
+* 05/04/11 - D-155588/T-204670
+*			 When a Arrangement is disbursed for which reducing limit is linked, limit record is not updated.
+*            But during reversal of disbursement, Limit record is updated with reversal amount which is wrong.
+*			 To avoid this, check REVERSAL.MARKER in the entry to decide updation on limit. Because during
+*			 reversal, AA accounting entries will not the RECORD.STATUS as REVE.
+*
+* 06/06/11 - ENHANCEMENT 182577 - Task 191523
+*            Moving Balances from ACCOUNT to ECB
+*            Moving Cashflow Management Fields to ECB
+*
+*********************************************************************************
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.ACCOUNT
+    $INSERT I_F.STMT.ENTRY
+    $INSERT I_CustomerService_Parent
+    $INSERT I_F.COMPANY
+    $INSERT I_F.LIMIT.REFERENCE
+***********************************************************************************
+    GOSUB INITIALISE
+    GOSUB CHECK.ENTRY
+    IF RET.FLAG THEN
+        RETURN
+    END
+    GOSUB CALL.LIMIT.CHECK
+    RETURN
+***********************************************************************************
+INITIALISE:
+    RET.FLAG = ''
+    ACCT.NO = STMT.ENTRY<AC.STE.ACCOUNT.NUMBER>
+    IF STMT.ENTRY<AC.STE.AMOUNT.FCY> = "" THEN
+        YAMT = STMT.ENTRY<AC.STE.AMOUNT.LCY>
+        IF STMT.ENTRY<AC.STE.CURRENCY> = "" THEN
+            YCCY = R.COMPANY(EB.COM.LOCAL.CURRENCY)
+        END ELSE
+            YCCY = STMT.ENTRY<AC.STE.CURRENCY>
+        END
+    END ELSE
+        YAMT = STMT.ENTRY<AC.STE.AMOUNT.FCY>
+        YCCY = STMT.ENTRY<AC.STE.CURRENCY>
+    END
+    RETURN
+***********************************************************************************
+CHECK.ENTRY:
+    BEGIN CASE
+        CASE YR.ACCOUNT(AC.LIMIT.REF) EQ ''
+            RET.FLAG = 1
+        CASE YAMT LT 0  ;* Do not process for debit entries
+            RET.FLAG = 1
+        CASE STMT.ENTRY<AC.STE.REVERSAL.MARKER> EQ 'R'         ;* Do not process reversal entry
+            RET.FLAG = 1
+        CASE STMT.ENTRY<AC.STE.SYSTEM.ID>[1,2] EQ 'IC'          ;* ignore IC entries
+            RET.FLAG = 1
+        CASE 1
+            NULL        ;* Proceed otherwise
+    END CASE
+    RETURN
+***********************************************************************************
+CALL.LIMIT.CHECK:
+    TEXT = ''
+    YLIM.ENT.AMT = YAMT
+    YLIM.ACCT.BAL = ''
+    IF STMT.ENTRY<AC.STE.VALUE.DATE> GT TODAY THEN
+        AF.DATE = STMT.ENTRY<AC.STE.VALUE.DATE>
+        AVAIL.MARK = 'Y'
+    END ELSE
+        AF.DATE = TODAY
+        AVAIL.MARK = ''
+    END
+*In GET.WORKING.AVAIL.BAL new argument added to pass acCashFlow fields
+    CALL GET.WORKING.AVAIL.BAL(AF.DATE,ACCT.NO,MAT YR.ACCOUNT,AVAIL.MARK,YLIM.ACCT.BAL,'')   ;* Get the account balance
+    YPREV.ACCT.BAL = YLIM.ACCT.BAL - YLIM.ENT.AMT ;* Get the previous balance ac befor this txn
+    IF YPREV.ACCT.BAL GE 0 THEN         ;* check the sign of the balance
+        RETURN
+    END
+    ETEXT=""
+    customerId = YR.ACCOUNT(AC.CUSTOMER)
+    customerParent = ''
+    CALL CustomerService.getParent(customerId, customerParent)
+    IF ETEXT THEN
+        ETEXT=""
+        E = "AC.RTN.MISS.FILE..ID..":FM:"F.CUSTOMER":VM:YR.ACCOUNT(AC.CUSTOMER)
+        GOTO FATAL.ERROR.PARA
+    END
+    YLIM.LIAB.NO = customerParent<Parent.customerLiability>
+    YLIM.CUST.ID = YR.ACCOUNT(AC.CUSTOMER)
+    YLIM.REF.NO = FIELD(YR.ACCOUNT(AC.LIMIT.REF),".",1)     ;*DH*
+    YLIM.SER.NO = FIELD(YR.ACCOUNT(AC.LIMIT.REF),".",2)     ;*DH*
+
+    LIMIT.REF.REC = ''; READ.ERR = ''
+    CALL CACHE.READ('F.LIMIT.REFERENCE',YLIM.REF.NO,LIMIT.REF.REC,READ.ERR)
+*
+* When limit attached to the account is not a reducing one, no need for processing
+*
+    IF LIMIT.REF.REC<LI.REF.REDUCING.LIMIT> NE 'Y' THEN
+        RETURN
+    END
+
+    YLIM.TRANS.REF = STMT.ENTRY<AC.STE.TRANS.REFERENCE>
+    YLIM.TRANS.MAT.DATE = ""
+    YLIM.CCY = YCCY
+    IF YLIM.CCY = "" THEN
+        YLIM.CCY = R.COMPANY(EB.COM.LOCAL.CURRENCY)
+    END
+    YLIM.OTHER.CCY = ""
+    YLIM.DEALER.DESK = ""
+    YLIM.ACCT.COMPANY = ID.COMPANY
+    YLIM.ACCT.NO = ACCT.NO
+    YLIM.ACC.CCY = YR.ACCOUNT(AC.CURRENCY)
+    YLIM.CURR.NO = R.NEW(V-7)
+    YLIM.FIND.REC.MRKR = "Y"
+    IF STMT.ENTRY<AC.STE.RECORD.STATUS> = 'SNP' OR STMT.ENTRY<AC.STE.RECORD.STATUS> = 'RSAO' OR STMT.ENTRY<AC.STE.RECORD.STATUS> = "SAO" THEN
+        YLIM.CALL.TIME.IND = 'U'
+    END ELSE
+        YLIM.CALL.TIME.IND = ''
+    END
+    YLIM.CALL.IDENT = "VAL"
+    YLIM.CALL.IDENT<4> = "REDUCE.LIMIT" ;*Flag to indicate limit reduction should happen at auth stage alone.
+
+    YLIM.RETURN.CODE = ""
+* Set the transaction value date in the third field of TRANS.MAT.DATE to getthe available balance of the account,
+* if the value date of the entry is future dated, to get the avaialbe balance ofthe account
+    YLIM.TRANS.MAT.DATE<3> =  AF.DATE
+    CALL LIMIT.CHECK(YLIM.LIAB.NO,YLIM.CUST.ID,YLIM.REF.NO,YLIM.SER.NO,YLIM.TRANS.REF,YLIM.TRANS.MAT.DATE,YLIM.CCY,YLIM.ENT.AMT,YLIM.OTHER.CCY,YLIM.DEALER.DESK,YLIM.ACCT.COMPANY,YLIM.ACCT.NO,YLIM.ACCT.BAL,YLIM.ACC.CCY,YLIM.CURR.NO,YLIM.FIND.REC.MRKR,YLIM.CALL.TIME.IND,YLIM.CALL.IDENT,YLIM.RETURN.CODE)
+    RETURN
+***********************************************************************************
+FATAL.ERROR.PARA:
+*---------------
+    TEXT = E
+    CALL FATAL.ERROR("LIMIT.AC.UPDATE")
+*_____________________________________________________________________________
+*
+    END
+*
+

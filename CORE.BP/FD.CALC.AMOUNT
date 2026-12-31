@@ -1,0 +1,683 @@
+*-----------------------------------------------------------------------------
+* <Rating>1547</Rating>
+*-----------------------------------------------------------------------------
+* Version 2 21/06/01  GLOBUS Release No. G12.0.00 29/06/01
+*******************************************************************************
+**********************"FD.CALC.AMOUNT" ****************************************
+*******************************************************************************
+    SUBROUTINE FD.CALC.AMOUNT(ACTION,ORIGIN,YFLD.NO, YCHK.INPUT)
+*******************************************************************************
+*                                                                             *
+* 01/06/01 - GB0101149                                                        *
+*                                                                             *
+* DESCRIPTION                                                                 *
+*                                                                             *
+*  This new module allows calculating and checking the principal amount       *
+*  of a fiduciary order. It is used for both new and renewed orders.          *
+*                                                                             *
+*  ACTION:                                                                    *
+*  The possible values for this field are:                                    *
+*      1  Calculation of the principal amount.                                *
+*      2  Control of the principal amount.                                    *
+*                                                                             *
+*  ORIGIN:                                                                    *
+*  The possible values for this field are:                                    *
+*      1  New order                                                           *
+*      2  Renewal                                                             *
+*                                                                             *
+*  YFLD.NO: The field being validated                                         *
+*                                                                             *
+*  YCHK.INPUT: The input to be validated                                      *
+*                                                                             *
+*                                                                             *
+* 30/06/01 - GB0101826                                                        *
+*            Save FD$R.ORDER variable before call to FD.COMM.CHG              *
+*                                                                             *
+* 24/09/02 - CI_10003804                                                      *
+*            FD.FID.ORDER Full Version Input Error.                           *
+*
+* 17/10/03 - CI_10013727
+*           Principal amount for the renewed FD.FID.ORDER should
+*           not be calculated by rounding the sum of principal
+*           amount and Interest amount of Old order.
+*
+* 10/04/06 - CI_10040429
+*            Override message raised unnecessarily when there is no value
+*            set in MULT.AMT field of FD.FID.CURRENCY record.
+*
+* 31/05/06 - CI_10041509
+*            The obsolete Account fields changed.
+*
+* 26/05/11 - Enhancement - 182581 / Task- 191536
+*            Moving Balances to ECB from Account Balance Fields.
+*******************************************************************************
+
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.FD.PARAMETER
+    $INSERT I_F.FD.MATURITY.DATES
+    $INSERT I_F.CUSTOMER
+    $INSERT I_F.FD.BALANCES
+    $INSERT I_F.FD.TXN.CODES
+    $INSERT I_F.FD.FIDUCIARY
+    $INSERT I_F.FD.FID.ORDER
+    $INSERT I_FID.COMMON
+    $INSERT I_F.FD.CUST.DETAILS
+    $INSERT I_F.ACCOUNT
+    $INSERT I_F.FD.FID.CURRENCY
+    $INSERT I_AccountService_WorkingBalance
+**********************************************************************
+
+    BEGIN CASE
+
+        CASE ACTION = 1
+            GOSUB INITIALISE
+            GOSUB CALC.AMOUNT
+
+        CASE ACTION = 2
+            GOSUB INITIALISE
+            GOSUB CHECK.AMOUNT
+
+        CASE OTHERWISE
+            GOSUB FATAL.ERROR
+
+    END CASE
+
+    RETURN
+**********************************************************************
+CALC.AMOUNT:
+*===========
+
+    BEGIN CASE
+
+        CASE ORIGIN = 1 ;*NEW DEPOSIT
+            GOSUB CALC.NEW.AMOUNT
+
+        CASE ORIGIN = 2 ;*RENEWAL
+            GOSUB CALC.RENEW.AMOUNT
+
+        CASE OTHERWISE
+            GOSUB FATAL.ERROR
+
+    END CASE
+
+    RETURN
+
+**********************************************************************
+CALC.NEW.AMOUNT:
+*==================
+
+*We calculate the amount for new order
+
+    IF FD$R.PARAMETER(FD.PAR.NEW.DEF.AMT) = "ACCT" THEN
+
+        FD$R.ORDER(FD.ORD.AMOUNT) = ""
+
+        * We calculat the amount from the file account
+        GOSUB CALC.BALANCE
+
+        IF BAL > 0 THEN
+
+            AMOUNT = BAL
+            GOSUB COMCHG.CALC ;*Commission and charge not define in the level of order
+
+            *We check the minimun amount to keep on the account
+            GOSUB MIN.TO.KEEP
+
+            IF KEEP.AMOUNT THEN
+                AMOUNT -= KEEP.AMOUNT
+                IF AMOUNT LE 0 THEN
+                    MYMESSAGE = "INSUFISANCE BALANCE: MANDATORY INPUT"
+                END
+            END
+            *We round the amount
+            IF MYMESSAGE = "" THEN
+                GOSUB ROUND.AMOUNT
+                *GOSUB CHECK.AMOUNT
+                FD$R.ORDER(FD.ORD.AMOUNT) = AMOUNT
+            END
+        END
+    END
+
+    ETEXT = MYMESSAGE
+
+    RETURN
+
+**********************************************************************
+CALC.RENEW.AMOUNT:
+*=================
+
+* Calculation of the maximum renewable amount depending on the value
+* of the field RENEWAL.AMT in FD.FID.ORDER:
+
+    BEGIN CASE
+
+        CASE FD$R.ORDER(FD.ORD.RENEWAL.AMT) = "PRINCIPAL"
+            * Principal of the current order
+            AMOUNT = FD$R.ORDER(FD.ORD.AMOUNT)
+
+        CASE FD$R.ORDER(FD.ORD.RENEWAL.AMT) = "INCOME"
+            * PRINCIPAL + interest - commission if in ARREARS - Charge if in MATURITY
+            GOSUB CALC.INCOME
+
+        CASE FD$R.ORDER(FD.ORD.RENEWAL.AMT) = "INCOME.ACCT"
+            *INCOME + Account balance in value date
+            GOSUB CALC.MAXIMUM.RENEWALS
+            IF NOT(FD$R.ORDER(FD.ORD.NEXT.DD.MIN.BAL)) THEN
+                GOSUB MIN.TO.KEEP
+                IF KEEP.AMOUNT THEN BAL -= KEEP.AMOUNT
+            END
+            IF BAL > 0 THEN
+                AMOUNT += BAL
+            END
+
+        CASE FD$R.ORDER(FD.ORD.RENEWAL.AMT) = "NET"
+            *The smallest between INCOME and INCOME.ACCT
+            GOSUB CALC.INCOME
+            AMOUNT.INCOME = AMOUNT
+
+            GOSUB CALC.MAXIMUM.RENEWALS
+            IF NOT(FD$R.ORDER(FD.ORD.NEXT.DD.MIN.BAL)) THEN
+                GOSUB MIN.TO.KEEP
+                IF KEEP.AMOUNT THEN BAL -= KEEP.AMOUNT
+            END
+            IF BAL > 0 THEN
+                AMOUNT += BAL
+            END
+            AMOUNT.INCOME.ACCT = AMOUNT
+
+            IF AMOUNT.INCOME > AMOUNT.INCOME.ACCT THEN
+                AMOUNT = AMOUNT.INCOME.ACCT
+            END ELSE
+                AMOUNT = AMOUNT.INCOME
+            END
+
+        CASE FD$R.ORDER(FD.ORD.RENEWAL.AMT) = "PPAL"
+            *The smallest between PRINCIPAL and INCOME.ACCT
+
+            AMOUNT.PRINCIPAL = FD$R.ORDER(FD.ORD.AMOUNT)
+
+            GOSUB CALC.MAXIMUM.RENEWALS
+            IF NOT(FD$R.ORDER(FD.ORD.NEXT.DD.MIN.BAL)) THEN
+                GOSUB MIN.TO.KEEP
+                IF KEEP.AMOUNT THEN BAL -= KEEP.AMOUNT
+            END
+            IF BAL > 0 THEN
+                AMOUNT += BAL
+            END
+            AMOUNT.INCOME.ACCT = AMOUNT
+
+            IF AMOUNT.PRINCIPAL > AMOUNT.INCOME.ACCT THEN
+                AMOUNT = AMOUNT.INCOME.ACCT
+            END ELSE
+                AMOUNT = AMOUNT.PRINCIPAL
+            END
+
+    END CASE
+
+    GOSUB ROUND.AMOUNT
+
+* GOSUB CHECK.AMOUNT
+
+    FD$R.ORDER(FD.ORD.AMOUNT) = AMOUNT
+
+    RETURN
+
+**********************************************************************
+ROUND.AMOUNT:
+*===============
+    IF AMOUNT THEN
+
+        IF ORIGIN = 1 OR ROUND.RENEWAL = "Y" THEN
+            *Rounds the amount (by using the field MULTIPLE.AMT in FD.FID.CURRENCY)
+            *eventually adjusted by the percentage specified in the field RND.PERCENT of FD.CUST.DETAILS)
+            IF NOT(FD$R.CUST.DETAILS) THEN
+                GOSUB READ.CUST.DETAILS
+            END
+
+            GOSUB READ.FID.CURRENCY
+
+            * I access to the field FID.TYPE in FD.FID.CURRENCY
+            GOSUB ACCESS.FIDCURRENCY
+
+            * Then I get the multiple amount (MULT.AMT)
+            IF TYPEPOS THEN
+                UPTONO = COUNT(CCY.REC<FD.CCY.UPTO.AMT,TYPEPOS>,SM)
+                FOR CPT = 1 TO UPTONO
+                    IF AMOUNT LE CCY.REC<FD.CCY.UPTO.AMT,TYPEPOS,CPT> THEN
+                        MULTIPLE = CCY.REC<FD.CCY.MULT.AMT,TYPEPOS,CPT>
+                        EXIT
+                    END
+                NEXT CPT
+                IF NOT(MULTIPLE) THEN
+                    UPTONO += 1
+                    MULTIPLE = CCY.REC<FD.CCY.MULT.AMT,TYPEPOS,UPTONO>
+                END
+            END
+
+            * We adjust amount by MULTIPLE.AMT(FD.FID.CURRENCY)
+            IF MULTIPLE AND MULTIPLE < AMOUNT THEN
+                AMOUNT = AMOUNT/MULTIPLE
+                AMOUNT = INT(AMOUNT)
+                AMOUNT = AMOUNT * MULTIPLE
+            END
+
+            * We adjust amount by RND.PERCENT(FD.CUST.DETAILS)
+            IF RND.PERCENT AND MULTIPLE THEN
+                RND.AMOUNT = RND.PERCENT * MULTIPLE / 100
+                IF RND.AMOUNT < AMOUNT THEN
+                    AMOUNT = AMOUNT/RND.AMOUNT
+                    AMOUNT = INT(AMOUNT)
+                    AMOUNT = AMOUNT * RND.AMOUNT
+                END
+            END
+        END
+        * CI_10013727 - The conversion of AMOUNT in to a Ineteger value is commented
+        * so that the new principal updated in the renewed order will not be a rounded one.
+        *         AMOUNT = INT(AMOUNT)
+    END
+
+    RETURN
+
+**********************************************************************
+CHECK.AMOUNT:
+*===============
+
+*Checking the amount
+    IF CCY.REC = "" AND MYMESSAGE = "" THEN
+        GOSUB READ.FID.CURRENCY
+        IF CCY.REC = "" THEN
+            CCY.ID = LCCY     ;*Local currency is used by default
+            CALL F.READ("F.FD.FID.CURRENCY",CCY.ID,CCY.REC,F.FD.FID.CURRENCY,YERR)
+            IF YERR THEN
+                CCY.REC = ""
+            END ELSE
+                CONV = 1
+            END
+        END
+    END
+
+    IF FD$R.CUST.DETAILS = "" THEN
+        GOSUB READ.CUST.DETAILS
+    END
+
+*First we check if the amount is not less than the minimun defined in FD.FID.CURRENCY.
+    IF ACTION = 2 THEN
+        LOCATE CATEGORY IN CCY.REC<FD.CCY.FID.TYPE,1> SETTING TYPEPOS ELSE
+            LOCATE FD$R.ORDER(FD.ORD.FID.TYPE) IN CCY.REC<FD.CCY.FID.TYPE,1> SETTING TYPEPOS ELSE TYPEPOS = ""
+            END
+        END
+
+        IF TYPEPOS THEN
+
+            BEGIN CASE
+
+                CASE YFLD.NO = FD.ORD.PRIN.CHANGE
+                    LOCATE "CHANGE" IN CCY.REC<FD.CCY.TENOR.EVENT,TYPEPOS,1> SETTING MINPOS THEN
+                        MIN.AMOUNT = CCY.REC<FD.CCY.MIN.AMT,TYPEPOS,MINPOS>
+                    END ELSE
+                        LOCATE "" IN CCY.REC<FD.CCY.TENOR.EVENT,TYPEPOS,1> SETTING MINPOS THEN
+                            MIN.AMOUNT = CCY.REC<FD.CCY.MIN.AMT,TYPEPOS,MINPOS>
+                        END ELSE
+                            MINPOS = ""
+                        END
+                    END
+
+                CASE YFLD.NO = FD.ORD.AMOUNT OR YFLD.NO = FD.ORD.SPLIT.AMOUNT AND FD$R.ORDER(FD.ORD.FID.TYPE) MATCHES "NOTICE"
+                    LOCATE "INIT" IN CCY.REC<FD.CCY.TENOR.EVENT,TYPEPOS,1> SETTING MINPOS THEN
+                        MIN.AMOUNT = CCY.REC<FD.CCY.MIN.AMT,TYPEPOS,MINPOS>
+                    END ELSE
+                        LOCATE "" IN CCY.REC<FD.CCY.TENOR.EVENT,TYPEPOS,1> SETTING MINPOS THEN
+                            MIN.AMOUNT = CCY.REC<FD.CCY.MIN.AMT,TYPEPOS,MINPOS>
+                        END ELSE
+                            MINPOS = ""
+                        END
+                    END
+
+                CASE YFLD.NO = FD.ORD.AMOUNT OR YFLD.NO = FD.ORD.SPLIT.AMOUNT AND FD$R.ORDER(FD.ORD.FID.TYPE) MATCHES "FIXED"
+                    LOCATE FD$R.ORDER(FD.ORD.TERM) IN CCY.REC<FD.CCY.TENOR,TYPEPOS,1> SETTING MINPOS ELSE MINPOS = ""
+                        IF MINPOS THEN
+                            MIN.AMOUNT = CCY.REC<FD.CCY.MIN.AMT,TYPEPOS,MINPOS>
+                        END ELSE
+                            LOCATE "" IN CCY.REC<FD.CCY.TENOR,TYPEPOS,1> SETTING MINPOS THEN
+                                MIN.AMOUNT = CCY.REC<FD.CCY.MIN.AMT,TYPEPOS,MINPOS>
+                            END ELSE
+                                MINPOS = ""
+                            END
+                        END
+
+                END CASE
+
+            END ELSE
+
+                IF ACTION = 2 THEN
+                    MYMESSAGE = "FID.TYPE FOR & IS NOT DEFINED ON FD.FID.CURRENCY":FM:FD$R.ORDER(FD.ORD.CURRENCY)
+                    MYERROR = 1
+                END
+
+            END
+
+            IF CONV = 1 AND MIN.AMOUNT THEN     ;*her i convert the amount if i use the local currency
+                YCCY.FROM = LCCY
+                YAMT.FROM = MIN.AMOUNT
+                YCCY.TO = FD$R.ORDER(FD.ORD.CURRENCY)
+                YAMY.TO = ""
+                CALL EB.CURR.CONV (YCCY.FROM, YAMT.FROM, YCCY.TO, YAMT.TO)
+                MIN.AMOUNT = YAMT.TO
+            END
+
+            IF AMOUNT < MIN.AMOUNT AND MYERROR <> 1 THEN
+                BEGIN CASE
+
+                    CASE YFLD.NO = FD.ORD.AMOUNT OR YFLD.NO = FD.ORD.SPLIT.AMOUNT
+                        IF CONV = 1 THEN
+                            MYMESSAGE = "AMOUNT LESS THAN MINIMUM:":YCCY.FROM:" ":YAMT.FROM
+                        END ELSE
+                            MYMESSAGE = "AMOUNT LESS THAN MINIMUM:":FD$R.ORDER(FD.ORD.CURRENCY):" ":MIN.AMOUNT
+                        END
+                        MYERROR = 1
+
+                    CASE YFLD.NO = FD.ORD.PRIN.CHANGE
+                        IF CONV = 1 THEN
+                            MYMESSAGE = "PRIN CHANGE LESS THAN MINIMUM:":YCCY.FROM:" ":YAMT.FROM
+                        END ELSE
+                            MYMESSAGE = "PRIN CHANGE LESS THAN MINIMUM:":FD$R.ORDER(FD.ORD.CURRENCY):" ":MIN.AMOUNT
+                        END
+                        MYERROR = 1
+                END CASE
+            END
+
+            IF MYERROR = 1 THEN
+                ETEXT = MYMESSAGE
+                RETURN
+            END
+
+            * We check if the amount to check is round in FD.FID.CURRENCY.
+
+            IF ACTION = 2 AND CONV = "" THEN
+                *before to acces to FID.CURRENCY I'm loocking if there are special rules define in the field RND.TYPE in FD.CUST.DETAILS
+                GOSUB ACCESS.FIDCURRENCY
+            END
+
+            IF TYPEPOS AND CONV = "" THEN
+                UPTONO = COUNT(CCY.REC<FD.CCY.UPTO.AMT,TYPEPOS>,SM)
+                FOR CPT = 1 TO UPTONO
+                    IF AMOUNT LE CCY.REC<FD.CCY.UPTO.AMT,TYPEPOS,CPT> THEN
+                        MULTIPLE = CCY.REC<FD.CCY.MULT.AMT,TYPEPOS,CPT>
+                        EXIT
+                    END
+                NEXT CPT
+                IF NOT(MULTIPLE) THEN
+                    MULTIPLE = CCY.REC<FD.CCY.MULT.AMT,TYPEPOS,UPTONO +1>     ;*UPTONO+1 IS THE POSITION OF THE BLANK VALUE
+                END
+
+                IF MULTIPLE THEN      ;* CI_10040429 S/E
+                    RESULT = MOD(AMOUNT,MULTIPLE)
+                    IF RESULT <> 0 THEN
+                        MYMESSAGE = "FOR & AMOUNT MULTIPLE IS &":FM:FD$R.ORDER(FD.ORD.CURRENCY):VM:MULTIPLE
+                    END
+                END
+            END
+
+            ETEXT = MYMESSAGE
+
+            RETURN
+
+**********************************************************************
+CALC.MAXIMUM.RENEWALS:
+            *=========================
+
+            GOSUB CALC.INCOME
+
+            GOSUB CALC.BALANCE
+
+            IF BAL > 0 THEN
+                IF FD$R.ORDER(FD.ORD.NEXT.DD.MIN.BAL) THEN
+                    BAL -= FD$R.ORDER(FD.ORD.NEXT.DD.MIN.BAL)
+                END
+            END
+
+            RETURN
+
+****************************************************************************************
+CALC.INCOME:
+            *=============
+
+            MAT R.ORDER.OLD = MAT FD$R.ORDER
+            CALL FD.COMM.CHG("MATURITY", "", "")
+
+            AMOUNT = FD$R.ORDER(FD.ORD.AMOUNT) + FD$R.ORDER(FD.ORD.COMMITTED.INT)
+
+            IF FD$R.ORDER(FD.ORD.COMM.TAKEN) = "ARREARS" THEN
+                AMOUNT -= FD$R.ORDER(FD.ORD.COMM.AMOUNT)
+            END
+
+            CHARGENO = DCOUNT(FD$R.ORDER(FD.ORD.CHARGE.EVENT),VM)
+            FOR AV = 1 TO CHARGENO
+                IF FD$R.ORDER(FD.ORD.CHARGE.EVENT)<1,AV> = "MATURITY" THEN
+                    CHGAMOUNTNO = DCOUNT(FD$R.ORDER(FD.ORD.CHG.AMOUNT)<1,AV>,SM)
+                    FOR AS =1 TO CHGAMOUNTNO
+                        AMOUNT -= FD$R.ORDER(FD.ORD.CHG.AMOUNT)<1,AV,AS>
+                    NEXT AS
+                END
+            NEXT AV
+
+            AMOUNT -= FD$R.ORDER(FD.ORD.WITHOLD.TAX.AMT)
+
+            MAT FD$R.ORDER = MAT R.ORDER.OLD
+
+            GOSUB COMCHG.CALC         ;*Commission and charge not define in the level of order
+
+            RETURN
+
+*****************************************************************************************
+CALC.BALANCE:
+            *==============
+            * Getting the current account balance in value date
+
+            ACCT.REC = "" ; YERR = "" ; DATEPOS = ""
+            IF ORIGIN = 2 THEN
+                IF FD$R.ORDER(FD.ORD.NEXT.DRAWDOWN) THEN
+                    ACCT.ID = FD$R.ORDER(FD.ORD.NEXT.DRAWDOWN)
+                END ELSE
+                    MAT R.NEW = MAT FD$R.ORDER
+                    AF = FD.ORD.DRAWDOWN.ACCT
+                    COMI = R.NEW(AF)
+                    CALL FD.ORDER.CHECK.FIELDS
+                    MAT FD$R.ORDER = MAT R.NEW
+                    ACCT.ID = COMI
+                END
+            END ELSE
+                ACCT.ID = FD$R.ORDER(FD.ORD.DRAWDOWN.ACCT)
+            END
+
+            CALL F.READ("F.ACCOUNT", ACCT.ID, ACCT.REC, F.ACCOUNT, YERR)
+
+            IF ACCT.REC THEN
+                LOCATE FD$R.ORDER(FD.ORD.VALUE.DATE) IN ACCT.REC<AC.AVAILABLE.DATE,1> BY "AR" SETTING DATEPOS THEN    ;* CI_10041509 S
+                    BAL = ACCT.REC<AC.AVAILABLE.BAL,DATEPOS>        ;* CI_10041509 E
+                END ELSE
+                    IF DATEPOS GT 1 THEN
+                        BAL = ACCT.REC<AC.AVAILABLE.BAL,DATEPOS-1>
+                    END ELSE
+                        accountKey = ACCT.ID
+                        response.Details = '' ; workingBal = ''
+                        CALL  AccountService.getWorkingBalance(accountKey, workingBal, response.Details)
+                        BAL =  workingBal<Balance.workingBal>
+                    END
+                END
+            END
+
+            IF BAL LE 0 THEN
+                MYMESSAGE = "NEGATIVE BALANCE: MANDATORY INPUT"
+            END
+
+            RETURN
+
+**********************************************************************
+COMCHG.CALC:
+            *=============
+
+            MAT R.ORDER.OLD = MAT FD$R.ORDER
+
+            CALL FD.COMM.CHG("DRAWDOWN", "", "")
+
+            * We substract commission and charge from the amount
+
+            * COMMISSION
+
+            IF FD$R.ORDER(FD.ORD.COMM.TAKEN)[0,7] = "ADVANCE" AND FD$R.ORDER(FD.ORD.COMM.CHG.ACCT) = FD$R.ORDER(FD.ORD.DRAWDOWN.ACCT) THEN
+                AMOUNT -= FD$R.ORDER(FD.ORD.COMM.AMOUNT)
+            END
+
+            * CHARGE
+
+            CHARGENO = DCOUNT(FD$R.ORDER(FD.ORD.CHARGE.EVENT),VM)
+            FOR XAV = 1 TO CHARGENO
+                IF FD$R.ORDER(FD.ORD.CHARGE.EVENT)<1,XAV> = "DRAWDOWN" AND FD$R.ORDER(FD.ORD.COMM.CHG.ACCT) = FD$R.ORDER(FD.ORD.DRAWDOWN.ACCT) THEN
+                    CHGAMOUNTNO = DCOUNT(FD$R.ORDER(FD.ORD.CHG.AMOUNT)<1,XAV>,SM)
+                    FOR XAS = 1 TO CHGAMOUNTNO
+                        AMOUNT -= FD$R.ORDER(FD.ORD.CHG.AMOUNT)<1,XAV,XAS>
+                    NEXT XAS
+                    EXIT
+                END
+            NEXT XAV
+
+            MAT FD$R.ORDER = MAT R.ORDER.OLD
+
+            RETURN
+
+**********************************************************************
+MIN.TO.KEEP:
+            *===========
+
+            * We compare the amount with the field MIN.ACCT.AMT of FD.CUST.DETAILS
+            KEEP.AMOUNT = ""
+
+            IF AMOUNT THEN
+
+                GOSUB READ.CUST.DETAILS
+
+                LOCATE FD$R.ORDER(FD.ORD.CURRENCY) IN FD$R.CUST.DETAILS<FD.CUS.MIN.ACCT.CCY,1> SETTING CCYPOS ELSE CCYPOS = ""
+
+                    IF CCYPOS THEN
+                        KEEP.AMOUNT = FD$R.CUST.DETAILS<FD.CUS.MIN.ACCT.AMT,CCYPOS>
+                    END
+
+                END
+
+                RETURN
+
+************************************************************************************
+READ.CUST.DETAILS:
+                *==================
+
+                FD$R.CUST.DETAILS = "" ; YERR = "" ; DETAILS.ID = FD$R.ORDER(FD.ORD.CUSTOMER)
+                CALL F.READ("F.FD.CUST.DETAILS", DETAILS.ID, FD$R.CUST.DETAILS, F.FD.CUST.DETAILS, YERR)
+                IF YERR THEN
+                    FD$R.CUST.DETAILS = ""
+                END
+
+                RETURN
+
+*************************************************************************************
+READ.FID.CURRENCY:
+                *===================
+
+                CCY.REC = "" ; CCY.ID = FD$R.ORDER(FD.ORD.CURRENCY) ; YERR = ""
+                CALL F.READ("F.FD.FID.CURRENCY",CCY.ID ,CCY.REC, F.FD.FID.CURRENCY, YERR)
+                IF YERR THEN
+                    CCY.REC = ""
+                END
+
+                RETURN
+
+**************************************************************************************
+INITIALISE:
+                *=========
+                DIM R.ORDER.OLD(FD.ORD.AUDIT.DATE.TIME)
+                MAT R.ORDER.OLD = ""
+                * GB0101826s
+                * I save FD$R.ORDER(FD.ORD.ROUND.RENEWAL) because this variable may be lost
+                ROUND.RENEWAL = FD$R.ORDER(FD.ORD.ROUND.RENEWAL)
+                * GB0101826e
+                AMOUNT = YCHK.INPUT
+                CCY.REC = ""
+                BAL = ""
+                RND.AMOUNT = ""
+                MULTIPLE = ""
+                RND.PERCENT = ""
+                MIN.AMOUNT = ""
+                RND.FIDTYPE = ""
+                TYPEPOS = ""
+                MYMESSAGE = ""
+                MYERROR = ""
+                CONV = ""
+                ETEXT = ""
+                CATEGORY = FD$CATEGORY
+
+                RETURN
+
+**************************************************************************************
+ACCESS.FIDCURRENCY:
+                *====================
+
+                *I check in FD.CUST DETAILS by FID.TYPE and by currency if there is a RND.TYPE defined i.e. if there is special rules defined for the customer
+
+                LOCATE CATEGORY IN FD$R.CUST.DETAILS<FD.CUS.FIDUCIARY.TYPE,1> SETTING TYPEPOS THEN
+                    GOSUB LOCATE.RND.FIDTYPE
+                END ELSE
+                    LOCATE FD$R.ORDER(FD.ORD.FID.TYPE) IN FD$R.CUST.DETAILS<FD.CUS.FIDUCIARY.TYPE,1> SETTING TYPEPOS THEN
+                        GOSUB LOCATE.RND.FIDTYPE
+                    END
+                END
+
+                *and I use this RND.TYPE to access at the field FID.TYPE in FD.FID.CURRENCY.
+
+                IF RND.FIDTYPE THEN
+                    LOCATE RND.FIDTYPE IN CCY.REC<FD.CCY.FID.TYPE,1> SETTING TYPEPOS ELSE
+                        LOCATE CATEGORY IN CCY.REC<FD.CCY.FID.TYPE,1> SETTING TYPEPOS ELSE
+                            LOCATE FD$R.ORDER(FD.ORD.FID.TYPE) IN CCY.REC<FD.CCY.FID.TYPE,1> SETTING TYPEPOS ELSE TYPEPOS = ""
+                            END
+                        END
+                    END ELSE
+                        LOCATE CATEGORY IN CCY.REC<FD.CCY.FID.TYPE,1> SETTING TYPEPOS ELSE
+                            LOCATE FD$R.ORDER(FD.ORD.FID.TYPE) IN CCY.REC<FD.CCY.FID.TYPE,1> SETTING TYPEPOS ELSE
+                                LOCATE "" IN CCY.REC<FD.CCY.FID.TYPE,1> SETTING TYPOSE ELSE TYPEPOS = ""
+                                END
+                            END
+                        END
+
+                        RETURN
+
+****************************************************************************************
+LOCATE.RND.FIDTYPE:
+                        *===============
+
+                        LOCATE FD$R.ORDER(FD.ORD.CURRENCY) IN FD$R.CUST.DETAILS<FD.CUS.CURRENCY,TYPEPOS,1> SETTING CCYPOS THEN
+                            RND.FIDTYPE = FD$R.CUST.DETAILS<FD.CUS.RND.TYPE,TYPEPOS,CCYPOS>         ;*The variable RND.FIDTYPE will be used to access at the field FID.TYPE in FD.FID.CURRENCY
+                            RND.PERCENT = FD$R.CUST.DETAILS<FD.CUS.RND.PERCENT,TYPEPOS,CCYPOS>      ;* We get the RND.PERCENT
+                        END ELSE
+                            LOCATE "" IN FD$R.CUST.DETAILS<FD.CUS.CURRENCY,TYPEPOS,1> SETTING CCYPOS THEN
+                                RND.FIDTYPE = FD$R.CUST.DETAILS<FD.CUS.RND.TYPE,TYPEPOS,CCYPOS>     ;*The variable RND.FIDTYPE will be used to access at the field FID.TYPE in FD.FID.CURRENCY
+                                RND.PERCENT = FD$R.CUST.DETAILS<FD.CUS.RND.PERCENT,TYPEPOS,CCYPOS>  ;* We get the RND.PERCENT
+                            END ELSE
+                                CCYPOS = ""
+                                RND.FIDTYPE = ""
+                            END
+                        END
+
+                        RETURN
+
+***************************************************************************************
+FATAL.ERROR:
+                        *===========
+
+                        CALL FATAL.ERROR("FD.CALC.AMOUNT, INVALID CASE")
+
+                        RETURN
+
+***************************************************************************************
+
+                    END
+

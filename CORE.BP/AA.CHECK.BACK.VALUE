@@ -1,0 +1,638 @@
+*-----------------------------------------------------------------------------
+* <Rating>-210</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE AA.CHECK.BACK.VALUE(PROCESS.STAGE, REVERSAL, BACKOUT.LIST, REPLAY.LIST, REPLAY.DATE, ERRMSG)
+*
+*** <region name= Description>
+*** <desc>Task of the sub-routine</desc>
+* Program Description
+*
+* Routine to determine if the current activity is backdated or prior to a later dated activity
+* The process will
+* - Check AA.ACTIVITY.HISTORY TO see IF there are any activities with the same or greater effective date
+*   and will return a list of these activities (ignoring reversed or deleted activities)
+* - The date to which transactions are to be replayed.
+*   For backdated activities the processing must cycle forwards up to last period end date if online or
+*   today if we are in COB mode
+* - A list of user initiated activities that will be returned that should be replayed
+*
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= Arguments>
+*** <desc>Input and out arguments required for the sub-routine</desc>
+*
+** Arguments:
+** In
+**   process stage  - cob-sod, online, cob-eod
+**   reversal       - indicates if current AAA is being reversed
+**   BackoutList    - contains the last unauthorised reversal
+**   BackoutList<2> - contains the last list of unauth secondary reversals
+** Out
+**   BackoutList<1> - List of AAA to backout in order to reverse (i.e. most recent first)
+**   BackoutList<2> - List of Secondary AAA to be reversed
+**   ReplayList     - List of user initiated txns to replay in replay order
+**                    <1,x> = Effective Date - earliest date first
+**                    <2,x,y> = Id to replay
+**   ReplayDate     - Date to cycle forward to
+**   ErrorMessage   - Error Message
+** Uses common
+**   ID.NEW   - AAA id
+**   R.NEW()  - AA.ARRANGEMENT.ACTIVITY
+**              Arrangement No
+**              Effective Date
+*
+*** </region>
+*-----------------------------------------------------------------------------
+*
+*** <region name= Modification History>
+*** <desc>Modifications done in the sub-routine</desc>
+* Modification History
+*
+* 20/01/09 - BG_100021686
+*            Reverse and Replay Changes
+*
+* 26/01/09 - BG_100021786
+*            Return a list of secondary activities to reverse
+*
+* 03/02/09 - BG_100021901
+*            Load the original activity reference and the record in common to be used in Simulation
+*
+* 07/03/09 - BG_100022528
+*            The variable REVERSAL set to FULL when a new arrangement is reversed.
+*
+* 12/03/09 - BG_100022602
+*            Initiation activity changed to include EOD and SOD
+*
+* 08/04/09 - BG_100023143
+*            Ref : TTS0905643
+*            COB-EOD Activity must be reversed if any backdated Activity is triggered.
+*
+* 13/04/09 -BG_100023160
+*           Do not reverse out NOREPLAY activities
+*
+* 18/04/09 - BG_100023281
+*            Ref : TTS0906999
+*            Reverse out changes done under BG_100023149.
+*
+* 04/08/09 - BG_100024733
+*            Ref : TTS0908780
+*            Back dated arrangement is not replayed.
+*            Also changes for the following problem is included in this CD
+*            When an AA.ACTIVITY.CLASS is set to NOREPLAY, the system does not do both reversal
+*            and replay. This is not applicable for reversing new arrangement where all the
+*            related activities also to be reversed.
+*
+* 28/09/09 - BG_100025383
+*            Ref: HD0934794
+*            Reversal of USER/TXN activities on the same date does not happen
+*            if another user activity is reversed before these.
+*
+* 02/11/09 - CI_10067224
+*            Ref : HD0933748
+*            Add scheduled activities to replay list when it has TXN.AMOUNT.Because activities triggered from cash pool will have TXN.AMOUNT
+*
+* 14/10/10 - CI_10071706
+*            REF : HD1032140
+*            New intition type PAY*SOD,PAY*EOD introduced to handle COB TXN activities
+*
+* 18/02/11 - Enhancement - 38526
+*            Task - 72604
+*            a. When master activity is set as 'NORR' do not trigger any reversal or replay.
+*            b. Adjustment / Accrual should be performed though there are no reversal / replay
+*            activities.
+*
+* 23/03/11 - Task - 174485
+*            Defect - 156998
+*            Store the Replay AAA activity request with the changed field definations in the REPLAY.LIST
+*
+* 01/07/11 - Task - 237733
+*            Defect - 198294
+*            Secondary activities for scheduled activities should also be updated in the BACKOUT.LIST<2>.
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= Inserts>
+*** <desc>File inserts and common variables used in the sub-routine</desc>
+* Inserts
+
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_AA.APP.COMMON
+    $INSERT I_F.AA.ACTIVITY.HISTORY
+    $INSERT I_F.AA.ARRANGEMENT.ACTIVITY
+    $INSERT I_F.AA.ACTIVITY.CLASS
+    $INSERT I_F.DATES
+    $INSERT I_F.AA.PRODUCT.LINE
+*
+*** </region>
+*--------------------------------------------------------------------------------
+*
+*** <region name= Main control>
+*** <desc>Main control logic in the sub-routine</desc>
+    GOSUB INITIALISE
+    GOSUB DETERMINE.REPLAY.DATE
+    GOSUB BUILD.BACKOUT.LIST
+*
+    RETURN
+*
+* </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= Initialise>
+*** <desc>Initialise local variables and file variables</desc>
+INITIALISE:
+*
+    REPLAY.DATE = ''
+    LAST.BACKOUT.LIST = BACKOUT.LIST    ;* The last unauth values may be supplied
+    REPLAY.LIST = ''
+    NAU.LIST = ''   ;* Unauthorised activities
+    BACKOUT.FROM.DATE = ""    ;* Internal routine date from where we need to back out
+    BACKOUT.LIST = ''
+    ERRMSG = ''
+    EFFECTIVE.DATE = R.NEW(AA.ARR.ACT.EFFECTIVE.DATE)
+    ARR.ID = R.NEW(AA.ARR.ACT.ARRANGEMENT)
+    ACTIVITY.ID = R.NEW(AA.ARR.ACT.ACTIVITY)
+*
+** Get a list of stages and allocate a sequence to them
+** We will reverse out activities generated after this stage. E.g. EOD activites
+** for the back-dated activity will be reversed but not SOD
+*
+    SEQ.LIST = "PAY-SOD":FM:"COB-SOD":FM:"COB-ONLINE":FM:"REPLAY":FM:"ONLINE-SERVICE":FM:"PAY-EOD":FM:"COB-EOD"
+    LOCATE PROCESS.STAGE IN SEQ.LIST<1> SETTING CUR.ACT.POS ELSE
+        CUR.ACT.POS = 1
+    END
+*
+** Determine if this product line requires R&R processing at all
+** Also check to see if the activity class does not require any
+** replay processing.
+*
+    ACTIVITY.NAME = ACTIVITY.ID
+    GOSUB GET.ACTIVITY.CLASS
+    PRODUCT.LINE.ID = ACTIVITY.CLASS[AA$SEP,AA$ACT.PRODUCT.LINE,1]
+    CALL CACHE.READ("F.AA.PRODUCT.LINE", PRODUCT.LINE.ID, PRODUCT.LINE.REC, "")
+    RR.REQUIRED = OPTION.SELECTED(PRODUCT.LINE.REC<AA.PL.LINE.ATTRIBUTE>, "REPLAY")
+    IF RR.REQUIRED THEN
+        RR.REQUIRED = NOT(OPTION.SELECTED(ACTIVITY.CLASS.REC<AA.ACC.ACTIVITY.TYPE>, "NORR"))
+    END
+*
+** Set NEW.ARRANGEMENT flag here locally - we should be able to use the common
+** flag but its set only not for PROCESS - reserse does not seem to set it
+*
+    IF ACTIVITY.CLASS.REC<AA.ACC.PROCESS.ID> MATCHES "NEW":VM:"TAKEOVER" THEN
+        NEW.ARRANGEMENT = 1
+
+        IF REVERSAL THEN      ;*Reversal set to FULL when new arrangement is reversed.
+            REVERSAL = "FULL"
+        END
+
+    END ELSE
+        NEW.ARRANGEMENT = ''
+    END
+*
+    RETURN
+*
+* </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= Determine Replay Date>
+*** <desc>Determine the Replay date</desc>
+DETERMINE.REPLAY.DATE:
+*
+** Decide if there is anything to be replayed
+** Circumstances are:
+**  - it is the master activity (only the master handles this)
+**  - the effective date is back valued
+**  - or there are forward dated activities already
+*
+    BEGIN CASE
+        CASE PROCESS.STAGE = "COB-EOD"
+            CHECK.DATE = TODAY
+        CASE PROCESS.STAGE = "COB-SOD"
+            CHECK.DATE = R.DATES(EB.DAT.LAST.WORKING.DAY)
+        CASE 1
+            CHECK.DATE = TODAY
+    END CASE
+    IF RR.REQUIRED THEN
+        GOSUB GET.ACTIVITY.HISTORY
+        IF EFFECTIVE.DATE LE CHECK.DATE THEN
+            REPLAY.DATE = CHECK.DATE
+        END
+        *
+        ** Since activities are held in descending activity date order we can check for
+        ** the latest date by looking at the first position. If this date is greater than
+        ** the checkdate we need to replay up to and incuding this date
+        *
+        IF R.ACTIVITY.HISTORY<AA.AH.EFFECTIVE.DATE,1> GT CHECK.DATE THEN
+            REPLAY.DATE = R.ACTIVITY.HISTORY<AA.AH.EFFECTIVE.DATE,1>
+        END
+    END
+*
+    RETURN
+*
+*
+* </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= Get Activity History>
+*** <desc>Get the activity history record</desc>
+GET.ACTIVITY.HISTORY:
+*
+** Read the AA.ACTIVITY.HISTORY record for the arrangement
+*
+    R.ACTIVITY.HISTORY = ''
+    CALL AA.READ.ACTIVITY.HISTORY(ARR.ID, ID.NEW, EFFECTIVE.DATE, R.ACTIVITY.HISTORY)
+*
+    RETURN
+*
+* </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= Build Backout List>
+*** <desc>Build the list of reversal activities</desc>
+BUILD.BACKOUT.LIST:
+*
+** Look up in activity history to see what activities have been generated
+** since this effective date. Do this by going through the activity list
+** in order (it's held in reverse effective dated order)
+*
+    IF REPLAY.DATE THEN
+        DATE.IDX = ''
+        LOOP
+            DATE.IDX += 1
+            CHECK.DATE = R.ACTIVITY.HISTORY<AA.AH.EFFECTIVE.DATE, DATE.IDX>
+        UNTIL CHECK.DATE = '' OR CHECK.DATE LT EFFECTIVE.DATE
+            BACKOUT.FROM.DATE = CHECK.DATE
+            GOSUB PROCESS.EFFECTIVE.ACTIVITIES
+        REPEAT
+    END
+*
+    RETURN
+*
+* </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= Process Effective Activities>
+*** <desc>Build the list of reversal and replay activities</desc>
+PROCESS.EFFECTIVE.ACTIVITIES:
+*
+** For each activity on the CHECK.DATE:
+** - See if it's already reversed if not continue
+** - if it's unauthorised give an error (we could delete in future)
+** - add it to the reversal list (unless AA.ACTIVITY.CLASS is NOREVERSE)
+** - add it to the replay list if it's not SCHEDULED
+** Reversals
+** - If we are reversing the activity then we need to reverse and replay any
+** - activity done on the same effective date after the reversal. We assume that
+** - activities within a date are stored by the AAA id sequence. REV.POS indicates the
+** - position in the list after which we must reverse and replay
+*
+    IF REVERSAL AND CHECK.DATE = EFFECTIVE.DATE THEN
+        LOCATE ID.NEW IN R.ACTIVITY.HISTORY<AA.AH.ACTIVITY.REF, DATE.IDX, 1> SETTING REV.POS ELSE
+            REV.POS = ''      ;* We should find the current id in the activity list if we are reversing
+        END
+    END ELSE
+        REV.POS = ''
+    END
+*
+    ACT.IDX = ''
+    LOOP
+        ACT.IDX += 1
+        ACTIVITY.NAME = R.ACTIVITY.HISTORY<AA.AH.ACTIVITY, DATE.IDX, ACT.IDX>
+    WHILE ACTIVITY.NAME
+        ACTIVITY.ID = R.ACTIVITY.HISTORY<AA.AH.ACTIVITY.REF, DATE.IDX, ACT.IDX>
+        ACTIVITY.STATUS = R.ACTIVITY.HISTORY<AA.AH.ACT.STATUS, DATE.IDX, ACT.IDX>
+        INITIATION.TYPE = R.ACTIVITY.HISTORY<AA.AH.INITIATION, DATE.IDX, ACT.IDX>
+
+        ACTIVITY.INITIATION = INITIATION.TYPE['*',1,1]
+        ACTIVITY.PROCESS.STAGE = INITIATION.TYPE['*',2,1]
+
+        IF ACTIVITY.INITIATION = 'SCHEDULED' THEN
+            IF ACTIVITY.PROCESS.STAGE = 'EOD' THEN          ;* Did it run as a EOD process?
+                ACTIVITY.PROCESS.STAGE = 'COB-EOD'          ;* Rename it according to Seq list
+            END ELSE
+                ACTIVITY.PROCESS.STAGE = 'COB-SOD'          ;* By default assume SOD
+            END
+        END
+        IF ACTIVITY.INITIATION = 'PAY' THEN
+            IF ACTIVITY.PROCESS.STAGE = 'EOD' THEN
+                ACTIVITY.PROCESS.STAGE = 'PAY-EOD'
+            END ELSE
+                ACTIVITY.PROCESS.STAGE = 'PAY-SOD'
+            END
+        END
+        GOSUB ADD.TO.LISTS
+    REPEAT
+*
+    RETURN
+*
+* </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= Add To List>
+*** <desc>Add the list of reversal and replay activities</desc>
+ADD.TO.LISTS:
+*
+** On the effective date we only need to reverse and replay activities of a later
+** processing stage than the master activity
+** so we need to find the stage of the current activity in the sequence list
+*
+    SEQ.POS = ''
+
+    IF ACTIVITY.PROCESS.STAGE THEN
+        LOCATE ACTIVITY.PROCESS.STAGE IN SEQ.LIST<1> SETTING SEQ.POS ELSE
+            SEQ.POS = 1
+        END
+    END
+*
+** If we are processing a change on change the last activities will be unauthorised
+** in the history record so we'll ignore them. We need to temporarily reset back to
+** AUTH so they get included
+*
+    LOCATE ACTIVITY.ID IN LAST.BACKOUT.LIST<1,1> SETTING LDPOS THEN
+        ACTIVITY.STATUS = "AUTH"
+    END
+    LOCATE ACTIVITY.ID IN LAST.BACKOUT.LIST<2,1> SETTING LDPOS THEN
+        ACTIVITY.STATUS = "AUTH"
+    END
+*
+    BEGIN CASE
+        CASE ACTIVITY.STATUS = "AUTH-REV"   ;* Ignore reversal
+        CASE ACTIVITY.STATUS = "DELETE"     ;* Deleted txns can be ignored
+        CASE ACTIVITY.ID = ID.NEW ;* Current activity should not be reversed
+        CASE CHECK.DATE = EFFECTIVE.DATE AND ACT.IDX GT REV.POS AND REV.POS         ;* Ignore AAA before todays reversal
+        CASE CHECK.DATE = EFFECTIVE.DATE AND NOT(REV.POS) AND NOT(ACTIVITY.PROCESS.STAGE MATCHES "COB-EOD":VM:"PAY-EOD")       ;* Don't reprocess anything before this activity on the same date
+        CASE ACTIVITY.STATUS MATCHES "UNAUTH":VM:"REVERSE"
+            GOSUB ADD.TO.NAU.LIST
+        CASE ACTIVITY.INITIATION  = "SECONDARY"       ;* Secondary activiies can be ignored (reversed by parent)
+            GOSUB ADD.TO.SECONDARY.LIST
+        CASE 1
+            GOSUB GET.ACTIVITY.CLASS
+            GOSUB GET.AAA.RECORD
+            GOSUB ADD.TO.BACKOUT.LIST
+            GOSUB ADD.TO.REPLAY.LIST
+    END CASE
+*
+    RETURN
+*
+* </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= Get Activity Class>
+*** <desc>Get the activity class record for the given activity</desc>
+GET.ACTIVITY.CLASS:
+*
+    ACTIVITY.CLASS = ''
+    ACTIVITY.CLASS.REC = ''
+    CALL AA.GET.ACTIVITY.CLASS(ACTIVITY.NAME, ACTIVITY.CLASS, ACTIVITY.CLASS.REC)
+*
+    RETURN
+*
+* </region>
+*-----------------------------------------------------------------------------
+*** <region name= Get arrangement activity record>
+*** <desc>Get arrangement activity record </desc>
+GET.AAA.RECORD:
+
+    FV.ACT.REF = '' ; ERR.ACT.REF = ''
+    CALL F.READ('F.AA.ARRANGEMENT.ACTIVITY', ACTIVITY.ID, R.ACTIVITY.REF, FV.ACT.REF, ERR.ACT.REF)
+
+    RETURN
+*** </region>
+
+*** <region name= Add ToBackout List>
+*** <desc>Add the list of reversal activities to the Reversal list</desc>
+ADD.TO.BACKOUT.LIST:
+*
+** The list of activities to backout is a simple list of AAA ids that the
+** Reverse function will be applied to. Build the list in descending order
+** we will reverse the order when we process it
+** A few activity classes cannot be reversed
+*
+    BEGIN CASE
+        CASE OPTION.SELECTED(ACTIVITY.CLASS.REC<AA.ACC.ACTIVITY.TYPE>, "NORR") AND (REVERSAL NE "FULL")      ;* Do not reverse out NOREPLAY activities
+        CASE OPTION.SELECTED(ACTIVITY.CLASS.REC<AA.ACC.ACTIVITY.TYPE>, "NOREPLAY") AND (REVERSAL NE "FULL")      ;* Do not reverse out NOREPLAY activities
+        CASE 1
+            BACKOUT.LIST<1,-1> = ACTIVITY.ID
+
+            * When the backdated activity is done on the same date as a scheduled EOD activity, then the secondary activities
+            * of the scheduled activities are added to the secondary list.
+            IF ACTIVITY.PROCESS.STAGE MATCHES 'COB-EOD':VM:'PAY-EOD' AND R.ACTIVITY.REF<AA.ARR.ACT.CHILD.ACTIVITY> AND CHECK.DATE = EFFECTIVE.DATE THEN
+                CHILD.ACTIVITY = R.ACTIVITY.REF<AA.ARR.ACT.CHILD.ACTIVITY>
+                LOOP
+                WHILE CHILD.ACTIVITY
+                    NEXT.LEVEL.CHILD = ''
+                    GOSUB CHECK.EOD.SECONDARY.LIST
+
+                    IF NEXT.LEVEL.CHILD THEN
+                        CHILD.ACTIVITY = NEXT.LEVEL.CHILD
+                    END ELSE
+                        CHILD.ACTIVITY = ''
+                    END
+                REPEAT
+            END
+
+    END CASE
+*
+    RETURN
+*
+* </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= Add To Secondary List>
+*** <desc>Add the list of secondary activities to the Reversal List</desc>
+ADD.TO.SECONDARY.LIST:
+*
+** Maintain a lisst of the secomdary activties that will be reversed
+** We won't process these but need to keep the link with the master
+*
+    BACKOUT.LIST<2,-1> = ACTIVITY.ID
+*
+    RETURN
+*
+* </region>
+*-----------------------------------------------------------------------------
+*** <region name= Check Secondary EOD activities>
+*** <desc> Add secondary activities of EOD activities to the list. </desc>
+CHECK.EOD.SECONDARY.LIST:
+*------------------------
+
+    CHILD.COUNT = DCOUNT(CHILD.ACTIVITY,VM)
+    FOR CHD.CNT = 1 TO CHILD.COUNT
+        CHILD.ACTIVITY = CHILD.ACTIVITY<1,CHD.CNT>
+
+        FV.ACT.REF = '' ; ERR.ACT.REF = ''
+        CALL F.READ('F.AA.ARRANGEMENT.ACTIVITY', CHILD.ACTIVITY, R.CHILD.ACTIVITY, FV.ACT.REF, ERR.ACT.REF)
+        * Check for secondary activity
+        CHILD.INITIATION.TYPE = R.CHILD.ACTIVITY<AA.ARR.ACT.INITIATION.TYPE,1>
+        CHILD.ACTIVITY.INITIATION = CHILD.INITIATION.TYPE['*',1,1]
+
+        IF CHILD.ACTIVITY.INITIATION = "SECONDARY" THEN
+            BACKOUT.LIST<2,-1> = CHILD.ACTIVITY
+
+            * Check the child activities of the secondary activity.
+            IF R.CHILD.ACTIVITY<AA.ARR.ACT.CHILD.ACTIVITY> THEN
+                NEXT.LEVEL.CHILD<1,-1> = R.CHILD.ACTIVITY<AA.ARR.ACT.CHILD.ACTIVITY>
+            END
+        END
+    NEXT CHD.CNT
+
+    RETURN
+*** </region>
+
+*** <region name= Add To Replay List>
+*** <desc>Add the list of Replayed activities to the Replay List</desc>
+ADD.TO.REPLAY.LIST:
+*
+** If the activity is not a scheduled activity we need to reprocess it as a new
+** activity based on the original AAA record
+** The replay list will hold the original activity id that was reversed
+** We do not replay Scheduled or Secondary Activities as they will be regenerated
+** If we have reversed the new arrangement activity there is nothing to be
+** replayed
+** A few activities cannot be replayed and should be ignored
+*
+    InitiationType = ''    ;* Initiation type
+
+    BEGIN CASE
+        CASE NEW.ARRANGEMENT AND REVERSAL
+        CASE ACTIVITY.INITIATION = "SCHEDULED" AND NOT(R.ACTIVITY.REF<AA.ARR.ACT.ORIG.TXN.AMT>)         ;* it may be activity triggered from cash pool .so check for TXN.AMOUNT also
+        CASE ACTIVITY.INITIATION = "SECONDARY"
+        CASE OPTION.SELECTED(ACTIVITY.CLASS.REC<AA.ACC.ACTIVITY.TYPE>, "NORR")
+        CASE OPTION.SELECTED(ACTIVITY.CLASS.REC<AA.ACC.ACTIVITY.TYPE>, "NOREPLAY")
+        CASE 1
+            LOCATE CHECK.DATE IN REPLAY.LIST<1,1> BY "AR" SETTING POS THEN
+                INS ACTIVITY.ID BEFORE REPLAY.LIST<2,POS,1>     ;* Append the activity for the date
+            END ELSE
+                INS CHECK.DATE BEFORE REPLAY.LIST<1,POS>        ;* Add a new date
+                INS ACTIVITY.ID BEFORE REPLAY.LIST<2,POS>       ;* and activity
+            END
+            GOSUB BUILD.CHANGE.PROPERTY.DETAILS   ;* Build the AAA request with the changed field definations
+            GOSUB LOAD.ORIGINAL.RECORD
+    END CASE
+*
+    RETURN
+*
+* </region>
+*----------------------------------------------------------------------------
+
+*** <region name= Build Change Property Details>
+*** <desc>Build the Replaying aaa activity request with the changed property, field names and field values</desc>
+
+BUILD.CHANGE.PROPERTY.DETAILS:
+*
+    propertyList = ''    ;* List of changed properties
+    propertyFieldName = '' ;* List of changed field names
+    propertyFieldValue = '' ;* List of field values
+    propertyPropEffDate = '' ;* Changed property effective date
+    originalRequest = ''     ;* Original arrangement activity request
+    aaaRequest = ''    ;* Arrangement activity request
+    aaRR_clearReplayFields = '' ;* List of fields to be cleared
+    nextActivity = ACTIVITY.ID ;* Next replay activity
+    stage = AA$ARRANGEMENT  ;* Stage
+
+    CALL AA.BUILD.PROPERTY.DETAILS(nextActivity, stage, originalRequest, propertyList, propertyFieldName, propertyFieldValue, propertyPropEffDate)
+
+    aaaRequest = originalRequest
+* Always use the latest Product Id(Change Product Activity can be triggered before replaying the user defined Activity.
+* So clear the Product Id.
+* If the current Activity Id is equal to Change Product then no need to clear the Product Id.
+* If we Product Id then it will trigger the Change Product with same Product Id(Older Product).
+
+    NEXT.ACTIVITY.ID = originalRequest<AA.ARR.ACT.ACTIVITY>
+
+* Get the Activity Class Id
+    CALL AA.GET.ACTIVITY.CLASS(NEXT.ACTIVITY.ID, NEXT.ACTIVITY.CLASS, "")       ;* Could be user defined activity.
+
+    TARGET.ACTIVITY = FIELDS(NEXT.ACTIVITY.CLASS, AA$SEP, 2)
+    IF TARGET.ACTIVITY NE "CHANGE.PRODUCT" THEN
+        aaaRequest<AA.ARR.ACT.PRODUCT> = ""
+    END
+
+    GOSUB CLEAR.ORIGINAL.FIELDS
+    IF originalRequest<AA.ARR.ACT.INITIATION.TYPE> NE "TRANSACTION" THEN
+        aaaRequest<AA.ARR.ACT.PROPERTY> = propertyList
+        aaaRequest<AA.ARR.ACT.FIELD.NAME> = propertyFieldName
+        aaaRequest<AA.ARR.ACT.FIELD.VALUE> = propertyFieldValue
+        aaaRequest<AA.ARR.ACT.EFFECTIVE> = propertyPropEffDate
+    END
+    IF aaaRequest<AA.ARR.ACT.ORIG.TXN.AMT> THEN
+        aaaRequest<AA.ARR.ACT.TXN.AMOUNT> = aaaRequest<AA.ARR.ACT.ORIG.TXN.AMT> ;* Restore the original amount
+        aaaRequest<AA.ARR.ACT.TXN.AMOUNT.LCY> = aaaRequest<AA.ARR.ACT.ORIG.TXN.AMT.LCY>
+    END
+    IF aaaRequest<AA.ARR.ACT.ADJUSTMENT> = "" THEN          ;* Store the original AAA id for reference
+        aaaRequest<AA.ARR.ACT.ADJUSTMENT> = nextActivity    ;* Rename this field ORIG.ACTIVITY later
+    END
+
+* Insert the aaa request in the sixth position of Replay list
+    aaaRequest = LOWER(LOWER(aaaRequest))
+
+    INS aaaRequest BEFORE REPLAY.LIST<6,POS>      ;* AAA request with changed property details
+*
+    RETURN
+*
+* </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= Clear Original Fields>
+*** <desc>Clear the Audit fields and some transaction related fields from the aaa request</desc>
+
+CLEAR.ORIGINAL.FIELDS:
+
+** The following list of fields need to be cleared when creating a new replay
+** AAA from the original
+
+    IF NOT(aaRR_clearReplayFields) THEN
+        aaRR_clearReplayFields = ''
+        CALL AA.DETERMINE.CLEAR.AAA.FIELDS(AAA.FIELD.LIST)
+        aaRR_clearReplayFields = AAA.FIELD.LIST
+    END
+
+** Clear out system fields in the replay activity
+*
+    clearReplayFields = aaRR_clearReplayFields
+
+    LOOP
+        REMOVE idx FROM clearReplayFields SETTING yd
+    WHILE idx
+        aaaRequest<idx> = ""
+    REPEAT
+*
+    RETURN
+*
+* </region>
+*----------------------------------------------------------------------------
+
+*** <region name= Load Original Record>
+*** <desc>Load the replay activity details in the Replay List</desc>
+LOAD.ORIGINAL.RECORD:
+
+    InitiationType = R.ACTIVITY.REF<AA.ARR.ACT.INITIATION.TYPE>
+    LOCATE ACTIVITY.ID IN REPLAY.LIST<3> SETTING ACTPOS ELSE
+        INS ACTIVITY.ID BEFORE REPLAY.LIST<3,POS>
+        INS aaaRequest BEFORE REPLAY.LIST<4,POS>  ;* AAA request with changed property details
+        INS InitiationType BEFORE REPLAY.LIST<5,POS>
+    END
+
+    RETURN
+*
+* </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= Add To Nau List>
+*** <desc>Add unauth activities also in the the Nau list file</desc>
+ADD.TO.NAU.LIST:
+*
+** For now NAU items will cause the activity to be aborted but in future we
+** might want to process these too
+*
+    NAU.LIST<1,-1> = ACTIVITY.ID
+    ERRMSG = "AA.ARRACT.NAU.TXNS"
+*
+    RETURN
+*
+* </region>
+*-------------------------------------------------------------------------------
+
+    END
+

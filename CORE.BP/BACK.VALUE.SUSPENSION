@@ -1,0 +1,423 @@
+*-----------------------------------------------------------------------------
+* <Rating>571</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE BACK.VALUE.SUSPENSION (CONTRACT.ID)
+*
+* The primary function of this program is reverse out the accurals
+* that have been posted to P&L for the days when they have to be
+* suspended. This main line routine will run only once when the
+* suspend income is set to 'YES'.
+*
+* 09/11/01  - BG_100000209
+*            New routine introduced
+*
+* 02/09/02 - GLOBUS_EN_10000971
+*          Conversion Of all Error Messages to Error Codes
+* 28/05/03 - EN_10001719
+*            Multi-threading changes for BACK.VALUE.SUSPENSION.
+*
+* 28/11/03 - BG_100005739
+*            Contract id to be passed for multi-threading processing
+*
+* 02/09/06 - EN_10003056
+*            SAR PD to update EB.CONTRACT.BALANCES instead of RE.CONTRACT.BALANCES
+*
+* 14/03/07 - EN_10003192
+*            DAS Implementation
+*
+* 08/09/09 - CI_10066178
+*            Do not update STMT.NO in LMM.ACCOUNT.BALANCES record as they will be maintained
+*            in ECB
+****************************************************************************************************************
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.CURRENCY
+    $INSERT I_F.SPF
+    $INSERT I_F.DATES
+    $INSERT I_F.STMT.ENTRY
+    $INSERT I_F.EB.ACCRUAL.DATA
+    $INSERT I_F.LMM.INSTALL.CONDS
+    $INSERT I_F.LD.LOANS.AND.DEPOSITS
+    $INSERT I_F.LMM.ACCOUNT.BALANCES
+    $INSERT I_PD.LINK.COMMON
+    $INSERT I_PD.COMMON
+    $INSERT I_F.PD.PARAMETER
+    $INSERT I_F.PD.PAYMENT.DUE
+    $INSERT I_F.PD.BALANCES
+    $INSERT I_PD.SCHEDULE.LIST
+    $INSERT I_BACK.VALUE.SUSP.COMMON
+    $INSERT I_BATCH.FILES
+    $INSERT I_DAS.COMMON      ;*EN_10003192 S
+    $INSERT I_DAS.PD.BALANCES ;*EN_10003192 E
+
+*
+* Main program
+
+* BG_100005739 S
+
+    GOSUB PROCESS.RECORDS
+    RETURN
+
+* BG_100005739 E
+PROCESS.RECORDS:
+*
+* Select the PD.PAYMENT.DUE records for suspend the interest/commission.
+*
+
+    C$PD.ID = CONTRACT.ID     ;* BG_100005739 S/E
+    BAL.ID.LIST = ""
+    CALL PD.LOAD.COMMON(V$LOCK)
+    CALL PD.LOAD.UNDERLYING.REC('LD')
+    GOSUB SET.PARAMETERS
+*
+* Check whether status of PD contract is NAB or not
+*
+    IF UL.STATUS NE 'LIQ' AND UL.OVERDUE.STATUS EQ 'NAB' THEN
+        R$PD.UNDERLYING.CONTRACT.BAL<LD27.NAB.START.DATE> = NAB.START.DATE
+        PRINT "Process  ":C$PD.ID:"  CONTRACT"
+* Check accrual posted date
+        GOSUB CHECK.ACCRUALS
+* Update the ACCBAL
+        GOSUB REVERSE.ACC.TYPE.1
+        BEGIN CASE
+* If reverse P&L is 'yes', then reverse out all accrued interest and
+* commission.
+*
+        CASE REVERSE.PL.AT.NAB EQ 'YES'
+
+            GOSUB PROCESS.LD.ACC.ENTRIES
+            GOSUB UPDATE.PD.BALANCES
+            GOSUB PROCESS.PD.ACCOUNTING
+* If reverse P&L is 'NO', then reverse out interest and commission from
+* NAB.START.DATE.
+*
+        CASE REVERSE.PL.AT.NAB EQ 'NO'
+            IF NAB.START.DATE GT R$PD.UNDERLYING.CONTRACT.BAL<LD27.START.PERIOD.INT> THEN
+*
+* If NAB.START.DATE is less than last accrued date in the current interest/commission
+* period then NAB.START.DATE set to Start date of current period.
+*
+                LAST.MV = DCOUNT(R$PD.UNDERLYING.CONTRACT.BAL<LD27.DATE.INT.ACC.TO>,VM)
+                IF R$PD.UNDERLYING.CONTRACT.BAL<LD27.DATE.INT.ACC.TO><1,LAST.MV> GT NAB.START.DATE THEN
+                    R$PD.UNDERLYING.CONTRACT.BAL<LD27.NAB.START.DATE> = R$PD.UNDERLYING.CONTRACT.BAL<LD27.START.PERIOD.INT>
+                END
+            END
+*
+* Reverse out all 'IN' and 'CO' componends which are come to PD after NAB.START.DATE
+*
+
+            GOSUB PROCESS.LD.ACC.ENTRIES
+
+            THE.LIST = dasPdBalancesIdLkPdIdRecordStartDate ;*EN_10003192 S
+            THE.ARGS = 'PD':C$PD.UNDERLYING.CONTRACT.ID:'...':FM:R$PD.UNDERLYING.CONTRACT.BAL<LD27.NAB.START.DATE>
+            TABLE.SUFFIX = ""
+            CALL DAS("PD.BALANCES",THE.LIST,THE.ARGS,TABLE.SUFFIX)
+            BAL.ID.LIST = THE.LIST      ;*EN_10003192 E
+
+            GOSUB UPDATE.PD.BALANCES
+            GOSUB PROCESS.PD.ACCOUNTING
+*
+        END CASE
+    END
+*
+
+    RETURN
+*
+SET.PARAMETERS:
+*
+* Set the Basic information which are used to process the contract.
+*
+    IF R$PD.UNDERLYING.CONTRACT.BAL<LD27.OUTS.SUSP.INT> OR R$PD.UNDERLYING.CONTRACT.BAL<LD27.OUTS.SUSP.COMM> THEN
+        ETEXT =" EB.RTN.BACK.VAL.SUSP.JOB.CANT.RUN.MORE.1"
+        PRINT ETEXT
+        RETURN
+    END
+    UL.OVERDUE.STATUS = R$PD.UNDERLYING.CONTRACT.REC<LD.OVERDUE.STATUS>
+    UL.STATUS = R$PD.UNDERLYING.CONTRACT.REC<LD.STATUS>
+    LAST.MV = DCOUNT(R$PD.UNDERLYING.CONTRACT.BAL<LD27.DATE.INT.ACC.TO>, VM)
+    LAST.ACCRUAL.DATE = R$PD.UNDERLYING.CONTRACT.BAL<LD27.DATE.INT.ACC.TO,LAST.MV>
+    IF R$PD.UNDERLYING.CONTRACT.REC<LD.INT.PAYMT.METHOD> EQ '2' THEN INT.DISCOUNTED = 1 ELSE INT.DISCOUNTED = ''
+    IF R$PD.UNDERLYING.CONTRACT.REC<LD.COMM.PAYMT.METHOD> EQ '2' THEN COM.DISCOUNTED = 1 ELSE COM.DISCOUNTED = ''
+    REVERSE.PL.AT.NAB = R$PD.PARAMETER<PD.PAR.REVERSE.PL.AT.NAB>
+    NO.BAL = DCOUNT(C$PD.BALANCES.IDS,FM)
+    NAB.START.DATE = R$PD.BALANCES<NO.BAL,PD.BAL.POST.END.DATE>
+    MULT.STMT = ''
+*
+    RETURN
+*
+CHECK.ACCRUALS:
+*
+* Check the accrual dates and call perform accrual if required.
+*
+    IF LAST.ACCRUAL.DATE LT NAB.START.DATE THEN
+        LAST.DAY.ACCR = NAB.START.DATE
+        CALL CDT("",LAST.DAY.ACCR,"-1C")
+        ACCRUAL.TO.DATE = LAST.DAY.ACCR
+*
+* Call perform accrual only for current period calculation
+*
+        IF ACCRUAL.TO.DATE GT R$PD.UNDERLYING.CONTRACT.BAL<LD27.START.PERIOD.INT> THEN
+            CALL LD.PERFORM.ACCRUALS(R$PD.UNDERLYING.CONTRACT.ID,ACCRUAL.TO.DATE,"IC","00",R$PD.UNDERLYING.CONTRACT.BAL,MULTI.STMT)
+        END
+    END
+    RETURN
+*
+*
+PROCESS.LD.ACC.ENTRIES:
+*----------------------
+*
+* Posting the accounting entries
+*
+    ACCOUNT.REC = ''
+    ACCT.CCY = R$PD.UNDERLYING.CONTRACT.REC<LD.CURRENCY>
+    CCY.MKT = R$PD.UNDERLYING.CONTRACT.REC<LD.CURRENCY.MARKET>
+*
+* store the current month interest categories
+*
+    YCURR.MTH.PL = R$PD.UNDERLYING.CONTRACT.PARAM<LD30.PL.O.SET.IR..CUR>
+    CRF.CURR.MTH.PL = R$PD.UNDERLYING.CONTRACT.PARAM<LD30.PL.O.SET.IR..CUR>
+*
+    IF OUTS.SUSP.INT THEN
+        GOSUB BUILD.BASE.ENTRY
+        ACCOUNT.REC<1,AC.STE.CRF.TYPE> = CRF.CURR.MTH.PL:'SP'
+        ACCOUNT.REC<1,AC.STE.PL.CATEGORY> = YCURR.MTH.PL
+        CATEG.AMOUNT = OUTS.SUSP.INT
+        GOSUB LOAD.CATEG.AMOUNTS
+    END
+*
+* store the current month interest categories
+*
+    YCURR.MTH.PL.CO = R$PD.UNDERLYING.CONTRACT.PARAM<LD30.PL.O.SET.CR..CUR>
+    CRF.CURR.MTH.PL.CO = R$PD.UNDERLYING.CONTRACT.PARAM<LD30.PL.O.SET.CR..CUR>
+*
+    ACCOUNT.REC = ''
+    IF OUTS.SUSP.COMM THEN
+        GOSUB BUILD.BASE.ENTRY
+        ACCOUNT.REC<1,AC.STE.CRF.TYPE> = CRF.CURR.MTH.PL.CO:'SP'
+        ACCOUNT.REC<1,AC.STE.PL.CATEGORY> = YCURR.MTH.PL.CO
+        CATEG.AMOUNT = OUTS.SUSP.COMM
+        GOSUB LOAD.CATEG.AMOUNTS
+    END
+    IF MULT.STMT THEN
+        GOSUB WRITE.ACCBAL.REC
+        GOSUB CALL.EB.ACCOUNTING
+    END
+    RETURN
+*
+BUILD.BASE.ENTRY:
+*===============
+*
+* Build the Basic accounting entry array
+*
+    ACCOUNT.REC<1,AC.STE.ACCOUNT.NUMBER> = ""
+    ACCOUNT.REC<1,AC.STE.COMPANY.CODE> = ID.COMPANY
+    ACCOUNT.REC<1,AC.STE.TRANSACTION.CODE> = "450"
+    ACCOUNT.REC<1,AC.STE.THEIR.REFERENCE> = R$PD.UNDERLYING.CONTRACT.REC<LD.CUSTOMER.REF>
+    ACCOUNT.REC<1,AC.STE.CUSTOMER.ID> = R$PD.UNDERLYING.CONTRACT.REC<LD.CUSTOMER.ID>
+    ACCOUNT.REC<1,AC.STE.ACCOUNT.OFFICER> = R$PD.UNDERLYING.CONTRACT.REC<LD.MIS.ACCT.OFFICER>
+    ACCOUNT.REC<1,AC.STE.PRODUCT.CATEGORY> = R$PD.UNDERLYING.CONTRACT.REC<LD.CATEGORY>
+    ACCOUNT.REC<1,AC.STE.NEGOTIATED.REF.NUM> = R$PD.UNDERLYING.CONTRACT.REC<LD.NEG.REF.NUMBER>
+    ACCOUNT.REC<1,AC.STE.POSITION.TYPE> = R$PD.UNDERLYING.CONTRACT.REC<LD.POSITION.TYPE>
+    ACCOUNT.REC<1,AC.STE.OUR.REFERENCE> = C$PD.UNDERLYING.CONTRACT.ID[1,12]
+    ACCOUNT.REC<1,AC.STE.CURRENCY.MARKET> = R$PD.UNDERLYING.CONTRACT.REC<LD.CURRENCY.MARKET>
+    ACCOUNT.REC<1,AC.STE.DEPARTMENT.CODE> = R$PD.UNDERLYING.CONTRACT.REC<LD.DEPT.CODE>
+    ACCOUNT.REC<1,AC.STE.TRANS.REFERENCE> = C$PD.UNDERLYING.CONTRACT.ID
+    ACCOUNT.REC<1,AC.STE.SYSTEM.ID> = "LD"
+    ACCOUNT.REC<1,AC.STE.BOOKING.DATE> = TODAY
+    ACCOUNT.REC<1,AC.STE.CRF.TXN.CODE> = "ACC"
+    ACCOUNT.REC<1,AC.STE.CRF.CURRENCY> = R$PD.UNDERLYING.CONTRACT.REC<LD.CURRENCY>
+*
+    RETURN
+*-----------------------------------------------------------------------
+*
+LOAD.CATEG.AMOUNTS:
+*
+    IF ACCT.CCY = LCCY THEN
+        LCY.AMOUNT = CATEG.AMOUNT
+        FCY.AMOUNT = ''
+        ACCOUNT.REC<1,AC.STE.AMOUNT.LCY> = LCY.AMOUNT
+        ACCOUNT.REC<1,AC.STE.CURRENCY> = ACCT.CCY
+        ACCOUNT.REC<1,AC.STE.EXCHANGE.RATE> = ''
+        ACCOUNT.REC<1,AC.STE.AMOUNT.FCY> = ''
+    END ELSE
+        LCY.AMOUNT = ''
+        FCY.AMOUNT = CATEG.AMOUNT
+*
+        CALL MIDDLE.RATE.CONV.CHECK(FCY.AMOUNT, ACCT.CCY, EXCH.RATE, CCY.MKT, LCY.AMOUNT, '', '')
+*
+        CALL EB.ROUND.AMOUNT(LCCY, LCY.AMOUNT, '', '')
+*
+        ACCOUNT.REC<1,AC.STE.AMOUNT.LCY> = LCY.AMOUNT
+        ACCOUNT.REC<1,AC.STE.EXCHANGE.RATE> = EXCH.RATE
+        ACCOUNT.REC<1,AC.STE.AMOUNT.FCY> = FCY.AMOUNT
+        ACCOUNT.REC<1,AC.STE.CURRENCY> = ACCT.CCY
+*
+    END
+
+    MULT.STMT<-1> = ACCOUNT.REC
+*
+    RETURN
+*
+WRITE.ACCBAL.REC:
+*----------------
+*  Store the updated ACCBAL
+*
+    CALL F.WRITE(ACCOUNT.BALANCES.FILE,C$PD.UNDERLYING.CONTRACT.ID:'00', R$PD.UNDERLYING.CONTRACT.BAL)
+*
+    RETURN
+*
+CALL.EB.ACCOUNTING:
+*-----------------
+*
+* Call the EB.ACCOUNTING for post LD side accounting
+*
+    ID.NEW = C$PD.UNDERLYING.CONTRACT.ID
+*
+    MATPARSE R.NEW FROM R$PD.UNDERLYING.CONTRACT.REC
+    MAT R.OLD = MAT R.NEW
+*
+    YTYPE = R$PD.UNDERLYING.CONTRACT.PARAM<LD30.FWD.ACCT.MODE>
+*
+    Y.SAVE.STMT.NO = R.NEW(LD.STMT.NO)
+*
+    YPGM = 'LD'
+*
+    CALL EB.ACCOUNTING(YPGM, YTYPE, MULT.STMT,'')
+*
+    R.NEW(LD.STMT.NO) = Y.SAVE.STMT.NO
+*
+    RETURN
+*
+*==========================================================================
+REVERSE.ACC.TYPE.1:
+*
+* Update the ACCBAL
+* Check underlying contract is discounted interest payment method
+*
+    IF NOT(INT.DISCOUNTED) AND R$PD.UNDERLYING.CONTRACT.BAL<LD27.OUTS.ACCRUED.INT> THEN
+        OUTS.SUSP.INT = R$PD.UNDERLYING.CONTRACT.BAL<LD27.OUTS.ACCRUED.INT>
+        R$PD.UNDERLYING.CONTRACT.BAL<LD27.OUTS.SUSP.INT> = OUTS.SUSP.INT
+        LAST.MV = DCOUNT(R$PD.UNDERLYING.CONTRACT.BAL<LD27.INT.AMT.TODATE>, VM)
+        FOR I = 1 TO LAST.MV
+            R$PD.UNDERLYING.CONTRACT.BAL<LD27.SUSP.INT.TODATE,I> = R$PD.UNDERLYING.CONTRACT.BAL<LD27.INT.AMT.TODATE,I>
+            R$PD.UNDERLYING.CONTRACT.BAL<LD27.INT.AMT.TODATE,I> = 0
+        NEXT I
+        R$PD.UNDERLYING.CONTRACT.BAL<LD27.TOT.SUSP.INT> = OUTS.SUSP.INT
+        R$PD.UNDERLYING.CONTRACT.BAL<LD27.OUTS.ACCRUED.INT> = 0
+
+    END
+*
+* Check underlying contract is discounted commission payment method
+*
+    IF NOT(COM.DISCOUNTED) AND R$PD.UNDERLYING.CONTRACT.BAL<LD27.OUTS.ACCRUED.COMM> THEN
+        OUTS.SUSP.COMM = R$PD.UNDERLYING.CONTRACT.BAL<LD27.OUTS.ACCRUED.COMM>
+        R$PD.UNDERLYING.CONTRACT.BAL<LD27.OUTS.SUSP.COMM> = OUTS.SUSP.COMM
+        LAST.MV = DCOUNT(R$PD.UNDERLYING.CONTRACT.BAL<LD27.COMM.AMT.TODATE>, VM)
+        FOR I = 1 TO LAST.MV
+            R$PD.UNDERLYING.CONTRACT.BAL<LD27.SUSP.COM.TODATE,I> = R$PD.UNDERLYING.CONTRACT.BAL<LD27.COMM.AMT.TODATE,I>
+            R$PD.UNDERLYING.CONTRACT.BAL<LD27.COMM.AMT.TODATE,I> = 0
+        NEXT I
+        R$PD.UNDERLYING.CONTRACT.BAL<LD27.TOT.SUSP.COMM> = OUTS.SUSP.COMM
+        R$PD.UNDERLYING.CONTRACT.BAL<LD27.OUTS.ACCRUED.COMM> = 0
+*
+    END
+*
+    RETURN
+*=================================================================
+UPDATE.PD.BALANCES:
+*
+* Update the PD.BALANCES
+*
+    PD.INT.AMT = ''
+    PD.COM.AMT = ''
+*
+* If reverse P&L is 'yes', then reverse out IN & CO component in
+* all PD.BALANCES. Otherwise reverse out from pd balances
+* which are created after NAB.START.DATE.
+*
+    IF REVERSE.PL.AT.NAB EQ 'YES' THEN
+        BAL.ID.LIST = C$PD.BALANCES.IDS
+    END
+    IF BAL.ID.LIST NE '' THEN
+        LOOP
+            REMOVE PD.BAL.ID FROM BAL.ID.LIST SETTING POS
+        UNTIL PD.BAL.ID EQ ''
+            BALANCES.REC = ""
+            IO.ERR = ""
+            CALL F.READ("F.PD.BALANCES", PD.BAL.ID, BALANCES.REC, F.PD.BALANCES,IO.ERR)
+            IF IO.ERR THEN
+                TEXT = "PD.BALANCES RECORD WITH ID ":PD.BAL.ID
+                GOSUB FATAL.ERROR
+            END
+            IF BALANCES.REC THEN
+                YTYPE = "IN"
+                LOCATE YTYPE IN BALANCES.REC<PD.BAL.AMT.TYPE,1> SETTING IN.POS1 THEN
+                    LOCATE YTYPE IN BALANCES.REC<PD.BAL.DUE.TYPE,1> SETTING IN.POS THEN
+                        BALANCES.REC<PD.BAL.DUE.AMT,IN.POS> += BALANCES.REC<PD.BAL.CURR.OS.AMT><1,IN.POS1>
+                    END ELSE
+                        NO.TYPES = DCOUNT(BALANCES.REC<PD.BAL.DUE.TYPE>,VM)
+                        INS YTYPE BEFORE BALANCES.REC<PD.BAL.DUE.TYPE,NO.TYPES>
+                        INS BALANCES.REC<PD.BAL.CURR.OS.AMT><1,IN.POS1> BEFORE BALANCES.REC<PD.BAL.DUE.AMT,NO.TYPES>
+                    END
+                    PD.INT.AMT += BALANCES.REC<PD.BAL.CURR.OS.AMT><1,IN.POS1>
+                END
+                YTYPE = "CO"
+                LOCATE YTYPE IN BALANCES.REC<PD.BAL.AMT.TYPE,1> SETTING IN.POS1 THEN
+                    LOCATE YTYPE IN BALANCES.REC<PD.BAL.DUE.TYPE,1> SETTING IN.POS THEN
+                        BALANCES.REC<PD.BAL.DUE.AMT,IN.POS> += BALANCES.REC<PD.BAL.CURR.OS.AMT><1,IN.POS1>
+                    END ELSE
+                        NO.TYPES = DCOUNT(BALANCES.REC<PD.BAL.DUE.TYPE>,VM)
+                        INS YTYPE BEFORE BALANCES.REC<PD.BAL.DUE.TYPE,NO.TYPES>
+                        INS BALANCES.REC<PD.BAL.CURR.OS.AMT><1,IN.POS1> BEFORE BALANCES.REC<PD.BAL.DUE.AMT,NO.TYPES>
+                    END
+                    PD.COM.AMT += BALANCES.REC<PD.BAL.CURR.OS.AMT><1,IN.POS1>
+                END
+                CALL F.WRITE("F.PD.BALANCES", PD.BAL.ID, BALANCES.REC)
+            END
+        REPEAT
+    END
+*
+    RETURN
+*===============================================================
+PROCESS.PD.ACCOUNTING:
+*
+* Call PD.REVERSE.INCOME routine to generate the accounting entry
+* record.
+*
+    C$ACCOUNTING.ENTRIES = ""
+    IF PD.INT.AMT THEN
+        YTYPE = 'IN'
+        YSUSP = 'ACCR'
+        CALL PD.REVERSE.INCOME(YTYPE,PD.INT.AMT,YSUSP)
+    END
+    IF PD.COM.AMT THEN
+        YTYPE = 'CO'
+        YSUSP = 'ACCR'
+        CALL PD.REVERSE.INCOME(YTYPE,PD.COM.AMT,YSUSP)
+    END
+    IF C$ACCOUNTING.ENTRIES NE '' THEN
+        ID.NEW = C$PD.ID
+*
+        MATPARSE R.NEW FROM R$PD.PAYMENT.DUE
+        MAT R.OLD = MAT R.NEW
+*
+        YTYPE = R$PD.UNDERLYING.CONTRACT.PARAM<LD30.FWD.ACCT.MODE>
+*
+        Y.SAVE.STMT.NO = R.NEW(PD.STMT.NO)
+*
+        YPGM = 'PD'
+*
+        CALL EB.ACCOUNTING(YPGM, YTYPE, C$ACCOUNTING.ENTRIES,'')
+*
+    END
+*
+    RETURN
+*====================================================================
+*
+FATAL.ERROR:
+*
+    CALL FATAL.ERROR(ETEXT)
+*
+    RETURN
+*=====================================================================
+END

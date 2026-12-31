@@ -1,0 +1,429 @@
+* Version 2 19/06/01  GLOBUS Release No. G12.2.00 19/03/02
+*-----------------------------------------------------------------------------
+* <Rating>-42</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE DX.ORD.OVERRIDE
+************************************************************************
+*
+* Routine to process the overrides for a derivatives trade.
+*
+************************************************************************
+* 27/11/00 - GB0001849
+*            Created for new derivatives module (first phase)
+*
+* 21/04/03 - EN_10001707
+*            Funds blocking of expected option premium
+
+* 05/05/03 - EN_10001699
+*            BJB golive Items.
+*
+* 28/05/03 - BG_100004303
+*            Remove the functionality related to Maintenance of DX.PRICE records.
+*
+* 31/07/03 - BG_100004896
+*            restore the functionality related to Maintenance of Dx.Price records.
+*
+* 19/12/03 - EN_10002115
+*            Corporate Action Strike Price Rounding.
+*
+* 29/03/05 - BG_100008465
+*            Message for superceded contract clarified
+*
+* 02/11/06 - BG_100012358
+*            Overide to be generated when inputting a backvalued order where the
+*            contract has a last valid date.
+*            Code tidied up converting DBRs to CACHE.READs.
+*
+* 29/01/08 - BG_100016874 - aleggett@temenos.com
+*            Convert CACHE.READ of SEC.ACC.MASTER to F.READ as this is a frequently
+*            used file and causes cache overflow.
+*
+* 16/07/08 - EN_10003756
+*            Permission and Restriction
+*
+* 05/09/08 - BG_100019812 - aleggett@temenos.com
+*            Convert CACHE.READ to F.READ
+*
+* 20/10/11 - EN - 35689 / Task - 140788
+*            Handling Option Premiums in any ccy for FX OTC option trades
+*
+***********************************************************************************
+
+***********************************************************************************
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_DX.COMM.COMMON
+    $INSERT I_F.DX.TRADE
+    $INSERT I_F.DX.CONTRACT.MASTER
+    $INSERT I_F.DX.TRADING.CONSTRAINT
+    $INSERT I_F.DX.PARAMETER
+    $INSERT I_F.DX.ORDER
+    $INSERT I_F.SEC.ACC.MASTER
+************************************************************************
+************************************************************************
+
+    GOSUB INITIALISE
+
+    GOSUB PROCESS.OVERRIDES
+*
+* If there are any OVERRIDES a call to EXCEPTION.LOG should be made
+*
+*     IF R.NEW(V-9) THEN
+*        EXCEP.CODE = "110"
+*        EXCEP.MESSAGE = "OVERRIDE CONDITION"
+*        GOSUB EXCEPTION.MESSAGE
+*     END
+*
+    RETURN
+*
+************************************************************************
+*
+PROCESS.OVERRIDES:
+*
+* Place Overrides Here
+*
+* EN_10002115 S
+    GOSUB CHECK.CONTRACT.VALIDITY
+* EN_10002115 E
+
+    GOSUB PRICE.TOLERANCE
+
+    GOSUB TRADE.CONSTRAINTS
+
+    GOSUB NO.AUTO.COMMISSION
+
+    GOSUB NO.CONTINGENT.VALUE
+
+    GOSUB CHECK.PRICE.BLOCKING
+
+    GOSUB CHECK.PREM.CCY
+
+    RETURN
+
+*
+*************************************************************************
+* EN_10002115 S
+CHECK.CONTRACT.VALIDITY:
+
+    LINK.CONT.ID = ''
+
+* BG_100008465 S
+
+    TEXT = ''       ;* BG_100012358 S/E
+
+    IF R.DX.CONTRACT.MASTER NE '' THEN
+        LINK.CONT.ID = R.DX.CONTRACT.MASTER<DX.CM.LINK.CONT.ID>
+        LAST.VALID.DATE = R.DX.CONTRACT.MASTER<DX.CM.LAST.VALID.DATE>
+
+        IF LINK.CONT.ID THEN  ;* If this Contract.Master is superceded by another.
+            CONVERT VM TO "," IN LINK.CONT.ID
+            TEXT = "CONTRACT ":CONTRACT.CODE:" ALREADY SUPERCEDED BY CONTRACT "
+            TEXT := LINK.CONT.ID : "."
+        END ELSE    ;* BG_100012358 S
+            BEGIN CASE
+                CASE LAST.VALID.DATE = ''
+                CASE LAST.VALID.DATE GE TODAY
+                    TEXT = "CONTRACT ":CONTRACT.CODE:" EXPIRES. "
+                CASE OTHERWISE
+                    TEXT = "CONTRACT ":CONTRACT.CODE:" EXPIRED. ":
+            END CASE
+        END
+
+        IF TEXT NE '' THEN
+            IF LAST.VALID.DATE THEN
+                DISP.LAST.VALID.DATE = ''
+                CONVERSION.TYPE = 'D4/'
+                CALL DIETER.DATE(LAST.VALID.DATE,DISP.LAST.VALID.DATE,CONVERSION.TYPE)
+                TEXT := " LAST VALID DATE IS ":DISP.LAST.VALID.DATE
+            END
+            GOSUB DO.OVERRIDE
+        END         ;* BG_100012358 E
+
+    END
+
+* BG_100008465 E
+
+    RETURN
+* EN_10002115 E
+*************************************************************************
+PRICE.TOLERANCE:
+*************************************************************************
+*
+*     Call to DX.VAL.PRICE for primary price (phase 1).
+*     Secondary price may need checked in future phases.
+*
+    CONTRACT.TYPE = R.DX.CONTRACT.MASTER<DX.CM.CONTRACT.TYPE>         ;* BG_100012358 S/E
+*
+    MAT.PERIOD = R.NEW(DX.TRA.MATURITY.DATE)      ;* Maturity period to which price relates
+    IF CONTRACT.TYPE = "OPTION" THEN
+        EXT.STRIKE = R.NEW(DX.TRA.STRIKE.PRICE)
+        IF R.NEW(DX.TRA.OPTION.TYPE) = "CALL" THEN
+            PRICE.TYPE = "C"  ;* Indicator for Call option
+        END ELSE
+            PRICE.TYPE = "P"  ;* Indicator for Put option
+        END
+    END ELSE
+        PRICE.TYPE = "F"      ;* Indicator for Futures price
+    END
+    ER = ''         ;* Error message
+*
+    LOOP
+        REMOVE PRICE.FIELD FROM CHECK.TOL.FIELDS SETTING SOMELEFT
+    WHILE PRICE.FIELD : SOMELEFT
+        *     Set AF/AV/AS to be the Field you wish GLOBUS
+        *     to return to if the user rejects the override.
+        AF = PRICE.FIELD
+        *
+        EXT.PRICE = R.NEW(AF) ;* external price to test tolerance (format already valid from crossval)
+        INT.PRICE = R.NEW(AF + 1)       ;* price in internal format
+        CHECK.TOL.PCNT = ''
+        CHECK.TOL.PCNT<1,1> = 1         ;* Flag for routine to perform tolerance checking
+        OVR.CODE = ''         ;* Override code if is tolerance exceeded - returned
+        R.CONTRACT.MASTER = ''          ;* Supplying contract ID - don't need record
+        CALL DX.VAL.PRICE (EXT.PRICE, EXT.STRIKE, CONTRACT.CODE, R.CONTRACT.MASTER, MAT.PERIOD, PRICE.TYPE, INT.PRICE, INT.STRIKE, OVR.CODE, CHECK.TOL.PCNT, ER)
+        IF OVR.CODE THEN
+            TEXT = "DX.EXCEED.PRI.TOL":FM:CHECK.TOL.PCNT<1,2>
+            GOSUB DO.OVERRIDE
+        END
+    REPEAT
+
+    RETURN
+
+*
+*************************************************************************
+TRADE.CONSTRAINTS:
+*************************************************************************
+* Trading Constraints bit goes in here.
+* CONSTRAINT.NO - The constraint id
+* CONTRACT.CODE - dx.contract master id.
+* CURR.NO - overide number
+    FIELD.LOOP = ''
+    FIELD.COUNT = ''
+
+    CONSTRAINT.ID = ''
+
+* CONTROL.VAR = ""
+* CONTROL.VAR<1> = PRImary or SECondary
+* CONTROL.VAR<2> = VM Position on Primary Side
+*      CONTRACT = ''
+*      CONTRACT = R.NEW(DX.TRA.CONTRACT.CODE)
+
+    IF R.NEW(DX.TRA.PRI.CONSTRAINT) NE '' THEN
+        FIELD.COUNT = DCOUNT(R.NEW(DX.TRA.PRI.CONSTRAINT),VM)
+        FOR FIELD.LOOP = 1 TO FIELD.COUNT
+            CONSTRAINT.ID = R.NEW(DX.TRA.PRI.CONSTRAINT)<1,FIELD.LOOP>
+            CONTROL.VAR = ""
+            CONTROL.VAR<1> = "PRI" ; CONTROL.VAR<2> = FIELD.LOOP
+            portfolioNumber = R.NEW(DxOrder_PriSecAcc)<1,FIELD.LOOP>   ;* EN_10003756 - S
+            customerNumber = R.NEW(DxOrder_PriCustNo)<1,FIELD.LOOP>
+            GOSUB callDxTradingConstraint         ;* EN_10003756 - E
+        NEXT FIELD.LOOP
+    END
+    IF R.NEW(DX.TRA.SEC.CONSTRAINT) NE '' THEN
+        CONSTRAINT.ID = R.NEW(DX.TRA.SEC.CONSTRAINT)
+        CONTROL.VAR = ""
+        CONTROL.VAR<1> = "SEC"
+        portfolioNumber = R.NEW(DxOrder_SecSecAcc) ;* EN_10003756 - S
+        customerNumber = R.NEW(DxOrder_SecCustNo)
+        GOSUB callDxTradingConstraint
+    END
+
+    RETURN
+
+*------------------------------------------------------------------------------------
+callDxTradingConstraint:
+*-----------------------
+
+    IF CONSTRAINT.ID # '' THEN
+        CALL DX.CHECK.TRADING.CONSTRAINT(CONSTRAINT.ID, customerNumber, portfolioNumber, CONTROL.VAR, CONSTRAINT.RESULTS)
+        CALL DX.PROCESS.CONSTRAINT.RESULT(CONSTRAINT.RESULTS, CONTROL.VAR, CURR.NO)
+        IF TEXT = 'NO' THEN
+            GOTO PROGRAM.ABORT
+        END
+    END                                                                                 ; * EN_10003756 - E
+    RETURN
+*
+*************************************************************************
+NO.AUTO.COMMISSION:
+*************************************************************************
+*
+* Customers which have AUTOMATIC commission set but have no Commission/Charge
+* returned from DX.GET.COMMISSION need to output an Override message
+*
+
+    NUM.OF.OVR.CUSTS = DCOUNT(DX$OVR.CUST.AUTO.COMM, VM)
+
+    FOR OVR.CUST = 1 TO NUM.OF.OVR.CUSTS
+        TEXT = "DX.NO.AUTO.COMM.CODE":FM:DX$OVR.CUST.AUTO.COMM<1,OVR.CUST>
+        GOSUB DO.OVERRIDE
+    NEXT OVR.CUST
+
+    RETURN
+*
+*************************************************************************
+NO.CONTINGENT.VALUE:
+*************************************************************************
+*
+* When the System (DX.PARAMETER) is set up to update LIMITS using a contract's
+* contingent amount, check that this has actually been entered on Contract
+* Master.
+
+    LIM.AMOUNT.TYPE = R.DX.PARAMETER<DX.PAR.LIM.AMT.VAL.CONT>         ;* BG_100012358 S/E
+
+    IF LIM.AMOUNT.TYPE = "CONTINGENT" THEN
+        CONTINGENT.VAL = R.DX.CONTRACT.MASTER<DX.CM.CONTINGENT.VALUE> ;* BG_100012358 S/E
+        IF CONTINGENT.VAL = '' THEN
+            TEXT = "DX.NO.CONTRACT.CONTINGENT.VAL"
+            GOSUB DO.OVERRIDE
+        END
+    END
+
+    RETURN
+*** <region name= CHECK.PREM.CCY>
+*** <desc>Validate Prem ccy with Acc ccy </desc>
+CHECK.PREM.CCY:
+    CONTRACT.CODE = R.NEW(DX.ORD.CONTRACT.CODE)
+    EXCHANGE.TYPE = ''
+    RESERVED.1 = ''
+    RESERVED.2 = ''
+    CALL DX.DETERMINE.EXCHANGE.TYPE(CONTRACT.CODE,EXCHANGE.TYPE,RESERVED.1,RESERVED.2)
+    IF EXCHANGE.TYPE = 'FX.OTC' THEN
+        IF R.NEW(DX.ORD.SEC.ACC.CCY) NE '' AND R.NEW(DX.ORD.SEC.PREMIUM.CCY) NE '' AND R.NEW(DX.ORD.SEC.PREMIUM.CCY) NE R.NEW(DX.ORD.SEC.ACC.CCY) THEN
+            TEXT = "DX.DIFF.PREM.AND.ACC.CCY"
+            GOSUB DO.OVERRIDE
+        END
+    END
+
+    RETURN
+*** </region>
+
+*
+************************************************************************
+DO.OVERRIDE:
+************************************************************************
+*     Set text to be the key to the override you
+*     want to use form the OVERRIDE file
+
+
+    CALL STORE.OVERRIDE(CURR.NO)
+    IF TEXT = 'NO' THEN
+        GOTO PROGRAM.ABORT
+    END
+
+    RETURN
+*
+*************************************************************************
+INITIALISE:
+*************************************************************************
+    APP.CODE = ""   ;* Set to product code ; e.g FT, FX
+    ACCT.OFFICER = ""         ;* Used in call to EXCEPTION. Should be relevant A/O
+    EXCEP.CODE = ""
+    EXT.PRICE = ''
+    EXT.STRIKE = ''
+    CHECK.TOL.FIELDS = DX.TRA.PRI.PRICE
+
+* EN_10001699
+*      CURR.NO = 0
+*      CALL STORE.OVERRIDE(CURR.NO)
+    CURR.NO = 1
+
+* BG_100012358 S
+
+    FN.DX.CONTRACT.MASTER = 'F.DX.CONTRACT.MASTER'
+    F.DX.CONTRACT.MASTER = ''
+    CALL OPF(FN.DX.CONTRACT.MASTER,F.DX.CONTRACT.MASTER)
+
+    FN.SEC.ACC.MASTER = 'F.SEC.ACC.MASTER'
+    F.SEC.ACC.MASTER = ''
+    CALL OPF(FN.SEC.ACC.MASTER,F.SEC.ACC.MASTER)
+
+    FN.DX.PARAMETER = 'F.DX.PARAMETER'
+    F.DX.PARAMETER = ''
+    CALL OPF(FN.DX.PARAMETER,F.DX.PARAMETER)
+
+* Read the DX.PARAMETER record
+
+    R.DX.PARAMETER = ''
+    YERR = ''
+    CALL EB.READ.PARAMETER(FN.DX.PARAMETER,'N','',R.DX.PARAMETER,'SYSTEM',F.DX.PARAMETER,YERR)
+
+* Read the DX.CONTRACT.MASTER record
+
+    CONTRACT.CODE = R.NEW(DX.TRA.CONTRACT.CODE)
+    R.DX.CONTRACT.MASTER = ''
+    YERR = ''
+    CALL F.READ(FN.DX.CONTRACT.MASTER,CONTRACT.CODE,R.DX.CONTRACT.MASTER,F.DX.CONTRACT.MASTER,YERR) ; * BG_100019812 S/E
+
+* Read the SEC.ACC.MASTER record
+
+    SAM.ID = R.NEW(DX.ORD.PRI.SEC.ACC)
+    R.SEC.ACC.MASTER = ''
+    IF INDEX(SAM.ID, '-', 1) THEN
+
+        R.SEC.ACC.MASTER = '' ;* BG_100016874 - S
+        YERR = ''
+        CALL F.READ(FN.SEC.ACC.MASTER,SAM.ID,R.SEC.ACC.MASTER,F.SEC.ACC.MASTER,YERR)      ;* BG_100016874 - E
+
+    END
+
+* BG_100012358 E
+
+    RETURN
+*
+*************************************************************************
+EXCEPTION.MESSAGE:
+    CALL EXCEPTION.LOG("U",
+    APP.CODE,
+    APPLICATION,
+    APPLICATION,
+    EXCEP.CODE,
+    "",
+    FULL.FNAME,
+    ID.NEW,
+    R.NEW(V-7),
+    EXCEP.MESSAGE,
+    ACCT.OFFICER)
+    RETURN
+
+*************************************************************************
+*
+* If the user said no, get the hell out...
+*
+PROGRAM.ABORT:
+
+    RETURN TO PROGRAM.ABORT
+    RETURN
+*
+*************************************************************************
+CHECK.PRICE.BLOCKING:
+* Check for price when funds blocking is active
+
+    CHECK.CUST.FUNDS = R.DX.PARAMETER<DX.PAR.CHECK.CUST.FUNDS>        ;* BG_100012358 S/E
+    CHECK.FUNDS.ACTIVE = @FALSE
+
+    IF CHECK.CUST.FUNDS EQ "YES" THEN
+        CHECK.FUNDS.ACTIVE = @TRUE
+    END
+*
+    CHK.OWN.BOOK = ''
+    OWN.BOOK = @FALSE
+    IF INDEX(SAM.ID, '-', 1) THEN
+        CHK.OWN.BOOK = R.SEC.ACC.MASTER<SC.SAM.DEALER.BOOK> ;* BG_100012358 S/E
+        IF CHK.OWN.BOOK THEN
+            OWN.BOOK = @TRUE
+        END
+    END
+* Check funds blocking is active
+    CHECK.FUNDS = CHECK.FUNDS.ACTIVE AND NOT(OWN.BOOK) AND INDEX(R.NEW(DX.ORD.PRI.SEC.ACC),'-',1)
+*
+    IF CHECK.FUNDS AND R.NEW(DX.ORD.TRADE.TYPE) EQ "OPTION" AND R.NEW(DX.ORD.PRI.BUY.SELL) EQ "BUY" THEN
+        IF R.NEW(DX.ORD.SEC.PRICE) = '' OR R.NEW(DX.ORD.SEC.PRICE) = 0 THEN
+            TEXT = "No estimated premium - customer funds not blocked"
+            GOSUB DO.OVERRIDE
+        END
+    END
+
+    RETURN
+*================================================================================
+    END
+

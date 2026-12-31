@@ -1,0 +1,34 @@
+* Version 5 02/06/00  GLOBUS Release No. 200508 30/06/05
+*-----------------------------------------------------------------------------
+* <Rating>0</Rating>
+*-----------------------------------------------------------------------------
+      SUBROUTINE MM.ENQ.INT.I
+
+*  Initialisation for MM.INT enquiry
+
+$INSERT I_COMMON
+$INSERT I_EQUATE
+$INSERT I_ENQUIRY.COMMON
+
+      COMMON /MM.INT/ CONTRACT.NO, R.CONTRACT, FV.MM.MONEY.MARKET,
+         FV.LMM.SCHEDULES.PAST, FV.LMM.ACCOUNT.BALANCES, FV.LMM.SCHEDULES
+
+      F.MM.MONEY.MARKET = 'F.MM.MONEY.MARKET'
+      FV.MM.MONEY.MARKET = ''
+      CALL OPF(F.MM.MONEY.MARKET, FV.MM.MONEY.MARKET)
+
+      F.LMM.SCHEDULES.PAST = 'F.LMM.SCHEDULES.PAST'
+      FV.LMM.SCHEDULES.PAST = ''
+      CALL OPF(F.LMM.SCHEDULES.PAST, FV.LMM.SCHEDULES.PAST)
+
+      F.LMM.SCHEDULES = 'F.LMM.SCHEDULES'
+      FV.LMM.SCHEDULES = ''
+      CALL OPF(F.LMM.SCHEDULES, FV.LMM.SCHEDULES)
+
+      F.LMM.ACCOUNT.BALANCES = 'F.LMM.ACCOUNT.BALANCES'
+      FV.LMM.ACCOUNT.BALANCES = ''
+      CALL OPF(F.LMM.ACCOUNT.BALANCES, FV.LMM.ACCOUNT.BALANCES)
+
+      RETURN
+
+   END

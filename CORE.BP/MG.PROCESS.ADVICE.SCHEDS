@@ -1,0 +1,577 @@
+* Version 12 22/06/01  GLOBUS Release No. G12.1.00 30/10/01
+*-----------------------------------------------------------------------------
+* <Rating>-134</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE MG.PROCESS.ADVICE.SCHEDS
+*
+*  This routine will process any advice schedules during the end of day
+*  process. The mortgage delivery handoff routine MG.DE.HANDOFF  is
+*  called to perform the general formatting and handoff. However
+*  depending on the advice required some formatting of the following
+*  records may be carried out in this routine:
+*
+*  REC2 : MG.MORTGAGE contract record
+*  REC3 : MG.BALANCES record
+*  REC6 : Additional rec.1 - Overdue/Penalty data
+*
+*  MG.DE.HANDOFF will not format any of the records passed to it if they
+*  already contain data !!
+*
+*  OUTPUT
+*  ------
+*  R$MORTGAGE     - This will be updated with the advice types produced
+*                   and the delivery key for each advice.
+*
+* 10/03/92 - HY9200687
+*            Pass ONLINE.ACTUAL.BAL rather than OPEN.ACTUAL.BAL in
+*            REC6.
+*
+* 02/04/92 - HY9200778
+*            Test narrative of transaction code to determine which penalty
+*            category the amount should be 'posted' ie OVERDUE.INTEREST
+*            OVERDUE.PRINCIPAL etc
+*
+*
+* 29/03/00 - GB0000612
+*            jBASE compatibility code changes
+*            Dynamic arrays must always be accessed with <>
+*
+*
+* 04/09/01 - CI10000224
+*          Update the MG.NEW.INT.RATE in the 2nd array of the HANDOFF record
+*          with the rates from the R$BALANCES record
+*
+* 19/01/02 - EN_10000390
+*            Call MG.SET.UP.COMMON to load the TRANSACTION CODES.
+*            Soft Coding Of Transaction Codes For MG.
+*
+* 07/03/02 - CI_10000705
+*            Before calling MG.FORWARD.VIEW, R$MORTGGE is saved and
+*            restored after the call. This is done so that the add pay
+*            date is not updated incorrectly on redemption date.
+* 12/10/04 - BG_100007279
+*            Replacement of READ statements with CACHE.READ
+* 08/09/04 - EN_10002338
+*            Next Working day for MG schedules
+*
+* 17/01/07 - CI_10046667
+*            Advice produced on the ADVICE.DATE contains old interest rate in
+*            the field NEW.INT.RATE
+*
+* 30/01/08 - BG_100016879
+*            Replacement of CACHE.READ of ACCOUNT with F.READ
+*
+* 09/05/08 - BG_100018377
+*            Reduction of compiler rating
+*
+* 24/05/11 - Enhancement - 182581 / Task- 191536
+*            Moving Balances to ECB from Account Balance Fields.
+*
+*************************************************************************
+
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.MG.MORTGAGE
+    $INSERT I_F.MG.PARAMETER
+    $INSERT I_F.MG.BALANCES
+    $INSERT I_F.MG.PAYMENT
+    $INSERT I_F.MG.ADVICES
+    $INSERT I_F.MG.SCHEDULES
+    $INSERT I_F.MG.PAYMENT.CONTROL
+    $INSERT I_MG.COMMON
+    $INSERT I_F.MG.ACTIVITY
+    $INSERT I_F.ACCOUNT
+    $INSERT I_F.ACCOUNT.OVERDRAWN
+    $INSERT I_MG.ADVICE.ACTIVITY.CODES
+    $INSERT I_MG.TRANSACTION.CODES
+    $INSERT I_F.TRANSACTION
+    $INSERT I_F.MG.RATE.CONTROL         ;* CI_10046667 S/E
+    $INSERT I_AccountService_OnlineActualBalance
+
+* EN_10000390 - S
+*Call MG.SET.UP.COMMON only to load transaction codes.
+
+    CALL MG.SET.UP.COMMON("":FM:"INITTXN")
+
+* EN_10000390 - E
+    REC1 = "" ; REC2 = "" ; REC3 = "" ; REC4 = "" ; REC5 = ""
+    REC6 = "" ; REC7 = "" ; REC8 = "" ; REC9 = ""
+
+    FORMAT.CODE = R$ADVICES(MG.ADV.FORMAT.CATEGORY)[3,3]
+
+* Process each advice type on the schedule in turn.
+
+    ADV.NO = 1
+    ADV.TYPE = ""
+    LOOP
+        ADV.TYPE = R$SCHEDULES(MG.SCH.ADVICE.SCH)<1,ADV.NO>
+    WHILE ADV.TYPE
+        GOSUB READ.MG.ACTIVITY
+        ADV.REQD = 1
+        BEGIN CASE
+        CASE ADV.TYPE = MG.AA.PRE.REP.ADV
+            GOSUB PROCESS.PRE.REPAY.ADVICES
+        CASE ADV.TYPE = MG.AA.PRE.PEN.ADV
+            GOSUB PROCESS.PRE.PENALTY.ADVICES
+        CASE ADV.TYPE = MG.AA.CHG.RAT
+            GOSUB PROCESS.RATE.CHANGE.ADVICES
+        CASE 1
+        END CASE
+        IF ADV.REQD THEN
+            GOSUB CALL.MG.DE.HANDOFF
+            R$MORTGAGE(MG.ADVICE.TYPE)<1,-1> = ADV.TYPE
+            R$MORTGAGE(MG.DELIVERY.REF)<1,-1> = DE.KEY
+        END
+        ADV.NO += 1
+    REPEAT
+
+    RETURN
+
+
+**************************************************************************
+*                        INTERNAL ROUTINES
+**************************************************************************
+
+PROCESS.PRE.REPAY.ADVICES:
+*=========================
+
+    DIM R.FWD.BALANCES(MG.BAL.CHARGE.TAX.AMT)         ;* EN_10002338
+    MAT R.FWD.BALANCES = ""
+    FWD.DATE = R$MORTGAGE(MG.REPAYMENT.DATE)[1,8]
+    FWD.ERROR = ""
+    NEW.REPAY.DATA = ""
+* CI_10000705 S
+    DIM SAVE.R$MORTGAGE(C$SYSDIM)
+    MAT SAVE.R$MORTGAGE = MAT R$MORTGAGE
+    CALL MG.FORWARD.VIEW(FWD.DATE, MAT R.FWD.BALANCES, NEW.REPAY.DATA, FWD.ERROR)
+    MAT R$MORTGAGE = MAT SAVE.R$MORTGAGE
+* CI_10000705 E
+*
+* MG.FORWARD.VIEW is called with a FWD.DATE of the next repayment date
+* This will return the actual repayment split between principal and
+* interest for the forthcoming repayment. However this will also perform
+* an accrual for the night of the repayment date which is not wanted on
+* the advice and must therefore be removed. Similarly any accrual details
+* for the prior periods are not required. Similarly seprate accrual
+* are stored for each month. This is not required so we must combine any
+* accrual groups which have the same principal bands and interest rates.
+* As all details are stored on the MG.BALANCES record in reverse
+* chronological order we must also reverse the order of the accrauls
+* for printing on advices.
+
+* Reset the start and end period dates from R$BALANCES.
+
+    R.FWD.BALANCES(MG.BAL.START.INT.PERIOD) = R$BALANCES(MG.BAL.START.INT.PERIOD)
+    R.FWD.BALANCES(MG.BAL.END.INT.PERIOD) = R$BALANCES(MG.BAL.END.INT.PERIOD)
+    FOR XX = 1 TO MG.BAL.OTS.INT.ADJUST
+        REC3<XX> = R.FWD.BALANCES(XX)
+    NEXT XX
+
+* Remove all accrual details that do not relate to the interest period
+* required.
+
+    IF R.FWD.BALANCES(MG.BAL.ACCR.TO.DATE)<1,1> GE R.FWD.BALANCES(MG.BAL.END.INT.PERIOD) THEN
+        END.ACCR.POS = 2
+    END ELSE
+        END.ACCR.POS = 1
+    END
+
+    LOCATE R.FWD.BALANCES(MG.BAL.START.INT.PERIOD) IN R.FWD.BALANCES(MG.BAL.ACCR.FROM.DATE)<1,1> SETTING START.ACCR.POS ELSE
+        NULL
+    END
+    FOR YY = END.ACCR.POS TO START.ACCR.POS
+        COMBINE.MVS = 0
+        IF YY GT END.ACCR.POS THEN
+            IF R.FWD.BALANCES(MG.BAL.ACCR.PRIN)<1,YY> = R.FWD.BALANCES(MG.BAL.ACCR.PRIN)<1, YY-1> THEN
+                IF R.FWD.BALANCES(MG.BAL.ACCR.RATE)<1,YY> = R.FWD.BALANCES(MG.BAL.ACCR.RATE)<1,YY-1> THEN
+                    COMBINE.MVS = 1
+                END
+            END
+        END
+        IF COMBINE.MVS THEN
+            REC3<MG.BAL.ACCR.AMT, 1> = ADDS(REC3<MG.BAL.ACCR.AMT, 1>, R.FWD.BALANCES(MG.BAL.ACCR.AMT)<1,YY>)
+            REC3<MG.BAL.ACCR.ACT.AMT, 1> = ADDS(REC3<MG.BAL.ACCR.ACT.AMT, 1>, R.FWD.BALANCES(MG.BAL.ACCR.ACT.AMT)<1,YY>)
+            REC3<MG.BAL.ACCR.DAYS, 1> = ADDS(REC3<MG.BAL.ACCR.DAYS, 1>, R.FWD.BALANCES(MG.BAL.ACCR.DAYS)<1,YY>)
+            REC3<MG.BAL.ACCR.FROM.DATE, 1> = R.FWD.BALANCES(MG.BAL.ACCR.FROM.DATE)<1,YY>
+        END ELSE
+            FOR XX = MG.BAL.ACCR.FROM.DATE TO MG.BAL.ACCR.ACT.AMT
+                INS R.FWD.BALANCES(XX)<1,YY> BEFORE REC3<XX,1>
+            NEXT XX
+        END
+    NEXT YY
+
+    FOR AA = MG.BAL.TOT.INTEREST.RCVD TO MG.BAL.ADD.PAY.5.RCVD
+        REC3<AA> = R.FWD.BALANCES(AA)<1,1>
+    NEXT AA
+
+* Finally round all amount fields to the correct number of decimals:
+
+    FORMAT.FLDS = "ACCR.DTLS"
+    GOSUB FORMAT.REC3.AMOUNTS
+
+    FORMAT.FLDS = "REPAY.DTLS"
+    GOSUB FORMAT.REC3.AMOUNTS
+
+    RETURN
+
+
+PROCESS.PRE.PENALTY.ADVICES:
+*===========================
+
+    FN.ACCOUNT = 'F.ACCOUNT'  ;* BG_100016879 S
+    F.ACCOUNT = ''
+    CALL OPF(FN.ACCOUNT, F.ACCOUNT)     ;* BG_100016879 E
+
+    ACCOUNT.ID = R$MORTGAGE(MG.MORTGAGE.ACCOUNT)
+    R.ACCOUNT.OD = ""
+    IO.ERR = ''
+    CALL CACHE.READ('F.ACCOUNT.OVERDRAWN', ACCOUNT.ID, R.ACCOUNT.OD,IO.ERR)     ;* BG_100007279 S/E
+    IF R.ACCOUNT.OD = "" THEN
+        ADV.REQD = ""
+    END ELSE
+        CALL F.READ(FN.ACCOUNT, ACCOUNT.ID, R.ACCOUNT, F.ACCOUNT, ETEXT)        ;* BG_100016879 S/E
+        IF ETEXT THEN
+            ADV.REQD = ""
+        END ELSE
+            GOSUB CALC.PEN.AMT
+        END
+    END
+
+    RETURN
+
+CALC.PEN.AMT:
+*-----------
+
+    GOSUB GET.BALANCE.BREAKDOWN
+
+* Get the last repayment date form the MG.BALANCES record.
+
+    LOCATE "" IN R$BALANCES(MG.BAL.MG.PAYMENT.NO)<1,1> SETTING POS THEN
+        LAST.REPAY.DATE = R$BALANCES(MG.BAL.PAYMENT.DATE)<1,POS>
+    END ELSE
+        LAST.REPAY.DATE = ""
+    END
+
+* Calculate the next penalty date
+
+    NEXT.PENALTY.DATE = R$MORTGAGE(MG.REPAYMENT.DATE)[1,8]
+    GRACE.PERIOD = "+":R$PARAMETER(MG.PAR.GRACE.PERIOD):"C"
+    CALL CDT("",NEXT.PENALTY.DATE,GRACE.PERIOD)
+
+* Calculate next penalty amount
+
+    IF R$MORTGAGE(MG.PENALTY.RATE) THEN
+        AMT.TO.FMT = (OVERDUE.AMOUNT * R$MORTGAGE(MG.PENALTY.RATE)) / 100
+        GOSUB FORMAT.AMOUNT
+        NEXT.PENALTY.AMOUNT = AMT.TO.FMT
+    END ELSE
+        NEXT.PENALTY.AMOUNT = ""
+    END
+
+    REC6<1> = OVERDUE.AMOUNT
+    REC6<2> = OVERDUE.INTEREST
+    REC6<3> = OVERDUE.PENALTY
+    REC6<4> = OVERDUE.PRINCIPAL
+    REC6<5> = OVERDUE.OTHER
+    REC6<6> = TODAY ;* Overdue date
+    REC6<7> = LAST.REPAY.DATE
+    REC6<8> = NEXT.PENALTY.DATE
+    REC6<9> = NEXT.PENALTY.AMOUNT
+    RETURN
+
+PROCESS.RATE.CHANGE.ADVICES:
+*===========================
+
+* All rate change data should be recorded on the the main contract
+* record in the "new interest" fields. However if the rate change was
+* processed today (ie taday dated) then the details of the new rate will
+* already have bben transferred to the "current interest" fields. In this
+* get the old rate from the balances record and rebuild the contract
+* record with the old rate in the "current" fields and the new rate in
+* the "new" fields.
+
+    INT.KEY = R$MORTGAGE(MG.INTEREST.KEY):R$MORTGAGE(MG.CURRENCY)     ;* CI_10046667 S
+    MG.RATE.CONTROL.REC = "" ; MG.RATE.CTL.ERROR = ""
+    CALL CACHE.READ("F.MG.RATE.CONTROL",INT.KEY,MG.RATE.CONTROL.REC,MG.RATE.CTL.ERROR)
+    CALL MG.DETERMINE.RATE(MG.RATE.CONTROL.REC,RATE)        ;* Find the new interest rate using interest key from MG.RATE.CONTROL record.
+    IF MG.RATE.CONTROL.REC AND REC2<MG.NEW.INT.EFF.DATE> = "" THEN    ;* GB0000612
+        REC2<MG.NEW.INT.EFF.DATE> = MG.RATE.CONTROL.REC<MG.RATE.APPLICATION.DATE>         ;* CI_10046667 E
+        REC2<MG.NEW.INT.RATE> = RATE
+        REC2<MG.NEW.UP.TO.PRIN> = REC2<MG.UP.TO.PRINCIPAL>
+        REC2<MG.NEW.FIX.VAR.IND> = REC2<MG.FIXED.VAR.IND>
+        REC2<MG.NEW.INT.KEY> = REC2<MG.INTEREST.KEY>
+        REC2<MG.NEW.INT.SPREAD> = REC2<MG.INTEREST.SPREAD>
+
+        TEMP = R$BALANCES(MG.BAL.INT.BAND)<1,2>
+        CONVERT SM TO VM IN TEMP
+        REC2<MG.UP.TO.PRINCIPAL> = TEMP
+        TEMP = R$BALANCES(MG.BAL.INT.RATE)<1,2>
+        CONVERT SM TO VM IN TEMP
+        REC2<MG.INTEREST.RATE> = TEMP
+        REC2<MG.FIXED.VAR.IND> = ""
+        REC2<MG.INTEREST.SPREAD> = ""
+        REC2<MG.INTEREST.KEY> = ""
+    END
+
+    RETURN
+
+
+FORMAT.REC3.AMOUNTS:
+*===================
+
+    BEGIN CASE
+    CASE FORMAT.FLDS = "PRIN.BALANCES"
+        XX = 1
+        LOOP
+            AMT.TO.FMT = REC3<MG.BAL.PRIN.BALANCE, XX>
+
+        UNTIL AMT.TO.FMT = ""
+            GOSUB FORMAT.AMOUNT
+            REC3<MG.BAL.PRIN.BALANCE, XX> = AMT.TO.FMT
+            XX += 1
+        REPEAT
+
+    CASE FORMAT.FLDS = "ACCR.DTLS"
+        GOSUB ACCR.DTLS
+    CASE FORMAT.FLDS = "REPAY.TOTALS"
+        FOR XX = MG.BAL.TOT.PRINCIPAL.RCVD TO MG.BAL.TOT.ADD.PAY.5.RCVD
+            AMT.TO.FMT = REC3<XX>
+            GOSUB FORMAT.AMOUNT
+            REC3<XX> = AMT.TO.FMT
+        NEXT XX
+
+    CASE FORMAT.FLDS = "REPAY.DTLS"
+        GOSUB REPAY.DTLS
+    CASE 1
+    END CASE
+
+
+    RETURN
+
+ACCR.DTLS:
+*----------
+    AMT.TO.FMT = REC3<MG.BAL.OTS.INTEREST>
+    GOSUB FORMAT.AMOUNT
+    REC3<MG.BAL.OTS.INTEREST> = AMT.TO.FMT
+
+    XX = 1
+    YY = 1
+    LOOP
+        AMT.TO.FMT = REC3<MG.BAL.ACCR.PRIN, XX, YY>
+        IF AMT.TO.FMT = "" THEN
+            XX += 1
+            YY = 1
+            AMT.TO.FMT = REC3<MG.BAL.ACCR.PRIN, XX, YY>
+        END
+    UNTIL AMT.TO.FMT = ""
+        GOSUB FORMAT.AMOUNT
+        REC3<MG.BAL.ACCR.PRIN, XX, YY> = AMT.TO.FMT
+        YY += 1
+    REPEAT
+
+    XX = 1
+    YY = 1
+    LOOP
+        AMT.TO.FMT = REC3<MG.BAL.ACCR.AMT, XX, YY>
+        IF AMT.TO.FMT = "" THEN
+            XX += 1
+            YY = 1
+            AMT.TO.FMT = REC3<MG.BAL.ACCR.AMT, XX, YY>
+        END
+    UNTIL AMT.TO.FMT = ""
+        GOSUB FORMAT.AMOUNT
+        REC3<MG.BAL.ACCR.AMT, XX, YY> = AMT.TO.FMT
+        YY += 1
+    REPEAT
+    RETURN
+
+REPAY.DTLS:
+*----------
+    YY = 1
+    LOOP
+        AMT.TO.FMT = REC3<MG.BAL.REPAYMENT.AMT, YY>
+    WHILE AMT.TO.FMT NE ""
+        GOSUB FORMAT.AMOUNT
+        REC3<MG.BAL.REPAYMENT.AMT, YY> = AMT.TO.FMT
+        YY += 1
+    REPEAT
+
+    FOR XX = MG.BAL.REPAYMENT.AMT TO MG.BAL.ADD.PAY.5.RCVD
+        YY = 1
+        IF XX = MG.BAL.MG.PAYMENT.NO THEN
+            NULL
+        END ELSE
+            LOOP
+                AMT.TO.FMT = REC3<XX, YY>
+            WHILE AMT.TO.FMT NE ""
+                GOSUB FORMAT.AMOUNT
+                REC3<XX,YY> = AMT.TO.FMT
+                YY += 1
+            REPEAT
+        END
+    NEXT XX
+    RETURN
+
+
+GET.BALANCE.BREAKDOWN:
+*=====================
+
+    OD.DATE = R.ACCOUNT.OD<AC.OD.DATE.FIRST.OD>
+    TXN.CODE.LIST = ""
+    TXN.AMT.LIST = ""
+    CALL MG.STMT.BOOK(ACCOUNT.ID, OD.DATE, "", TXN.CODE.LIST, TXN.AMT.LIST)
+
+    CREDIT.AMT = 0
+    OVERDUE.PRINCIPAL = 0 ; OVERDUE.INTEREST = 0
+    OVERDUE.PENALTY = 0 ; OVERDUE.OTHER = 0
+    IF TXN.AMT.LIST THEN
+        LOOP
+            REMOVE TXN.CODE FROM TXN.CODE.LIST SETTING TXN.DELIM
+*
+            R.TRANSACTION = ""
+            IO.ERR = ''
+            CALL CACHE.READ("F.TRANSACTION",TXN.CODE,R.TRANSACTION,IO.ERR)      ;* BG_100007279 S/E
+            NARRATIVE = R.TRANSACTION<AC.TRA.NARRATIVE,1>[" ",1,2]    ;* English only & the first two words.
+*
+            REMOVE TXN.AMT FROM TXN.AMT.LIST SETTING NAF
+            GOSUB GET.OD.AMT
+        UNTIL TXN.DELIM = 0
+        REPEAT
+    END
+
+    OVERDUE.INTEREST = ABS(OVERDUE.INTEREST)
+    OVERDUE.PENALTY = ABS(OVERDUE.PENALTY)
+    OVERDUE.PRINCIPAL = ABS(OVERDUE.PRINCIPAL)
+    OVERDUE.OTHER = ABS(OVERDUE.OTHER)
+
+    IF CREDIT.AMT GE OVERDUE.INTEREST THEN
+        CREDIT.AMT -= OVERDUE.INTEREST
+        OVERDUE.INTEREST = 0
+    END ELSE
+        OVERDUE.INTEREST -= CREDIT.AMT
+        AMT.TO.FMT = OVERDUE.INTEREST
+        GOSUB FORMAT.AMOUNT
+        OVERDUE.INTEREST = AMT.TO.FMT
+        CREDIT.AMT = 0
+    END
+    IF CREDIT.AMT GE OVERDUE.PENALTY THEN
+        CREDIT.AMT -= OVERDUE.PENALTY
+        OVERDUE.PENALTY = 0
+    END ELSE
+        OVERDUE.PENALTY -= CREDIT.AMT
+        AMT.TO.FMT = OVERDUE.PENALTY
+        GOSUB FORMAT.AMOUNT
+        OVERDUE.PENALTY = AMT.TO.FMT
+        CREDIT.AMT = 0
+    END
+    IF CREDIT.AMT GE OVERDUE.PRINCIPAL THEN
+        CREDIT.AMT -= OVERDUE.PRINCIPAL
+        OVERDUE.PRINCIPAL = 0
+    END ELSE
+        OVERDUE.PRINCIPAL -= CREDIT.AMT
+        AMT.TO.FMT = OVERDUE.PRINCIPAL
+        GOSUB FORMAT.AMOUNT
+        OVERDUE.PRINCIPAL = AMT.TO.FMT
+        CREDIT.AMT = 0
+    END
+    IF CREDIT.AMT GE OVERDUE.OTHER THEN
+        CREDIT.AMT -= OVERDUE.OTHER
+        OVERDUE.OTHER = 0
+    END ELSE
+        OVERDUE.OTHER -= CREDIT.AMT
+        AMT.TO.FMT = OVERDUE.OTHER
+        GOSUB FORMAT.AMOUNT
+        OVERDUE.OTHER = AMT.TO.FMT
+        CREDIT.AMT = 0
+    END
+
+*get balance using service routine.
+    accountKey = ACCOUNT.ID
+    response.Details = ''
+    onlineActualBal = ''
+    CALL AccountService.getOnlineActualBalance(accountKey,onlineActualBal,response.Details)
+
+    AMT.TO.FMT = ABS(onlineActualBal<Balance.onlineActualBal>)
+    GOSUB FORMAT.AMOUNT
+    OVERDUE.AMOUNT = AMT.TO.FMT
+
+    RETURN
+
+GET.OD.AMT:
+*----------
+
+    BEGIN CASE
+    CASE TXN.CODE = TC.PRIN.AUTO.REPAY OR NARRATIVE = "OVERDUE PRINCIPAL"
+        OVERDUE.PRINCIPAL += TXN.AMT
+    CASE TXN.CODE = TC.PRIN.REDEMPTION OR NARRATIVE = "OVERDUE PRINCIPAL"
+        OVERDUE.PRINCIPAL += TXN.AMT
+    CASE TXN.CODE = TC.REV.PRIN.REDEMPTION OR NARRATIVE = "OVERDUE PRINCIPAL"
+        OVERDUE.PRINCIPAL += TXN.AMT
+    CASE TXN.CODE = TC.PRIN.ADJUST OR NARRATIVE = "OVERDUE PRINCIPAL"
+        OVERDUE.PRINCIPAL += TXN.AMT
+    CASE TXN.CODE = TC.INT.AUTO.REPAY OR NARRATIVE = "OVERDUE INTEREST"
+        OVERDUE.INTEREST += TXN.AMT
+    CASE TXN.CODE = TC.INT.ADJUST OR NARRATIVE = "OVERDUE INTEREST"
+        OVERDUE.INTEREST += TXN.AMT
+    CASE TXN.CODE = TC.PENALTY.INT OR NARRATIVE = "OVERDUE PENALTY"
+        OVERDUE.PENALTY += TXN.AMT
+    CASE 1
+        IF TXN.AMT GT 0 THEN
+            CREDIT.AMT += TXN.AMT
+        END ELSE
+            OVERDUE.OTHER += TXN.AMT
+        END
+    END CASE
+    RETURN
+
+
+READ.MG.ACTIVITY:
+*================
+
+* Read F.MG.ACTIVITY using the ID passed in ADV.TYPE
+
+    R.ACTIVITY = ""
+    CALL F.READ(F$MG.ACTIVITY.FILE, ADV.TYPE, R.ACTIVITY, F$MG.ACTIVITY, ETEXT)
+    IF ETEXT THEN
+        TEXT='MISSING ACTIVITY CODE &':FM:ADV.TYPE
+        CALL FATAL.ERROR("MG.PROCESS.ADVICE.SCHEDS")
+    END
+    RETURN
+
+
+    RETURN
+
+
+
+CALL.MG.DE.HANDOFF:
+*===================
+
+    DE.KEY = ""
+    CALL MG.DE.HANDOFF(ADV.TYPE, R.ACTIVITY, FORMAT.CODE, REC1, REC2, REC3 , REC4, REC5, REC6, REC7, REC8, REC9, DE.KEY)
+
+    RETURN
+
+
+FORMAT.AMOUNT:
+*=============
+
+* Format amounts to the correct number of decimals
+
+    CALL EB.ROUND.AMOUNT(LCCY, AMT.TO.FMT, "", "")
+
+
+    RETURN
+
+
+CALL.FATAL.ERROR:
+*================
+
+    TEXT = CONTRACT$ID:" - ":TEXT
+    CALL FATAL.ERROR("MG.PROCESS.ADVICE.SCHEDS")
+
+    RETURN
+
+
+******
+END
+

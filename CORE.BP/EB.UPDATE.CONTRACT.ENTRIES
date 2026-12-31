@@ -1,0 +1,690 @@
+*-----------------------------------------------------------------------------
+* <Rating>64</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE EB.UPDATE.CONTRACT.ENTRIES(CONTRACT.BAL.ID,R.CONTRACT.BALANCES,ENTRY.TYPE,ENTRY.ID,ENTRY.REC)
+*-------------------------------------------------------------------------------------------------
+* This is a new routine to update all entries(S,C and R) for a particular contract in
+* eb.contract.balances.This allows ECB to hold recent 100 entries . If exceeds, splits
+* and writes the old entries to a new record eb.contract.entries.Also checks whether entries
+* are to be suppressed a for particular sys.id or trans.code which are set in AC.CONSOLIDATE.COND.
+* ENTRY.ID<3> - Holds Processing date
+* ENTRY.ID<2> - Holds whether the entry is raised from ONLINE
+* ENTRY.ID<1> - Holds the actual Entry ID
+*------------------------------------------------------------------------------------------------
+*
+* 19/06/07 - EN_10003378
+*            Routine to update ECB with all entries . Write into split if entries
+*            exceed 100.
+*
+* 31/07/07 - BG_100014778
+*            Entry Id's icorrectly updated in ECB for intercompany transactions.
+*
+* 05/11/07 - BG_100015701
+*            F.READ on parameter file removed.
+*
+* 20/11/07 - BG_100015918 / REF: TTS0707373
+*            SC entries raised for accrual will have STP key in OUR.REFERENCE.Changes done
+*            to update ECB for these contracts with STP id itself.
+*
+* 21/11/07 - BG_100015965
+*            Code added to suppress the entries to update EB.CONTRACT.BALANCES for user defined
+*            AC.CONSOLIDATE.COND records.
+*
+* 10/01/08 - BG_100016628
+*            System populates TRANSACTION.CODE for spec.etries later the call to ac.contract.bal.upd
+*            hence , getting the TXN.CODE from CRF.TXN.CODE for Spec alone to filter.
+*
+* 11/02/08 - BG_100017046
+*            Changes done such that system picks CRF.TXN.CODE only when TRANSACTION.CODE
+*            is not set.
+*
+* 06/03/08 - BG_100017503
+*            Position entries are updated for in ECB in respective buy , sell contracts.
+*            Fix done to update the accrual entries for STP of SCTR properly in ECB.
+*
+* 19/08/08 - CI_10057371
+*            Record in ECB should not be created for account based applications with CONTRACT.BAL.ID as ID
+*
+* 03/09/08 - BG_100019786
+*            When a Swap contract is put, only two records with contract ID suffixed with '.A' and '.L'
+*            should be created. A record with Contract ID as ID should not be created in ECB for this
+*            contract.
+*            Now the STMT.ENT.IDs of position accounting entries are updated in the ECB under the record
+*            whose ID is Contract ID. Hereafter no record in ECB with Contract ID as ID be created. So these
+*            STMT.ENT.IDs should be updated under the records with contract ID suffixed with '.A' and '.L'
+*            appropriately.
+*
+* 18/09/08 - BG_100020017
+*            Locking the ECB record during updating entries.
+*
+* 16/12/08 - BG_100021351
+*            Don't read AC.CONSOLIDATED.COND if NET.PARAM on the entry is null or
+*            set to NO. Get the record from the common variable.
+*
+* 25/05/09 - EN_10004112
+*            IA to update generic balance file EB.CONTRACT.BALANCES.
+*
+* 18/06/09 - BG_100024166
+*            Incorrect record ids locked in EB.CONTRACT.BALANCES for AA transactions.
+*
+* 25/08/09 - BG_100024978
+*            ECB.ID is taken wrongly from incorrect entry array.
+*
+* 25/08/09 - EN_10004170
+*            IFRS Accounting framework.
+*            Modifying the contract balances id for IA has been reverted back.
+*            IA entries will have the contract balances id populated in the entry.
+*            Hence no need to modify the contract balances id.
+*
+* 19/11/09 - BG_100025853
+*            When 'ONLINE' option is set for the field UPDATE.ENTRIE in ACCOUNT.PARAMETER,
+*            entries that are raised during online only will get updated in ECB
+*
+* 19/07/2010 - DEFECT 67952 / TASK 68777
+*              For SC,update the consol entries under ECB id(sec trade id/diary id) for
+*              TXN.ENTRY enquiry purpose.
+*
+*
+* 22/07/10 - Task 52321
+*            Performance changes-Remove explicit OPF in the routines as F.READ will do.
+*
+* 10/01/11 - DEFECT 107632 / TASK - 127498
+*          - It calls RE.TODAY.PL.CONTRACT.ENTRIES routine
+*            to update the PROCESS.DATE and CATEG.ENT.ID in EB.CONTRACT.BALANCES.
+*---------------------------------------------------------------------------------------
+
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.EB.CONTRACT.BALANCES
+    $INSERT I_F.AC.CONSOLIDATE.COND
+    $INSERT I_F.STMT.ENTRY
+    $INSERT I_F.CATEG.ENTRY
+    $INSERT I_F.RE.CONSOL.SPEC.ENTRY
+    $INSERT I_F.EB.CONTRACT.ENTRIES
+    $INSERT I_F.ACCOUNT.PARAMETER
+    $INSERT I_ACCT.COMMON
+    $INSERT I_F.FOREX
+    $INSERT I_F.COMPANY
+    $INSERT I_F.SWAP
+    $INSERT I_F.DATES
+
+    GOSUB INITIALISE
+
+
+    BEGIN CASE
+        CASE ECB.ID NE ''         ;*Goes into PROCESS.ENTRIES only if ECB.ID has value in it
+            GOSUB PROCESS.ENTRIES
+        CASE ENTRY.TYPE EQ 'C' AND ENTRY.REC<AC.STE.CRF.TXN.CODE> NE 'SGN'
+
+            * If UPDATE.ENTRIES is set as NO in ACCOUNT.PARAMETER then process only the CATEG.ENTRY
+            * for PL staic changes. 'SGN' categ entries are raised for PL static changes. NO need to update that.
+
+            SYSTEM.ID = ENTRY.REC<AC.CAT.SYSTEM.ID>
+            ECB.ID = CONTRACT.BAL.ID
+            GOSUB PROCESS.PL.TODAY
+            GOSUB WRITE.ECB
+
+    END CASE
+
+    RETURN
+
+************************************
+INITIALISE:
+***************
+
+    ECB.ID = ''
+    ENTRY.UPDATE.MODE = R.ACCOUNT.PARAMETER<AC.PAR.UPDATE.ENTRIES>
+
+    PROCESSING.DATE = ENTRY.ID<3>
+    ENTRY.FROM.ONLINE = ENTRY.ID<2>
+    ENTRY.ID = ENTRY.ID<1>
+
+    BEGIN CASE      ;* do we need to do anything
+        CASE ENTRY.UPDATE.MODE = 'NO' OR ENTRY.UPDATE.MODE = '' ;* Dont update entries in ECB
+            RETURN
+
+        CASE ENTRY.UPDATE.MODE = 'ONLINE' AND NOT(ENTRY.FROM.ONLINE)
+            RETURN
+    END CASE
+
+    ECB.MAX.ENTS = 100
+    SPLIT.REC.MAX = 200
+
+
+    PROCESS.SC = 0
+    SAVE.ID.COMPANY = ID.COMPANY
+
+*---Stop updating EB.CONTRACT.BALANCES for Account based applications
+*-----Account based applications - FUNDS.TRANSFER (FT),  DATA.CAPTURE (DC),
+*--------AC.CHARGE.REQUEST (CH), TELLER (TT)
+
+    ACCT.BASED.APPL = "FT":VM:"DC":VM:"CH":VM:"TT"
+    APPLICATION.ID = ''       ;* this is to identify the account based applications
+
+    FN.COMPANY = 'F.COMPANY'
+    F.COMPANY = ''
+
+    R.AC.CONSOL.REC = ''
+
+    FN.AC.CONSOLIDATE.COND = 'F.AC.CONSOLIDATE.COND'
+    F.AC.CONSOLIDATE.COND = ''
+
+    R.EB.CONTRACT.ENTRIES = ''
+
+    GOSUB OPEN.ENTRY.FILES
+
+    CURR.SPLIT = ''
+    EB.CONT.ENT.ID = ''
+    ENTRY.LIST = ''
+    ECB.ID = ''
+
+    R.COMP = '' ; Y.ER = ''
+    CALL CACHE.READ(FN.COMPANY,ENTRY.REC<AC.STE.COMPANY.CODE>,R.COMP,Y.ER)
+    COMP.MNE = R.COMP<EB.COM.MNEMONIC>
+
+    CONTRACTUAL.STMT.ENTRY = 0
+    CONT.BAL.REC = R.CONTRACT.BALANCES
+
+    AC.CONSOL.COND.ID = ENTRY.REC<AC.STE.NET.PARAM>
+
+    BEGIN CASE
+
+            * Update the stmt.entries for a contract in the contract itself.
+
+
+        CASE ENTRY.TYPE = 'S'
+            STMT.NO = ECB.STMT.ENT.IDS
+            SPLIT.NO = ECB.STMT.SPLIT.ID
+            SYSTEM.ID = ENTRY.REC<AC.STE.SYSTEM.ID>
+            TXN.CODE = ENTRY.REC<AC.STE.TRANSACTION.CODE>
+            ENTRY.CCY =  ENTRY.REC<AC.STE.CURRENCY>
+            COMPANY.CODE = AC.STE.COMPANY.CODE
+            TRANS.REF =  ENTRY.REC<AC.STE.TRANS.REFERENCE>
+            APPLICATION.ID[1,2] = TRANS.REF[1,2]
+
+            *--- For Contractual STMT entries, entry will be updated in the ECB record of the Contract and not in Account.
+            IF SYSTEM.ID[1,2] NE 'AC' AND SYSTEM.ID[1,2] NE 'AA' AND SYSTEM.ID[1,2] MATCHES C$CRF.ONLINE.APPL THEN
+                CONTRACTUAL.STMT.ENTRY = 1
+            END
+
+            *----For account based applications no record in ECB should be created with CONTRACT.BAL.ID as ID
+            IF APPLICATION.ID[1,2] MATCHES ACCT.BASED.APPL THEN
+                CONTRACTUAL.STMT.ENTRY = 0
+            END
+
+            IF CONTRACTUAL.STMT.ENTRY THEN
+                * Get EB.CONTRACT.BALANCES id from entry
+                GOSUB GET.EBC.ID.FROM.ENTRY
+                BEGIN CASE
+                    CASE SYSTEM.ID EQ 'FX'
+                        GOSUB DECIDE.FX.ID
+                    CASE SYSTEM.ID EQ 'SW'
+                        GOSUB DECIDE.SW.ID
+                END CASE
+                *--- Transaction company may differ from Account company.
+                GOSUB CHECK.FOR.INTERCO.TRANSACTION
+                GOSUB READ.ECB
+            END ELSE
+                ECB.ID = CONTRACT.BAL.ID
+            END
+
+        CASE ENTRY.TYPE = 'C'
+            STMT.NO = ECB.CATEG.ENT.IDS
+            SPLIT.NO = ECB.CATEG.SPLIT.ID
+            SYSTEM.ID = ENTRY.REC<AC.CAT.SYSTEM.ID>
+            TXN.CODE = ENTRY.REC<AC.CAT.TRANSACTION.CODE>
+            ENTRY.CCY =  ENTRY.REC<AC.CAT.CURRENCY>
+            COMPANY.CODE = AC.CAT.COMPANY.CODE
+            TRANS.REF = ENTRY.REC<AC.CAT.TRANS.REFERENCE>
+            APPLICATION.ID[1,2] = TRANS.REF[1,2]
+            ECB.ID = CONTRACT.BAL.ID
+            GOSUB PROCESS.PL.TODAY
+
+        CASE ENTRY.TYPE = 'R'
+            STMT.NO = ECB.CONSOL.ENT.IDS
+            SPLIT.NO = ECB.CONSOL.SPLIT.ID
+            SYSTEM.ID = ENTRY.REC<RE.CSE.SYSTEM.ID>
+            ENTRY.CCY =  ENTRY.REC<RE.CSE.CURRENCY>
+            TRANS.REF = ENTRY.REC<RE.CSE.TRANS.REFERENCE>
+            APPLICATION.ID[1,2] = TRANS.REF[1,2]
+
+            * For SC which has STP , update the consol entries in sec.trade itself.
+
+            IF SYSTEM.ID[1,2] EQ 'SC' THEN
+                * Get EB.CONTRACT.BALANCES id from entry
+                ECB.ID = ENTRY.REC<AC.STE.OUR.REFERENCE>
+                IF INDEX(ECB.ID,'*',1) THEN
+                    ECB.ID = FIELD(ECB.ID,'*',1,1)
+                    GOSUB READ.ECB
+                END
+            END ELSE
+                ECB.ID = CONTRACT.BAL.ID
+            END
+
+            IF ENTRY.REC<RE.CSE.TRANSACTION.CODE> NE '' THEN
+                TXN.CODE = ENTRY.REC<RE.CSE.TRANSACTION.CODE>
+            END ELSE
+                TXN.CODE = ENTRY.REC<AC.STE.CRF.TXN.CODE>
+            END
+
+            COMPANY.CODE = RE.CSE.COMPANY.CODE
+
+    END CASE
+    IF APPLICATION.ID[1,2] MATCHES ACCT.BASED.APPL THEN
+        ECB.ID = ''
+    END
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+PROCESS.PL.TODAY:
+*---------------------------------
+
+* The Processing date and CATEG.ENTRY.ID are stored in the ECB.
+* The CATEG.ENTRY.ID field holds  CATEG.ENTRY.ID*TERM.NO
+
+    IF SYSTEM.ID EQ 'FX' THEN
+        GOSUB DECIDE.FX.ID
+    END
+    IF SYSTEM.ID EQ 'SW' THEN
+        GOSUB DECIDE.SW.ID
+    END
+    GOSUB READ.ECB
+
+    GOSUB RE.UPDATE.PL.TODAY
+
+    RETURN
+*------------------------------------------------------------------------------
+RE.UPDATE.PL.TODAY:
+*==================
+* Since termno is part of PL.CONSOL.UPDATE.WORk it is stored in ECB
+
+    TERMNO = ABS(TNO)
+    ENTRY.ID.TERM.NO = ''
+
+    GOSUB CLEAR.OLD.PROCESSING.DATE
+
+* Update the CATEG.ENTRY.ID with the PROCESSING.DATE in ECB
+
+    LOCATE PROCESSING.DATE IN CONT.BAL.REC<ECB.CATEG.PROCESS.DATE,1> BY 'AR' SETTING DATE.POS ELSE
+        INS PROCESSING.DATE BEFORE CONT.BAL.REC<ECB.CATEG.PROCESS.DATE,DATE.POS>
+        INS '' BEFORE CONT.BAL.REC<ECB.CATEG.ENTRY.IDS,DATE.POS>
+    END
+
+    ENTRY.ID.TERM.NO = ENTRY.ID : '*' : TERMNO
+    CONT.BAL.REC<ECB.CATEG.ENTRY.IDS,DATE.POS,-1> = ENTRY.ID.TERM.NO
+
+
+    RETURN
+*------------------------------------------------------------------------------
+CLEAR.OLD.PROCESSING.DATE:
+*-------------------------
+
+* The values in the fields CATEG.PROCESS.DATE and CATEG.ENTRY.IDS are cleared,
+* if the CATEG.PROCESS.DATE is less than TODAY
+
+    TOTAL.PROCESSING.DATE = DCOUNT(CONT.BAL.REC<ECB.CATEG.PROCESS.DATE>,FM)
+    PERIOD.START.DATE = R.DATES(EB.DAT.LAST.PERIOD.END)
+    CALL CDT('',PERIOD.START.DATE,'+1C')
+
+    LOCATE PERIOD.START.DATE IN CONT.BAL.REC<ECB.CATEG.PROCESS.DATE,1> BY 'AR' SETTING DATE.POS ELSE
+    END
+
+    IF DATE.POS NE 1 THEN
+        CONT.BAL.REC<ECB.CATEG.PROCESS.DATE> = FIELD(CONT.BAL.REC<ECB.CATEG.PROCESS.DATE>,FM,DATE.POS,TOTAL.PROCESSING.DATE)
+        CONT.BAL.REC<ECB.CATEG.ENTRY.IDS> = FIELD(CONT.BAL.REC<ECB.CATEG.ENTRY.IDS>,FM,DATE.POS,TOTAL.PROCESSING.DATE)
+    END
+    RETURN
+*------------------------------------------------------------------------------
+
+*** <region name= GET.EBC.ID.FROM.ENTRY>
+GET.EBC.ID.FROM.ENTRY:
+*** <desc>Get EB.CONTRACT.BALANCES id from entry </desc>
+
+    IF ENTRY.REC<AC.STE.CONTRACT.BAL.ID> THEN
+        ECB.ID = ENTRY.REC<AC.STE.CONTRACT.BAL.ID>
+    END ELSE
+        ECB.ID = ENTRY.REC<AC.STE.OUR.REFERENCE>
+    END
+
+    RETURN
+
+*** </region>
+
+****************
+DECIDE.FX.ID:
+***************
+
+    CCY.BUY = R.NEW(FX.CURRENCY.BOUGHT)
+    CCY.SELL = R.NEW(FX.CURRENCY.SOLD)
+
+    IF NOT(INDEX(ECB.ID,'.',1)) THEN
+        IF CCY.BUY EQ ENTRY.CCY THEN
+            ECB.ID = ECB.ID:'.B'
+        END ELSE
+            ECB.ID = ECB.ID:'.S'
+        END
+    END
+
+    RETURN
+
+************
+DECIDE.SW.ID:
+************
+
+    CCY.ASST = R.NEW(SW.AS.CURRENCY)
+    CCY.LIAB = R.NEW(SW.LB.CURRENCY)
+
+    IF NOT(INDEX(ECB.ID,'.',1)) THEN
+        IF CCY.ASST EQ ENTRY.CCY THEN
+            ECB.ID = ECB.ID:'.A'
+        END ELSE
+            ECB.ID = ECB.ID:'.L'
+        END
+    END
+
+    RETURN
+
+*********
+READ.ECB:
+*********
+
+    IF ECB.ID NE CONTRACT.BAL.ID THEN
+        CONT.BAL.REC = ''
+        CALL F.READU(FN.EB.CONTRACT.BALANCES,ECB.ID,CONT.BAL.REC,F.EB.CONTRACT.BALANCES,'','')
+    END ELSE
+        ECB.ID = CONTRACT.BAL.ID
+        CONT.BAL.REC = R.CONTRACT.BALANCES
+    END
+
+    RETURN
+*******************************************************************************
+WRITE.ECB:
+**********
+    IF (ECB.ID NE CONTRACT.BAL.ID) THEN
+        CALL F.WRITE(FN.EB.CONTRACT.BALANCES,ECB.ID,CONT.BAL.REC)
+    END ELSE
+        R.CONTRACT.BALANCES = CONT.BAL.REC        ;* Write will happen in the calling routine.
+    END
+
+    RETURN
+********************************************************************************
+PROCESS.ENTRIES:
+****************
+    ENTRY.UPD.ID = ENTRY.ID:'/':COMP.MNE
+    BEGIN CASE
+
+        CASE ENTRY.UPDATE.MODE = 'RECENT'   ;* Only maintain entries in ECB , no EB.CONTRACT.ENTRIES.
+            GOSUB UPDATE.RECENT.ENTS
+
+        CASE OTHERWISE  ;* Update all entries.
+            GOSUB UPDATE.ALL.ENTRIES
+
+    END CASE
+
+*--- Write ECB record for contractual stmt entries and SC contracts with STP here itself.
+
+    GOSUB WRITE.ECB
+
+    IF SAVE.ID.COMPANY AND (SAVE.ID.COMPANY NE ID.COMPANY) THEN       ;* Restore the company back.
+        CALL LOAD.COMPANY(SAVE.ID.COMPANY)
+    END
+
+    RETURN
+
+
+**********************
+UPDATE.ALL.ENTRIES:
+*********************
+
+    GOSUB CHECK.SUPRESS.ENTRY ;* Check whether the entry is set up update.
+
+    IF NOT(UPDATE.ENTRY) THEN
+        RETURN
+    END
+
+    INS ENTRY.UPD.ID BEFORE CONT.BAL.REC<STMT.NO,1>
+    NO.ECB.ENTRIES = DCOUNT(CONT.BAL.REC<STMT.NO>, VM)
+    IF NO.ECB.ENTRIES > ECB.MAX.ENTS THEN         ;* Exceeds, so go for a split.
+        GOSUB UPDATE.ENTRY.SPLIT
+    END
+
+
+    RETURN
+
+*******************
+UPDATE.ENTRY.SPLIT:
+*******************
+
+    ERR = ''
+    CURR.SPLIT = CONT.BAL.REC<SPLIT.NO>
+    IF NOT(CURR.SPLIT) THEN
+        CURR.SPLIT = 1
+    END
+
+    GOSUB FLUSH.OLD.ENTRIES   ;* Flush the old entries from ECB.
+
+    EB.CONT.ENT.ID = ECB.ID:'*':ENTRY.TYPE:'*':CURR.SPLIT
+    CALL F.READ(FN.EB.CONTRACT.ENTRIES,EB.CONT.ENT.ID,R.EB.CONTRACT.ENTRIES,F.EB.CONTRACT.ENTRIES,ERR)
+
+    GOSUB REARRANGE.SPLITS    ;* Distribute the additional entries to split records.
+
+
+    RETURN
+
+********************
+CHECK.SUPRESS.ENTRY:
+********************
+
+    ERR = ''
+    UPDATE.ENTRY = 1
+    IF AC.CONSOL.COND.ID = '' THEN
+        RETURN
+    END
+    SEARCH.ID = ID.COMPANY:"-":AC.CONSOL.COND.ID
+    LOCATE SEARCH.ID IN C$CONSOL.IDS<1> SETTING YPOS THEN
+        R.AC.CONSOL.REC = RAISE(C$CONSOL.RECS<YPOS>)
+    END ELSE
+        R.AC.CONSOL.REC  = ""
+        IF AC.CONSOL.COND.ID # 'NO' THEN
+            CALL CACHE.READ("F.AC.CONSOLIDATE.COND", AC.CONSOL.COND.ID,R.AC.CONSOL.REC,"")
+        END
+        IF R.AC.CONSOL.REC #  '' THEN
+            *--         Translate field names to numbers and store in the record
+            SS.REC = ""
+            CALL GET.STANDARD.SELECTION.DETS("STMT.ENTRY", SS.REC)
+
+            FLD.CNT = "" ; ADDITIONAL.PARAMS = ""
+            LOOP
+                FLD.CNT+=1
+            WHILE R.AC.CONSOL.REC<AC.CND.ADD.CONSOL.FLD,FLD.CNT>
+                FIELD.NAME = R.AC.CONSOL.REC<AC.CND.ADD.CONSOL.FLD,FLD.CNT>
+                FLD.NO = '' ; YERR = '' ; FLD.TYPE = ''
+                CALL FIELD.NAMES.TO.NUMBERS(FIELD.NAME, SS.REC, FLD.NO, "", "", "", FLD.TYPE, YERR)
+                IF NOT(YERR) AND FLD.TYPE = "D" THEN        ;* May be allow I-types later
+                    ADDITIONAL.PARAMS<-1> = FLD.NO
+                END
+            REPEAT
+            R.AC.CONSOL.REC<AC.CND.ADD.CONSOL.FLD> = LOWER(ADDITIONAL.PARAMS)
+        END ELSE
+            R.AC.CONSOL.REC = 'NONE'
+        END
+        C$CONSOL.IDS<YPOS> = SEARCH.ID
+        C$CONSOL.RECS<YPOS> = LOWER(R.AC.CONSOL.REC)
+    END
+
+    IF R.AC.CONSOL.REC # 'NONE'  THEN
+
+        IF R.AC.CONSOL.REC AND R.AC.CONSOL.REC<AC.CND.FILTER.SYSID,1> EQ 'ALL'  THEN      ;* Do not update for all system ids.
+            UPDATE.ENTRY = 0
+            RETURN
+        END
+
+        LOCATE SYSTEM.ID IN R.AC.CONSOL.REC<AC.CND.FILTER.SYSID,1> SETTING FILTER.POS THEN          ;* Exclude particular system id.
+            UPDATE.ENTRY = 0
+        END
+
+        IF R.AC.CONSOL.REC AND R.AC.CONSOL.REC<AC.CND.FILTER.TXN,1> EQ 'ALL' THEN         ;* Exclude all txn for that txn id.
+            UPDATE.ENTRY = 0
+            RETURN
+        END
+
+        IF TXN.CODE NE '' THEN
+            LOCATE TXN.CODE IN R.AC.CONSOL.REC<AC.CND.FILTER.TXN,1> SETTING TXN.POS THEN  ;* Exclude particular txn for that id.
+                UPDATE.ENTRY = 0
+            END
+        END
+    END
+
+
+    RETURN
+
+*******************
+REARRANGE.SPLITS:
+*******************
+
+*--- Store entries as below with the latest on the top.
+* EB.CONTRACT.ENTRIES - XXX*C*1
+* 1     Id of entry number 200
+* 2     Id of entry number 199
+* 3     Id of entry number 198
+* ...
+* 198   Id of entry number 3
+* 199   Id of entry number 2
+* 200   Id of entry number 1
+
+* EB.CONTRACT.ENTRIES - XXX*C*2
+* 1     Id of entry number 350
+* 2     Id of entry number 349
+* 3     Id of entry number 348
+* ...
+* 148   Id of entry number 203
+* 149   Id of entry number 202
+* 150   Id of entry number 201
+
+* EB.CONTRACT.BALANCES - XXX
+* 1     Id of entry number 400
+* 2     Id of entry number 399
+* 3     Id of entry number 398
+* ...
+* 48    Id of entry number 353
+* 49    Id of entry number 352
+* 50    Id of entry number 351
+
+*-------------------------------------------
+
+    NO.OF.SPLIT.ENTRIES = DCOUNT(R.EB.CONTRACT.ENTRIES,FM)
+    NO.OF.FLUSHED = DCOUNT(FLUSHED.ENTRIES,FM)    ;* Total entries flushed from ECB to e distributed across splits.
+    R.NEW.SPLIT = ''
+    R.OLD.SPLIT = ''
+
+    ENTRIES.TO.OLD.SPLIT = SPLIT.REC.MAX - NO.OF.SPLIT.ENTRIES        ;* additional entries that current split can hold.
+
+    BEGIN CASE
+
+        CASE ENTRIES.TO.OLD.SPLIT >=  NO.OF.FLUSHED   ;* Can accomodate all entries in the current split
+            R.OLD.SPLIT = FLUSHED.ENTRIES
+            IF R.EB.CONTRACT.ENTRIES THEN
+                R.OLD.SPLIT := FM:R.EB.CONTRACT.ENTRIES
+            END
+
+        CASE ENTRIES.TO.OLD.SPLIT > 0 AND ENTRIES.TO.OLD.SPLIT < NO.OF.FLUSHED      ;* Need to distribute across splits.
+            ENTRY.START = (NO.OF.FLUSHED - ENTRIES.TO.OLD.SPLIT) + 1
+            R.OLD.SPLIT = FIELD(FLUSHED.ENTRIES,FM,ENTRY.START,ENTRIES.TO.OLD.SPLIT)
+            R.NEW.SPLIT = FIELD(FLUSHED.ENTRIES,FM,1,ENTRY.START-1)
+            R.OLD.SPLIT = R.OLD.SPLIT:FM:R.EB.CONTRACT.ENTRIES
+
+        CASE OTHERWISE  ;* Write to a new split.
+            R.NEW.SPLIT = FLUSHED.ENTRIES
+    END CASE
+
+*---- Write the old split
+    IF R.OLD.SPLIT THEN
+        EB.CONT.ENT.ID = ECB.ID:'*':ENTRY.TYPE:'*':CURR.SPLIT
+        CALL F.WRITE(FN.EB.CONTRACT.ENTRIES,EB.CONT.ENT.ID,R.OLD.SPLIT)
+        CONT.BAL.REC<SPLIT.NO> = CURR.SPLIT
+    END
+
+*---- Write new split.
+    IF R.NEW.SPLIT THEN
+        CURR.SPLIT = CURR.SPLIT + 1
+        EB.CONT.ENT.ID = ECB.ID:'*':ENTRY.TYPE:'*':CURR.SPLIT
+        CALL F.WRITE(FN.EB.CONTRACT.ENTRIES,EB.CONT.ENT.ID,R.NEW.SPLIT)
+        CONT.BAL.REC<SPLIT.NO> = CURR.SPLIT
+    END
+
+
+    RETURN
+*
+
+******************************
+CHECK.FOR.INTERCO.TRANSACTION:
+******************************
+
+    TRNAS.CO.MNEMONIC = FIELD(ENTRY.REC<AC.STE.TRANS.REFERENCE>,'\',2)
+    LEAD.COMPANY = ''
+    CALL GET.COMPANY(TRNAS.CO.MNEMONIC,COMPANY.CODE,LEAD.COMPANY,LEAD.COMP.MNE)
+
+*--- Load the Lead company as transactions files need to be updated in the transaction.company.
+    IF LEAD.COMPANY AND (ID.COMPANY NE LEAD.COMPANY) THEN
+        CALL LOAD.COMPANY(LEAD.COMPANY)
+        GOSUB OPEN.ENTRY.FILES
+    END
+
+    RETURN
+
+********************
+OPEN.ENTRY.FILES:
+*****************
+    FN.EB.CONTRACT.ENTRIES = 'F.EB.CONTRACT.ENTRIES'
+    F.EB.CONTRACT.ENTRIES = ''
+
+    FN.EB.CONTRACT.BALANCES = 'F.EB.CONTRACT.BALANCES'
+    F.EB.CONTRACT.BALANCES = ''
+
+    RETURN
+
+*******************
+FLUSH.OLD.ENTRIES:
+*******************
+
+* Update previus entries in ECB in split.To Store the recent entries in ECB,the first
+* of half of ECB entries moved to split.
+
+    SPLIT.UPD.NO = INT(ECB.MAX.ENTS / 2) + 1
+    FLUSHED.ENTRIES = ''
+
+    R.ECB.ENTRIES = RAISE(CONT.BAL.REC<STMT.NO>)
+
+*--- Flush the entries from ECB.
+    FLUSHED.ENTRIES = FIELD(R.ECB.ENTRIES,FM,SPLIT.UPD.NO,NO.ECB.ENTRIES)
+    R.ECB.ENTRIES = FIELD(R.ECB.ENTRIES,FM,1,SPLIT.UPD.NO-1)
+
+*--- Rewrite ECB entries.
+    CONT.BAL.REC<STMT.NO> = LOWER(R.ECB.ENTRIES)
+
+    RETURN
+*
+*******************
+UPDATE.RECENT.ENTS:
+*******************
+
+    GOSUB CHECK.SUPRESS.ENTRY
+    IF NOT(UPDATE.ENTRY) THEN
+        RETURN
+    END
+
+    INS ENTRY.UPD.ID BEFORE CONT.BAL.REC<STMT.NO,1>
+    NO.OF.ENTRIES = DCOUNT(CONT.BAL.REC<STMT.NO>,VM)
+
+*--- Remove the old entries.
+    IF NO.OF.ENTRIES > ECB.MAX.ENTS THEN
+        FOR IDX = ECB.MAX.ENTS+1 TO NO.OF.ENTRIES
+            DEL CONT.BAL.REC<STMT.NO,IDX>
+        NEXT IDX
+    END
+
+    RETURN
+*
+    END
+

@@ -1,0 +1,426 @@
+*-----------------------------------------------------------------------------
+* <Rating>167</Rating>
+*-----------------------------------------------------------------------------
+* Version 5 16/02/01  GLOBUS Release No. G11.2.00 28/03/01
+*
+    SUBROUTINE PD.CAPTURE.PAYMENT(ENTRY,ENTRY.INFO)
+
+***************************************************************
+* This program captures any credit entry coming in for the
+* revolving credit account.If there are no on-balance sheet
+* items overdue , the PD gets settled on-line.
+* If there are any on-balance sheet items, then the
+* stmt entry details are written into a file called PD.ONLINE.
+* PAYMENT. This file is processed during the end of day
+* and the Pd is settled accordingly.
+* This program handles three cases, namely input stage,
+* auth stage and del .
+******************************************************************
+* 1. Credit acctg entry with a 'VAL' type:
+********************************************
+* The stmt entry details are written into the PD.ONLINE.PAYMENT file
+* irrespective of whether the PD underlying has on-balance sheet items
+* or not.
+
+* 2. Credit acctg entry with 'AUT' type:
+*****************************************
+* The PD.ONLINE.PAYMENT record is read (whose id is PD key) and the
+* PD is read to check if it has any on-balance sheet item.
+* If there is any on-balance sheet item, the PD.ONLINE.PAYMENT record
+* is updated with the transaction reference and left to be processed
+* during the end of day.If there are no on-balance sheet items, then the
+* PD is settled online.The repayment details are written into PD
+* .REPAYMENT file.
+
+* 3. Credit acctg entry with a 'DEL' type:
+******************************************
+* In this case, the PD.ONLINE.PAYMENT record with that PD key is
+* deleted. No processing is done to the PD.
+
+*4. Credit acctg entry with a 'CHG' type:
+*****************************************
+* When there is an unauthorised credit entry and a change is made
+* on it, the changes are updated into PD.ONLINE.PAYMENT record.
+* This can happen only for the first time an unauthorised transaction
+* is input and changed.
+****************************************************************
+*
+* 23/10/00 - GB0002738
+*            Check that the account number on the entry matches either the
+*            repayment account or the original settlement account on the
+*            PD contract. ( Same as PD.EOD.RETRY.PAYMENT)
+*
+* 27/10/00 - GB0002831
+*            Above is not quite correct, also check for suspense account
+*
+* 03/10/01 - CI_10003930
+*            Online PD settlement is valid only for Account PD's only
+*
+* 20/02/07 - CI_10047304
+*            PD not getting repaid from PD.ONLINE.PAYMENT during COB.
+*
+* 16/09/10 - Task : 86870
+*            Defect # 85384
+*            CATEGORY of ENTRY set to product category of PDREPAY in ACCOUNT.CLASS
+*
+*****************************************************************
+
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.PD.PAYMENT.DUE
+    $INSERT I_F.PD.PARAMETER
+    $INSERT I_PD.COMMON
+    $INSERT I_F.STMT.ENTRY
+    $INSERT I_ACCT.COMMON
+    $INSERT I_PD.SCHEDULE.LIST
+    $INSERT I_F.PD.BALANCES
+    $INSERT I_F.PD.RATES
+    $INSERT I_F.DATES
+    $INSERT I_F.ACCOUNT.CLASS
+    $INSERT I_F.COMPANY
+    $INSERT I_F.PD.ONLINE.PAYMENT
+
+*
+    GOSUB INITIALISE
+*
+    IF ERRMSG THEN
+        RETURN      ;* NO associated PD contract
+    END
+*
+    GOSUB CHECK.TYPE
+*
+    DIM R.NEW(C$SYSDIM)
+    MAT R.NEW = ''
+    MAT R.NEW = MAT Y.OLD
+    RETURN
+*
+INITIALISE:
+*=========
+*
+    F.PD.PAYMENT = ''
+    FN.PD.PAYMENT.DUE = 'F.PD.PAYMENT.DUE'
+    CALL OPF(FN.PD.PAYMENT.DUE,F.PD.PAYMENT.DUE)
+*
+    FN.PD.ONLINE.PAYMENT = 'F.PD.ONLINE.PAYMENT'
+    F.PD.ONLINE.PAYMENT = ''
+    CALL OPF(FN.PD.ONLINE.PAYMENT,F.PD.ONLINE.PAYMENT)
+
+    FN.ACCOUNT = 'F.ACCOUNT'
+    F.ACCOUNT = ''
+    CALL OPF(FN.ACCOUNT,F.ACCOUNT)
+
+    IF NUM(ENTRY<1,AC.STE.THEIR.REFERENCE>) THEN
+        PD.ONLINE.ID = "PDAC":ENTRY<1,AC.STE.THEIR.REFERENCE>         ;* account type PD
+    END ELSE
+        PD.ONLINE.ID = "PD":ENTRY<1,AC.STE.THEIR.REFERENCE> ;* contract type PD
+    END
+    ERRMSG = ""
+
+    CALL F.READ(FN.PD.PAYMENT.DUE,PD.ONLINE.ID,R.PD.PAYMENT.DUE,F.PD.PAYMENT.DUE,ERRMSG)
+*
+    IF R.PD.PAYMENT.DUE THEN
+        LOCATE "CB" IN R.PD.PAYMENT.DUE<PD.TOT.OVRDUE.TYPE,1> SETTING POS THEN
+            ERRMSG = 1        ;* don't process CB (account overdrawn) as this is purely an EOD function
+        END
+    END
+*
+*
+    IF ERRMSG = "" THEN
+        DIM Y.OLD(C$SYSDIM)
+        MAT Y.OLD = MAT R.NEW
+        UPD.ONLINE.PAYMENT = 0
+        *
+        PDO.REPAY.REC = ''
+        CALL F.READ(FN.PD.ONLINE.PAYMENT, PD.ONLINE.ID, PDO.REPAY.REC, F.PD.ONLINE.PAYMENT, REPAY.ERR)
+        IF REPAY.ERR THEN
+            PDO.REPAY.REC = ""
+        END
+        *
+
+        ENT.ACC = ENTRY<1,AC.STE.ACCOUNT.NUMBER>
+        ENT.ACC.SAVE = ENT.ACC
+        ENT.AMT = ENTRY<1,AC.STE.AMOUNT.LCY>
+        ENT.AMT.FCY = ENTRY<1,AC.STE.AMOUNT.FCY>
+        IF ENT.AMT.FCY THEN
+            ENT.AMT = ENT.AMT.FCY
+        END
+        REVERSAL.MARKER = ENTRY<1,AC.STE.REVERSAL.MARKER>
+        *
+        ENTRY.TYPE = ENTRY.INFO<1>
+        HOLD.ID = ENTRY.INFO<2>
+        STMT.ID = ENTRY.INFO<3>
+        PD.SUS.AC = ""
+        *
+        *
+        * Switch the account to the PD suspense account
+        * if we are not repaying online
+        *
+        IF PD.ONLINE.ID[3,2] NE 'AC' THEN         ;* CI_10003930 S/E
+            CHECKFILE1 = "ACCOUNT.CLASS"
+            CHECKFILE1 <2> = AC.CLS.CATEGORY
+            CHECKFILE1 <3> = ".A.S"
+            APP.ACC.CLASS = "PDREPAY"
+            APP.CATEGORY.CODE = ""
+            CALL DBR( CHECKFILE1 , APP.ACC.CLASS , APP.CATEGORY.CODE )
+            APP.CATEGORY.CODE = APP.CATEGORY.CODE <1,1>
+            ENTRY<1,AC.STE.PRODUCT.CATEGORY> = APP.CATEGORY.CODE
+            PDCCY = ENTRY<1,AC.STE.CURRENCY>
+            IF PDCCY = "" THEN
+                PDCCY = LCCY
+            END
+            PD.SUS.AC = PDCCY:APP.CATEGORY.CODE:"0001"
+            IF C$MULTI.BOOK THEN
+                GOSUB CHECK.MB.INTERNAL.AC        ;* Check whether the 12 char old format account number exists or not.
+            END
+            ENT.ACC = PD.SUS.AC
+        END
+        *
+        * check that the account on the entry matches the PD contract
+        *
+        YACCOUNT.NO = R.PD.PAYMENT.DUE<PD.REPAYMENT.ACCT>
+        YSETTLEMENT.NO = R.PD.PAYMENT.DUE<PD.ORIG.STLMNT.ACT,1>
+        *
+        BEGIN CASE
+            CASE ENT.ACC.SAVE = YACCOUNT.NO
+            CASE ENT.ACC.SAVE = YSETTLEMENT.NO
+            CASE ENT.ACC.SAVE = PD.SUS.AC
+            CASE ENT.ACC.SAVE[1,12] = PD.SUS.AC       ;* Do not set error when AUTO.PAY.ACCT is used in multibook setup. CI_10047304 S/E
+            CASE OTHERWISE
+                ERRMSG = 1
+        END CASE
+
+        IF NOT(ERRMSG) AND PD.ONLINE.ID[3,2] NE 'AC' THEN
+            ENTRY<1,AC.STE.ACCOUNT.NUMBER> = PD.SUS.AC
+        END
+
+    END   ;* GB0002738 e
+*
+*
+    RETURN
+*
+
+
+CHECK.TYPE:
+*=========
+
+    BEGIN CASE
+
+        CASE ENTRY.TYPE = 'VAL'
+            GOSUB PROCESS.UNAU.ENTRY
+
+        CASE ENTRY.TYPE = 'AUT' OR ENTRY.TYPE = 'SNP'
+            IF STMT.ID = "" THEN
+                STMT.ID = ID.NEW
+            END
+            IF REVERSAL.MARKER THEN
+                GOSUB PROCESS.DEL.ENTRY
+            END ELSE
+                GOSUB PROCESS.AUTH.ENTRY
+            END
+
+        CASE ENTRY.TYPE = 'DEL'
+            GOSUB PROCESS.DEL.ENTRY
+
+        CASE ENTRY.TYPE = 'CHG'
+            GOSUB PROCESS.CHG.ENTRY
+
+    END CASE
+    RETURN
+
+PROCESS.UNAU.ENTRY:
+*==================
+
+*
+* Read the PD.ONLINE.PAYMENT record for the PD id.
+* If a record is already present, then check for the
+* value date from the entry. If the value date is already present,
+* then add the amounts and write back.Else insert a new
+* multi-value set.
+*
+*
+    IF PDO.REPAY.REC THEN
+        LOCATE HOLD.ID IN PDO.REPAY.REC<PDOP.TXN.REF,1> SETTING FOUND ELSE
+            FOUND = 0
+        END
+        IF NOT(FOUND) THEN
+            GOSUB FIND.INSERT.POS
+        END ELSE
+            DEL PDO.REPAY.REC<PDOP.TXN.REF,FOUND>
+            DEL PDO.REPAY.REC<PDOP.ENTRY.ID,FOUND>
+            DEL PDO.REPAY.REC<PDOP.VALUE.DATE,FOUND>
+            DEL PDO.REPAY.REC<PDOP.ACCOUNT.NUMBER,FOUND>
+            DEL PDO.REPAY.REC<PDOP.CCY,FOUND>
+            DEL PDO.REPAY.REC<PDOP.ORIG.ACCT.NO,FOUND>
+            DEL PDO.REPAY.REC<PDOP.THEIR.REFERENCE,FOUND>
+            DEL PDO.REPAY.REC<PDOP.AMOUNT,FOUND>
+            DEL PDO.REPAY.REC<PDOP.TXN.CODE.CR,FOUND>
+            INS.POS = FOUND - 1
+        END
+    END ELSE
+        INS.POS = 0
+    END
+    IF PDO.REPAY.REC<PDOP.TXN.REF> THEN
+        INS HOLD.ID BEFORE PDO.REPAY.REC<PDOP.TXN.REF,INS.POS+1>
+    END ELSE
+        NO.OF.VMS = DCOUNT(PDO.REPAY.REC<PDOP.AMOUNT>,VM)
+        INS HOLD.ID BEFORE PDO.REPAY.REC<PDOP.TXN.REF,INS.POS+1>
+    END
+    INS STMT.ID BEFORE PDO.REPAY.REC<PDOP.ENTRY.ID,INS.POS+1>
+    INS ENTRY<1,AC.STE.VALUE.DATE> BEFORE PDO.REPAY.REC<PDOP.VALUE.DATE,INS.POS+1 >
+    INS ENT.ACC BEFORE PDO.REPAY.REC<PDOP.ACCOUNT.NUMBER,INS.POS+1 >
+    INS ENT.AMT BEFORE PDO.REPAY.REC<PDOP.AMOUNT,INS.POS+1>
+    IF ENTRY<1,AC.STE.CURRENCY> THEN
+        INS ENTRY<1,AC.STE.CURRENCY> BEFORE PDO.REPAY.REC<PDOP.CCY, INS.POS+1>
+    END ELSE
+        INS LCCY BEFORE PDO.REPAY.REC<PDOP.CCY, INS.POS+1>
+    END
+    INS ENTRY<1,AC.STE.THEIR.REFERENCE> BEFORE PDO.REPAY.REC<PDOP.THEIR.REFERENCE, INS.POS+1 >
+    INS ENTRY<1,AC.STE.TRANSACTION.CODE> BEFORE PDO.REPAY.REC<PDOP.TXN.CODE.CR, INS.POS+1 >
+    INS ENT.ACC.SAVE BEFORE PDO.REPAY.REC<PDOP.ORIG.ACCT.NO,INS.POS+1>
+    CALL F.WRITE(FN.PD.ONLINE.PAYMENT, PD.ONLINE.ID, PDO.REPAY.REC)
+    RETURN
+
+
+FIND.INSERT.POS:
+*=============
+    I.POS = 1
+    VAL.DATE = ENTRY<1,AC.STE.VALUE.DATE>
+
+CHECK.VAL.DATE:
+    IF PDO.REPAY.REC<PDOP.VALUE.DATE,I.POS> THEN
+        BEGIN CASE
+            CASE VAL.DATE LT PDO.REPAY.REC<PDOP.VALUE.DATE,I.POS>
+                INS.POS = I.POS - 1
+            CASE VAL.DATE EQ PDO.REPAY.REC<PDOP.VALUE.DATE,I.POS>
+                INS.POS = I.POS
+                I.POS = I.POS+1
+                GOSUB CHECK.VAL.DATE
+                RETURN
+            CASE 1
+                I.POS = I.POS + 1
+                GOSUB CHECK.VAL.DATE
+                RETURN
+        END CASE
+    END ELSE
+        IF VAL.DATE NE PDO.REPAY.REC<PDOP.VALUE.DATE,I.POS-1> THEN
+            INS.POS = I.POS + 1
+        END
+
+        IF DCOUNT(PDO.REPAY.REC<PDOP.VALUE.DATE>,VM) EQ 1 THEN
+            IF VAL.DATE LT PDO.REPAY.REC<PDOP.VALUE.DATE,1> THEN
+                INS.POS = 0
+            END ELSE
+                IF VAL.DATE EQ PDO.REPAY.REC<PDOP.VALUE.DATE,1> THEN
+                    INS.POS = 1
+                END
+            END
+        END
+    END
+    RETURN
+*
+*
+*
+PROCESS.AUTH.ENTRY:
+*===================
+
+
+    IF PD.ONLINE.ID[3,2] NE 'AC' THEN
+        GOSUB PROCESS.ONLINE.SUSP
+    END ELSE
+        GOSUB PROCESS.ONLINE.REPAY
+        *
+        * now clear the entry from the online payment file
+        *
+        GOSUB PROCESS.DEL.ENTRY
+    END
+
+    RETURN
+
+PROCESS.DEL.ENTRY:
+*================
+
+    IF PDO.REPAY.REC THEN
+
+        LOCATE HOLD.ID IN PDO.REPAY.REC<PDOP.TXN.REF,1> SETTING POS1 THEN
+            DEL PDO.REPAY.REC<PDOP.TXN.REF,POS1>
+            DEL PDO.REPAY.REC<PDOP.ENTRY.ID,POS1>
+            DEL PDO.REPAY.REC<PDOP.VALUE.DATE,POS1>
+            DEL PDO.REPAY.REC<PDOP.ACCOUNT.NUMBER,POS1>
+            DEL PDO.REPAY.REC<PDOP.AMOUNT,POS1>
+            DEL PDO.REPAY.REC<PDOP.CCY,POS1>
+            DEL PDO.REPAY.REC<PDOP.ORIG.ACCT.NO,POS1>
+            DEL PDO.REPAY.REC<PDOP.TXN.CODE.CR,POS1>
+            DEL PDO.REPAY.REC<PDOP.THEIR.REFERENCE,POS1>
+
+            IF DCOUNT(PDO.REPAY.REC<PDOP.TXN.REF>,VM) GT 0 THEN
+                CALL F.WRITE('F.PD.ONLINE.PAYMENT',PD.ONLINE.ID,PDO.REPAY.REC)
+            END ELSE
+                CALL F.DELETE(FN.PD.ONLINE.PAYMENT, PD.ONLINE.ID)
+            END
+        END
+
+    END
+    RETURN
+
+PROCESS.CHG.ENTRY:
+*==============
+
+    IF PDO.REPAY.REC THEN
+        LOCATE HOLD.ID IN PDO.REPAY.REC<PDOP.TXN.REF,1> SETTING POS THEN
+            PDO.REPAY.REC<PDOP.TXN.REF,POS> = HOLD.ID
+            PDO.REPAY.REC<PDOP.ENTRY.ID,POS> = ''
+            PDO.REPAY.REC<PDOP.VALUE.DATE,POS> = ENTRY<1,AC.STE.VALUE.DATE>
+            PDO.REPAY.REC<PDOP.ACCOUNT.NUMBER,POS> = ENT.ACC
+            PDO.REPAY.REC<PDOP.AMOUNT,POS> = ENT.AMT
+            IF ENTRY<POS,AC.STE.CURRENCY> THEN
+                PDO.REPAY.REC<PDOP.CCY,POS> = ENTRY<1,AC.STE.CURRENCY>
+            END ELSE
+                PDO.REPAY.REC<PDOP.CCY,POS> = LCCY
+            END
+            PDO.REPAY.REC<PDOP.THEIR.REFERENCE,POS> = ENTRY<1,AC.STE.THEIR.REFERENCE>
+            PDO.REPAY.REC<PDOP.TXN.CODE.CR,POS> = ENTRY<1,AC.STE.TRANSACTION.CODE>
+            PDO.REPAY.REC<PDOP.ORIG.ACCT.NO,POS> = ENT.ACC.SAVE
+
+            CALL F.WRITE('F.PD.ONLINE.PAYMENT',PD.ONLINE.ID,PDO.REPAY.REC)
+        END
+    END
+    RETURN
+*
+PROCESS.ONLINE.SUSP:
+*======================
+
+    IF PDO.REPAY.REC THEN
+        LOCATE HOLD.ID IN PDO.REPAY.REC<PDOP.TXN.REF,1> SETTING POS THEN
+            PDO.REPAY.REC<PDOP.ENTRY.ID,POS> = STMT.ID
+            *           PDO.REPAY.REC<PDOP.TXN.REF,POS> = ''
+
+            CALL F.WRITE('F.PD.ONLINE.PAYMENT',PD.ONLINE.ID,PDO.REPAY.REC)
+        END
+    END ELSE
+        GOSUB PROCESS.UNAU.ENTRY
+    END
+
+    RETURN
+*
+
+PROCESS.ONLINE.REPAY:
+*===================
+
+    C$PD.ID = PD.ONLINE.ID
+
+    CALL PD.PROCESS.REPAY(ENTRY)
+
+    RETURN
+*
+CHECK.MB.INTERNAL.AC:
+*====================
+    R.ACCOUNT = ''
+    YERR = ''
+    CALL F.READ(FN.ACCOUNT,PD.SUS.AC,R.ACCOUNT,F.ACCOUNT,YERR)
+
+    IF YERR THEN
+        PD.SUS.AC := R.COMPANY(EB.COM.SUB.DIVISION.CODE)    ;* New format 16 char account, so append sub division code
+    END
+
+    RETURN
+    END

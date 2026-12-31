@@ -1,0 +1,3145 @@
+*-----------------------------------------------------------------------------
+* <Rating>10732</Rating>
+*-----------------------------------------------------------------------------
+* Version 53 18/05/01 GLOBUS Release No. G14.0.01 14/08/03
+*
+*************************************************************************
+*
+    SUBROUTINE FWD.ACCOUNTING(PGM,TYPE,R.MULTI.ENTRY,EB.ACCOUNTING)
+*
+*************************************************************************
+*
+* Subroutine to maintain forward entries. These are held on the
+* STMT.ENTRY file but only affect the value dated balances. Files
+* maintained are:
+*
+* STMT.ENTRY      Id of Fyyyymmdd.sssssn - F + value date + time()
+*                 if entry already exists then increment sssssn and retry
+*
+* FWD.ENTRY.HOLD  Id of product:ID.NEW. Holds array prior to AUT then
+*                 deleted. Used for CHG, AUT & DEL
+*
+* ACCT.ENT.FWD    Concat for fwd entries for an account.
+*                 Used for enquiries.
+*
+* TRANS.FWD       Concat of fwd entries for a transaction.
+*                 Used for REV and eod tidy up.
+*
+* PARAMETERS DESCRIPTION
+*-----------------------
+*  Incoming:
+*
+*   PGM = Standard abbreviation of calling application
+*
+*   TYPE = Dynamic array, where first field is action type, and second
+*          field is optional to say 'STORE.OVERRIDES'
+*
+*          ACTION.TYPE can be :-
+*            ADD, AUT, ADD.AUT, CHG, REV, DEL, SNP   Where :-
+*
+*     "ADD" & "CHG"
+*            Backout cash flow for previous entries (if record in
+*            FWD.ENTRY.HOLD, ignoring any entries marked as 'REV').
+*            If there is an authorised set of entries
+*            for the transaction, then read in thsese entries and generate
+*            opposite signed entries along with the new entries passed.
+*            Put all the new entries onto the hold file.  The opposite
+*            signed entries should be marked as so by placing the message
+*            'REV' on the STMT.ENTRY field 'SUSPENSE.CATEGORY',
+*            and the 'only call cashflow for debits to non-nostro accounts'
+*            rule should be ignored for these.
+*
+*     "AUT"
+*            Read in the hold record and any previously authorised
+*            records.  Delete all previously authorised records and all
+*            entries from the hold record if marked as 'REV'.  Add
+*            the remaining entries on the hold record to the STMT.ENTRY,
+*            ACCT.ENT.FWD, and TRANS.FWD files.  Call cashflow for all
+*            non- debits to non-nostro accounts.  Delete the hold record.
+*
+*     "ADD.AUT"
+*            Use entry array instead of FWD.ENTRY.HOLD and proceed as
+*            per ADD and AUT.
+*
+*     "REV"
+*            Use TRANS.FWD and backout all entries from cash flow.
+*
+*     "REV.AUT"
+*            Process as per 'REV' and delete the concats for the transaction.
+*
+*     "DEL"
+*            Use FWD.ENTRY.HOLD, backout cash flow & delete the
+*            FWD.ENTRY.HOLD record.
+*
+*     "SNP"
+*            Process as per ADD.AUT, but return to calling program if
+*            any error condition occurs.  Any entries.already posted
+*            will be backed out.
+*           If the second field of the type is UNAUTH, the accounting will
+*           be written to FWD.ENTRY.HOLD if there are no overrides
+*
+*   R.MULTI.ENTRY = Multiple forward entries for a transaction
+*                   in the form of an array (SM=VM, VM=FM, and
+*                   FM= record delimiters)
+*
+*   EB.ACCOUNTING - Set if called from EB.ACCOUNTING. This means that the
+*                   entries will be passed in STMT.ENTRY format and that
+*                   the calling application can handle overrides.
+*
+*  Outgoing:
+*
+*   TEXT     - Set to "NO" on no to override, or error message if call
+*              TYPE is 'SNP'.
+*
+* July '92 - Rewritten to invoke cash flow, update STMT.ENTRY (instead
+* of FWD.ENTRY) and reduce concats to ACCT.ENT.FWD (entries for account)
+* & TRANS.FWD (entries for a transaction).
+*
+* For ADD, DEL & CHG cash flow should only be updated for debits to
+* non-nostro customer accounts.
+* The origial sign must be checked for DEL & CHG.
+*
+* The entry array  R.MULTI.ENTRY should be converted to STMT.ENTRY format
+* for applications that do not set EB.ACCOUNTING to '1'
+*
+* Consol ent Today records are generated if the crf type and crf transaction
+* code fields are specified on any stmt.emtry passed.  The stmt.entry's
+* amounts are reversed and used as the consol amount, unless a crf.currency
+* and crf.amount field is specified.
+*
+* STMT.ENTRY                  FWD.ENTRY
+* ----------                  ---------
+* ACCOUNT.NUMBER              ACCOUNT.NUMBER
+* COMPANY.CODE                COMPANY.CODE
+* AMOUNT.LCY                  AMOUNT - If local
+* TRANSACTION.CODE            TRANSACTION.CODE
+* THEIR.REFERENCE             THEIR.REFERENCE
+* NARATIVE                    SHORT.NARRATIVE
+* CUSTOMER.ID                 CUSTOMER.ID
+* VALUE.DATE                  FUTURE.BOOK.DATE
+* CURRENCY                    CURRENCY
+* AMOUNT.FCY                  AMOUNT - if foreign
+* OUR.REFERENCE               OUR.REFERENCE
+* DEPARTMENT.CODE             DEPARTMENT.CODE
+* TRANS.REFERENCE             id.new
+* SYSTEM.ID                   SYSTEM.ID
+* BOOKING.DATE                today
+* STMT.NO                     ""
+* OVERRIDE                    ""
+* Audit fields                Audit fields.
+*
+* When processing EACH entry (authorisation) the correct company must be
+* loaded. Determine the account's company using the branch mnemonic in
+* INTERCO.PARAMETERS.
+* Call LOAD.COMPANY and re-open files when the company changes.
+* For entries 'raised' in another company the TRANS.REFERENCE field
+* should have \original.company.mnemonic appended. This enables the
+* enquiries to 'chain' down to the correct deal.
+* Reset 'sign on company' on return.
+*
+* 06/08/93 - GB9301249
+*            Add product category and account officer to consol ent today.
+*            Add the local equivalent to the fwd entry based on the
+*            current rate.
+*
+* 13/08/93 - GB9301281
+*            Correct misspelt calls to F.RELEASE
+*
+* 29/10/93 - GB9301502
+*            Allow CRF entries to be passed in R.MULTI.ENTRY. These
+*            entries do not have an account number, consequently there
+*            is no cash flow or ACCT.ENT.FWD update. NOTE: These CRF only
+*            entries will not be backed out automatically by the EOD
+*            process. They MUST be 'reversed' by the application raising
+*            new forward entries.
+*
+* 12/11/93 - GB9301493
+*            Allow "UNAUTH" to be passed with SNP to write accounting to
+*            FWD.ENTRY.HOLD so that contracts can be entered with INA
+*            status automatically
+*
+* 15/11/93 - GB9301635
+*            Generate a meaningful transaction code for forward crf entries
+*
+* 10/03/94 - GB9400301
+*            Ensure that the correct company is loaded when processing
+*            the FORMAT.ENTRY paragraph
+*
+* 18/05/94 - GB9400675
+*            Do not generate zero foreign amounts for reversal of
+*            local transactions
+*
+* 31/05/94 - GB9400714
+*            Add checks for new CRF.PROD.CAT field.
+*
+* 19/09/95 - GB9501064 & GB9501175
+*            In end of day cater for auto override processiing
+*
+* 21/09/95 - GB9501073
+*            Default the TXN.REF on the consol.ent.today records to the
+*            our.reference from the entry - in case the crf key is held
+*            on a file whose id is not the same as the contract. This is
+*            the same as EB.ACCOUNTING does.
+*
+* 18/12/95 - GB9501410
+*            Add call for Payment netting.
+*
+* 10/04/96 - GB9600428
+*            Release the STMT.ENTRY file at EOD after allocating the next
+*            id.
+*
+* 24/10/96 - GB9601477
+*            Add VALUE.DATE to the netting criteria as defined in CRF.STORE.FLDS.
+*            Also remove references to NETTING as this has been moved to the
+*            routine EB.ACCOUNTING.
+*
+* 24/03/97 - GB9700342
+*            Do not use E for errors froom READ
+*
+* 09/02/98 - GB9800121
+*            Pass the entry to EOD.ACCOUNT.VERIFY
+*
+* 26/03/98 - GB9800229
+*            The program must update the AC.AUTO.PAY.TRANS file for
+*            any entries that have an ORIGINAL.ACCT populated in it
+*            with the TRANS.FWD id so that account closure could
+*            detect these accounts as having forward entries.
+*            Also populate the new concat file ACCT.TRANS.FWD
+*
+* 17/07/98 - GB9800910
+*            Change the key of FWD.ENTRY to be:
+*            Fyyyymmdd.tttttnnnnn
+*            where yyyymmdd is the value date
+*            ttttt is the number of seconds since midnight
+*            nnnnn is a sequence number, initially a random no. 1 - 9999
+*
+* 14/10/98 - GB9801272
+*            Remove reference to CRF.AMOUNT
+*
+* 08/01/99 - GB9900033
+*            When calling EOD.ACCOUNT.VERIFY in EOD, and there is no local
+*            amount for a local txn use the AMOUNT.FCY
+*
+* 25/04/00 - GB001103
+*            Raise CONSOL.ENT.TODAY records for forward movements in
+*            the original currency if they have been converted
+*
+* 22/02/01 - GB0100482
+*            To handle the debit/credit movements of the reversal of forward
+*            valued trasactions in CRF if,the respective parameters are set in
+*            ACCOUNT.PARAMETER and RE.TXN.CODE to reflect as an opposite movement
+*            in order to nullify the total movement
+*
+* 25/04/2001 - GB0100922
+*              Cash flow overdraft override will not be produced if on
+*              a particular forward date for a particular account
+*              the net amount of forward entries on that date is a credit.
+*              This would happen only when the PGM is specified in
+*              NET.OD.APPL field of ACCOUNT.PARAMETER and NET.OD.OVERRIDE
+*              for the PGM is set to 'YES'.
+*
+* 23/10/01 - CI_2120
+*            Made changes to ensure multiple overrides are stored in
+*            forward entry.
+*
+* 17/01/02 - GLOBUS_EN_10000345
+*            Chagning the format of the TEXT message stored on the override
+*            field on the record to take the ID, MESSAGE and DATA.
+*
+* 18/03/02 - EN_10000506
+*            Available funds checking
+*
+* 20/05/02 - EN_10000717
+*            Allow to raise overrides for unauthorised entry, as defined
+*            the local subroutine in ACCT.NAU.SUBRTN in ACCOUNT.PARAMETER
+*
+* 23/05/02 - CI_10002081
+*          - Bug fix. For forward-dated contracts, the INPUTTER
+*          - and AUTHORISER fields were updated incorrectly.
+*
+* 06/08/02 - BG_100001752
+*            Fix bug for deletion of any fwd entries
+*
+* 02/10/02 - BG_100002202
+*            The wrong override is raised if a transaction is made to an
+*            account that belongs to a group and if there is not enough funds
+*            at account level but there is at group level; an account level
+*            override is raised when none is expected
+* 10/10/02 - BG_100002333
+*            Change the structure of AVAIL.CASH.POOL.ACCUM to use common array instead
+*            of Work file
+* 19/10/02 - BG_100002423
+*            Missing overrides for account not linked to a group
+*            No overrides at BACKOUT.HOLD
+* 25/10/02 - BG_100002507
+*            If a real entry has extended the available window ladder with existing
+*            unauthorised contract(beyond the previous window ladder but within
+*            extended ladder), the available balance ladder is wrongly updated
+*            when the contract is being authorised. It should go to authorisation without
+*            reversing the unauthorised movements.
+*
+* 10/12/02 - BG_100002959
+*            To update the available funds marker in FWD.ENTRY.HOLD at reversal
+*            otherwise there will be a mismatch when reversal is authorised
+*
+* 12/12/02 - BG_100002851
+*            Not to allow reversal of available funds if orginal entry not affected
+*            available funds.
+*            If authorising a reversal which was input prior the extended window
+*            future available balances were not updated.
+* 06/01/03 - EN_10001513
+*            Add Net Entry processing
+* 08/12/03 - CI_10014730
+*            AVL.UPD PREVIOUSLY UNDEFINED ERROR IN EOD
+*
+* 27/01/04 - BG_100005924(EN_10002132)
+*            Override ids are converted to messages before storing them in txn. array.
+*
+* 15/04/04 - BG_100006538
+*            Use ALLOCATE.UNIQUE.TIME for entry ids and remove extra reads
+*
+* 06/05/04 - CI_10019628
+*          - In inter-company accounting, while reversing contracts, the relevant
+*          - Company Mnemonic is not set. This is due to the IF condition which checks
+*          - R.INTERCO.PARAMETER<ST.ICP.BALANCE.INTERCOMP> AND ACC.ID
+*          - in REMOVE.AUTHORISED and REMOVE.AUTHORISED.CONCATS para.
+*          - ACCT.ID is set later, so removing this condition.
+* 08/06/04 - EN_10002245
+*            If EXPOSURE.DATED.AF is set in ACCOUNT.PARAMETER, then set the exposure date
+*            as part of the key for 'F' type entry
+* 09/09/04 - BG_100007201
+*            To set the locks correctly in FWD.ACCOUNTING and allow FWD.ACCOUNTING
+*            to be in line with the ACCOUNTING routine, i.e not to update NOSTRO and
+*            Internal accounts at input. While  unauthorised debits to customer a/cs
+*            only updates CASH.FLOW, AVAILABLE.FUNDS is updated by both debits and credits.
+* 15/09/04 - EN_10002329
+*            To improve performance, remove the CASH.FLOW process ( do not update
+*            cash flow fields).
+*
+* 13/12/04 - BG_100007772
+*            FWD.ACCOUNTING in EOD was not generated as TEXT variable was set
+*            which invoked PROGRAM ABORT.
+*
+* 21/12/04 - BG_100007772
+*            Crash in FWD a/cing in Multi Book environment due to wrong syntax of CACHE.READ
+*            is now rectified.
+* 04/01/05 - BG_100007810
+*            No longer update Cash flow related fields, instead use Available funds.
+*            To keep the existing Cash flow functionality, should raise available
+*            funds overrides even if credit check is not against Available balance.
+*
+* 11/01/05 - BG_100007890
+*          - For Cash Type Diary, when an ENTITLEMENT is authorised
+*          - F-entries are raised. As a result tax details are not
+*          - updated, INT.MOVEMENT is also not updated. So call to
+*          - INT.MOVEMENT.UPDATE is made just for ENTITLEMENT.
+*
+* 14/03/05 - CI_10028138
+*            If F entries are raised with same user and at the same time period
+*            for same value date on different business dates then such entries
+*            gets overwritten due to similarity in ids. Hence introduced TODAY
+*            in the id of F entries.
+*
+* 03/05/05 - BG_100008692  & EF_98
+*            INT.MOVEMENT.UPDATE called with 3 arg., but expecting 5.
+*
+* 09/05/05 - BG_100008715
+*            Changes to correct SUBROUTINE.PARAM.ERROR while calling GET.COMPANY
+*
+* 17/05/05 - BG_100008778
+*            Forward Entries can be overwritten if entries for the same
+*            value date are raised on different days at the same time
+*            by the same user
+*
+* 23/06/06 - CI_10031358
+*            Make sure the real original company is re loaded
+*
+* 21/07/05 - CI_10032484
+*          - Fatal error Missing Account record even though the account exists.
+*
+* 31/08/05 - BG_100009337
+*            Authorised movements not reinstated in account,
+*            if a change is deleted. When there is a change
+*            and the authorised entries are removed, the available
+*            funds marker should be updated in the FWD.ENTRY.HOLD record.
+*            Since PD and LD is calling FWD.ACCOUNTING with REV on full repayment
+*            while the FUNCTION is Input, Available funds being updated wrongly.
+*            It should not keep the Authorised mvmts as a reversal would do.
+*
+* 15/11/05 - BG_100009690
+*            To tidy up the available funds override processing
+*
+* 24/03/06 - CI_10039994
+*            When FT is inputted by debiting CO2 account and crediting BNK
+*            Account through OFS and if there is cash flow based override then
+*            the system would write the FT to CO2 company instead of BNK. To resolve
+*            this, LOAD.COMPANY has to be performed before aborting from the routine.
+*
+* 04/08/06 - CI_10043176
+*            Call the accounting subroutine for the ADD.AUT type
+*
+* 22/08/06 - EN_10003029
+*            Modified to correctly handle override processing.
+*
+* 11/09/06 - CI_10043978
+*            No need to open FWD.ENTRY.HOLD for each entry
+*
+* 04/10/06 - CI_10044565
+*            Undo the changes from EN_10002964, dependency for 200611 cut.
+*
+* 25/10/06 - BG_100012311
+*            Changes done to raise spec entries directly for contracts like MM,
+*            LD, and SC that update EB.CONTRACT.BALANCES.
+*
+* 04/12/06 - BG_100012516
+*            The company code is not updated in the entry in the para
+*            FORMAT.ENTRY
+*
+* 19/02/07 - EN_10003131
+*            Check entries against daily protection limits.
+*
+* 17/05/07 - EN_10003317
+*            changes done to nullify the acct.number in entry array , since a duplicate
+*            spec.entry raises after MG moved to ECB.
+*
+* 07/06/07 - BG_100014033
+*            DBRs changed to READ.
+*
+* 21/06/07 - CI_10049714
+*            When building ACCT.TRANS.FWD entries for the book mnemonic should
+*            the lead company's mne and intercompany accounting it should be
+*            different.
+*            Ref : HD0709360
+*
+* 26/06/07 - CI_10045004 / REF: HD0710580
+*            Gosubs for the accounting subroutines moved before EB.ENTRY.REC.UPDATE
+*
+* 10/08/07 - CI_10050829 / REF: HD0712455
+*            Company code updated incorrectly for inter company entries.
+*
+* 13/09/07 - BG_100015168
+*            Changes done to solve the problem of missing Spec entries
+*            for future contracts like LD,MM (all moved to ECB).
+*
+* 14/09/07 - CI_10051366
+*            Trans.reference in STMT.ENTRY appended with branch mnemonic for contracts
+*            input in branch for branch accounts.
+*
+* 14/09/07 - EN_10003436
+*            call EB.ACCRUAL.UPATE if accrual data is set to trigger/update the core
+*            accrual processing
+*
+* 23/10/07 - BG_100015404
+*            Calling EB.ACCRUAL.UPDATE with ACTION = R is restricted to ONLINE
+*
+* 04/01/08 - BG_100016546/Ref: TTS0709101
+*            Company code not populated for in internal acct fwd stmt entry for the first
+*            time when the internal account is not yet created.
+*
+* 29/02/08 - BG_100017381 / TTS0800836
+*            Handle the accounts company/book correctly in multibook.
+*
+* 06/05/08 - BG_100018361/TTS0801555 and TTS0801623
+*            FCY.AMOUNT is not updated in SPEC entries raised through FWD.ACCOUNTING.
+*            Company that is loaded  while posting the SPEC entry is incorrect which
+*            gives incorrect LCCY. Correct company is loaded while posting RE.CONSOL.SPEC.ENTRY.
+*
+* 03/07/08 - EN_10003741
+*            update pm common for entry hold data
+*
+* 15/09/08 - CI_10053955(CSS REF:HD0821237)
+*            Changes done in REMOVE.AUTHORISED para such that if entry is not found in STMT.ENTRY
+*            throw the FATAL.ERROR only when this entry is not in TRANS.FWD as it might have been
+*            deleted during tidy up processing of available funds.
+*
+* 30/01/09 - CI_10060321
+*            Transaction is returned to application template if we give "NO" to the override.
+*            This is because of improper exit when an OVERRIDE is not accepted.
+* 18/02/09 - CI_10060718
+*            If a forward contract is input and authorised with a value date or maturity date beyond
+*            the available funds ladder and then that contract is then changed and left unauth.
+*            The auth and unauth movments for that contract do not appear in the available funds ladder.
+*            If a real entry is input and authorised with a value date beyond the value/mat date of contract,
+*            this will force the ladder to extend. Hence only the original authorised movements of the contract
+*            are pulled in in the ladder. When the change on the contract  is then authorised
+*            the original authorised movements are not removed and the new unauth movements
+*            are authorised, hence the available funds movements and ladder are wrong.
+* 26/02/09 - BG_100022366
+*            If called with 'AUT', to ensure that there is FWD.ENTRY.HOLD before
+*            REMOVE.AUTHORISED.CONCATS (removing existing STMT.ENTRY & Concats]
+*            If called with 'ADD.AUT', to ensure that Entries are passed before
+*            REMOVE.AUTHORISED.CONCATS
+* 06/03/09 - BG_100022502
+*            Change on Change does not update the Available marker in FWD.ENTRY.HOLD, at
+*            authorisation, original authorised entries are reversed again in the Available
+*            funds ladder.
+*            When a change on an authorised contract is deleted, the original authorised
+*            entries are not brought back in the available funds ladder, for Nostro
+*            accounts.
+*
+* 17/03/09 - CI_10061379
+*            If called with TYPE 'REV' and Funtion is not Reversal, then it
+*            treated as 'CHG', in that case, AVAIL.FUNDS.UPDATE should be
+*             called with 'VAL' as it does with 'ADD'.
+*             PD.PAYMENT.DUE calls EB.ACCOUNTING with 'REV' at final payment.
+*
+* 05/05/09 - CI_10062616
+*            BOOKING DATE field updated with the date of contract inputted instead of
+*            value date which the entries are generated(for the FRP Entries).
+*            Booking date made null here which would be updated by EB.PROCESS.SUSPENSE.
+*
+* 25/05/09 - CI_10063141(CSS REF:HD0919228)
+*            Initialise the common variable TIME.STAMP.
+*
+* 15/07/09 - EN_10004199
+*            Extra argument to GET.CREDIT.CHECK to identify if Limit is used for Locked
+*            amount cheking.
+*
+* 10/08/09 - CI_10065246
+*            If RUNNING.UNDER.BATCH but GTSACTIVE is set, then use ACCOUNT.VERIFY to
+*            add override class.
+*
+* 16/09/09 - EN_10004356
+*            don't make an overdraft check for sub accounts
+*
+*
+* 06/10/09 - EN_10004380
+*            Raise either Override or Balance related accounting alerts from core accounting
+*            by a call to AC.EVENT.DETECT which in turn will call TEC.RECORD.EVENT.
+*
+* 28/10/09 - CI_10067109
+*            don't block overdraft check for AZ sub accounts
+*
+* 11/12/09 - CI_10068155
+*            Foreign language overrides in FWD.ACCOUNTING.
+*
+* 11/02/10 - Task 21555 // SAR-2009-04-21-0009
+*            An option to set which movement that has not updated the Available Balance
+*            should be included in the Locked amount checking.
+*
+* 11/06/2010 - DEFECT 57185 / TASK 57662
+*              No need to raise the delimiter again CURR.ENT while calling hook routine.
+*
+* 21/06/10 - RTC WORK ITEM 50781
+*            Do the backout process,only when the entry has updated available
+*            balance at unauth stage.
+* 09/09/10 - Task - 85036(Defect-83037)
+*             Reversing a forward dated FT made to debit a Nostro account,
+*             updates the available ladder incorrectly. Because of AVL.UPD is not
+*             reinitialized then FWD.ENTRY.HOLD rec got updated for Nostro accounts
+*             hence available ladder updates incorrectly. So reinitialising the AVL.UPD
+*             in the start of the Para CALL.CASHFLOW.ADD.AUT.
+*
+* 03/02/11 - DEFECT - 135629/ TASK - 145463
+*            PRODUCT.CATEGORY and ACCOUNT.OFFICER fields are defaulted from ACCOUNT.
+*
+* 09/05/2011 - Task 206240 / DEFECT 196358
+*              Problem occurs in multibook setup, where INTERCO.PARAMETER holds the
+*              value 0 as BRANCH.CODE for master company. With this setup for inter branch
+*              future dated transaction, MNE is wrongly updated in ACCT.TRANS.FWD.
+*
+* 06/07/11 - ENHANCEMENT 182577 - Task 191523
+*    		 Moving Balances from ACCOUNT to ECB
+*    		 Moving Cashflow Management Fields to ECB
+*
+* 11/08/11 - Task 261709
+*            Company code should be correctly updated during spec entry creation
+*
+* 26/09/11 - Task 282676
+*			 Posting Restrictions not applied when SEC.OPEN.ORDER created by OFS.
+*
+* 10/10/11 - Enhancement - 99121 / Task - 112131
+*            Build link to unauthorised entries for accounts.
+*
+* 05/08/11 - ENHANCEMENT 211024 / TASK 211300
+*            For HVT.ACCT update AC.HVT.TRIGGER file insead of ACCT.ENT.FWD
+*
+* 07/08/2011 - ENHANCEMENT 211021 / TASK 211260
+*              EB.CONTRACT.BALANCE update and merger for High Volume Account
+*
+* 15/08/11 - ENHANCEMENT 211024 / TASK 279325
+*            Get the suffixed part to create the MODIFIED ACCOUNT ID form the Common
+*            Date exposure merger and update for HVT account
+*
+* 18/10/2011 - DEFECT 287824 / TASK 294193
+*              HVT.ACCOUNT.ID new field is introced to hold the Suffixed account id.
+*
+* 28/10/2011 - DEFECT 299148 / TASK 299147
+*              Changes done for HVT enhancement to correct the merging changes.
+*
+* 23/11/2011 - DEFECT 311295 / TASK 313483
+*              After the updation of override message in the entry, text variable should be nullified.
+*
+* 26/12/11 - Task 314776
+*            ACCOUNTING.SUBR field in ACCOUNT.PARAMETER is make it as multi value.
+*            Necessary changes have been done in this routine.
+*
+***********************************************************************************
+*
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.OVERRIDE
+    $INSERT I_F.STMT.ENTRY
+    $INSERT I_F.FWD.ENTRY
+    $INSERT I_F.ACCOUNT.PARAMETER
+    $INSERT I_F.COMPANY
+    $INSERT I_F.ACCOUNT
+    $INSERT I_F.INTERCO.PARAMETER
+    $INSERT I_F.USER
+    $INSERT I_F.CONSOL.ENT.TODAY
+    $INSERT I_F.EB.ACCRUAL
+    $INSERT I_ACCT.COMMON
+    $INSERT I_PM.AC.COMMON
+    $INSERT I_GTS.COMMON
+    $INSERT I_F.SPF
+*
+*************************************************************************
+*
+    HUSH OFF
+    GOSUB INITIALISE
+    GOSUB VALIDATE.PARAMS
+
+    IF VALIDATION.OK THEN
+        GOSUB DO.ACCOUNTING
+    END
+
+    RETURN
+
+*
+**************************************************************************
+*
+DO.ACCOUNTING:
+*
+* Temporary fix untill we sort the call types out.
+*
+* If Function is Input and calling with REV, should be treated as a change
+
+    IF TYPE EQ 'REV' AND V$FUNCTION NE 'R' THEN
+        TYPE = 'CHG'
+    END
+
+    IF NOT(EB.ACCOUNTING) AND TYPE EQ 'REV' THEN
+        TYPE = 'REV.AUT'
+    END
+
+* Call to the para which builds up the array of account and its
+* corresponding net amounts of all the entries for that account
+* on a particular date.
+
+* This is only done when PGM is found in ACCOUNT.PARAMETER in the
+* field NET.OD.APPL and the NET.OD.OVERRIDE field for the
+* application is set to "YES"
+
+    OVERRIDE.FLAG = ''
+    PAR.POS = ''
+    CHECK.FLAG = ''
+    ENT.COUNT = ''
+    ENT.AF = ''
+    ACCT.ARRAY = ''
+    SUB.ACCS = ""
+
+    IF R.ACCOUNT.PARAMETER<AC.PAR.NET.OD.APPL> THEN
+        LOCATE PGM IN R.ACCOUNT.PARAMETER<AC.PAR.NET.OD.APPL,1> SETTING PAR.POS THEN
+            OVERRIDE.FLAG = R.ACCOUNT.PARAMETER<AC.PAR.NET.OD.OVERRIDE,PAR.POS>
+            IF OVERRIDE.FLAG EQ 'YES' THEN
+                CHECK.FLAG = 1
+                ENT.COUNT = DCOUNT(R.MULTI.ENTRY,FM)
+                FOR ENT.AF = 1 TO ENT.COUNT
+                    GOSUB BUILD.ACCT.ARRAY
+                NEXT ENT.AF
+            END
+        END
+    END
+    BEGIN CASE
+        CASE TYPE MATCHES 'ADD':VM:'CHG'
+            GOSUB PROCESS.ADD
+        CASE TYPE EQ 'AUT'
+            GOSUB PROCESS.AUT
+        CASE TYPE EQ 'ADD.AUT'
+            GOSUB PROCESS.ADD.AUT
+        CASE TYPE EQ 'REV'
+            GOSUB PROCESS.REV
+        CASE TYPE EQ 'REV.AUT'
+            GOSUB PROCESS.REV.AUT
+        CASE TYPE EQ 'DEL'
+            GOSUB PROCESS.DEL
+        CASE TYPE EQ 'SNP'
+            GOSUB PROCESS.SNP
+    END CASE
+*
+* Load back origional company
+*
+    GOSUB RESTORE.ORIG.COMPANY
+*
+* Create any CONSOL.ENT.TODAY entry's
+*
+    IF CONSOL.REC.STORE THEN
+        CALL EB.UPDATE.CONSOL.ENTRY('SAO',CONSOL.REC.STORE,ID.NEW,'1',"")
+    END
+
+*--   Check for spec entries.
+    IF RE.SPEC.ENTRIES THEN
+        GOSUB PROCESS.CONSOL.SPEC
+    END
+*
+    IF R.ACCOUNT.PARAMETER<AC.PAR.INT.MVMT.UPDATE> EQ 'Y' THEN
+        IF APPLICATION = 'ENTITLEMENT' AND (TYPE MATCHES 'ADD.AUT':VM:'REV.AUT') THEN
+            CALL INT.MOVEMENT.UPDATE(R.MULTI.ENTRY,'','','','')
+        END
+    END
+*
+    RETURN
+*
+*************************************************************************
+*
+INITIALISE:
+*
+* Initialise variables
+*
+    DIM R.ACCOUNT(AC.AUDIT.DATE.TIME)
+
+    ORIG.ACC.COMPANY = ID.COMPANY
+    ORIG.ACC.MNE = R.COMPANY(EB.COM.MNEMONIC)
+
+    CURRENT.ACC.COMPANY = R.COMPANY(EB.COM.FINANCIAL.COM)
+    CURRENT.ACC.MNE = R.COMPANY(EB.COM.FINANCIAL.MNE)
+    ORIG.LEAD.COMPANY = CURRENT.ACC.COMPANY
+    ORIG.LEAD.MNE = CURRENT.ACC.MNE
+
+
+    BRANCH.MNE = ''
+    BRANCH.MNE<1> = R.INTERCO.PARAMETER<ST.ICP.BRANCH.CODE>
+    BRANCH.MNE<2> = R.INTERCO.PARAMETER<ST.ICP.FIN.MNEMONIC>
+    BRANCH.MNE<3> = R.INTERCO.PARAMETER<ST.ICP.COMPANY>
+
+    BRANCH.POS = ''
+    BRANCH.POS<1> = R.INTERCO.PARAMETER<ST.ICP.BRANCH.CODE.START>
+    BRANCH.POS<2> = R.INTERCO.PARAMETER<ST.ICP.BRANCH.CODE.LENGTH>
+
+    BRANCH.LIST = BRANCH.MNE<1>
+
+    TRANS.FWD = ''
+    ALWAYS.UPDATE = ''
+    LEAVE.REVS = ''
+
+    STORE.OVER = TYPE<2> EQ 'STORE.OVERRIDES'
+    UNAUTH = TYPE<2> EQ "UNAUTH"
+    TYPE = TYPE<1>
+    START.BACKOUT = ''
+    TEXT = ''
+    CONSOL.REC.STORE = ''
+    CRF.STORE = ""  ;* Holds details of previous CRF entries to see if a new entry is required
+    CREDIT.CHECK=""
+    POOL.ARRAY="" ; EXT.FLAG="" ; OVERRIDE.STORE=""
+    GROUP.ARRAY=""
+    POOL.POS = ""
+    REVERSAL = ""
+    OVERRIDE.MSG = ""
+
+    YAVL.UPD = ""
+    AVL.UPD = ""
+
+    BACKOUT.TRAN = ""
+    AVL.BACKOUT = ""
+    AVAIL.UPDATE.MARKER = ""
+    FN.MNEMONIC.COMPANY = "F.MNEMONIC.COMPANY" ; F.MNEMONIC.COMPANY = ""
+    CALL OPF(FN.MNEMONIC.COMPANY,F.MNEMONIC.COMPANY)
+*
+** The following is the list of fields which should be checked to see
+** if the crf entry has been changed
+*
+    CRF.STORE.FLDS = AC.STE.CRF.TYPE:FM:AC.STE.CURRENCY:FM:AC.STE.AMOUNT.LCY:FM:AC.STE.AMOUNT.FCY:FM:AC.STE.CRF.TXN.CODE
+    CRF.STORE.FLDS := FM:AC.STE.CURRENCY.MARKET:FM:AC.STE.CRF.PROD.CAT:FM:AC.STE.CRF.MAT.DATE:FM:AC.STE.VALUE.DATE
+*
+    RE.SPEC.ENTRIES = ''
+    CURR.ENT = ''
+    STMT.ID = ''
+*
+    RETURN
+*
+*************************************************************************
+*
+VALIDATE.PARAMS:
+*
+    E = ''
+    VALIDATION.OK = "Y"       ;* Assume its good
+
+    BEGIN CASE
+
+        CASE PGM EQ ''
+            E = 'APPLICATION ID MISSING'
+
+        CASE TYPE MATCHES 'ADD':VM:'CHG':VM:'ADD.AUT':VM:'SNP'
+            IF R.MULTI.ENTRY EQ '' THEN
+                E = 'ENTRIES MISSING FOR TYPE'
+            END
+            *
+            * Format each entry to the STMT.ENTRY format.
+            * Call ACCOUNT.VERIFY for each account in the MULTI.ARRAY to ensure
+            * the validity of the account.
+            NO.OF.ENTS = DCOUNT(R.MULTI.ENTRY,FM)
+            FOR I = 1 TO NO.OF.ENTS
+
+                CURR.ENT = R.MULTI.ENTRY<I>
+
+                IF CURR.ENT THEN
+
+                    CURR.ENT = RAISE(CURR.ENT)
+
+                    GOSUB FORMAT.ENTRY
+
+                    CURR.ENT = LOWER(CURR.ENT)
+
+                    IF CURR.ENT<1,AC.STE.ACCOUNT.NUMBER> THEN
+                        GOSUB ACCOUNT.VERIFY
+                        IF TEXT THEN
+                            VALIDATION.OK = ""
+                            EXIT  ;* Get out of loop
+                        END
+                    END
+
+                    R.MULTI.ENTRY<I> = CURR.ENT
+
+                END
+
+            NEXT I
+            * Check Protection Limits
+            IF VALIDATION.OK THEN
+                ICURR.NO = DCOUNT(R.NEW(V-9),@VM) + 1
+                CALL EB.CHECK.PROTECTION(R.MULTI.ENTRY,'ADD',ICURR.NO)
+                IF TEXT # '' THEN
+                    VALIDATION.OK = ''
+                END
+            END
+
+        CASE TYPE EQ 'DEL' OR TYPE EQ 'AUT' OR TYPE[1,3] EQ 'REV'
+            IF R.MULTI.ENTRY NE '' THEN
+                E = 'ENTRIES INVALID FOR TYPE'
+            END
+
+        CASE OTHERWISE
+            E = 'INVALID TYPE'
+
+    END CASE
+
+    IF E THEN
+        GOSUB FATAL.ERROR
+    END
+
+    RETURN
+*
+*************************************************************************
+*
+PROCESS.ADD:
+*
+* Write entries to the FWD.ENTRY.HOLD file, backout any previous
+* entries, and update cashflow only for debits to non-nostro accounts
+*
+
+    GOSUB OPEN.HLD.FILE
+
+    HOLD.REC = ''
+    HOLD.REC2 = ''
+    YAVL.UPD2 = ''
+    HOLD.REC.ENT = ''
+    AVL.MARKER = ''
+    HLD.ID = PGM:ID.NEW
+
+    YERR = ""
+    CALL F.READ(F.FWD.ENTRY.HOLD.NAME,HLD.ID,HOLD.REC, F.FWD.ENTRY.HOLD,YERR)
+    IF NOT(YERR) THEN
+        LEAVE.REVS = 1
+        GOSUB BACKOUT.HOLD
+    END ELSE
+        GOSUB REMOVE.AUTHORISED
+    END
+
+    GOSUB UPDATE.HOLD
+
+    IF NOT(START.BACKOUT) THEN
+        HOLD.REC.ENT = DCOUNT(HOLD.REC,FM)
+        IF HOLD.REC2 THEN
+            IF HOLD.REC THEN
+                HOLD.REC := FM:HOLD.REC2
+            END ELSE
+                HOLD.REC = HOLD.REC2
+            END
+        END
+
+        * Save the list of entries that have updated available balances
+        * Make sure we update the available funds marker
+        * in the FWD.ENTRY.HOLD
+        BEGIN CASE
+            CASE YAVL.UPD = '' AND YAVL.UPD2 = ''
+                AVL.MARKER = 'NONE'
+            CASE OTHERWISE
+                AVL.MARKER = YAVL.UPD
+                I = ''
+                LOOP
+                    I +=1
+
+                WHILE YAVL.UPD2<1,I>
+                    AVAIL.ENT.NO = YAVL.UPD2<1,I>+HOLD.REC.ENT
+                    IF AVL.MARKER = '' THEN
+                        AVL.MARKER = AVAIL.ENT.NO
+                    END ELSE
+                        AVL.MARKER = AVL.MARKER:VM:AVAIL.ENT.NO
+                    END
+                REPEAT
+        END CASE
+        HOLD.REC = HOLD.REC:FM:AVL.MARKER
+        CALL F.WRITE(F.FWD.ENTRY.HOLD.NAME,HLD.ID,HOLD.REC)
+        UNAUTH.ENTRIES = HOLD.REC
+        GOSUB UPDATE.UNAUTH.DETAILS
+    END
+
+    RETURN
+*
+*************************************************************************
+*
+PROCESS.AUT:
+
+*
+* If any authorised entries exist, then remove these from the files.
+* Delete the FWD.ENTRY.HOLD record, update the cash flow, write
+* to STMT.ENTRY the entry with STMT.ID prefixed with 'F', and
+* update the ACCT.ENT.FWD and TRANS.FWD concat files.
+*
+    HOLD.REC = ''
+    REV.IND = ''
+    HLD.ID = PGM:ID.NEW
+
+    GOSUB OPEN.HLD.FILE
+
+    YERR = ""
+    CALL F.READ(F.FWD.ENTRY.HOLD.NAME,HLD.ID,HOLD.REC,
+    F.FWD.ENTRY.HOLD,YERR)
+
+    IF NOT(YERR) THEN         ;* there is no FWD.ENTRY.HOLD do not remove  existing authorised entries
+        GOSUB REMOVE.AUTHORISED.CONCATS
+        GOSUB DO.AUT
+        UNAUTH.ENTRIES = HOLD.REC
+        GOSUB UPDATE.UNAUTH.DETAILS
+    END
+
+    RETURN
+*
+********************************************************************************
+*
+DO.AUT:
+
+* Initialise Pool Array before looping through the entries
+*
+    POOL.ARRAY = ""
+    TRANS.FWD = ''
+    NO.OF.ENTS = DCOUNT(HOLD.REC,FM)
+    AVAIL.UPDATE.MARKER = HOLD.REC<NO.OF.ENTS>
+    ENT.NO = ""
+    NO.OF.ENTS -=1  ;* Do not process
+    YAVL.UPD = ""
+
+    FOR I = 1 TO NO.OF.ENTS
+
+        ENT.NO = I
+
+        CURR.ENT = HOLD.REC<I>
+        IF CURR.ENT THEN
+
+            CURR.ENT = RAISE(CURR.ENT)
+            *
+            *--- Update available balance for reversals*
+            *
+            ACC.ID = CURR.ENT<AC.STE.ACCOUNT.NUMBER>
+            GOSUB GET.COMPANY
+            GOSUB OPEN.ACC.FILE
+            GOSUB OPEN.STMT.FILE
+            GOSUB OPEN.FWD.ENT.FILE
+
+            BEGIN CASE
+                CASE CURR.ENT<AC.STE.SUSPENSE.CATEGORY> NE 'REV'          ;* these are the new entries to be authorised
+
+                    GOSUB CALL.CASHFLOW.AUT
+                    GOSUB UPDATE.FILES
+
+                CASE OTHERWISE    ;* these are the original authorised entries if there is a change or reversal
+                    IF CURR.ENT<AC.STE.RECORD.STATUS> = "REV" THEN
+
+                        * Check if entry has affected Available Balance
+                        LOCATE I IN AVAIL.UPDATE.MARKER<1,1> SETTING AVL.BACKOUT ELSE
+                            AVL.BACKOUT = ""
+                        END
+                        GOSUB CALL.AVAIL.DEL          ;*Update momevement fields for reversal...
+                    END ELSE
+                        GOSUB CALL.CASHFLOW.AUT       ;* force to remove the original authorised movements
+                    END
+            END  CASE
+
+            CRF.ENT = CURR.ENT
+            GOSUB LOAD.CONSOL
+
+        END
+
+    NEXT I
+*
+*Now see if cash pool overdraft for available funds*
+*--------------------------------------------------*
+*
+* Check if single account in Pool array
+
+    GOSUB CHECK.SINGLE.ACCOUNT
+
+    IF NOT(EXT.FLAG) THEN
+        IF OVERRIDE.STORE THEN
+            OVERRIDE = OVERRIDE.STORE
+            GOSUB PROCESS.AVAIL.OVERRIDE
+        END
+    END ELSE
+        IF POOL.ARRAY <> "" THEN
+            OVERRIDE="" ; STMT.POS.ARRAY=""
+
+            CALL AVAIL.CASH.POOL.ACCUM(POOL.ARRAY, STMT.POS.ARRAY, OVERRIDE)
+            GOSUB PROCESS.AVAIL.OVERRIDE
+        END
+    END
+
+    GOSUB LOAD.ORIG.COMPANY
+    GOSUB OPEN.TRANS.FWD.FILE
+
+    IF TRANS.FWD THEN
+        CALL F.WRITE(F.TRANS.FWD.NAME,ID.NEW,TRANS.FWD)
+    END ELSE
+        CALL F.DELETE(F.TRANS.FWD.NAME,ID.NEW)
+    END
+
+    CALL F.DELETE(F.FWD.ENTRY.HOLD.NAME,HLD.ID)
+
+    RETURN
+*
+*************************************************************************
+*
+ACCOUNTING.SUBRTN:  * authorised movements
+
+     IF R.ACCOUNT.PARAMETER<AC.PAR.ACCOUNTING.SUBRTN> THEN
+         NO.OF.SUBRTNS = DCOUNT(R.ACCOUNT.PARAMETER<AC.PAR.ACCOUNTING.SUBRTN>,VM)
+         FOR CNTR = 1 TO NO.OF.SUBRTNS
+             YACCT.SUBROUTINE = R.ACCOUNT.PARAMETER<AC.PAR.ACCOUNTING.SUBRTN><1,CNTR>
+             YACCT.ENTRY = CURR.ENT
+             YACCT.FILE = 'FWD'
+             YACCT.ID = STMT.ID
+             CALL @YACCT.SUBROUTINE(YACCT.FILE,TYPE,YACCT.ID,YACCT.ENTRY)
+         NEXT CNTR
+     END
+
+    IF CURR.ENT<AC.STE.ACCRUAL.DATA> THEN         ;* Update core accrual table
+        IF CURR.ENT<AC.STE.SUSPENSE.CATEGORY> NE "REV" THEN ;* new entry not tthe old one
+            CALL EB.ACCRUAL.UPDATE("","",STMT.ID,CURR.ENT,ER)
+        END  ELSE
+            IF TYPE[3] = "AUT" AND NOT(RUNNING.UNDER.BATCH) THEN      ;* Online authorised reversal
+                CURR.ENT<AC.STE.ACCRUAL.DATA,7> = "R"       ;* set action to reverse, could get cleared if another entry is raised
+                CALL EB.ACCRUAL.UPDATE("","",STMT.ID,CURR.ENT,ER)
+            END
+        END
+    END
+
+
+    RETURN
+*
+*************************************************************************
+*
+PROCESS.ADD.AUT:
+*
+
+
+* Reverse all previous authorised entries (if any).
+* Update the cash flow, write to STMT.ENTRY the entry with STMT.ID
+* prefixed with 'F', and update the ACCT.ENT.FWD and TRANS.FWD concat files.
+*
+    HOLD.REC2 = ''
+
+    GOSUB REMOVE.AUTHORISED
+    IF R.MULTI.ENTRY NE '' THEN         ;* ensure entries are passed before removing original entries
+        GOSUB REMOVE.AUTHORISED.CONCATS
+    END
+    TRANS.FWD = ''
+    REV.IND = ''
+    NO.OF.ENTS = DCOUNT(R.MULTI.ENTRY,FM)
+
+    FOR I = 1 TO NO.OF.ENTS
+
+        CURR.ENT = R.MULTI.ENTRY<I>
+
+        IF CURR.ENT THEN
+
+            CURR.ENT = RAISE(CURR.ENT)
+
+            ACC.ID = CURR.ENT<AC.STE.ACCOUNT.NUMBER>
+            GOSUB GET.COMPANY
+            GOSUB OPEN.ACC.FILE
+            GOSUB OPEN.STMT.FILE
+            GOSUB OPEN.FWD.ENT.FILE
+            GOSUB CALL.CASHFLOW.ADD.AUT
+            GOSUB UPDATE.FILES
+            CRF.ENT = CURR.ENT
+            GOSUB LOAD.CONSOL
+
+        END
+
+    NEXT I
+
+    GOSUB LOAD.ORIG.COMPANY
+    GOSUB OPEN.TRANS.FWD.FILE
+
+    NO.OF.ENTS = DCOUNT(HOLD.REC2,FM)
+
+    FOR I = 1 TO NO.OF.ENTS
+        CRF.ENT = RAISE(HOLD.REC2<I>)
+        GOSUB LOAD.CONSOL
+    NEXT
+
+    CALL F.WRITE(F.TRANS.FWD.NAME,ID.NEW,TRANS.FWD)
+*
+*Now see if cash pool overdraft for available funds*
+*--------------------------------------------------*
+* Check for single account
+    GOSUB CHECK.SINGLE.ACCOUNT
+*
+    IF NOT(EXT.FLAG) THEN
+        IF OVERRIDE.STORE THEN
+            OVERRIDE = OVERRIDE.STORE
+            GOSUB PROCESS.AVAIL.OVERRIDE
+        END
+    END ELSE
+        IF POOL.ARRAY <> "" THEN
+            *
+            OVERRIDE="" ; STMT.POS.ARRAY=""
+            CALL AVAIL.CASH.POOL.ACCUM(POOL.ARRAY, STMT.POS.ARRAY, OVERRIDE)
+            GOSUB PROCESS.AVAIL.OVERRIDE
+        END
+    END
+*
+
+
+    RETURN
+*
+*************************************************************************
+*
+PROCESS.REV:
+*
+    GOSUB OPEN.HLD.FILE
+    HOLD.REC2 = ''
+    HLD.ID = PGM:ID.NEW
+    GOSUB REMOVE.AUTHORISED
+    IF HOLD.REC2 THEN
+        * Save the list of entries that have updated available balances
+        IF YAVL.UPD2 = "" THEN
+            YAVL.UPD2 = "NONE"          ;* Keep the removed authorised entries seperately
+        END
+        HOLD.REC2 = HOLD.REC2:FM:YAVL.UPD2
+        CALL F.WRITE(F.FWD.ENTRY.HOLD.NAME,HLD.ID,HOLD.REC2)
+        UNAUTH.ENTRIES = HOLD.REC2
+        GOSUB UPDATE.UNAUTH.DETAILS
+    END
+    RETURN
+*
+*************************************************************************
+*
+PROCESS.REV.AUT:
+*
+    HOLD.REC2 = ''
+    GOSUB REMOVE.AUTHORISED
+    GOSUB REMOVE.AUTHORISED.CONCATS
+    NO.OF.ENTS = DCOUNT(HOLD.REC2,FM)
+    FOR I = 1 TO NO.OF.ENTS
+        CRF.ENT = RAISE(HOLD.REC2<I>)
+        GOSUB LOAD.CONSOL
+    NEXT
+    RETURN
+*
+*************************************************************************
+*
+PROCESS.DEL:
+*
+* If any entries are in the FWD.ENTRY.HOLD file for this transaction,
+* then backout values from the cash flow.  Delete the FWD.ENTRY.HOLD
+* record.
+*
+    HOLD.REC = ''
+    HLD.ID = PGM:ID.NEW
+
+    GOSUB OPEN.HLD.FILE
+
+    YERR = ""
+    CALL F.READ(F.FWD.ENTRY.HOLD.NAME,HLD.ID,HOLD.REC, F.FWD.ENTRY.HOLD,YERR)
+
+    IF NOT(YERR) THEN
+        GOSUB BACKOUT.HOLD
+        UNAUTH.ENTRIES = HOLD.REC
+        GOSUB UPDATE.UNAUTH.DETAILS
+    END
+    CALL F.DELETE(F.FWD.ENTRY.HOLD.NAME,HLD.ID)
+    RETURN
+*
+*************************************************************************
+*
+PROCESS.SNP:
+*
+    IF UNAUTH THEN  ;* Process as though input INAU
+        *
+        GOSUB PROCESS.ADD
+        *
+    END ELSE
+        GOSUB PROCESS.SNP.AUT
+    END
+*
+    IF START.BACKOUT THEN
+        GOSUB PROCESS.SNP.BACKOUT
+    END ELSE
+        GOSUB LOAD.ORIG.COMPANY
+        GOSUB OPEN.TRANS.FWD.FILE
+
+        CALL F.WRITE(F.TRANS.FWD.NAME,ID.NEW,TRANS.FWD)
+
+        GOSUB REMOVE.AUTHORISED.CONCATS
+        NO.OF.ENTS = DCOUNT(HOLD.REC2,FM)
+
+        FOR I = 1 TO NO.OF.ENTS
+            CRF.ENT = RAISE(HOLD.REC2<I>)
+            GOSUB LOAD.CONSOL
+        NEXT
+    END
+
+    RETURN
+*
+***********************************************************************************
+*
+PROCESS.SNP.AUT:
+
+    HOLD.REC2 = ''
+
+    GOSUB REMOVE.AUTHORISED
+
+    ACC.STMT.LIST = ''
+    TRANS.FWD = ''
+    REV.IND = ''
+    NO.OF.ENTS = DCOUNT(R.MULTI.ENTRY,FM)
+* Initialise Pool Array before looping through the entries
+*
+    POOL.ARRAY = ""
+
+    FOR I = 1 TO NO.OF.ENTS
+
+        CURR.ENT = R.MULTI.ENTRY<I>
+
+        IF CURR.ENT THEN
+
+            HOLD.REC2<-1> = CURR.ENT
+
+            CURR.ENT = RAISE(CURR.ENT)
+
+            ACC.ID = CURR.ENT<AC.STE.ACCOUNT.NUMBER>
+            GOSUB GET.COMPANY
+            GOSUB OPEN.ACC.FILE
+            GOSUB OPEN.STMT.FILE
+            GOSUB OPEN.FWD.ENT.FILE
+            *               GOSUB OPEN.NP.CC.FILE
+            GOSUB CALL.CASHFLOW.ADD.AUT
+
+            IF START.BACKOUT THEN
+                EXIT
+            END
+
+            CRF.ENT = CURR.ENT
+            GOSUB LOAD.CONSOL
+
+            GOSUB UPDATE.FILES
+
+            ACC.STMT.LIST<-1> = ACC.ID:VM:STMT.ID
+
+        END
+
+    NEXT I
+*
+*Now see if cash pool overdraft for available funds*
+*--------------------------------------------------*
+*
+*Check for single account in pool array
+
+    GOSUB CHECK.SINGLE.ACCOUNT
+
+    IF NOT(EXT.FLAG) THEN
+        IF OVERRIDE.STORE THEN
+            OVERRIDE = OVERRIDE.STORE
+            GOSUB PROCESS.AVAIL.OVERRIDE
+        END
+    END ELSE
+        IF POOL.ARRAY <> "" THEN
+            OVERRIDE="" ; STMT.POS.ARRAY=""
+            CALL AVAIL.CASH.POOL.ACCUM(POOL.ARRAY, STMT.POS.ARRAY, OVERRIDE)
+            GOSUB PROCESS.AVAIL.OVERRIDE
+        END
+    END
+
+    RETURN
+*
+****************************************************************
+*
+PROCESS.SNP.BACKOUT:
+
+
+    IF UNAUTH THEN  ;* Backout updates so far
+        HOLD.REC = HOLD.REC2
+        GOSUB BACKOUT.HOLD
+    END ELSE
+        GOSUB PROCESS.SNP.BACKOUT.AUT
+    END
+
+    RETURN
+*
+*********************************************************************
+*
+PROCESS.SNP.BACKOUT.AUT:
+*
+    IF RUNNING.UNDER.BATCH THEN
+
+        HOLD.REC = HOLD.REC2
+        CONSOL.REC.STORE = ''
+
+        GOSUB BACKOUT.HOLD
+
+        * Ensure CURR.ENT is null for GET.COMPANY to extract
+        * the company code from the account record.
+        CURR.ENT = ''
+
+        NO.OF.FLS.UPD = DCOUNT(ACC.STMT.LIST,FM)
+
+        FOR I = 1 TO NO.OF.FLS.UPD
+            ACC.ID = ACC.STMT.LIST<I,1>
+            STMT.ID = ACC.STMT.LIST<I,2>
+
+            GOSUB GET.COMPANY
+            GOSUB OPEN.ACC.FILE
+            GOSUB OPEN.STMT.FILE
+
+            HVT.ACC.ID = ''
+            ACCOUNT.ID = ACC.ID
+            * Read the ACCOUNT record to get the HVT.ACCT.ID
+            *During SOD process HVT.SUFF.ID will not be populated in order to update live the file directly hence check HVT.SUFF.ID exist
+            * if exist then update HVT.TRIGGER else update live file
+            IF R.ENTRY.ACCOUNT<AC.HVT.FLAG> = 'YES' AND HVT.SUFF.ID THEN
+                HVT.ACC.ID = ACC.ID
+                HVT.ACC.ID := HVT.SUFF.ID ;* Modify the account number if it is HVT account
+                ACCOUNT.ID = HVT.ACC.ID
+            END
+            CALL F.DELETE(F.STMT.ENTRY.NAME,STMT.ID)
+
+            IF ACCOUNT.ID NE '' THEN ;* Do not update for CRF only entries
+                ERROR.CODE = ''
+                CALL EB.UPDATE.ACCT.ENT.FWD(ACCOUNT.ID,STMT.ID,'DELETE',ERROR.CODE)
+            END
+        NEXT I
+    END
+*
+    RETURN
+*
+*************************************************************************
+*
+UPDATE.UNAUTH.DETAILS:
+*--------------------
+
+    SET.ERROR = ''
+    CALL AC.UPDATE.UNAU.DETAILS(PGM, ID.NEW, UNAUTH.ENTRIES, '', TYPE, 1, SPARE.1, SET.ERROR)
+
+    RETURN
+*
+*************************************************************************
+*
+UPDATE.HOLD:
+*
+* Convert the entries in R.MULTI.ENTRY into STMT.ENTRY format (from
+* FWD.ENTRY to STMT.ENTRY format), call cashflow for debits to non
+* nostro customer accounts.
+*
+* Clear Pool array Before looping through the entries
+*
+    POOL.ARRAY = ""
+    NO.OF.ENTS = DCOUNT(R.MULTI.ENTRY,FM)
+    HOLD.REC = ''
+    REV.IND = ''
+
+    YAVL.UPD = ""
+    FOR I = 1 TO NO.OF.ENTS
+        REV.IND = ""
+
+        CURR.ENT = R.MULTI.ENTRY<I>
+
+        IF CURR.ENT THEN
+
+            CURR.ENT = RAISE(CURR.ENT)
+            ACC.ID = CURR.ENT<AC.STE.ACCOUNT.NUMBER>
+            POOL.POS=I
+
+            GOSUB GET.COMPANY
+            GOSUB OPEN.ACC.FILE
+            GOSUB CALL.CASHFLOW.INP
+            GOSUB ACCOUNTING.NAU.SUBRTN
+
+            IF START.BACKOUT THEN
+                EXIT          ;* Set for SNP if overrides
+            END
+            *
+            CURR.ENT = LOWER(CURR.ENT)
+            HOLD.REC<-1> = CURR.ENT
+
+        END
+
+    NEXT I
+*
+*Now see if cash pool overdraft for available funds*
+*--------------------------------------------------*
+*
+* Check for single account in pool array
+
+    GOSUB CHECK.SINGLE.ACCOUNT
+
+    IF NOT(EXT.FLAG) THEN
+        IF OVERRIDE.STORE THEN
+            OVERRIDE = OVERRIDE.STORE
+            GOSUB PROCESS.AVAIL.OVERRIDE
+        END
+    END ELSE
+        IF POOL.ARRAY <> "" THEN
+            *
+            OVERRIDE="" ; STMT.POS.ARRAY=""
+            CALL AVAIL.CASH.POOL.ACCUM(POOL.ARRAY, STMT.POS.ARRAY, OVERRIDE)
+            GOSUB PROCESS.AVAIL.OVERRIDE
+        END
+    END
+*
+    RETURN
+*
+*************************************************************************
+* Accounting subroutine to check unauthorised entry
+* it can return overrides which can be processed the same way as normal
+* accounting overrides
+*
+ACCOUNTING.NAU.SUBRTN:
+    TEXT = ""
+    IF R.ACCOUNT.PARAMETER<AC.PAR.ACCT.NAU.SUBRTN> THEN
+        FORWARD = 1
+        YACCT.SUBROUTINE = R.ACCOUNT.PARAMETER<AC.PAR.ACCT.NAU.SUBRTN>
+        YR.ENTRY = CURR.ENT
+        IF YR.ENTRY<AC.STE.ACCOUNT.NUMBER> THEN
+            YACCT.FILE = 'STMT'
+            YACCT.OVERRIDES = ""
+            YTYPE = "VAL"
+            CALL @YACCT.SUBROUTINE(YACCT.FILE,YTYPE,FORWARD,YR.ENTRY,YACCT.OVERRIDES)
+            IF YACCT.OVERRIDES THEN
+                NO.OVE = DCOUNT(YACCT.OVERRIDES,FM)
+                FOR OVE.COUNT = 1 TO NO.OVE
+                    OVERRIDE = RAISE(YACCT.OVERRIDES<OVE.COUNT>)
+                    GOSUB PROCESS.OVERRIDE
+                NEXT OVE.COUNT
+            END
+        END
+        IF YR.ENTRY<AC.STE.PL.CATEGORY> THEN
+            YACCT.ENTRY = YR.ENTRY
+            YACCT.FILE = 'CATG'
+            CALL @YACCT.SUBROUTINE(YACCT.FILE,YTYPE,FORWARD,YACCT.ENTRY,YACCT.OVERRIDES)
+
+        END
+    END
+    RETURN
+*************************************************************************
+*
+BACKOUT.HOLD:
+*
+* Backout any entries from the FWD.ENTRRY.HOLD file which are debits to
+* non nostro customer accounts.
+*
+* Clears Pool Array Before looping through the entries
+    POOL.ARRAY = ""
+
+    BACKOUT.TRAN = 1
+
+    NO.OF.ENTS = DCOUNT(HOLD.REC,FM)
+
+    YAVL.UPD2 = ''
+    REV.ENT.NO = ''
+* Update Protection Limit
+    TEMP.REC = HOLD.REC
+    DEL TEMP.REC<NO.OF.ENTS>  ;* Delete last entry
+    CALL EB.CHECK.PROTECTION(TEMP.REC,'REMOVE','')
+
+    AVAIL.UPDATE.MARKER = HOLD.REC<NO.OF.ENTS>
+
+
+    NO.OF.ENTS -= 1 ;*  do not process record with markers
+
+
+    FOR I = 1 TO NO.OF.ENTS
+
+        * Check if entry has affected available funds
+        LOCATE I IN AVAIL.UPDATE.MARKER<1,1> SETTING AVL.BACKOUT ELSE
+            AVL.BACKOUT = ""
+        END
+
+        REV.IND = 1
+        CURR.ENT = HOLD.REC<I>
+        BEGIN CASE
+            CASE CURR.ENT<1,AC.STE.SUSPENSE.CATEGORY> EQ 'REV' AND LEAVE.REVS
+                HOLD.REC2<-1> = CURR.ENT
+                REV.ENT.NO += 1
+                IF YAVL.UPD2 = "" THEN      ;* keeping the authorised entries seperately
+                    YAVL.UPD2 = REV.ENT.NO
+                END ELSE
+                    YAVL.UPD2 = YAVL.UPD2:VM:REV.ENT.NO
+                END
+            CASE OTHERWISE
+                CURR.ENT = RAISE(CURR.ENT)
+                ACC.ID = CURR.ENT<AC.STE.ACCOUNT.NUMBER>
+                IF CURR.ENT<AC.STE.SUSPENSE.CATEGORY> EQ 'REV' THEN
+                    REV.IND = ''
+                    ALWAYS.UPDATE = 1
+                END
+
+                GOSUB GET.COMPANY
+                GOSUB OPEN.ACC.FILE
+                GOSUB CALL.CASHFLOW.INP
+
+                ALWAYS.UPDATE = ''          ;* Reset flag
+        END CASE
+
+    NEXT I
+
+
+    REV.IND = ''
+* Do not display overrides when backing out transactions
+*
+*Now see if cash pool overdraft for available funds*
+*--------------------------------------------------*
+    BACKOUT.TRAN = 0
+*
+    RETURN
+*
+*************************************************************************
+*
+CALL.CASHFLOW.INP:
+*
+* Read in the account record, call cashflow, write away the account record
+*
+    IF NOT(ACC.ID) THEN       ;* No cashflow for CRF only entries
+        RETURN
+    END
+*
+*
+    AMT = CURR.ENT<AC.STE.AMOUNT.FCY>
+    IF NOT(AMT) THEN
+        AMT = CURR.ENT<AC.STE.AMOUNT.LCY>
+    END
+*
+* Avoid backing out of transaction if not updated Available balances
+    IF BACKOUT.TRAN AND NOT(AVL.BACKOUT) THEN
+        GOTO CASH.FLOW.INP.EXIT
+    END
+*
+    CALL F.MATREAD(F.ACCOUNT.NAME,ACC.ID,MAT R.ACCOUNT, AC.AUDIT.DATE.TIME,F.ACCOUNT,E)
+    IF E THEN
+        E = 'MISSING RECORD ':ACC.ID:' FROM ACCOUNT FILE'
+        GOSUB FATAL.ERROR
+    END
+    GOSUB READ.LOCK.ECB
+    GOSUB CHECK.SUB.ACCOUNT
+*
+
+* Keep FWD.ACCOUNTING consistent with ACCOUNTING
+    BEGIN CASE
+
+        CASE TYPE EQ 'DEL' AND  CURR.ENT<AC.STE.SUSPENSE.CATEGORY> EQ 'REV'
+
+        CASE OTHERWISE
+            IF R.ACCOUNT(AC.LIMIT.REF) = "NOSTRO" OR NOT(NUM(ACC.ID)) THEN
+                RETURN
+            END
+    END CASE
+    GOSUB CALL.GET.CREDIT.CHECK
+*
+* Do available balance overdraft check*
+*--------------------------------------------------*
+*
+    FORWARD="1" ; REC.STATUS=TYPE ; TEXT=""
+    TRANS.CODE= CURR.ENT<AC.STE.TRANSACTION.CODE>
+    TRANS.TYPE= CURR.ENT<AC.STE.SYSTEM.ID>
+    CALL.AMT=AMT ; AVL.UPD=""
+    IF REC.STATUS="ADD" OR REC.STATUS = "CHG" THEN
+        REC.STATUS="VAL"
+    END
+*
+*Check for deletion of reversal, process as an AUT*
+*-------------------------------------------------*
+*
+    IF REC.STATUS="DEL" THEN
+        IF CURR.ENT<AC.STE.SUSPENSE.CATEGORY>="REV" THEN
+            REV.IND=1
+        END ELSE
+            REV.IND=""
+        END
+    END
+*
+*Set date to exposure, value or booking date*
+*-------------------------------------------*
+*
+    EXP.DATE=CURR.ENT<AC.STE.EXPOSURE.DATE>       ;*Exposure Date...
+    VAL.DATE=CURR.ENT<AC.STE.VALUE.DATE>          ;*Value Date...
+    BOOK.DATE=CURR.ENT<AC.STE.BOOKING.DATE>       ;*Booking Date...
+
+    CALL GET.AVAIL.DATE(EXP.DATE, VAL.DATE, BOOK.DATE, CALL.AMT, REV.IND, AF.DATE)
+*
+* ACCOUNT SERVICE FOR CASH POOL
+    AC.AVAIL.BAL.DET=''
+    CALL AccountService.getAvailableBalanceDetails(ACCOUNT.ID,AC.AVAIL.BAL.DET,RESPONSE)
+
+* added new argument to pass cash flow fields
+    CALL AVAIL.FUNDS.UPDATE(ACCOUNT.ID,MAT R.ACCOUNT, CALL.AMT, AF.DATE, AVL.UPD, FORWARD, REV.IND, REC.STATUS, TRANS.TYPE, TRANS.CODE,OVERRIDE,AC.AVAIL.BAL.DET)
+
+    IF AVL.UPD THEN ;* available balance has been updated
+        IF YAVL.UPD = "" THEN
+            YAVL.UPD = I
+        END ELSE
+            YAVL.UPD = YAVL.UPD:VM:I
+        END
+    END
+*
+*Check for account overdraft or build cash pool array*
+*----------------------------------------------------*
+*
+    IF NOT(R.ACCOUNT(AC.SB.GROUP.ID)) THEN
+        EXT.FLAG=1
+        GOSUB PROCESS.AVAIL.OVERRIDE    ;*Process override !!
+        *
+        IF TYPE="SNP" THEN
+            GOSUB RELEASE.ECB
+            RETURN
+        END
+
+    END ELSE
+
+        IF OVERRIDE THEN
+            IF NOT(OVERRIDE.STORE) THEN
+                OVERRIDE.STORE=OVERRIDE
+            END ELSE
+                OVERRIDE.STORE := @FM:OVERRIDE
+            END
+        END
+        *
+        *Build a pool array to check for overdrafts at later stage*
+        *---------------------------------------------------------*
+        *
+        GOSUB BUILD.CASH.POOL.ARRAY
+        *
+    END
+*
+    GOSUB WRITE.ECB
+*
+CASH.FLOW.INP.EXIT:
+    RETURN
+*
+*************************************************************************
+*
+CALL.CASHFLOW.AUT:
+*
+* Update cashflow for remaining entries that were not updated by input,
+* ie. all credit entries and debit entries to nostro's.
+*
+    IF NOT(ACC.ID) THEN       ;* No cashflow for CRF only entries
+        RETURN
+    END
+*
+    AMT = CURR.ENT<AC.STE.AMOUNT.FCY>
+    IF NOT(AMT) THEN
+        AMT = CURR.ENT<AC.STE.AMOUNT.LCY>
+    END
+
+    CALL F.MATREAD(F.ACCOUNT.NAME,ACC.ID,MAT R.ACCOUNT, AC.AUDIT.DATE.TIME,F.ACCOUNT,E)
+*
+    IF E THEN
+        GOSUB OPEN.ACCOUNT
+    END
+    GOSUB READ.LOCK.ECB
+*
+* Update available funds balances*
+*--------------------------------------------*
+*
+
+    FORWARD="1" ; REC.STATUS="AUT" ; REV.IND=""
+    TRANS.CODE=CURR.ENT<AC.STE.TRANSACTION.CODE>
+    TRANS.TYPE=CURR.ENT<AC.STE.SYSTEM.ID>
+    CALL.AMT=AMT ; AVL.UPD=""
+
+* If entry did not update FWD.ENTRY.HOLD then process thru authorisation without
+* reversing validation
+    LOCATE ENT.NO IN AVAIL.UPDATE.MARKER<1,1> SETTING ENT.POS ELSE
+        REC.STATUS<2> = "1"
+    END
+
+* If authorisation of a change or reversal that was done beyond the,
+*  and the original authorised movements should be reversed
+
+    IF  CURR.ENT<AC.STE.SUSPENSE.CATEGORY> EQ 'REV' THEN
+        IF REC.STATUS<2> = "1" THEN
+            REV.IND = '1'
+        END ELSE
+            RETURN
+        END
+    END
+
+*
+*Set date to exposure, value or booking date*
+*-------------------------------------------*
+*
+    EXP.DATE=CURR.ENT<AC.STE.EXPOSURE.DATE>       ;*Exposure date...
+    VAL.DATE=CURR.ENT<AC.STE.VALUE.DATE>          ;*Value date...
+    BOOK.DATE=CURR.ENT<AC.STE.BOOKING.DATE>       ;*Booking date...
+
+    CALL GET.AVAIL.DATE(EXP.DATE, VAL.DATE, BOOK.DATE, CALL.AMT, REV.IND, AF.DATE)
+
+* ACCOUNT SERVICE FOR CASH POOL
+    AC.AVAIL.BAL.DET=''
+    CALL AccountService.getAvailableBalanceDetails(ACCOUNT.ID,AC.AVAIL.BAL.DET,RESPONSE)
+
+* added new argument to pass cash flow fields
+
+    CALL AVAIL.FUNDS.UPDATE(ACCOUNT.ID, MAT R.ACCOUNT, CALL.AMT, AF.DATE, AVL.UPD, FORWARD, REV.IND, REC.STATUS, TRANS.TYPE, TRANS.CODE,OVERRIDE,AC.AVAIL.BAL.DET)
+
+    GOSUB WRITE.ECB
+* Remove CASH.FLOW process
+
+    RETURN
+*
+*************************************************************************
+*
+CALL.CASHFLOW.ADD.AUT:
+*
+* Update cashflow for all new entries
+*
+    AVL.UPD = ""
+    IF NOT(ACC.ID) THEN       ;* No cashflow for CRF only entries
+        RETURN
+    END
+*
+    AMT = CURR.ENT<AC.STE.AMOUNT.FCY>
+    IF NOT(AMT) THEN
+        AMT = CURR.ENT<AC.STE.AMOUNT.LCY>
+    END
+
+    CALL F.MATREAD(F.ACCOUNT.NAME,ACC.ID,MAT R.ACCOUNT, AC.AUDIT.DATE.TIME,F.ACCOUNT,E)
+    IF E THEN
+        GOSUB OPEN.ACCOUNT
+    END
+    GOSUB READ.LOCK.ECB
+*
+    IF TYPE EQ 'DEL' OR TYPE EQ 'REV' THEN
+        IF R.ACCOUNT(AC.LIMIT.REF) = "NOSTRO" OR NOT(NUM(ACC.ID)) THEN
+            RETURN
+        END
+    END
+
+* Update available funds balances*
+*---------------------------------------------*
+*
+    GOSUB CALL.GET.CREDIT.CHECK
+*
+    OVERRIDE = ''
+
+* Remove CASH.FLOW process
+*
+
+    FORWARD="1" ; REC.STATUS=TYPE
+    TRANS.CODE= CURR.ENT<AC.STE.TRANSACTION.CODE>
+    TRANS.TYPE= CURR.ENT<AC.STE.SYSTEM.ID>
+    CALL.AMT=AMT ; CALL.IND=REV.IND ; REC.STATUS = TYPE
+    IF REV.IND AND REC.STATUS NE "REV" THEN
+        REC.STATUS = "REV.AUT"
+    END
+*
+*Set date to exposure, value or booking date*
+*-------------------------------------------*
+*
+    EXP.DATE=CURR.ENT<AC.STE.EXPOSURE.DATE>       ;*Exposure Date...
+    VAL.DATE=CURR.ENT<AC.STE.VALUE.DATE>          ;*Value Date...
+    BOOK.DATE=CURR.ENT<AC.STE.BOOKING.DATE>       ;*Booking Date...
+
+    CALL GET.AVAIL.DATE(EXP.DATE, VAL.DATE, BOOK.DATE, CALL.AMT, REV.IND, AF.DATE)
+* ACCOUNT SERVICE FOR CASH POOL
+    AC.AVAIL.BAL.DET=''
+    CALL AccountService.getAvailableBalanceDetails(ACCOUNT.ID,AC.AVAIL.BAL.DET,RESPONSE)
+
+* added new argument to pass cash flow fields
+    CALL AVAIL.FUNDS.UPDATE(ACCOUNT.ID,MAT R.ACCOUNT, CALL.AMT, AF.DATE, AVL.UPD, FORWARD, CALL.IND, REC.STATUS, TRANS.TYPE, TRANS.CODE,OVERRIDE,AC.AVAIL.BAL.DET)
+
+*
+*Check for account overdraft or build cash pool array*
+*----------------------------------------------------*
+*
+    IF NOT(R.ACCOUNT(AC.SB.GROUP.ID)) THEN
+        EXT.FLAG=1
+        GOSUB PROCESS.AVAIL.OVERRIDE    ;*Process avail override !!
+
+        IF TYPE="SNP" THEN
+            GOSUB RELEASE.ECB
+            RETURN
+        END
+
+    END ELSE
+
+        IF OVERRIDE THEN
+            IF NOT(OVERRIDE.STORE) THEN
+                OVERRIDE.STORE=OVERRIDE
+            END ELSE
+                OVERRIDE.STORE := @FM:OVERRIDE
+            END
+        END
+        *
+        *Build a pool array to check for overdrafts at later stage*
+        *---------------------------------------------------------*
+        *
+        GOSUB BUILD.CASH.POOL.ARRAY
+        *
+    END
+
+    GOSUB WRITE.ECB
+CALL.CASHFLOW.ADD.AUT.EXIT:
+    RETURN
+*
+*************************************************************************
+CALL.AVAIL.DEL:
+*
+*  This section will update the movement fields at authorisation of the
+*  reversal for forward entries.
+*
+    IF NOT(ACC.ID) THEN       ;* No cashflow for CRF only entries
+        RETURN
+    END
+*
+    AMT = CURR.ENT<AC.STE.AMOUNT.FCY>
+    IF NOT(AMT) THEN
+        AMT = CURR.ENT<AC.STE.AMOUNT.LCY>
+    END
+*
+    CALL F.MATREAD(F.ACCOUNT.NAME,ACC.ID,MAT R.ACCOUNT, AC.AUDIT.DATE.TIME,F.ACCOUNT,E)
+    IF E THEN
+        E = 'MISSING RECORD ':ACC.ID:' FROM ACCOUNT FILE'
+        GOSUB FATAL.ERROR
+    END
+    GOSUB READ.LOCK.ECB
+    GOSUB CHECK.SUB.ACCOUNT
+*
+* Available funds overdraft checking*
+*------------------------------------------------*
+*
+    GOSUB CALL.GET.CREDIT.CHECK
+*
+    FORWARD="1" ; REC.STATUS="AUT" ; REV.IND="1"
+    TRANS.CODE= CURR.ENT<AC.STE.TRANSACTION.CODE>
+    TRANS.TYPE= CURR.ENT<AC.STE.SYSTEM.ID>
+    CALL.AMT=AMT ; AVL.UPD = ""
+*
+*Set date to exposure, value or booking date*
+*-------------------------------------------*
+*
+    EXP.DATE=CURR.ENT<AC.STE.EXPOSURE.DATE>       ;*Exposure Date...
+    VAL.DATE=CURR.ENT<AC.STE.VALUE.DATE>          ;*Value Date...
+    BOOK.DATE=CURR.ENT<AC.STE.BOOKING.DATE>       ;*Booking Date...
+
+    CALL GET.AVAIL.DATE(EXP.DATE, VAL.DATE, BOOK.DATE, CALL.AMT, REV.IND, AF.DATE)
+
+* ACCOUNT SERVICE FOR CASH POOL
+    AC.AVAIL.BAL.DET=''
+    CALL AccountService.getAvailableBalanceDetails(ACCOUNT.ID,AC.AVAIL.BAL.DET,RESPONSE)
+
+
+* If authorising a reversal and input entries not affected available balance
+* then input the transaction first then delete it to update the available
+* balance correctly
+
+    IF NOT(AVL.BACKOUT) THEN
+        SAVE.REC.STATUS = REC.STATUS
+        REC.STATUS = 'VAL'
+        * added new argument to pass cash flow fields
+        CALL AVAIL.FUNDS.UPDATE(ACCOUNT.ID,MAT R.ACCOUNT, CALL.AMT, AF.DATE, AVL.UPD, FORWARD, REV.IND, REC.STATUS, TRANS.TYPE, TRANS.CODE,OVERRIDE,AC.AVAIL.BAL.DET)
+
+        REC.STATUS = SAVE.REC.STATUS
+    END
+
+* added new argument to pass cash flow fields
+    CALL AVAIL.FUNDS.UPDATE(ACCOUNT.ID,MAT R.ACCOUNT, CALL.AMT, AF.DATE, AVL.UPD, FORWARD, REV.IND, REC.STATUS, TRANS.TYPE, TRANS.CODE,OVERRIDE,AC.AVAIL.BAL.DET)
+
+*
+*Check for account overdraft or build cash pool array*
+*----------------------------------------------------*
+*
+    IF NOT(R.ACCOUNT(AC.SB.GROUP.ID)) THEN
+        EXT.FLAG=1
+        GOSUB PROCESS.AVAIL.OVERRIDE    ;*Process avail overrides !!
+
+        IF TYPE="SNP" THEN
+            RETURN
+        END
+
+    END ELSE
+
+        IF OVERRIDE THEN
+            IF NOT(OVERRIDE.STORE) THEN
+                OVERRIDE.STORE=OVERRIDE
+            END ELSE
+                OVERRIDE.STORE := @FM:OVERRIDE
+            END
+        END
+        *
+        *Build a pool array to check for overdrafts at later stage*
+        *---------------------------------------------------------*
+        *
+        GOSUB BUILD.CASH.POOL.ARRAY
+        *
+    END
+*
+
+    GOSUB WRITE.ECB
+*
+CALL.AVAIL.DEL.EXIT:
+    RETURN
+*
+*************************************************************************
+*
+REMOVE.AUTHORISED:
+*
+* Read in all previously authorised entries for transaction, reverse
+* from the cashflow, and add to the hold.rec2 array to store away in
+* case of deletion of reversal.
+*
+    GOSUB OPEN.TRANS.FWD.FILE
+    TRANS.FWD = ''
+    REV.IND = 1
+
+    YERR = ""
+    CALL F.READ(F.TRANS.FWD.NAME,ID.NEW,TRANS.FWD,F.TRANS.FWD,YERR)
+
+    IF YERR THEN
+        RETURN      ;* Nothing to do
+    END
+
+    NO.OF.ENTS = DCOUNT(TRANS.FWD,FM)
+* Initialise Pool Array before looping through entries
+*
+    POOL.ARRAY = ""
+
+    YAVL.UPD2 = ""
+    PM.DEL.ENTRIES = ""
+    FOR I = 1 TO NO.OF.ENTS
+        STMT.ID = FIELD(TRANS.FWD<I>,'\',1)
+        MNE = FIELD(TRANS.FWD<I>,'\',2)
+        CURR.ENT = ''
+        FWD.REC = ''
+
+        IF MNE NE CURRENT.ACC.MNE THEN
+            CALL GET.COMPANY(MNE,CURRENT.ACC.COMPANY,LEAD.CO,LEAD.MNE)
+            CURRENT.ACC.MNE = LEAD.MNE
+            IF CURRENT.ACC.COMPANY THEN ;* It fatals elsewhere if no company is found
+                CALL LOAD.COMPANY(LEAD.CO)
+            END
+        END
+
+        GOSUB OPEN.ACC.FILE
+        GOSUB OPEN.STMT.FILE
+        GOSUB OPEN.FWD.ENT.FILE
+
+        ** Trans Fwd will always hold the detail entry ids. As a result if
+        ** a STMT.ENTRY is missing it should be in the STMT.ENTRY.DETAIL
+        ** record
+
+        YERR = ""
+        CALL F.READ(F.STMT.ENTRY.NAME,STMT.ID,CURR.ENT, F.STMT.ENTRY,YERR)
+        IF YERR THEN
+            YERR = ""
+            CALL F.READ(F.STMT.ENTRY.DETAIL.NAME, STMT.ID, CURR.ENT, F.STMT.ENTRY.DETAIL, YERR)
+            IF YERR THEN
+                GOSUB CHECK.ENTRY.EXIST
+                IF  TIDIED.ENTRY THEN
+                    YERR = ''
+                    CONTINUE
+                END ELSE
+                    E = '& MISSING FROM &':FM:STMT.ID:VM:F.STMT.ENTRY.NAME
+                    GOSUB FATAL.ERROR
+                END
+            END
+        END
+
+        ACC.ID = CURR.ENT<AC.STE.ACCOUNT.NUMBER>
+
+        GOSUB CALL.CASHFLOW.ADD.AUT
+
+        IF AVL.UPD THEN       ;* available balance has been updated
+            IF YAVL.UPD2 = "" THEN      ;* keeping the authorised entries seperately
+                YAVL.UPD2 = I
+            END ELSE
+                YAVL.UPD2 = YAVL.UPD2:VM:I
+            END
+        END
+
+
+        IF R.ACCOUNT.PARAMETER<AC.PAR.CRF.REVERSAL.FLAG> = 'YES' AND TYPE[1,3] = 'REV' AND CURR.ENT<AC.STE.CRF.TXN.CODE> THEN
+            CURR.ENT<AC.STE.REVERSAL.MARKER> = 'R'
+        END
+        CURR.ENT<AC.STE.SUSPENSE.CATEGORY> = 'REV'
+
+        IF TYPE = "REV" THEN
+            CURR.ENT<AC.STE.RECORD.STATUS> = "REV"
+        END
+
+        CURR.ENT = LOWER(CURR.ENT)
+        PM.DEL.ENTRIES<-1> = CURR.ENT
+        HOLD.REC2<-1> = CURR.ENT
+
+    NEXT I
+*
+* Load back origional company
+*
+    GOSUB LOAD.ORIG.COMPANY
+
+    REV.IND = ''
+*
+*Now see if cash pool overdraft for available funds*
+*--------------------------------------------------*
+
+* Check for single account in Pool Array
+
+    GOSUB CHECK.SINGLE.ACCOUNT
+*
+    IF NOT(EXT.FLAG) THEN
+        IF OVERRIDE.STORE THEN
+            OVERRIDE = OVERRIDE.STORE
+            GOSUB PROCESS.AVAIL.OVERRIDE
+        END
+    END ELSE
+        IF POOL.ARRAY <> "" THEN
+            *
+            OVERRIDE="" ; STMT.POS.ARRAY=""
+            CALL AVAIL.CASH.POOL.ACCUM(POOL.ARRAY, STMT.POS.ARRAY, OVERRIDE)
+            GOSUB PROCESS.AVAIL.OVERRIDE
+        END
+    END
+*
+    RETURN
+*
+*************************************************************************
+CHECK.ENTRY.EXIST:
+*****************
+    TIDIED.ENTRY = ''
+    POS = ''
+    R.TRANS.FWD = ''
+    CALL F.READ(F.TRANS.FWD.NAME,ID.NEW,R.TRANS.FWD,F.TRANS.FWD,TIDIED.ENTRY)
+    IF TIDIED.ENTRY ELSE
+        LOCATE TRANS.FWD<I> IN R.TRANS.FWD<1> SETTING POS ELSE
+            TIDIED.ENTRY = 1
+        END
+    END
+    RETURN
+
+*************************************************************************
+*
+REMOVE.AUTHORISED.CONCATS:
+
+
+*
+* This will delete the entry and associated concats
+* The actual upate will be handled in EB.ENTRY.REC.UPDATE
+* as some of the entries may be net
+
+    GOSUB OPEN.TRANS.FWD.FILE
+
+    YERR = ""
+    CALL F.READ(F.TRANS.FWD.NAME,ID.NEW,TRANS.FWD,F.TRANS.FWD,YERR)
+
+    IF YERR THEN
+        RETURN      ;* nothing to do
+    END
+
+    NO.OF.ENTS = DCOUNT(TRANS.FWD,FM)
+    PM.DEL.ENTRIES = ""
+    FOR I = 1 TO NO.OF.ENTS
+        STMT.ID = FIELD(TRANS.FWD<I>,'\',1)
+        MNE = FIELD(TRANS.FWD<I>,'\',2)
+        IF MNE NE CURRENT.ACC.MNE THEN
+            CALL GET.COMPANY(MNE,CURRENT.ACC.COMPANY,LEAD.CO,LEAD.MNE)
+            IF CURRENT.ACC.COMPANY = "" THEN
+                E = 'CANNOT FIND COMPANY FOR FWD TRANS ID ':TRANS.FWD<I>
+                GOSUB FATAL.ERROR
+            END
+            CURRENT.ACC.MNE = LEAD.MNE
+            CALL LOAD.COMPANY(LEAD.CO)
+        END
+
+        GOSUB OPEN.STMT.FILE
+        GOSUB OPEN.FWD.ENT.FILE
+
+        YERR = ""
+        CALL F.READ(F.STMT.ENTRY.NAME,STMT.ID,CURR.ENT, F.STMT.ENTRY,YERR)
+        IF YERR THEN
+            YERR = ""
+            CALL F.READ(F.STMT.ENTRY.DETAIL.NAME, STMT.ID, CURR.ENT, F.STMT.ENTRY.DETAIL, YERR)
+
+            IF YERR THEN
+                E = '& MISSING FROM &':FM:STMT.ID:VM:F.STMT.ENTRY.NAME
+                GOSUB FATAL.ERROR
+            END
+        END
+
+        ACCOUNT.ID = CURR.ENT<AC.STE.ACCOUNT.NUMBER>
+        IF ACCOUNT.ID NE '' THEN
+            GOSUB OPEN.ACC.FILE
+            CALL F.MATREAD(F.ACCOUNT.NAME,ACCOUNT.ID,MAT R.ACCOUNT, AC.AUDIT.DATE.TIME,F.ACCOUNT,E)
+            GOSUB CHECK.HVT.ACCOUNT ; *Check for HVT account and populate contract bal id
+        END
+
+        CURR.ENT<AC.STE.SUSPENSE.CATEGORY> = "REV"
+        PM.DEL.ENTRIES<-1> = LOWER(CURR.ENT)
+
+
+        GOSUB ACCOUNTING.SUBRTN
+
+        CALL EB.ENTRY.REC.UPDATE(STMT.ID, CURR.ENT, "F")
+
+        ACC.ID = CURR.ENT<AC.STE.ACCOUNT.NUMBER>
+
+        IF ACC.ID THEN        ;* Do not update for CRF only entries
+            ACTION = "DEL"
+            GOSUB UPD.CONCATS
+        END
+
+    NEXT I
+
+
+    GOSUB LOAD.ORIG.COMPANY
+
+    CALL F.DELETE(F.TRANS.FWD.NAME,ID.NEW)
+
+    RETURN
+
+*************************************************************************
+UPD.CONCATS:
+************
+
+
+* AC.STE.TRANS.REFERENCE shows where the transaction was booked but the mnemonic on the concats shows the lead company
+* of the account to open the correct ACCT.TRANS.FWD and AC.AUTO.PAY.TRANS files
+
+    TRANS.REFERENCE = CURR.ENT<AC.STE.TRANS.REFERENCE>
+    TRANS.ID        = FIELD(CURR.ENT<AC.STE.TRANS.REFERENCE>,'\',1)
+    BOOK.MNE        = FIELD(CURR.ENT<AC.STE.TRANS.REFERENCE>,'\',2)
+    IF BOOK.MNE AND (BOOK.MNE NE CURRENT.ACC.MNE) THEN
+        TRANS.REFERENCE = TRANS.ID:'\':CURRENT.ACC.MNE      ;* the lead company of the account
+    END
+    CALL AC.FWD.UPD.CONCATS(ACTION,ACC.ID,CURR.ENT<AC.STE.ORIGINAL.ACCT>,TRANS.REFERENCE,STMT.ID)
+
+    RETURN
+
+*************************************************************************
+UPDATE.FILES:
+*************
+
+* Create a STMT.ENTRY record for each R.MULTI.ENTRY entry. Update the
+* ACCT.ENT.FWD and TRANS.FWD concat files.
+*
+    TM = ''
+    DM = DATE()
+
+    CALL ALLOCATE.UNIQUE.TIME(TM)
+    CONVERT "." TO "" IN TM
+    RETURN.DATE = ''
+    CALL GET.AVAIL.DATE(CURR.ENT<AC.STE.EXPOSURE.DATE>, CURR.ENT<AC.STE.VALUE.DATE>, TODAY, CURR.ENT<AC.STE.AMOUNT.LCY>, "", RETURN.DATE)
+    STMT.ID = 'F':RETURN.DATE:'.':DM:TM
+
+    CURR.ENT<AC.STE.AUTHORISER> = TNO:'_':OPERATOR
+
+    GOSUB ACCOUNTING.SUBRTN
+    CALL EB.ENTRY.REC.UPDATE(STMT.ID, CURR.ENT, "F")
+
+    IF TRANS.FWD THEN
+        TRANS.FWD := FM:STMT.ID:'\':CURRENT.ACC.MNE
+    END ELSE
+        TRANS.FWD = STMT.ID:'\':CURRENT.ACC.MNE
+    END
+
+    IF ACC.ID THEN
+        ACTION = "ADD"
+        GOSUB UPD.CONCATS
+    END
+
+    RETURN
+*
+*************************************************************************
+*
+LOAD.CONSOL:
+*
+* If the entry has a CRF.TYPE field then update the consol store record
+* with the relevant details.
+*
+    IF CRF.ENT<AC.STE.CRF.TYPE> THEN
+        *
+        ** If this is a backout entry store the details of the entry so that these
+        ** can be compared with the new entry to be raised. If the old and new are
+        ** the same there is no point in raising either entry as the net effect on
+        ** the CRF is zero
+        *
+        CRF.ENT<AC.STE.COMPANY.CODE> = ORIG.ACC.COMPANY
+        CREATE.CRF.ENTRY = 1  ;* Whether entry is required
+        GOSUB STORE.CRF.ENTRY.DETS      ;* Extract relevant details
+        IF CRF.ENT<AC.STE.SUSPENSE.CATEGORY> NE "REV" THEN
+            CRF.STORE<-1> = CRF.STORE.DATA
+        END ELSE
+            LOCATE CRF.STORE.DATA IN CRF.STORE<1> SETTING YPOS THEN   ;* Same entry
+
+                IF RE.SPEC.ENTRIES THEN ;* For application that raise spec.
+                    DEL RE.SPEC.ENTRIES<YPOS>
+                END ELSE
+                    DEL CONSOL.REC.STORE<YPOS>    ;* Clear from array
+                END
+                DEL CRF.STORE<YPOS>     ;* Keep in sync with CONSOL.REC.STORE
+                CREATE.CRF.ENTRY = ""   ;* No entry to be generated
+            END ELSE
+                CRF.STORE<-1> = CRF.STORE.DATA    ;* Store away
+            END
+        END
+        *
+        IF CREATE.CRF.ENTRY THEN        ;* Raising a different entry
+            GOSUB CREATE.CRF
+        END
+    END
+
+    RETURN
+*
+***************************************************************************************
+*
+CREATE.CRF:
+
+*
+    IF CRF.ENT<AC.STE.ACCOUNT.NUMBER> OR CRF.ENT<AC.STE.PL.CATEGORY> THEN
+        OPPOSITE.SIGN = -1    ;* Assume the opposite of the entry
+    END ELSE
+        OPPOSITE.SIGN = 1     ;* Passed with correct sign
+    END
+
+    CONSOL.REC = ''
+    CCY = CRF.ENT<AC.STE.CRF.CURRENCY>
+    IF NOT(CCY) THEN
+        CCY = CRF.ENT<AC.STE.CURRENCY>
+    END
+    IF CRF.ENT<AC.STE.ORIGINAL.CCY> THEN          ;* Converted from in ccy
+        CCY = CRF.ENT<AC.STE.ORIGINAL.CCY>
+    END
+    MKT = CRF.ENT<AC.STE.CURRENCY.MARKET>
+
+    EXCH.RATE = ""
+    IF CCY EQ LCCY THEN
+        FCY.AMT = ''
+        LCY.AMT = ''
+        IF NOT(LCY.AMT) THEN
+            IF CRF.ENT<AC.STE.ORIG.AMOUNT.LCY> THEN
+                LCY.AMT = CRF.ENT<AC.STE.ORIG.AMOUNT.LCY> * (OPPOSITE.SIGN)
+            END ELSE
+                LCY.AMT = CRF.ENT<AC.STE.AMOUNT.LCY> * (OPPOSITE.SIGN)
+            END
+        END
+    END ELSE
+        EXCH.RATE = CRF.ENT<AC.STE.EXCHANGE.RATE>
+        FCY.AMT = ''
+        LCY.AMT = ''
+        IF NOT(FCY.AMT) THEN
+            IF CRF.ENT<AC.STE.ORIGINAL.AMOUNT> THEN
+                FCY.AMT = CRF.ENT<AC.STE.ORIGINAL.AMOUNT> * (OPPOSITE.SIGN)
+                IF CRF.ENT<AC.STE.ORIGINAL.EXCH.RATE> THEN
+                    EXCH.RATE = CRF.ENT<AC.STE.ORIGINAL.EXCH.RATE>
+                END
+            END ELSE
+                FCY.AMT = CRF.ENT<AC.STE.AMOUNT.FCY> * (OPPOSITE.SIGN)
+            END
+            IF CRF.ENT<AC.STE.ORIG.AMOUNT.LCY> THEN
+                LCY.AMT = CRF.ENT<AC.STE.ORIG.AMOUNT.LCY>
+            END ELSE
+                LCY.AMT = CRF.ENT<AC.STE.AMOUNT.LCY> * (OPPOSITE.SIGN)
+            END
+        END
+        IF NOT(LCY.AMT) THEN
+            GOSUB LOCAL.EQUIV.CALC
+        END
+    END
+
+    CONSOL.REC<RE.CET.EXCHANGE.RATE> = EXCH.RATE
+
+    CONSOL.REC<RE.CET.TXN.REF> = CRF.ENT<AC.STE.OUR.REFERENCE>        ;* Default
+    IF CONSOL.REC<RE.CET.TXN.REF> = "" THEN       ;* No our ref
+        CONSOL.REC<RE.CET.TXN.REF> = CRF.ENT<AC.STE.TRANS.REFERENCE>  ;* Use this instead
+    END
+    CONSOL.REC<RE.CET.TXN.REF> = CONSOL.REC<RE.CET.TXN.REF>[';',1,1]
+    CONSOL.REC<RE.CET.TXN.REF> = CONSOL.REC<RE.CET.TXN.REF>['\',1,1]
+
+    CONSOL.REC<RE.CET.PRODUCT> = CRF.ENT<AC.STE.SYSTEM.ID>
+    CONSOL.REC<RE.CET.CURRENCY> = CCY
+    CONSOL.REC<RE.CET.CURRENCY.MARKET> = MKT
+    CONSOL.REC<RE.CET.TYPE> = CRF.ENT<AC.STE.CRF.TYPE>
+    CONSOL.REC<RE.CET.VALUE.DATE> = CRF.ENT<AC.STE.VALUE.DATE>
+    CONSOL.REC<RE.CET.MAT.DATE> = CRF.ENT<AC.STE.CRF.MAT.DATE>
+    IF CRF.ENT<AC.STE.CRF.PROD.CAT> NE '' THEN
+        CONSOL.REC<RE.CET.PRODUCT.CATEGORY> = CRF.ENT<AC.STE.CRF.PROD.CAT>
+    END ELSE
+        CONSOL.REC<RE.CET.PRODUCT.CATEGORY>= CRF.ENT<AC.STE.PRODUCT.CATEGORY>
+    END
+    CONSOL.REC<RE.CET.ACCOUNT.OFFICER> = CRF.ENT<AC.STE.ACCOUNT.OFFICER>
+    CONSOL.REC<RE.CET.CUSTOMER> = CRF.ENT<AC.STE.CUSTOMER.ID>
+
+    IF LCY.AMT LT 0 THEN
+        IF CRF.ENT<AC.STE.SUSPENSE.CATEGORY> EQ 'REV' THEN
+            IF CCY NE LCCY THEN
+                CONSOL.REC<RE.CET.FOREIGN.CR> = FCY.AMT * (-1)
+            END
+            CONSOL.REC<RE.CET.LOCAL.CR> = LCY.AMT * (-1)
+        END ELSE
+            CONSOL.REC<RE.CET.FOREIGN.DR> = FCY.AMT
+            CONSOL.REC<RE.CET.LOCAL.DR> = LCY.AMT
+        END
+    END ELSE
+        IF CRF.ENT<AC.STE.SUSPENSE.CATEGORY> EQ 'REV' THEN
+            IF CCY NE LCCY THEN
+                CONSOL.REC<RE.CET.FOREIGN.DR> = FCY.AMT * (-1)
+            END
+            CONSOL.REC<RE.CET.LOCAL.DR> = LCY.AMT * (-1)
+        END ELSE
+            CONSOL.REC<RE.CET.FOREIGN.CR> = FCY.AMT
+            CONSOL.REC<RE.CET.LOCAL.CR> = LCY.AMT
+        END
+    END
+    GOSUB DETERMINE.TXN.CODE  ;* Correct code for changes
+    CONSOL.REC<RE.CET.TXN.CODE> = CRF.TXN.CODE
+
+*--   Raise spec entries directly.
+    IF CRF.ENT<AC.STE.SYSTEM.ID>[1,2] MATCHES C$CRF.ONLINE.APPL THEN
+        GOSUB ADD.TO.SPEC.ENTRY
+        RETURN
+    END
+
+    CONSOL.REC.STORE<-1> = LOWER(CONSOL.REC)
+*
+
+    RETURN
+*
+
+*************************************************************************
+ADD.TO.SPEC.ENTRY:
+*=================
+
+* Some application moved to EB.CONTRACT.BALANCES like AC , MM etc
+* raise spec entries directly.So populate the details into seperate array
+* Later they are looped to raise spec entries.
+
+    IF CCY NE LCCY THEN
+        CRF.ENT<AC.STE.AMOUNT.FCY> = CONSOL.REC<RE.CET.FOREIGN.CR>
+    END
+    CRF.ENT<AC.STE.AMOUNT.LCY> = CONSOL.REC<RE.CET.LOCAL.CR>
+
+    IF LCY.AMT LT 0 THEN
+        IF CRF.ENT<AC.STE.SUSPENSE.CATEGORY> EQ 'REV' THEN
+            IF CCY NE LCCY THEN
+                CRF.ENT<AC.STE.AMOUNT.FCY> = CONSOL.REC<RE.CET.FOREIGN.CR>
+            END
+            CRF.ENT<AC.STE.AMOUNT.LCY> = CONSOL.REC<RE.CET.LOCAL.CR>
+        END ELSE
+            CRF.ENT<AC.STE.AMOUNT.FCY> = CONSOL.REC<RE.CET.FOREIGN.DR>
+            CRF.ENT<AC.STE.AMOUNT.LCY> = CONSOL.REC<RE.CET.LOCAL.DR>
+        END
+    END ELSE
+        IF CRF.ENT<AC.STE.SUSPENSE.CATEGORY> EQ 'REV' THEN
+            IF CCY NE LCCY THEN
+                CRF.ENT<AC.STE.AMOUNT.FCY> = CONSOL.REC<RE.CET.FOREIGN.DR>
+            END
+            CRF.ENT<AC.STE.AMOUNT.LCY> = CONSOL.REC<RE.CET.LOCAL.DR>
+        END ELSE
+            CRF.ENT<AC.STE.AMOUNT.FCY> = CONSOL.REC<RE.CET.FOREIGN.CR>
+            CRF.ENT<AC.STE.AMOUNT.LCY> = CONSOL.REC<RE.CET.LOCAL.CR>
+        END
+    END
+
+    CRF.ENT<AC.STE.BOOKING.DATE> = ''   ;* Booking date would be updated by EB.PROCESS.SUSPENSE
+
+    IF CRF.ENT<AC.STE.SUSPENSE.CATEGORY> EQ 'REV' THEN
+        CRF.ENT<AC.STE.SUSPENSE.CATEGORY> = ''
+    END
+
+    CRF.ENT<AC.STE.ACCOUNT.NUMBER> = ''
+    CRF.ENT<AC.STE.PL.CATEGORY> = ''
+
+    CRF.ENT<AC.STE.CRF.TXN.CODE> = CRF.TXN.CODE
+    RE.SPEC.ENTRIES<-1> = LOWER(CRF.ENT)
+
+    RETURN
+
+DETERMINE.TXN.CODE:
+*==================
+** For REVersal entries determine a meningfule transaction code
+*
+    BEGIN CASE
+        CASE CRF.ENT<AC.STE.SUSPENSE.CATEGORY> NE "REV"         ;* Use the code passed
+            CRF.TXN.CODE = CRF.ENT<AC.STE.CRF.TXN.CODE>
+        CASE TYPE[1,3] = "REV"
+            CRF.TXN.CODE = "REV"  ;* Reversal
+        CASE CURR.ENT<AC.STE.REVERSAL.MARKER> = 'R'   ;* < GB0100482
+            CRF.TXN.CODE = 'REV'
+            CURR.ENT<AC.STE.REVERSAL.MARKER> = ""     ;* > GB0100482
+        CASE 1          ;* Entry is removed
+            CRF.TXN.CODE = "FRP"  ;* Repayment
+    END CASE
+*
+    RETURN
+*
+*************************************************************************
+STORE.CRF.ENTRY.DETS:
+*===================
+** Store the CRF entries for checking against
+*
+    CRF.STORE.DATA = ""
+    CRF.STORE.FLDS = CRF.STORE.FLDS
+    LOOP REMOVE CRF.FLD FROM CRF.STORE.FLDS SETTING R$
+    WHILE CRF.FLD:R$
+        IF CRF.FLD = AC.STE.CURRENCY THEN
+            IF CRF.ENT<AC.STE.ORIGINAL.CCY> THEN
+                CRF.STORE.DATA := CRF.ENT<AC.STE.ORIGINAL.CCY>
+            END ELSE
+                CRF.STORE.DATA := CRF.ENT<CRF.FLD>
+            END
+        END ELSE
+            CRF.STORE.DATA := CRF.ENT<CRF.FLD>
+        END
+        IF R$ THEN
+            CRF.STORE.DATA := "*"
+        END
+    REPEAT
+*
+    RETURN
+*
+*------------------------------------------------------------------------
+*
+LOCAL.EQUIV.CALC:
+*
+    IF NOT(MKT) THEN
+        MKT = 1
+    END
+
+    LCY.AMT = ''
+    CALL MIDDLE.RATE.CONV.CHECK(FCY.AMT,CCY,EXCH.RATE,MKT,LCY.AMT,'','')
+    CALL EB.ROUND.AMOUNT(LCCY,LCY.AMT,'1','')
+
+    RETURN
+*
+*************************************************************************
+*
+ACCOUNT.VERIFY:
+*
+    IF (RUNNING.UNDER.BATCH AND NOT(GTSACTIVE)) OR (RUNNING.UNDER.BATCH AND R.SPF.SYSTEM<SPF.OP.MODE> = 'B') THEN
+        GOSUB BATCH.VERIFY
+
+    END ELSE
+
+        ICURR.NO = DCOUNT(R.NEW(V-9),@VM) + 1
+        CAL.TYP = TYPE
+
+        IF STORE.OVER THEN
+            CAL.TYP = 'SAO'
+        END
+
+        *Pass forward flag to block alert processing currently for forward entries
+
+        CAL.TYP<2> = "FORWARD"
+
+        CALL ACCOUNT.VERIFY(CURR.ENT,'',MAT R.ACCOUNT,ICURR.NO,CAL.TYP)
+
+    END
+
+    RETURN
+*
+*************************************************************************
+BATCH.VERIFY:
+
+    ACCNO = CURR.ENT<1,AC.STE.ACCOUNT.NUMBER>
+    V$TRANS = CURR.ENT<1,AC.STE.TRANSACTION.CODE>
+    TXN.REF = CURR.ENT<1,AC.STE.TRANS.REFERENCE>
+    ERR.MES = CURR.ENT<1,AC.STE.REVERSAL.MARKER>
+    TXN.CCY.MKT = CURR.ENT<1,AC.STE.CURRENCY.MARKET>
+
+    IF CURR.ENT<1,AC.STE.CURRENCY> EQ LCCY OR CURR.ENT<1,AC.STE.CURRENCY> EQ '' THEN
+        CAL.AMT = CURR.ENT<1,AC.STE.AMOUNT.LCY>
+        CAL.CCY = LCCY
+        IF CAL.AMT = '' THEN  ;* Some applications only populate AMOUNT.FCY
+            CAL.AMT = CURR.ENT<1,AC.STE.AMOUNT.FCY>
+        END
+    END ELSE
+        CAL.AMT = CURR.ENT<1,AC.STE.AMOUNT.FCY>
+        CAL.CCY = CURR.ENT<1,AC.STE.CURRENCY>
+    END
+
+    IF CAL.AMT GT 0 THEN
+        SIGN = 'C'
+    END ELSE
+        SIGN = 'D'
+    END
+
+    IF TYPE NE "SNP" THEN     ;* Only if not auto overrrides
+        CAL.TYPE = "SAO"      ;* Set for overrride processing
+    END ELSE
+        CAL.TYPE = TYPE
+    END
+
+*Pass forward flag to block alert processing currently for forward entries
+
+    CAL.TYPE<2> = "FORWARD"
+
+    YR.ENTRY = RAISE(CURR.ENT<1>)
+    CALL EOD.ACCOUNT.VERIFY(ACCNO,CAL.AMT,SIGN,V$TRANS,CAL.CCY,TXN.REF, CAL.TYPE,ERR.MES,'','',TXN.CCY.MKT,ACCOFR, YR.ENTRY)
+
+    IF CURR.ENT<1,AC.STE.ACCOUNT.OFFICER> = '' THEN
+        CURR.ENT<1,AC.STE.ACCOUNT.OFFICER> = ACCOFR
+    END
+
+    IF CURR.ENT<1,AC.STE.PRODUCT.CATEGORY> = '' THEN
+        CURR.ENT<1,AC.STE.PRODUCT.CATEGORY> = YR.ENTRY<AC.STE.PRODUCT.CATEGORY>
+    END
+
+* New int.acct format for MB done in EOD.ACCOUNT.VERIFY is updated in CURR.ENT array
+    CURR.ENT<1,AC.STE.ACCOUNT.NUMBER> = ACCNO
+
+* If an override is encountered when in SNP mode, abort the transaction.
+    IF ERR.MES AND TYPE = "SNP" THEN
+        TEXT = ERR.MES
+    END ELSE
+        GOSUB OVER.ID.TO.MSG
+        CURR.ENT<1,AC.STE.OVERRIDE> = LOWER(LOWER(ERR.MES))
+        R.NEW(V-9)<1,-1> = LOWER(ERR.MES)
+    END
+
+    RETURN
+*************************************************************************
+*
+PROCESS.OVERRIDE:
+*
+    IF EB.ACCOUNTING THEN
+
+        * Check if the net amount for a account with multiple forward
+        * entries on  it for a particular date is less than zero.
+        * If so, only then check for cash flow overdraft message is
+        * produced.
+        IF CHECK.FLAG THEN
+            ACCNO = '' ; ACC.POS = '' ; ACC.AMT = ''
+            VAL.DATE = '' ; ACC.VAL = ''
+            IF ACCT.ARRAY THEN
+                ACCNO = CURR.ENT<AC.STE.ACCOUNT.NUMBER>
+                LOCATE ACCNO IN SUB.ACCS<1> SETTING POS THEN          ;* Don't set override for sub accounts
+                    OVERRIDE = ''
+                    RETURN
+                END
+                VAL.DATE = CURR.ENT<AC.STE.VALUE.DATE>
+                ACC.VAL = ACCNO:'.':VAL.DATE
+                LOCATE ACC.VAL IN ACCT.ARRAY<1,1> SETTING ACC.POS THEN
+                    ACC.AMT = ACCT.ARRAY<2,ACC.POS>
+                END
+                IF ACC.AMT GE 0 THEN
+                    OVERRIDE = ''
+                    RETURN
+                END
+            END
+        END
+
+        ICURR.NO = DCOUNT(R.NEW(V-9),VM) + 1
+        *
+        TEXT = OVERRIDE
+        *
+        BEGIN CASE
+
+            CASE TYPE EQ 'SNP'
+
+                START.BACKOUT = 1
+
+            CASE (RUNNING.UNDER.BATCH AND NOT(GTSACTIVE)) OR STORE.OVER
+                *If text is ID, not actual message
+                ID.TEXT = FIELD(TEXT,FM,1)
+                DATA.TEXT = FIELD(TEXT,FM,2)
+                *Extract expanded message from OVERRIDE table
+                FULL.MESSAGE = ''
+                R.OVERRIDE = ''
+                YERR = ''
+                CALL CACHE.READ('F.OVERRIDE',ID.TEXT,R.OVERRIDE,YERR)
+                FULL.MESSAGE = R.OVERRIDE<EB.OR.MESSAGE, 1, 1>
+                *If expanded message exists, then assign it to text, else, original TEXT is expanded mess
+                IF FULL.MESSAGE THEN
+                    TEXT = ID.TEXT:VM:FULL.MESSAGE:FM:DATA.TEXT
+                END
+                CALL TXT(TEXT)
+                R.NEW(V-9)<1,ICURR.NO> = TEXT
+                TEXT = ''
+                ICURR.NO += 1
+
+            CASE 1
+
+                CALL STORE.OVERRIDE(ICURR.NO)
+                IF TEXT = "NO" THEN         ;* Abandon ship
+                    GOTO PROGRAM.ABORT
+                END
+
+        END CASE
+
+        IF TEXT <> 'NO' THEN
+            YSTMT.CURR.NO = DCOUNT(CURR.ENT<AC.STE.OVERRIDE>,VM)
+            YSTMT.CURR.NO += 1
+            CURR.ENT<AC.STE.OVERRIDE,YSTMT.CURR.NO> = R.NEW(V-9)<1,ICURR.NO-1>
+            IF TYPE <> "SNP" THEN
+                TEXT = ''
+            END
+        END
+
+    END
+
+    RETURN
+*
+*************************************************************************
+*
+GET.COMPANY:
+*
+* Load the correct company for the current account being processed.
+* If it's a CRF only entry, ie no account number, then it's the sign on
+* company.
+*
+
+    BEGIN CASE
+
+        CASE BRANCH.LIST NE '' AND NUM(ACC.ID) AND ACC.ID
+            IF LEN(ACC.ID) = R.INTERCO.PARAMETER<ST.ICP.ACCOUNT.NO.LENGTH> THEN
+                BRANCH = ACC.ID[BRANCH.POS<1>,BRANCH.POS<2>]
+                FIND BRANCH IN BRANCH.LIST SETTING BFV,BMV,BSV THEN
+                CHECK.ACC.MNE = BRANCH.MNE<2,BMV>
+                CHECK.ACC.COMPANY = BRANCH.MNE<3,BMV>
+            END
+        END ELSE
+            CHECK.ACC.MNE = BRANCH.MNE<2,1>
+            CHECK.ACC.COMPANY = BRANCH.MNE<3,1>
+        END
+
+    CASE ACC.ID AND CURR.ENT  ;* Use the company already defined in CURR.ENT
+        CHECK.ACC.COMPANY = CURR.ENT<AC.STE.COMPANY.CODE>
+        YERR = '' ; WK.REC = ''
+        CALL CACHE.READ('F.COMPANY',CHECK.ACC.COMPANY,WK.REC,YERR)
+        CHECK.ACC.MNE = WK.REC<EB.COM.MNEMONIC>
+
+    CASE ACC.ID     ;* No CURR.ENT so read the account to get the company.
+        R.ENTRY.ACCOUNT = ""
+        CALL F.READ("F.ACCOUNT",ACC.ID,R.ENTRY.ACCOUNT,F.ACCOUNT,'')
+        CHECK.ACC.COMPANY = R.ENTRY.ACCOUNT<AC.CO.CODE>
+        YERR = '' ; WK.REC = ''
+        CALL CACHE.READ('F.COMPANY',CHECK.ACC.COMPANY,WK.REC,YERR)
+        CHECK.ACC.MNE = WK.REC<EB.COM.MNEMONIC>
+
+    CASE 1          ;* Should be spec entry.
+        CHECK.ACC.MNE = ORIG.LEAD.MNE
+        CHECK.ACC.COMPANY = ORIG.ACC.COMPANY
+
+    END CASE
+
+    IF CHECK.ACC.MNE NE CURRENT.ACC.MNE THEN
+        * There is a change of company; load the new company, set the company id and mnemonic.
+        CURRENT.ACC.COMPANY = CHECK.ACC.COMPANY
+        CURRENT.ACC.MNE = CHECK.ACC.MNE
+        CALL LOAD.COMPANY(CURRENT.ACC.COMPANY)
+    END
+
+    RETURN
+*
+*************************************************************************
+*
+OPEN.ACCOUNT:
+*
+    IF NUM(ACC.ID) THEN
+        E = 'MISSING RECORD ':ACC.ID:' FROM ACCOUNT FILE'
+        GOSUB FATAL.ERROR
+    END
+
+    CALL INT.ACC.OPEN(ACC.ID,RET)
+    IF RET NE 0 THEN
+        E = 'MISSING RECORD ':ACC.ID:' FROM ACCOUNT FILE - UNABLE TO CREATE'
+        GOSUB FATAL.ERROR
+    END
+    CALL F.MATREAD(F.ACCOUNT.NAME,ACC.ID,MAT R.ACCOUNT, AC.AUDIT.DATE.TIME,F.ACCOUNT,E)
+    IF E THEN
+        E = 'MISSING RECORD ':ACC.ID:' FROM ACCOUNT FILE'
+        GOSUB FATAL.ERROR
+    END
+    GOSUB CHECK.SUB.ACCOUNT
+    GOSUB READ.LOCK.ECB
+    RETURN
+*
+*************************************************************************
+CHECK.SUB.ACCOUNT:
+******************
+
+    IF R.ACCOUNT(AC.ALL.IN.ONE.PRODUCT) = "" AND (R.ACCOUNT(AC.MASTER.ACCOUNT) OR R.ACCOUNT(AC.MAX.SUB.ACCOUNT)) THEN
+        LOCATE ACC.ID IN SUB.ACCS<1> SETTING POS ELSE
+            SUB.ACCS<POS> = ACC.ID
+        END
+    END
+
+    RETURN
+
+
+*************************************************************************
+*
+LOAD.ORIG.COMPANY:
+*
+* Reload origional lead company for the transaction
+*
+    IF CURRENT.ACC.MNE NE ORIG.LEAD.MNE THEN
+        CURRENT.ACC.MNE = ORIG.LEAD.MNE
+        CURRENT.ACC.COMPANY = ORIG.LEAD.COMPANY
+        CALL LOAD.COMPANY(ORIG.LEAD.COMPANY)
+    END
+
+    RETURN
+*
+**************************************************************************
+
+RESTORE.ORIG.COMPANY:
+*
+* Reload real original company for the transaction
+*
+    IF ID.COMPANY NE ORIG.ACC.COMPANY THEN
+        CALL LOAD.COMPANY(ORIG.ACC.COMPANY)
+    END
+
+    RETURN
+*
+*************************************************************************
+*
+PROCESS.CONSOL.SPEC:
+
+*--   Populate spec and self balancing entries.
+    CALL EB.PROCESS.SUSPENSE(RE.SPEC.ENTRIES)
+
+
+*--   Stamp entries
+    CALL ALLOCATE.ENTRIES(RE.SPEC.ENTRIES,ENTRYID.LIST,'','','')
+
+*--   Raise spec entries.
+    IDX = 0
+    LOOP
+        IDX += 1
+        CURR.ENT = RAISE(RE.SPEC.ENTRIES<IDX>)
+    WHILE CURR.ENT DO
+        STMT.ID = ENTRYID.LIST<1,IDX>
+        GOSUB ACCOUNTING.SUBRTN
+        CALL EB.ENTRY.REC.UPDATE(STMT.ID, CURR.ENT, 'R')
+    REPEAT
+
+    RETURN
+*
+*************************************************************************
+*
+OPEN.STMT.FILE:
+*
+    F.STMT.ENTRY.NAME = 'F.STMT.ENTRY' ; F.STMT.ENTRY = ''
+    CALL OPF(F.STMT.ENTRY.NAME,F.STMT.ENTRY)
+    F.STMT.ENTRY.DETAIL.NAME = "F.STMT.ENTRY.DETAIL"
+    F.STMT.ENTRY.DETAIL = ""
+    CALL OPF(F.STMT.ENTRY.DETAIL.NAME, F.STMT.ENTRY.DETAIL)
+    RETURN
+*
+*************************************************************************
+*
+OPEN.FWD.ENT.FILE:
+*
+    F.ACCT.ENT.FWD.NAME = 'F.ACCT.ENT.FWD' ; F.ACCT.ENT.FWD = ''
+    CALL OPF(F.ACCT.ENT.FWD.NAME,F.ACCT.ENT.FWD)
+
+    RETURN
+*
+*************************************************************************
+*
+OPEN.TRANS.FWD.FILE:
+*
+    F.TRANS.FWD.NAME = 'F.TRANS.FWD' ; F.TRANS.FWD = ''
+    CALL OPF(F.TRANS.FWD.NAME,F.TRANS.FWD)
+
+    RETURN
+*
+*************************************************************************
+*
+OPEN.HLD.FILE:
+*
+    F.FWD.ENTRY.HOLD.NAME = 'F.FWD.ENTRY.HOLD' ; F.FWD.ENTRY.HOLD = ''
+    CALL OPF(F.FWD.ENTRY.HOLD.NAME,F.FWD.ENTRY.HOLD)
+
+    RETURN
+*
+*************************************************************************
+*
+OPEN.ACC.FILE:
+*
+    F.ACCOUNT.NAME = 'F.ACCOUNT' ; F.ACCOUNT = ''
+    CALL OPF(F.ACCOUNT.NAME,F.ACCOUNT)
+
+    RETURN
+*
+*************************************************************************
+*
+FORMAT.ENTRY:
+*
+* Convert from the old FWD.ENTRY layout to the STMT.ENTRY layout entries
+* from the R.MULTI.ENTRY array. Unless called from EB.ACCOUNTING.
+*
+
+    IF NOT(EB.ACCOUNTING) THEN
+        TEMP.ENT = CURR.ENT
+        CURR.ENT = ''
+        CURR.ENT<AC.STE.ACCOUNT.NUMBER> = TEMP.ENT<AC.FWD.ACCOUNT.NUMBER>
+        CURR.ENT<AC.STE.COMPANY.CODE> = TEMP.ENT<AC.FWD.COMPANY.CODE>
+        CURR.ENT<AC.STE.TRANSACTION.CODE> = TEMP.ENT<AC.FWD.TRANSACTION.CODE>
+        CURR.ENT<AC.STE.THEIR.REFERENCE> = TEMP.ENT<AC.FWD.THEIR.REFERENCE>
+        CURR.ENT<AC.STE.NARRATIVE> = TEMP.ENT<AC.FWD.SHORT.NARRATIVE>
+        CURR.ENT<AC.STE.CUSTOMER.ID> = TEMP.ENT<AC.FWD.CUSTOMER.ID>
+        CURR.ENT<AC.STE.VALUE.DATE> = TEMP.ENT<AC.FWD.FUTURE.BOOK.DATE>
+        CURR.ENT<AC.STE.CURRENCY> = TEMP.ENT<AC.FWD.CURRENCY>
+        CURR.ENT<AC.STE.OUR.REFERENCE> = TEMP.ENT<AC.FWD.OUR.REFERENCE>
+        CURR.ENT<AC.STE.DEPARTMENT.CODE> = R.USER<EB.USE.DEPARTMENT.CODE>
+        CURR.ENT<AC.STE.SYSTEM.ID> = PGM
+        CURR.ENT<AC.STE.BOOKING.DATE> = TODAY
+        CURR.ENT<AC.STE.STMT.NO> = ''
+        CURR.ENT<AC.STE.OVERRIDE> = ''
+        IF CURR.ENT<AC.STE.CURRENCY> EQ LCCY THEN
+            CURR.ENT<AC.STE.AMOUNT.LCY> = TEMP.ENT<AC.FWD.AMOUNT.FCY>
+        END ELSE
+            CURR.ENT<AC.STE.AMOUNT.FCY> = TEMP.ENT<AC.FWD.AMOUNT.FCY>
+        END
+        * Set the account id, used by GET.COMPANY.
+        ACC.ID = CURR.ENT<AC.STE.ACCOUNT.NUMBER>
+    END ELSE        ;* Calculate the Local equiv if not present
+        IF CURR.ENT<AC.STE.CURRENCY> NE LCCY AND CURR.ENT<AC.STE.AMOUNT.LCY> = "" THEN
+            CCY = CURR.ENT<AC.STE.CURRENCY>
+            MKT = CURR.ENT<AC.STE.CURRENCY.MARKET>
+            FCY.AMT = CURR.ENT<AC.STE.AMOUNT.FCY>
+            EXCH.RATE = ""
+            GOSUB LOCAL.EQUIV.CALC
+            CURR.ENT<AC.STE.AMOUNT.LCY> = LCY.AMT
+            CURR.ENT<AC.STE.EXCHANGE.RATE> = EXCH.RATE
+        END
+        ACC.ID = CURR.ENT<AC.STE.ACCOUNT.NUMBER>
+        ACCOUNT.COMPANY = ORIG.ACC.COMPANY
+        IF ACC.ID THEN        ;* It will be in cache anyway
+            * Set the company for the entry from the accounts company.
+            R.ENTRY.ACCOUNT = ""
+            CALL F.READ("F.ACCOUNT",ACC.ID,R.ENTRY.ACCOUNT,F.ACCOUNT,'')
+            IF R.ENTRY.ACCOUNT<AC.CO.CODE> THEN
+                ACCOUNT.COMPANY = R.ENTRY.ACCOUNT<AC.CO.CODE>
+            END
+            CURR.ENT<AC.STE.COMPANY.CODE> = ACCOUNT.COMPANY
+        END
+    END
+
+    GOSUB GET.COMPANY         ;* Load correct company
+*
+    IF ACCOUNT.COMPANY NE ORIG.ACC.COMPANY THEN
+        CURR.ENT<AC.STE.TRANS.REFERENCE> = ID.NEW:'\':ORIG.ACC.MNE
+    END ELSE
+        CURR.ENT<AC.STE.TRANS.REFERENCE> = ID.NEW
+    END
+
+    IF NOT(CURR.ENT<AC.STE.BOOKING.DATE>) THEN
+        CURR.ENT<AC.STE.BOOKING.DATE> = TODAY
+    END
+*
+* If value date is a number (ie. call/notice deals) then make it today
+*
+    IF LEN(CURR.ENT<AC.STE.VALUE.DATE>) NE 8 THEN
+        CURR.ENT<AC.STE.VALUE.DATE> = TODAY
+    END
+
+    CURR.ENT<AC.STE.RECORD.STATUS> = ''
+    CURR.ENT<AC.STE.CURR.NO> = '1'
+    CURR.ENT<AC.STE.INPUTTER> = TNO:'_':OPERATOR
+    X = OCONV(DATE(),'D-')
+    TIME.STAMP = TIMEDATE()
+    X = X[9,2]:X[1,2]:X[4,2]:TIME.STAMP[1,2]:TIME.STAMP[4,2]
+    CURR.ENT<AC.STE.DATE.TIME> = X
+    CURR.ENT<AC.STE.AUTHORISER> = TNO:'_':OPERATOR
+*
+    GOSUB LOAD.ORIG.COMPANY
+
+    RETURN
+*
+*************************************************************************
+*
+* The array of accounts and its net amount for the incoming entries
+* is build up here on a particular value.date.
+
+BUILD.ACCT.ARRAY:
+    ARR.POS = ''
+    IF R.MULTI.ENTRY<ENT.AF,AC.STE.ACCOUNT.NUMBER> <> "" AND R.MULTI.ENTRY<ENT.AF,AC.STE.VALUE.DATE> THEN
+        ENT.ACC = R.MULTI.ENTRY<ENT.AF,AC.STE.ACCOUNT.NUMBER>
+        ENT.VAL.DATE = R.MULTI.ENTRY<ENT.AF,AC.STE.VALUE.DATE>
+        IF R.MULTI.ENTRY<ENT.AF,AC.STE.AMOUNT.FCY> = "" THEN
+            ENT.AMT = R.MULTI.ENTRY<ENT.AF,AC.STE.AMOUNT.LCY>
+        END ELSE
+            ENT.AMT = R.MULTI.ENTRY<ENT.AF,AC.STE.AMOUNT.FCY>
+        END
+        ENT.ACC.DATE = ENT.ACC:'.':ENT.VAL.DATE
+        LOCATE ENT.ACC.DATE IN ACCT.ARRAY<1,1> SETTING ARR.POS THEN
+            ACCT.ARRAY<2,ARR.POS> += ENT.AMT
+        END ELSE
+            ACCT.ARRAY<1,-1> = ENT.ACC.DATE
+            ACCT.ARRAY<2,-1> = ENT.AMT
+        END
+    END
+    RETURN
+*************************************************************************
+CALL.GET.CREDIT.CHECK:
+*=====================
+*
+    OVERRIDE="" ; AVAIL.CHECK="" ; R.ACCT.GRP.COND= ""  ; LOCKED.WITH.LIMIT = ''
+    AVAIL.BAL.UPD = ""
+    LOCK.INC.MVMT = ""
+    CALL GET.CREDIT.CHECK(AVAIL.CHECK,LOCKED.WITH.LIMIT, MAT R.ACCOUNT, R.ACCT.GRP.COND,AVAIL.BAL.UPD,LOCK.INC.MVMT)  ;* extra argument for locked.with.limit
+    RETURN
+*
+*************************************************************************
+BUILD.CASH.POOL.ARRAY:
+*=====================
+*
+*Update pool array with debit amount*
+*-----------------------------------*
+*
+    REVERSAL = ""
+    IF REV.IND OR TYPE = 'REV' OR TYPE = 'REV.AUT' THEN
+        REVERSAL = 1
+    END
+
+    POOL.UPDATE=""
+    IF AVL.UPD THEN
+        GROUP.ID = R.ACCOUNT(AC.SB.GROUP.ID)
+        LOCATE GROUP.ID IN GROUP.ARRAY<1> BY "AL" SETTING POS THEN
+            GOSUB PROCESS.GROUP
+        END ELSE
+            GOSUB PROCESS.POOL
+        END
+    END
+    RETURN
+*
+****************************************************************************************
+PROCESS.GROUP:
+*
+*Sort from highest to lowest debit*
+*---------------------------------*
+*
+    UPDATE.POOL=""
+    NO.POOL=DCOUNT(POOL.ARRAY,FM)
+    NO.POOL+=1
+    FOR POOL.CNT=POS TO NO.POOL
+        IF POOL.ARRAY<POOL.CNT> THEN
+            IF GROUP.ID EQ POOL.ARRAY<POS,1> THEN
+                IF CALL.AMT > POOL.ARRAY<1,4> THEN
+                    POOL.ARRAY=INSERT(POOL.ARRAY,POOL.CNT,0,0,GROUP.ID)
+                    GROUP.ARRAY=INSERT(GROUP.ARRAY,POOL.CNT,0,0,GROUP.ID)
+                    POOL.ARRAY<POOL.CNT,2>=ACC.ID
+                    POOL.ARRAY<POOL.CNT,3>=AF.DATE
+                    POOL.ARRAY<POOL.CNT,4>=CALL.AMT
+                    POOL.ARRAY<POOL.CNT,5>=POOL.POS
+                    IF REVERSAL THEN
+                        POOL.ARRAY<POOL.CNT,6> = 'REV'
+                    END
+                    IF TYPE = 'DEL' THEN
+                        POOL.ARRAY<POOL.CNT,7> = 'DEL'
+                    END
+                    UPDATE.POOL=1 ; POOL.CNT=NO.POOL
+                END
+            END ELSE
+                NEW.POOL.CNT=POOL.CNT
+                POOL.CNT=NO.POOL
+            END
+        END ELSE
+            NEW.POOL.CNT=POOL.CNT
+        END
+    NEXT POOL.CNT
+*
+    IF NOT(UPDATE.POOL) THEN
+        POOL.ARRAY=INSERT(POOL.ARRAY,NEW.POOL.CNT,0,0,GROUP.ID)
+        GROUP.ARRAY=INSERT(GROUP.ARRAY,NEW.POOL.CNT,0,0,GROUP.ID)
+        POOL.ARRAY<NEW.POOL.CNT,2>=ACC.ID
+        POOL.ARRAY<NEW.POOL.CNT,3>=AF.DATE
+        POOL.ARRAY<NEW.POOL.CNT,4>=CALL.AMT
+        POOL.ARRAY<NEW.POOL.CNT,5>=POOL.POS
+        IF REVERSAL THEN
+            POOL.ARRAY<POOL.CNT,6> = 'REV'
+        END
+        IF TYPE = 'DEL' THEN
+            POOL.ARRAY<POOL.CNT,7> = 'DEL'
+        END
+    END
+    RETURN
+*
+***************************************************************************
+PROCESS.POOL:
+
+    IF POOL.ARRAY THEN
+        EXT.FLAG=1
+        POOL.ARRAY=INSERT(POOL.ARRAY,POS,0,0,GROUP.ID)
+        GROUP.ARRAY=INSERT(GROUP.ARRAY,POS,0,0,GROUP.ID)
+        POOL.ARRAY<POS,2>=ACC.ID
+        POOL.ARRAY<POS,3>=AF.DATE
+        POOL.ARRAY<POS,4>=CALL.AMT
+        POOL.ARRAY<POS,5>=POOL.POS
+        IF REVERSAL THEN
+            POOL.ARRAY<POS,6> = 'REV'
+        END
+        IF TYPE = 'DEL' THEN
+            POOL.ARRAY<POS,7> = 'DEL'
+        END
+    END ELSE
+        POOL.ARRAY<1,1>=GROUP.ID
+        POOL.ARRAY<1,2>=ACC.ID
+        POOL.ARRAY<1,3>=AF.DATE
+        POOL.ARRAY<1,4>=CALL.AMT
+        POOL.ARRAY<1,5>=POOL.POS
+        IF REVERSAL THEN
+            POOL.ARRAY<POS,6> = 'REV'
+        END
+        IF TYPE = 'DEL' THEN
+            POOL.ARRAY<POS,7> = 'DEL'
+        END
+        GROUP.ARRAY<1,1>=GROUP.ID
+    END
+
+    RETURN
+*
+*************************************************************************
+PROCESS.AVAIL.OVERRIDE:
+*---------------------*
+*
+* If some override generated by AVAIL.CASH.POOL.ACCUM then they should be displayed
+* and not the override at account level
+    OVERRIDE.MSG = ""
+    IF OVERRIDE THEN
+        OVERRIDE.MSG = OVERRIDE         ;* change the variable OVER.MSG to OVERRIDE.MSG
+    END
+    IF OVERRIDE.MSG AND NOT(START.BACKOUT) THEN
+        OVERRIDE=""
+        NO.OVERRIDE=DCOUNT(OVERRIDE.MSG,@FM)      ;*Number of overrides...
+        FOR OVER.CNT=1 TO NO.OVERRIDE
+            OVERRIDE = RAISE (OVERRIDE.MSG<OVER.CNT>)       ;* make ove prcessing standard
+            IF OVERRIDE NE "" THEN
+                GOSUB PROCESS.OVERRIDE
+            END
+        NEXT OVER.CNT
+    END
+    RETURN
+*
+*************************************************************************
+CHECK.SINGLE.ACCOUNT:
+* If all transactions relate to only one account and that account
+* forms part of a group shared balance then the Group override should be
+* raised
+
+    CNT.ENT = DCOUNT(POOL.ARRAY,FM)
+    DIFF.ACCOUNT = ""
+    FIRST.ACCOUNT = ""
+    FIRST.ACCOUNT = POOL.ARRAY<1,2>
+    FOR X = 1 TO CNT.ENT
+        IF FIRST.ACCOUNT <> POOL.ARRAY<CNT.ENT,2> THEN
+            DIFF.ACCOUNT = 1
+        END
+    NEXT X
+    IF DIFF.ACCOUNT = "" THEN
+        EXT.FLAG = 1
+    END
+    RETURN
+*************************************************************************
+
+
+OVER.ID.TO.MSG:
+*-------------
+* The override messages are changed to ID and hence the respective messages from
+* the OVERRIDE application need to be stored in the YR.STMT record.
+
+    ERR.COUNT = COUNT(ERR.MES,@FM) + (ERR.MES # "")         ;* Number of overrides
+    SAVE.TEXT = TEXT
+    FOR YOR.NO = 1 TO ERR.COUNT
+        TEXT = RAISE(ERR.MES<YOR.NO>)
+        CALL EB.BUILD.OVERRIDE.TEXT
+        CALL TXT(TEXT)
+        YSUSP = ''
+        ERR.MES<YOR.NO> = TEXT
+    NEXT YOR.NO
+    TEXT = SAVE.TEXT
+    RETURN
+*****************************************************************************************
+
+WRITE.ECB:
+
+*map cash flow fields with ECB
+    CALL AccountService.setAvailableBalanceDetails(CONTRACT.DETAILS, AC.AVAIL.BAL.DET ,responseDetails)
+
+* Call the generic routine to write updated ECB record.
+    CALL EB.WRITE.CONTRACT.BALANCES(ACCOUNT.ID, CONTRACT.DETAILS)
+
+    RETURN
+*************************************************************************
+READ.LOCK.ECB:
+*--------
+* Read or Lock ECB for update by calling generic routine for ECB.
+*--     lock to have correct balances
+
+    ACCOUNT.ID = ACC.ID
+
+    GOSUB CHECK.HVT.ACCOUNT ; *Check for HVT account and populate contract bal id
+
+    CONTRACT.DETAILS = ''
+    YERR = ''
+    RECORD.LOCK='YES'
+    CALL EB.READ.CONTRACT.BALANCES(ACCOUNT.ID, CONTRACT.DETAILS, YERR, RECORD.LOCK)
+
+    RETURN
+************************************************************************
+RELEASE.ECB:
+    CALL F.RELEASE('F.EB.CONTRACT.BALANCES',ACCOUNT.ID,'F.EB.CONTRACT.BALANCES')
+    RETURN
+************************************************************************
+FATAL.ERROR:
+*
+    TEXT = E ; CALL FATAL.ERROR('FWD.ACCOUNTING')
+*
+*************************************************************************
+*
+PROGRAM.ABORT:
+*
+    GOSUB LOAD.ORIG.COMPANY
+    RETURN TO PROGRAM.ABORT
+*
+*************************************************************************
+
+*** <region name= CHECK.HVT.ACCOUNT>
+CHECK.HVT.ACCOUNT:
+*** <desc>Check for HVT account and populate contract bal id </desc>
+
+    IF R.ACCOUNT(AC.HVT.FLAG) EQ 'YES' AND HVT.SUFF.ID THEN
+
+        ACCOUNT.ID := HVT.SUFF.ID ;* Append the suffixed part of HVT account
+        CURR.ENT<AC.STE.CONTRACT.BAL.ID> = FIELD(CURR.ENT<AC.STE.CONTRACT.BAL.ID>,'HVT',1)
+        CURR.ENT<AC.STE.CONTRACT.BAL.ID> :='HVT':ACCOUNT.ID
+        PASSED.INFO =''
+        CALL AC.HVT.TRIGGER.UPDATE(ACCOUNT.ID,'ADD',PASSED.INFO, '')
+    END
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+    END
+

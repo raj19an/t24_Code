@@ -1,0 +1,633 @@
+* Version 8 26/02/01  GLOBUS Release No. G11.2.00 28/03/01
+*-----------------------------------------------------------------------------
+* <Rating>-13</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE FD.EOD.REPLACE.ORDER(CONTRACT.ID)
+*
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.FD.FID.ORDER
+    $INSERT I_F.FD.BALANCES
+    $INSERT I_F.FD.FIDUCIARY
+    $INSERT I_F.FD.POOL.GROUP
+    $INSERT I_F.ACCOUNT
+    $INSERT I_F.CUSTOMER
+    $INSERT I_F.FD.TXN.CODES
+    $INSERT I_F.FD.PARAMETER
+    $INSERT I_FID.COMMON
+    $INSERT I_F.FD.SCHEDULES
+    $INSERT I_FD.ACCT.DATA
+    $INSERT I_FD.EOD.REPLACE.ORDER.COMMON
+*
+* This routine will select the order file with some content in the
+** REPLACE.ORDER field. It will them try to replace the order specified
+** with the new order. Several steps must be taken. These are :-
+** 1) Reverse the old order, including all accounting entries to date
+**    (it is currently not possible to reverse a NOTICE contract where the
+**    principal has been changed or an interest payment has been made).
+**    This will generate the appropriate entries, an advice, an write the
+**    order to history.
+** 2) Raise the appropriate accounting entries for the new order and
+**    generate the advices required.
+** 3) Update the FD.POOL.GROUP record with the the new order
+** 4) Update the FD.FIDUCIARY record with the new order number and details
+** 5) Regenerate the Schedules for the placement to include the new order
+*
+** Note that the amount, currency, value date and maturity date must
+** be the same on both orders. If not an exception message will be raised
+*
+**
+** 27/09/96 - GB9601361
+**            Store the local equivalent details from the balances record when
+**            the original order is being reversed, otherwise the
+**            exchange rate is set to zero on the reversal entry.
+*
+** 12/11/96 - GB9601571
+**            Call FD.ORDER.FWD.ACCT with the correct number of arguments
+*
+** 26/02/97 - GB9700236
+**            Store the running total of local equivalents for the replaced
+**            order, force adjsutment for the new order
+*
+* 19/07/00 - GB0001859
+*            a) Input a FD.FID.ORDER
+*            b) Input another order with fld. 70 (REPLACE ORDER) = id of first order
+*            c) Reverse the placement then reverse order
+*            d) Run eod and crashes because FD.POOL.GROUP missing
+*
+* 20/10/00 - GB0002713
+*            Interest payment dates for call fiduciary didn't take
+*            care of holidays
+*
+* 13/12/00 - GB0002123
+*            Interests were not computed for an order done in replacement of an other
+*
+* 01/06/01 - GLOBUS_EN_10000145                                        *
+*            Now Includes FIXED Fiduciairy with RENEWALS.TYPE = NONE   *
+*            in FD.ORDER.MATURITY for the application                  *
+*            FD.PREPARE.RENEWALS                                       *
+*                                                                      *
+*                                                                      *
+*                                                                      *
+* 23/05/02 - EN_10000730
+*            Multi Threading this job
+*            Code for selecting the FD order records is moved to
+*            FD.EOD.REPLACE.ORDER
+*            C$NEW.ORDER holds the Fiduciary order id from the selected list
+*
+* 25 Feb 2003 - GLOBUS_CI_10007032
+*            Changes made so as to generate the
+*            Statement entries correctly after replacing
+*            a Fiduciary Order with a new Order.
+*
+* 16/03/05 - EN_10002456
+*            Non Stop processing for FD
+*
+* 27/05/08 - BG_100018550
+*            reduce compiler ratings
+*
+************************************************************************
+    GOSUB PROCESS.REPLACEMENTS
+*
+    RETURN
+*
+*------------------------------------------------------------------------
+PROCESS.REPLACEMENTS:
+*====================
+*
+    C$NEW.ORDER = CONTRACT.ID
+*
+    CALL NS.CONTRACT.CHECK(C$NEW.ORDER, NS.CONTRACT)        ;* EN_10002456 S
+    IF NS.CONTRACT THEN
+        RETURN      ;* EN_10002456 E
+    END   ;* BG_100018550 S/E
+    IF C$NEW.ORDER THEN
+        GOSUB READ.ORDER.RECS ;* Read the new and old
+        GOSUB VALIDATE.REPLACEMENT      ;* Check that the details still match
+        IF YERR THEN
+            GOSUB EXCEPTION.MSG
+        END ELSE
+            GOSUB READ.PLACEMENT
+            GOSUB SET.UP.NEW.ORDER      ;* Update Order with the old details
+            GOSUB REVERSE.OLD.ORDER     ;* Delete, set accounting and delivery
+            GOSUB UPDATE.POOLING        ;* Update FD.POOL.GROUP
+            GOSUB UPDATE.PLACEMENT      ;* Update FD.FIDUCIARY
+            GOSUB UPDATE.NEW.ORDER
+            GOSUB UPDATE.SCHEDULES      ;* Update schedules if required for COMM/CHG
+        END
+    END
+*
+    RETURN
+*
+*------------------------------------------------------------------------
+READ.ORDER.RECS:
+*===============
+** This will read the NEW.ORDER record, and the OLD.ORDER.RECORD, and also
+** the associated FD.BALANCES records.
+    YERR = ""
+    CALL F.MATREAD("F.FD.FID.ORDER",C$NEW.ORDER, MAT R.NEW.ORDER, FD.ORD.AUDIT.DATE.TIME, F.FD.FID.ORDER, YERR)
+    CALL F.MATREAD("F.FD.BALANCES",C$NEW.ORDER, MAT R.NEW.BALANCES, FD.BAL.ENTRY.IDS, F.FD.BALANCES, "")
+    MAT R.NEW.ORDER.ORIG = MAT R.NEW.ORDER        ;* Store for History write
+*
+    OLD.ORDER = R.NEW.ORDER(FD.ORD.REPLACE.ORDER)
+    YERR = ""
+    CALL F.MATREAD("F.FD.FID.ORDER", OLD.ORDER, MAT R.OLD.ORDER, FD.ORD.AUDIT.DATE.TIME, F.FD.FID.ORDER, YERR)
+    CALL F.MATREAD("F.FD.BALANCES", OLD.ORDER, MAT R.OLD.BALANCES, FD.BAL.ENTRY.IDS, F.FD.BALANCES, "")
+*
+    POOL.GROUP.ID = R.OLD.ORDER(FD.ORD.POOLED.GROUP)
+    POOL.GROUP.REC = "" ; YERR = ""
+    IF POOL.GROUP.ID THEN     ;* GB0001859 S
+        CALL F.READ("F.FD.POOL.GROUP", POOL.GROUP.ID, POOL.GROUP.REC, F.FD.POOL.GROUP, YERR)
+        IF YERR THEN
+            TEXT = "MISSING FD.POOL.GROUP RECORD &":FM:POOL.GROUP.ID
+            GOSUB FATAL.ERROR ;* BG_100018550 S
+            RETURN  ;* BG_100018550 E
+        END
+    END   ;* GB0001859 E
+*
+** Set the Placement Id to that in the POOL GROUP record
+*
+    PLACEMENT.ID = POOL.GROUP.REC<FD.PG.FIDUCIARY.NO>
+*
+    FD$TYPE = R.NEW.ORDER(FD.ORD.FID.TYPE)
+*
+    RETURN
+*
+*------------------------------------------------------------------------
+READ.PLACEMENT:
+*==============
+** Read the placement record
+*
+    RECORD.ON.HOLD = ""       ;* Placement is in FHLD status
+    IF PLACEMENT.ID THEN
+        CALL F.MATREAD("F.FD.FIDUCIARY", PLACEMENT.ID, MAT FD$R.PLACEMENT, FD.AUDIT.DATE.TIME, F.FD.FIDUCIARY, RECORD.ON.HOLD)
+        IF RECORD.ON.HOLD THEN          ;* Must be on the Nau file
+            CALL F.MATREAD("F.FD.FIDUCIARY$NAU", PLACEMENT.ID, MAT FD$R.PLACEMENT, FD.AUDIT.DATE.TIME, F.FD.FIDUCIARY$NAU, "")
+        END
+    END
+    MAT R.OLD.PLACEMENT = MAT FD$R.PLACEMENT
+*
+    RETURN
+*
+*-------------------------------------------------------------------------
+VALIDATE.REPLACEMENT:
+*====================
+** Check that the Value date, Maturity date, Currency and Amount still
+** match, if not then report as an exception
+*
+    YERR = ""
+    BEGIN CASE
+    CASE R.OLD.ORDER(FD.ORD.CUSTOMER) = ""
+        YERR = "OLD ORDER REVERSED"
+*
+    CASE R.OLD.ORDER(FD.ORD.ORDER.STATUS) = "SPL"
+        YERR = "OLD ORDER HAS ALREADY BEEN SPLIT AND CANNOT BE REPLACED"
+*
+    CASE R.OLD.ORDER(FD.ORD.REPLACED.BY) NE C$NEW.ORDER     ;* Wrong one
+        YERR = "ORDER & TO BE REPLACED BY &":FM:OLD.ORDER:VM:C$NEW.ORDER
+*
+    CASE R.OLD.ORDER(FD.ORD.CURRENCY) NE R.NEW.ORDER(FD.ORD.CURRENCY)
+        YERR = "OLD ORDER CURRENCY & NOT EQUAL TO NEW &":FM:R.OLD.ORDER(FD.ORD.CURRENCY):VM:R.NEW.ORDER(FD.ORD.CURRENCY)
+*
+    CASE R.OLD.ORDER(FD.ORD.AMOUNT) NE R.NEW.ORDER(FD.ORD.AMOUNT)
+        YERR = "OLD ORDER AMOUNT NE NEW ORDER AMOUNT"
+*
+    CASE R.OLD.ORDER(FD.ORD.VALUE.DATE) NE R.NEW.ORDER(FD.ORD.VALUE.DATE)
+        YERR = "OLD ORDER VALUE DATE NE NEW VALUE DATE"
+*
+    CASE R.OLD.ORDER(FD.ORD.MATURITY.DATE) NE R.NEW.ORDER(FD.ORD.MATURITY.DATE)
+        YERR = "OLD ORDER MATURITY DATE NE NEW ORDER MATURITY DATE"
+*
+    CASE R.OLD.ORDER(FD.ORD.TERM) NE R.NEW.ORDER(FD.ORD.TERM)
+        YERR = "OLD ORDER TERM NE NEW ORDER TERM"
+*
+    CASE R.OLD.ORDER(FD.ORD.PRIN.CHANGE)
+        YERR = "PRINCIPAL CHANGE ON OLD ORDER"
+*
+    CASE R.OLD.ORDER(FD.ORD.REIMBURSE.DATE)
+        YERR = "REIMBURSEMENT ON OLD ORDER"
+*
+    END CASE
+*
+    RETURN
+*
+*------------------------------------------------------------------------
+SET.UP.NEW.ORDER:
+*================
+** Add the details of FUDUCIARY.NO, POOLED.GROUP, POOLING.STATUS,
+** PRINCIPAL.CHANGE, REIMBURSE.DATE, COMMITTED.INT, INTEREST.RATE, INT.DAY
+** BASIS, INTEREST PAY DATE from the old order
+*
+    FOR YI = FD.ORD.FIDUCIARY.NO TO FD.ORD.INTEREST.PAY.DATE
+        R.NEW.ORDER(YI) = R.OLD.ORDER(YI)
+    NEXT YI
+*
+    FOR YI = FD.ORD.PRIN.CHANGE TO FD.ORD.REIMBURSE.STATUS
+        R.NEW.ORDER(YI) = R.OLD.ORDER(YI)
+    NEXT YI
+*
+    R.NEW.ORDER(FD.ORD.POOLED.GROUP) = R.OLD.ORDER(FD.ORD.POOLED.GROUP)
+    R.NEW.ORDER(FD.ORD.POOLING.STATUS) = R.OLD.ORDER(FD.ORD.POOLING.STATUS)
+*
+    R.NEW.ORDER(FD.ORD.FORWARD.BACKWARD) = R.OLD.ORDER(FD.ORD.FORWARD.BACKWARD)
+*
+    RETURN
+*
+*------------------------------------------------------------------------
+EXCEPTION.MSG:
+*=============
+*
+    CALL EXCEPTION.LOG("U",
+    "FD",
+    "FD.FID.ORDER",
+    "FD.EOD.REPLACE.ORDER",
+    "110",
+    "CANNOT REPLACE FIDUCIARY ORDER",
+    YF.FD.FID.ORDER,
+    C$NEW.ORDER,
+    R.NEW.ORDER(FD.ORD.CURR.NO),
+    YERR,
+    R.NEW.ORDER(FD.ORD.ACCT.OFFICER))
+*
+    RETURN
+*
+*------------------------------------------------------------------------
+REVERSE.OLD.ORDER:
+*=================
+** Reverse the old order and update entries accordingly.
+*
+    MAT FD$R.ORDER = MAT R.OLD.ORDER
+    MAT FD$R.BALANCES = MAT R.OLD.BALANCES
+*
+** Store the local equivalent details from the balances reord
+*
+    MAT FD$ACCT.DATA.LINK = ""
+*
+* CI_10007032 Start
+*    FD$ACCT.DATA.LINK(FD.DAL.LOC.EQU.PRIN) = FD$R.BALANCES(FD.BAL.LATEST.PRIN.LCL)
+    FD$ACCT.DATA.LINK(FD.DAL.LOC.EQU.PRIN) = FD$R.BALANCES(FD.BAL.LATEST.PRIN.LCL) * -1
+    FD$ACCT.DATA.LINK(FD.DAL.EXCH.RATE.PRIN) = FD$R.BALANCES(FD.BAL.PRIN.EXCH.RATE)
+*    FD$ACCT.DATA.LINK(FD.DAL.LOC.PRIN.ORDER.TOT) = FD$R.BALANCES(FD.BAL.LATEST.PRIN.LCL)
+    FD$ACCT.DATA.LINK(FD.DAL.LOC.PRIN.ORDER.TOT) = ""
+* CI_10007032 End
+*
+** Reverse accounting entries and generate the advice
+*
+    CALL FD.UPDATE.FID.ORDER(OLD.ORDER, MAT R.OLD.ORDER, PLACEMENT.ID, MAT R.OLD.PLACEMENT, "REVERSE")
+*
+** Collateral
+*
+    CURR.NO = DCOUNT(FD$R.ORDER(FD.ORD.OVERRIDE),VM)+1
+    MAT R.NEW = MAT FD$R.ORDER
+    CALL LIMIT.COLLATERAL.CHECK("FD", "", OLD.ORDER, "", "A", CURR.NO, "")
+    MAT FD$R.ORDER = MAT R.NEW
+*
+** Delete Forward Accounting
+*
+    CALL FD.ACCOUNTING("", "REV.AUTH", "", "", "FD.FID.ORDER", OLD.ORDER)
+*
+** Delete LIMITS update
+*
+    OLD.LIMIT.DATA = ""
+    CALL FD.SET.UP.LIMIT.DATA("FD.FID.ORDER", MAT FD$R.ORDER, OLD.LIMIT.DATA)
+    CALL FD.UPDATE.LIMITS(OLD.LIMIT.DATA, "", "REVERSE", "FD.FID.ORDER", OLD.ORDER)
+*
+** Delete the FD.BALANCES record
+*
+    CALL F.DELETE("F.FD.BALANCES", OLD.ORDER)
+    CALL F.DELETE("F.FD.BALANCES.SAVE", OLD.ORDER)          ;* Shouldn't be there
+*
+** Delete the XREF files
+*
+    IF FD$R.ORDER(FD.ORD.FID.TYPE) = "FIXED" THEN
+        XREF.ID = FD$R.ORDER(FD.ORD.MATURITY.DATE):"-":OLD.ORDER
+        CALL F.DELETE("F.FD.ORDER.MATURITY", XREF.ID)
+    END
+*
+* Update FD.ENT.TODAY
+*
+    YERR = ""
+    CALL F.READV("F.FD.ORD.ENT.TODAY", OLD.ORDER, "", 0, F.FD.ORD.ENT.TODAY, YERR)
+    IF YERR THEN
+        CALL F.MATWRITE("F.FD.ORD.ENT.TODAY", OLD.ORDER, MAT R.OLD.ORDER, FD.ORD.AUDIT.DATE.TIME)
+    END
+*
+** Remove from FD.ORDER.CUST
+*
+    CONCAT.REC = ""
+    CALL F.READ("F.FD.ORDER.CUST", FD$R.ORDER(FD.ORD.CUSTOMER), CONCAT.REC, F.FD.ORDER.CUST, "")
+    LOCATE OLD.ORDER IN CONCAT.REC<1> SETTING POS THEN
+        DEL CONCAT.REC<POS>
+        IF CONCAT.REC THEN
+            CALL F.WRITE("F.FD.ORDER.CUST", FD$R.ORDER(FD.ORD.CUSTOMER), CONCAT.REC)
+        END ELSE
+            CALL F.DELETE("F.FD.ORDER.CUST", FD$R.ORDER(FD.ORD.CUSTOMER))
+        END
+    END
+*
+** Finally write the record
+*
+    CALL FD.AUTH.AND.HIST.WRITE("FD.FID.ORDER", OLD.ORDER, MAT R.OLD.ORDER, EOD.USER)
+    FD$R.ORDER(FD.ORD.RECORD.STATUS) = "REVE"
+    OLD.ORDER.HIS = OLD.ORDER:";":FD$R.ORDER(FD.ORD.CURR.NO)
+    CALL F.MATWRITE("F.FD.FID.ORDER$HIS", OLD.ORDER.HIS, MAT FD$R.ORDER, FD.ORD.AUDIT.DATE.TIME)
+    MAT R.OLD.ORDER = MAT FD$R.ORDER
+    CALL F.DELETE("F.FD.FID.ORDER", OLD.ORDER)
+*
+    RETURN
+*
+*------------------------------------------------------------------------
+UPDATE.POOLING:
+*==============
+** Update FD.POOL.GROUP with the new order number
+*
+    LOCATE OLD.ORDER IN POOL.GROUP.REC<FD.PG.ORDER.NO,1> SETTING YPOS THEN
+        DEL POOL.GROUP.REC<FD.PG.ORDER.NO,YPOS>
+        DEL POOL.GROUP.REC<FD.PG.ORDER.STATUS,YPOS>
+        DEL POOL.GROUP.REC<FD.PG.ORDER.AMT,YPOS>
+        DEL POOL.GROUP.REC<FD.PG.DEALER.NOTES, YPOS>
+    END
+*
+** Now add the New order to the POOL.GROUP.RECORD
+*
+    LOCATE C$NEW.ORDER IN POOL.GROUP.REC<FD.PG.ORDER.NO,1> BY "AR" SETTING YPOS ELSE
+        INS C$NEW.ORDER BEFORE POOL.GROUP.REC<FD.PG.ORDER.NO,YPOS>
+        INS R.NEW.ORDER(FD.ORD.POOLING.STATUS) BEFORE POOL.GROUP.REC<FD.PG.ORDER.STATUS,YPOS>
+        INS R.NEW.ORDER(FD.ORD.AMOUNT) BEFORE POOL.GROUP.REC<FD.PG.ORDER.AMT,YPOS>
+        INS LOWER(R.NEW.ORDER(FD.ORD.DEALER.INSTR)) BEFORE POOL.GROUP.REC<FD.PG.DEALER.NOTES,YPOS>
+    END
+*
+    CALL F.WRITE("F.FD.POOL.GROUP", POOL.GROUP.ID, POOL.GROUP.REC)
+*
+    RETURN
+*
+*------------------------------------------------------------------------
+UPDATE.PLACEMENT:
+*================
+** Update the placement with details of the new order and remove the old
+** order.
+*
+    IF PLACEMENT.ID THEN
+*
+        LOCATE OLD.ORDER IN FD$R.PLACEMENT(FD.ORDER.NOS)<1,1> SETTING YPOS THEN
+            FOR YI = FD.ORDER.NOS TO FD.ORDER.ACTION
+                DEL FD$R.PLACEMENT(YI)<1,YPOS>
+            NEXT YI
+        END
+*
+        LOCATE C$NEW.ORDER IN FD$R.PLACEMENT(FD.ORDER.NOS)<1,1> BY "AR" SETTING YPOS ELSE
+            INS C$NEW.ORDER BEFORE FD$R.PLACEMENT(FD.ORDER.NOS)<1,YPOS>
+            INS R.NEW.ORDER(FD.ORD.AMOUNT) BEFORE FD$R.PLACEMENT(FD.ORDER.AMT)<1,YPOS>
+            INS R.NEW.ORDER(FD.ORD.COMMITTED.INT) BEFORE FD$R.PLACEMENT(FD.ORDER.INT)<1,YPOS>
+            INS LOWER(R.NEW.ORDER(FD.ORD.DEALER.INSTR)) BEFORE FD$R.PLACEMENT(FD.SPEC.INSTR)<1,YPOS>
+            INS "" BEFORE FD$R.PLACEMENT(FD.ORDER.ACTION)<1,YPOS>
+        END
+*
+        IF NOT(RECORD.ON.HOLD) THEN     ;* Write to LIVE
+            CALL FD.AUTH.AND.HIST.WRITE("FD.FIDUCIARY", PLACEMENT.ID, MAT R.OLD.PLACEMENT, EOD.USER)
+        END ELSE
+            CALL F.MATWRITE("F.FD.FIDUCIARY$NAU", PLACEMENT.ID, MAT FD$R.PLACEMENT, FD.AUDIT.DATE.TIME)
+        END
+*
+    END
+*
+    RETURN
+*
+*------------------------------------------------------------------------
+UPDATE.NEW.ORDER:
+*================
+** Finally update the new order
+*
+    MAT FD$R.ORDER = MAT R.NEW.ORDER
+    MAT FD$R.BALANCES = MAT R.NEW.BALANCES
+*
+** Update the order as though the placement has just been authorised
+** if the placement exists Otherwise forward accounting is already
+** done, limits are already updated
+*
+    IF PLACEMENT.ID THEN
+*
+        CALL FD.UPDATE.FID.ORDER(C$NEW.ORDER, MAT R.NEW.ORDER.ORIG, PLACEMENT.ID, MAT R.OLD.PLACEMENT, "NEW-ADJUST")
+*
+    END ELSE
+*
+        FD$R.ORDER(FD.ORD.STMT.NOS) =""
+        FD$R.ORDER(FD.ORD.OVERRIDE) = ""
+        FWD.ACCT.DATA = ""
+        CALL FD.ORDER.FWD.ACCT(FWD.ACCT.DATA, "", C$NEW.ORDER, MAT R.NEW.ORDER.ORIG)
+        CALL FD.ACCOUNTING("", "INPUT.AUTH", FWD.ACCT.DATA, "", "FD.FID.ORDER", C$NEW.ORDER)
+*
+        OLD.LIMIT.DATA = "" ; NEW.LIMIT.DATA = ""
+        CALL FD.SET.UP.LIMIT.DATA("FD.FID.ORDER", MAT R.NEW.ORDER.ORIG, OLD.LIMIT.DATA)
+        CALL FD.SET.UP.LIMIT.DATA("FD.FID.ORDER", MAT FD$R.ORDER, NEW.LIMIT.DATA)
+        IF NEW.LIMIT.DATA NE OLD.LIMIT.DATA THEN
+            CALL FD.UPDATE.LIMITS(OLD.LIMIT.DATA, NEW.LIMIT.DATA, "CHANGE",'FD.FID.ORDER',C$NEW.ORDER)
+        END
+*
+    END
+*
+** Update ORDER.MATURITY file if Renewal is required
+*
+****************************GLOBUS_EN_10000145s************************************
+**      IF FD$R.ORDER(FD.ORD.RENEWAL.TYPE) NE "NONE" THEN
+    XREF.ID = FD$R.ORDER(FD.ORD.MATURITY.DATE):"-":C$NEW.ORDER
+    CALL F.WRITE("F.FD.ORDER.MATURITY", XREF.ID, "")
+**      END
+****************************GLOBUS_EN_10000145e************************************
+** Finally write the new order and the balances record
+*
+    YERR = ""
+    CALL F.READV("F.FD.ORD.ENT.TODAY", C$NEW.ORDER, "", 0, F.FD.ORD.ENT.TODAY, YERR)
+    IF YERR THEN
+        CALL F.MATWRITE("F.FD.ORD.ENT.TODAY", C$NEW.ORDER, MAT R.NEW.ORDER.ORIG, FD.ORD.AUDIT.DATE.TIME)
+    END
+*
+    FD$R.ORDER(FD.ORD.REPLACE.ORDER) = ""         ;* Reset so not processed again
+    CALL FD.AUTH.AND.HIST.WRITE("FD.FID.ORDER", C$NEW.ORDER, MAT R.NEW.ORDER.ORIG, EOD.USER)
+    CALL F.MATWRITE("F.FD.BALANCES", C$NEW.ORDER, MAT FD$R.BALANCES, FD.BAL.ENTRY.IDS)
+*
+    RETURN
+*
+*------------------------------------------------------------------------
+UPDATE.SCHEDULES:
+*================
+** Decide whether the order number should be removed from the schedule
+** then add the new order
+*
+    CTR = ""        ;* Schedules counter
+    SCHED.FUNC = "" ;* ADD or DEL
+    SCHED.REC = ""  ;* The record
+    SCHED.DATES = ""          ;* The date
+*
+** Delete the schedules relating to the old order first
+*
+    GOSUB DEL.SCHED.OLD.ORDER.FIRST     ;* BG_100018550 S/E
+
+*
+** Replace with the new schedules
+*
+    MAT.DATE = ""   ;* Used for Maturity Checks
+
+    GOSUB REPLACE.NEW.SCHEDULE          ;* BG_100018550 S/E
+
+*
+    IF CTR THEN     ;* Call update scheduels
+        CALL EB.MAINTAIN.SCHEDULES("FD.FIDUCIARY",
+        FD$R.ORDER(FD.ORD.FIDUCIARY.NO),
+        SCHED.DATES,
+        SCHED.REC,
+        SCHED.FUNC,
+        "",
+        "F.FD.SCHEDULES",
+        F.FD.SCHEDULES,
+        "F.FD.SCHEDULE.DATES",
+        F.FD.SCHEDULE.DATES,
+        "F.FD.EOD.LIST",
+        F.FD.EOD.LIST)
+    END
+    RETURN
+*
+*------------------------------------------------------------------------
+DEL.SCHED.OLD.ORDER.FIRST:
+
+    BEGIN CASE
+    CASE R.OLD.ORDER(FD.ORD.FIDUCIARY.NO) = ""    ;* No action to be taken
+*
+    CASE R.OLD.ORDER(FD.ORD.COMM.TAKEN) = "ADVANCE"
+        SCH.TYPE = FD.SCH.PRIN.COMM.CHG
+        YFLD = FD.ORD.VALUE.DATE ; GOSUB REMOVE.ORDER
+*
+    CASE R.OLD.ORDER(FD.ORD.COMM.TAKEN) = "ARREARS"         ;* Ie Fixed
+        SCH.TYPE = FD.SCH.REPAY.COMM.CHG
+        YFLD = FD.ORD.MATURITY.DATE ; GOSUB REMOVE.ORDER
+*
+    CASE R.OLD.ORDER(FD.ORD.COMM.TAKEN) = "ARREARS-INT"
+        SCH.TYPE = FD.SCH.REPAY.COMM.CHG          ;* Interest and Reimbursement
+        YLFD = FD.ORD.INTEREST.PAY.DATE ; GOSUB REMOVE.ORDER
+        YFLD = FD.ORD.REIMBURSE.DATE ; GOSUB REMOVE.ORDER
+*
+    CASE R.OLD.ORDER(FD.ORD.COMM.TAKEN) = "ARREARS-PRIN"
+        SCH.TYPE = FD.SCH.PRIN.COMM.CHG
+        YFLD = FD.ORD.CHANGE.DATE ; GOSUB REMOVE.ORDER
+        SCH.TYPE = FD.SCH.REPAY.COMM.CHG
+        YFLD = FD.ORD.REIMBURSE.DATE ; GOSUB REMOVE.ORDER
+*
+    CASE R.OLD.ORDER(FD.ORD.COMM.TAKEN) = "ARREARS-BOTH"
+        SCH.TYPE = FD.SCH.PRIN.COMM.CHG ;* Principal amt
+        YFLD = FD.ORD.CHANGE.DATE ; GOSUB REMOVE.ORDER
+        SCH.TYPE = FD.SCH.REPAY.COMM.CHG          ;* Interest and Reimbursement
+        YFLD = FD.ORD.INTEREST.PAY.DATE ; GOSUB REMOVE.ORDER
+        YFLD = FD.ORD.REIMBURSE.DATE ; GOSUB REMOVE.ORDER
+*
+    END CASE
+
+    RETURN
+*------------------------------------------------------------------------
+REPLACE.NEW.SCHEDULE:
+
+
+    BEGIN CASE
+    CASE FD$R.ORDER(FD.ORD.FIDUCIARY.NO) = ""     ;* Not placed yet
+*
+    CASE FD$R.ORDER(FD.ORD.COMM.TAKEN) = "ADVANCE"
+        IF FD$R.ORDER(FD.ORD.ORDER.STATUS) = "FWD" THEN
+            SCH.TYPE = FD.SCH.PRIN.COMM.CHG
+            YFLD = FD.ORD.VALUE.DATE ; GOSUB ADD.ORDER
+        END
+*
+    CASE FD$R.ORDER(FD.ORD.COMM.TAKEN) = "ARREARS"          ;* Maturity
+        SCH.TYPE = FD.SCH.REPAY.COMM.CHG
+        YFLD = FD.ORD.MATURITY.DATE ; GOSUB ADD.ORDER
+*
+    CASE FD$R.ORDER(FD.ORD.COMM.TAKEN) = "ARREARS-INT"      ;* Interest and Maturity
+        IF FD$R.ORDER(FD.ORD.REIMBURSE.DATE) AND FD$R.ORDER(FD.ORD.REIMBURSE.STATUS) NE "REQUESTED" THEN
+            SCH.TYPE = FD.SCH.REPAY.COMM.CHG
+            MAT.DATE = FD$R.ORDER(FD.ORD.REIMBURSE.DATE)
+            YFLD = FD.ORD.REIMBURSE.DATE ; GOSUB ADD.ORDER
+        END
+        SCH.TYPE = FD.SCH.REPAY.COMM.CHG
+        YFLD = FD.ORD.INTEREST.PAY.DATE ; GOSUB ADD.ORDER
+*
+    CASE FD$R.ORDER(FD.ORD.COMM.TAKEN) = "ARREARS-PRIN"     ;* Prin and Maturity
+        IF FD$R.ORDER(FD.ORD.REIMBURSE.DATE) AND FD$R.ORDER(FD.ORD.REIMBURSE.STATUS) NE "REQUESTED" THEN
+            SCH.TYPE = FD.SCH.REPAY.COMM.CHG
+            YFLD = FD.ORD.REIMBURSE.DATE ; GOSUB ADD.ORDER
+            MAT.DATE = FD$R.ORDER(YFLD)
+        END
+        SCH.TYPE = FD.SCH.PRIN.COMM.CHG
+        YFLD = FD.ORD.CHANGE.DATE ; GOSUB ADD.ORDER
+*
+    CASE FD$R.ORDER(FD.ORD.COMM.TAKEN) = "ARREARS-BOTH"     ;* Principal, Interest, Maturity
+        IF FD$R.ORDER(FD.ORD.REIMBURSE.DATE) AND FD$R.ORDER(FD.ORD.REIMBURSE.STATUS) NE "REQUESTED" THEN
+            SCH.TYPE = FD.SCH.REPAY.COMM.CHG
+            YFLD = FD.ORD.REIMBURSE.DATE ; GOSUB ADD.ORDER
+            MAT.DATE = FD$R.ORDER(YFLD)
+        END
+        SCH.TYPE = FD.SCH.REPAY.COMM.CHG
+        YFLD = FD.ORD.INTEREST.PAY.DATE ; GOSUB ADD.ORDER
+        SCH.TYPE = FD.SCH.PRIN.COMM.CHG
+        YFLD = FD.ORD.PRIN.CHANGE ; GOSUB ADD.ORDER
+*
+    END CASE
+RETURN
+*------------------------------------------------------------------------
+ADD.ORDER:
+*=========
+** Add an order to the schedule for the placement
+*
+    YCNT = DCOUNT(FD$R.ORDER(YFLD),VM)
+    FOR YI = 1 TO YCNT
+        GOSUB UPDATE.SCHED.DETAILS      ;* BG_100018550 S/E
+    NEXT YI
+*
+    RETURN
+*-------------------
+UPDATE.SCHED.DETAILS:
+*--------------------
+
+    BEGIN CASE
+    CASE YFLD = FD.ORD.CHANGE.DATE
+        IF FD$R.ORDER(FD.ORD.CHANGE.STATUS)<1,YI> NE "REQUESTED" THEN
+            IF MAT.DATE AND FD$R.ORDER(FD.ORD.CHANGE.DATE)<1,YI> LT MAT.DATE THEN
+                CTR += 1
+                SCHED.FUNC<CTR> = "ADD"
+                SCHED.DATES<CTR> = FD$R.ORDER(FD.ORD.CHANGE.DATE)<1,YI>
+                SCHED.REC<CTR,SCH.TYPE> = C$NEW.ORDER
+            END
+        END
+*
+    CASE MAT.DATE AND MAT.DATE LT FD$R.ORDER(YFLD)<1,YI>    ;* No action
+*
+    CASE 1
+        CTR += 1
+        SCHED.FUNC<CTR> = "ADD"
+        SCHED.DATES<CTR> = FD$R.ORDER(YFLD)<1,YI>
+        SCHED.REC<CTR,SCH.TYPE> = C$NEW.ORDER
+*
+    END CASE
+    RETURN
+*------------------------------------------------------------------------
+REMOVE.ORDER:
+*============
+** Remove the order from the placement schedule
+*
+    YCNT = DCOUNT(R.OLD.ORDER(YFLD),VM)
+    FOR YI = 1 TO YCNT
+        CTR += 1
+        SCHED.FUNC<CTR> = "DEL"
+        SCHED.DATES<CTR> = R.OLD.ORDER(YFLD)<1,YI>
+        SCHED.REC<CTR,SCH.TYPE> = OLD.ORDER
+    NEXT YI
+*
+    RETURN
+*
+*------------------------------------------------------------------------
+FATAL.ERROR:
+*===========
+*
+    CALL FATAL.ERROR("FD.EOD.REPLACE.ORDER")
+*
+    RETURN
+*
+*------------------------------------------------------------------------
+END

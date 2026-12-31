@@ -1,0 +1,148 @@
+* Version n dd/mm/yy  GLOBUS Release No. 200508 30/06/05
+*-----------------------------------------------------------------------------
+* <Rating>85</Rating>
+*-----------------------------------------------------------------------------
+      SUBROUTINE E.CRYS.CALC.PERFORMANCE.CS
+
+****************************************************
+*** THIS ROUTINE IS TO CALCULATE THE PORTFOLIO'S ***
+*** PERFORMANCE WITHIN THE GIVEN RANGE & LAST 3  ***
+*** YEAR PERFORMANCE. ATTACCHED TO THE ENQUIRY   ***
+*** CRYS.SAM.CS.                                 ***
+*** WRITTEN BY HARI G. ON 23rd JULY 1999         ***
+****************************************************
+
+$INSERT I_COMMON
+$INSERT I_EQUATE
+$INSERT I_ENQUIRY.COMMON
+$INSERT I_F.SEC.ACC.MASTER
+$INSERT I_F.DATES
+
+MAIN:
+
+      GOSUB INITIALISE
+      GOSUB GET.DATA.FROM.SAM
+      GOSUB CALCULATE
+      RETURN
+
+INITIALISE:
+
+      FN.SAM = "FBNK.SEC.ACC.MASTER" ; FV.SAM = ''
+      P.MONTH = FIELD(O.DATA,'*',1,1)
+      SAM.ID = FIELD(O.DATA,'*',2,1)
+**    TDAY = OCONV(DATE(),'D/E')
+**    C.MONTH = TDAY[4,2]
+**    C.YEAR = TDAY[7,4]
+**    P.YEAR = TDAY[7,4]
+      TDAY = R.DATES(EB.DAT.LAST.WORKING.DAY)
+      C.MONTH = TDAY[5,2]
+***
+      IF P.MONTH = '' THEN P.MONTH = C.MONTH
+*** THE ABOVE LINE IS ADDED TO FILL THE FIELD WITH CURRENT MONTH ***
+*** MONDIFIED ON 14TH OCTOBER 1999. BY HARI G. ***
+      C.YEAR = TDAY[1,4]
+      P.YEAR = TDAY[1,4]
+      CALC.YR = ''
+      END.VALUE = '' ; ST.VALUE = ''
+      END.CONT = '' ; ST.CONT = ''
+      END.WITH = '' ; ST.WITH = ''
+      NETT.GAIN = 0 ; NETT.GAIN.PER = 0
+      NETT.GAIN.3YR = 0 ; NETT.GAIN.PER.3YR = 0
+      NETT.GAIN.PER.ANN = 0
+      ST.PERFM.DT = '' ; END.PERFM.DT = ''
+      NO.OF.PERFM.DTS = ''
+      RETURN
+
+GET.DATA.FROM.SAM:
+
+      CALL OPF(FN.SAM,FV.SAM)
+      CALL F.READ(FN.SAM,SAM.ID,SAM.REC,FV.SAM,RERR)
+      PERFM.DTS = SAM.REC<SC.SAM.PERFORM.DATE>
+      COMP.VALUES = SAM.REC<SC.SAM.COMPARE.VALUE>
+      CONTRIBS = SAM.REC<SC.SAM.CONTRIBUTIONS>
+      WITHDRWS = SAM.REC<SC.SAM.WITHDRAWALS>
+      IF C.MONTH < P.MONTH THEN P.YEAR = C.YEAR - 1
+      T.MONTH = FMT((P.MONTH+1),"2'0'R")
+      END.PER.DT = P.YEAR:T.MONTH:'01'
+      END.PER.DT = ICONV(END.PER.DT,'D')
+      END.PER.DT = OCONV((END.PER.DT-1),"D/E")
+      END.PER.DT = END.PER.DT[7,4]:END.PER.DT[4,2]:END.PER.DT[1,2]
+      LOCATE END.PER.DT IN PERFM.DTS<1,1> SETTING E.POS THEN
+         END.VALUE = COMP.VALUES<1,E.POS>
+         IF END.VALUE = 0 THEN
+            END.VALUE = SAM.REC<SC.SAM.VALUATION.AMT,1>
+         END
+         END.CONT = CONTRIBS<1,E.POS>
+         END.WITH = WITHDRWS<1,E.POS>
+      END ELSE
+         E.POS = ''
+      END
+      ST.PER.DT = P.YEAR:'0131'
+      LOCATE ST.PER.DT IN PERFM.DTS<1,1> SETTING S.POS ELSE
+         S.POS = 1
+      END
+      ST.VALUE = COMP.VALUES<1,S.POS>
+      ST.CONT = CONTRIBS<1,S.POS>
+      ST.WITH = WITHDRWS<1,S.POS>
+
+      NO.OF.PERFM.DTS = ICONV(END.PER.DT,"D")
+      NO.OF.PERFM.DTS -= ICONV(ST.PER.DT,"D")
+
+*** FOR 3 YEARS ***
+
+*** JUST FOR TEST - IT HAS TO BE 0131 ***
+**    ST.PER.DT.3YR = P.YEAR - 3:T.MONTH:'01'
+**    ST.PER.DT.3YR = ICONV(ST.PER.DT.3YR,'D')
+**    ST.PER.DT.3YR = OCONV((ST.PER.DT.3YR-1),"D/E")
+**    ST.PER.DT.3YR = ST.PER.DT.3YR[7,4]:ST.PER.DT.3YR[4,2]:ST.PER.DT.3YR[1,2]
+*** SO I CHANGE TO BE IT HAS TO ***
+      ST.PER.DT.3YR = P.YEAR - 3:'0131'
+      LOCATE ST.PER.DT.3YR IN PERFM.DTS<1,1> SETTING S.POS ELSE
+         S.POS = 1
+      END
+      ST.VALUE.3YR = COMP.VALUES<1,S.POS>
+      ST.CONT.3YR = CONTRIBS<1,S.POS>
+      ST.WITH.3YR = WITHDRWS<1,S.POS>
+
+      IF C.MONTH = P.MONTH THEN
+         VAL.DATE = TDAY
+**       VAL.DATE = VAL.DATE[7,4]:VAL.DATE[4,2]:VAL.DATE[1,2]
+      END ELSE
+         VAL.DATE = END.PER.DT
+      END
+      RETURN
+
+CALCULATE:
+
+      NETT.GAIN = END.VALUE - ST.VALUE
+      NETT.GAIN -= (END.CONT - ST.CONT) + (END.WITH - ST.WITH)
+      IF ST.VALUE THEN
+         NETT.GAIN.PER = NETT.GAIN / ST.VALUE * 100
+      END ELSE
+         NETT.GAIN.PER = 0
+      END
+      IF NO.OF.PERFM.DTS THEN
+         NETT.GAIN.PER.ANN = (1 + NETT.GAIN) ** (365 / NO.OF.PERFM.DTS)
+         NETT.GAIN.PER.ANN = (NETT.GAIN.PER.ANN - 1) * 100
+      END ELSE
+         NETT.GAIN.PER.ANN = 0
+      END
+
+*** FOR 3 YEARS ***
+      NETT.GAIN.3YR = END.VALUE - ST.VALUE.3YR
+      NETT.GAIN.3YR -= (END.CONT - ST.CONT.3YR)
+      NETT.GAIN.3YR += (END.WITH - ST.WITH.3YR)
+      IF ST.VALUE.3YR THEN
+         NETT.GAIN.PER.3YR = NETT.GAIN.3YR / ST.VALUE.3YR * 100
+      END ELSE
+         NETT.GAIN.PER.3YR = 0
+      END
+
+RETURN.DATA:
+
+      O.DATA = NETT.GAIN:'*':NETT.GAIN.PER:'*'
+      O.DATA := NETT.GAIN.PER.ANN:'*':NETT.GAIN.3YR:'*'
+      O.DATA := NETT.GAIN.PER.3YR:'*':VAL.DATE
+      RETURN
+
+   END

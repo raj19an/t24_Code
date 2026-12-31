@@ -1,0 +1,316 @@
+* Version 8 13/06/01  GLOBUS Release No. 200512 09/12/05
+*-----------------------------------------------------------------------------
+* <Rating>2084</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE OFS.START.ONLINE.COMMS
+*
+*-----------------------------------------------------------------------
+*
+* This routine will initiate the OFS.ONLINE.PROCESS program. It will fool
+*  The advantage is that we can use EB.PHANTOM.PH to start the process
+* and I don't need to write anythiong else
+*
+* 07/06/99 GB9900800
+*          change WEOFSEQ to create, remove SEEK
+*
+* 18/10/99 - GB9901488
+*            Set up log level for online process
+*
+* 19/06/00 - GB0001070
+*            Check for OO product in SPF
+*
+*
+* 25/04/01 - GB0101185
+*            Don't open the log file here if we're running in jBASE
+*            Do it in OFS.ONLINE.MANAGER
+*
+* 14/10/10 - Task : 97945 / Defect : 90115
+*            Set GTSACTIVE as true to avoid the token check for OFS.ONLINE.MANAGER
+*
+* 17/06/11 - Task-229191/defect 225578
+*            While processing OFS online by login via unix user, when the current logged in session exceeds the maximum connections set in OFS.SOURCE
+*            the error message ‘NO CONNECTIONS AVAILABLE’ is shown even when there is no phantom process actually active/running.
+*
+* 1/11/2011 - EN-185375 / Task-297323 - Logger Enhancement
+*            Switch has been introduced to decide whether to log messages internally withing T24  
+*            level log file directory or to TAFC level log files.
+*
+*================================================================================================
+*
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.OFS.SOURCE
+    $INSERT I_F.SPF
+    $INSERT I_F.EB.PHANTOM
+    $INSERT I_GTS.COMMON
+    $INSERT I_F.EB.AUTO.PROCESS
+    $INSERT I_F.COMPANY
+    $INSERT JBC.h
+*
+    GTSACTIVE = 1   ;*Set GTSACTIVE as true
+    GOSUB OPEN.FILES
+    GOSUB READ.AUTOPROCESS
+    GOSUB GET.INITIAL.DETAILS          ; * Determine EB Phantom ID etc
+    GOSUB INITIATE.EX
+*
+    RETURN
+*
+*-------------------------------------------------------------------------
+INITIATE.EX:
+*===========
+** Start the OFS.ONLINE.MANAGER using EB.PHANTOM to ensure that set up
+** common is set up
+*
+    SENT = 'EX EB.PHANTOM.PH ':OFS$SOURCE.REC<OFS.SRC.GENERIC.USER>:' ':EB.PH.ID
+    EXECUTE SENT
+*
+    RETURN
+*
+*---------------------------------------------------------------------------
+*
+OPEN.FILES:
+*
+    F.EB.AUTO.PROCES = ''
+    OPEN '','F.EB.AUTO.PROCESS' TO F.EB.AUTO.PROCESS ELSE
+        CRT 'Unable to open EB.AUTO.PROCESS. '
+        GOTO EXIT.ROUT
+    END
+*
+    F.OFS.SOURCE = ''
+    OPEN '','F.OFS.SOURCE' TO F.OFS.SOURCE ELSE
+        CRT 'Unable to open OFS.SOURCE. '
+        GOTO EXIT.ROUT
+    END
+*
+    F.EB.PHANTOM = ''
+    OPEN '','F.EB.PHANTOM' TO F.EB.PHANTOM ELSE
+        CRT 'Unable to open EB.PHANTOM'
+        GOTO EXIT.ROUT
+    END
+*
+    OPEN '','VOC' TO F.VOC ELSE
+        CRT 'Unable to open VOC file'
+        GOTO EXIT.ROUT
+    END
+*
+    OPEN '', 'F.SPF' TO F.SPF ELSE
+        CRT 'Unable to open SPF file'
+        GOTO EXIT.ROUT
+    END
+*
+    READ YR.SPF FROM F.SPF, "SYSTEM" THEN
+        LOCATE "OO" IN YR.SPF<SPF.PRODUCTS,1> SETTING OF.POS ELSE
+            CRT 'Online interface not installed'
+            GOTO EXIT.ROUT
+        END
+    END ELSE
+        CRT 'Unable to read SPF record SYSTEM'
+        GOTO EXIT.ROUT
+    END
+*
+    RETURN
+*
+*------------------------------------------------------------------------
+*
+READ.AUTOPROCESS:
+*
+    PROCESS.ID = @LOGNAME
+    READ EB.AP.REC FROM F.EB.AUTO.PROCESS,PROCESS.ID ELSE
+        CRT 'Unable to read the process details'
+        GOTO EXIT.ROUT
+    END
+*
+    RETURN
+*
+*------------------------------------------------------------------------
+*
+GET.INITIAL.DETAILS:
+*
+* EXTRACT PROCESS DETAILS
+    OFS.SOURCE.ID = EB.AP.REC<OFS.EAP.PROCESS.DETAILS>
+    OFS$SOURCE.ID = OFS.SOURCE.ID
+*
+    READ OFS$SOURCE.REC FROM F.OFS.SOURCE,OFS.SOURCE.ID ELSE
+        CRT 'Error locating connection'
+        GOTO EXIT.ROUT
+    END
+*
+    IF OFS$SOURCE.REC<OFS.SRC.RESTRICT.LINK> = 'CLOSE' THEN
+        CRT 'Error Link Closed'
+        GOTO EXIT.ROUT
+    END
+*
+** Allocate find the EB.PHANTOM record to use
+** See if there is a specific ID allocated first
+*
+    EB.PH.ID = ''
+    EB.PH.ERR = ''                     ; * Set if there is an error in allocation
+    LOCATE PROCESS.ID IN OFS$SOURCE.REC<OFS.SRC.LOGIN.ID,1> SETTING POS THEN
+        EB.PH.ID = OFS$SOURCE.REC<OFS.SRC.EB.PHANT.ID,POS>
+    END
+*
+    IF EB.PH.ID THEN                   ; * Specific ID
+        READU EB.PH.REC FROM F.EB.PHANTOM, EB.PH.ID LOCKED
+        EB.PH.ERR = 'EB.PHANTOM record for process LOCKED'
+    END THEN                        ; * See if it is active
+    GOSUB CHECK.PH.PROCESS.ACTIVE  ;* Checks whether the phantom process is active
+    IF EB.PH.REC<GTS.STATUS> = 'ACTIVE' THEN
+        EB.PH.ERR = 'PHANTOM ALREADY ACTIVE'
+        RELEASE F.EB.PHANTOM, EB.PH.ID
+    END
+    END ELSE                        ; * Okay we can create it
+    EB.PH.REC = ''
+    END
+*
+    END ELSE                           ; * Auto create / find an available record
+*
+** Start by taking a random number based on the max no of connections
+** The EB.PHANTOM record will be created with an id of SOURCE - No
+*
+    RD.NUM = ''
+    TOT.CON = OFS$SOURCE.REC<OFS.SRC.MAX.CONNECTIONS>   ; * Max number of OFS users
+    RD.NUM = RND(TOT.CON)           ; * Random Number
+    IF RD.NUM = 0 THEN RD.NUM = 1
+    START.NO = RD.NUM               ; * We'll go through the list 'til we get one
+*
+    STOP.LOOKING = ''
+    LOOP
+        EB.PH.ID = OFS$SOURCE.ID:"-":RD.NUM
+        READU EB.PH.REC FROM F.EB.PHANTOM, EB.PH.ID LOCKED
+        EB.PH.REC = ''            ; * Continue and try to get another
+    END THEN                     ; * Check it's not already active
+    GOSUB CHECK.PH.PROCESS.ACTIVE  ;* Checks whether the phantom process is active
+    IF EB.PH.REC<GTS.STATUS> = 'ACTIVE' THEN
+        RELEASE F.EB.PHANTOM, EB.PH.ID
+    END ELSE                  ; * We have a record
+        STOP.LOOKING = 1
+    END
+    END ELSE
+    EB.PH.ERR = ''
+    STOP.LOOKING = 1
+    END
+    UNTIL STOP.LOOKING
+*
+** Check the next number - if it exceeds the number of connections
+** go back to 1 until we've gone through the entire list.
+*
+    RD.NUM+=1
+    IF RD.NUM > OFS$SOURCE.REC<OFS.SRC.MAX.CONNECTIONS> THEN RD.NUM = 1
+    IF RD.NUM = START.NO THEN    ; * We've gone right round quit
+        STOP.LOOKING = 1
+        EB.PH.ERR = 'NO CONNECTIONS AVAILABLE'
+    END ELSE
+        EB.PH.ID = OFS$SOURCE.ID:'-':RD.NUM
+    END
+*
+    REPEAT
+*
+    END
+*
+    IF NOT(EB.PH.ERR) THEN
+        C$EB.PHANTOM.ID = EB.PH.ID
+        RUNNING.IN.JBASE = INDEX(SYSTEM(1021), 'TEMENOS',1)           ; * UniVerse or jBASE (same as overlay.ex does)
+        IF NOT(RUNNING.IN.JBASE) THEN   ; * Don't do this here if we're running in jBASE
+            GOSUB LOG.FILE.START
+        END
+        *
+        ** Update the EB.PHANTOM record with details
+        *
+        EB.PH.REC<GTS.DESCRIPTION> = OFS$SOURCE.REC<OFS.SRC.DESCRIPTION>
+        EB.PH.REC<GTS.RUN.MODE> = 'OFS'
+        EB.PH.REC<GTS.STATUS> = 'ACTIVE'
+        EB.PH.REC<GTS.RUN.STATUS> = OFS.SOURCE.ID:' SESSION STARTED ':TIMEDATE()
+        EB.PH.REC<GTS.RUN.ROUTINE> = 'OFS.ONLINE.MANAGER'
+        WRITE EB.PH.REC TO F.EB.PHANTOM,EB.PH.ID
+        *
+    END ELSE                           ; * Error process
+        CRT EB.PH.ERR
+        GOTO EXIT.ROUT
+    END
+*
+    RETURN
+*
+*-----------------------------------------------------------------------
+
+CHECK.PH.PROCESS.ACTIVE:
+*=======================
+*“ When the EB.PHANTOM – STATUS is ‘ACTIVE’ , then check whether the respective phantom process is actually running on specified port
+*  If not, then mark the STATUS to ‘CLOSED’ to re-use/allocate the phantom connection to current logged in session. “
+*
+    IF EB.PH.REC<GTS.STATUS> = 'ACTIVE' THEN
+        Y.PH.PORT = FIELD(EB.PH.REC<GTS.PHANTOM.PID>,'-',1)
+        Y.PH.PROCESS = FIELD(EB.PH.REC<GTS.PHANTOM.PID>,'-',2)
+        IF Y.PH.PROCESS NE JBASEGetPidFromPort(Y.PH.PORT) THEN
+            EB.PH.REC<GTS.STATUS> = 'CLOSED'
+        END
+    END
+    RETURN
+*
+*-----------------------------------------------------------------------
+
+LOG.FILE.START:
+*==============
+* Update the log file if required
+*
+	IF OFS$SOURCE.REC<OFS.SRC.LOG.DETAIL.LEVEL> = 'FULL' THEN 
+       	LOG.LEVEL = 4
+    END
+    
+    IF OFS$SOURCE.REC<OFS.SRC.LOG.DETAIL.LEVEL> # 'NONE' THEN 
+    	IF C$USE.T24.LOG THEN  ;* If T24 level logging is enabled	
+        	GOSUB OPEN.LOG.FILE	
+        	SEQ.INPUT = 'LOG started ':TIMEDATE()
+    		WRITESEQ SEQ.INPUT TO OFS$LOG.FILE.NAME ELSE NULL
+    		FLUSH OFS$LOG.FILE.NAME ELSE NULL
+		END ELSE
+    		SEQ.INPUT = 'LOG started ':TIMEDATE()
+    		Category = C$EB.PHANTOM.ID
+			Logger(Category, TAFC_LOG_INFO, SEQ.INPUT) ;* Logs messages in to TAFC log file
+		END
+    END
+*
+    RETURN
+*
+*------------------------------------------------------------------------
+OPEN.LOG.FILE:
+*-------------
+	SEQ.FILEN = OFS$SOURCE.REC<OFS.SRC.LOG.FILE.DIR>
+    IF SEQ.FILEN THEN
+            *
+            ** Determine if we open a file name or path
+            *
+    	 OPENPATH.NAME = ''
+         READ VOC.REC FROM F.VOC, SEQ.FILEN ELSE
+             OPENPATH.NAME = SEQ.FILEN:'/':EB.PH.ID        ; * OPen path with full name
+         END
+            *
+         IF OPENPATH.NAME THEN
+         	OPENSEQ OPENPATH.NAME TO OFS$LOG.FILE.NAME ELSE
+            	CREATE OFS$LOG.FILE.NAME ELSE
+                    TEXT = "COULD NOT OPEN LOG DIR & ":SEQ.FILEN:" ":EB.PH.ID
+                    CRT TEXT
+                    GOTO EXIT.ROUT
+                END
+            END
+         END ELSE
+            OPENSEQ SEQ.FILEN, EB.PH.ID TO OFS$LOG.FILE.NAME ELSE
+                CREATE OFS$LOG.FILE.NAME ELSE
+                	TEXT = "COULD NOT OPEN LOG DIR & ":SEQ.FILEN:" ":EB.PH.ID
+                	CRT TEXT
+                	GOTO EXIT.ROUT
+            	END
+        	END
+    	END
+    END
+    SEEK OFS$LOG.FILE.NAME,0,2 ELSE NULL      ; * Move to end of file
+    
+    RETURN
+*
+*------------------------------------------------------------------------
+*
+EXIT.ROUT:
+*
+    RETURN TO EXIT.ROUT
+*
+    END
+

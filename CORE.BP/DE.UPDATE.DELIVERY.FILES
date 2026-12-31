@@ -1,0 +1,259 @@
+*
+*-----------------------------------------------------------------------------
+* <Rating>42</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE DE.UPDATE.DELIVERY.FILES
+*
+* Updating the delivery files
+*
+************************************************************************
+*
+* Modification History
+*
+* 24/05/04 - EN_10002277
+*            Enhancement -- Remove mapping phantom and handle mapping
+*            process directly from handoff routine, i.e., make part of
+*            the contract/transaction online processing.
+*            - Routines APPLICAITON.HANDOFF, DE.O.MAP.MESSAGES have undergone
+*              changes and new subroutines introduced
+*            - Change in F.DE.O.PRI/F.DE.I.PRI file structure to have the list of all
+*              delivery ids prefixed with the priority like U-D... or N-D...
+*              (no more separate records for U,N,P priority)
+*            - Change in F.DE.O.REPAIR file to have the list of all delivery ref
+*              under repair (no more separate record with id = 'Repair')
+*
+* 26/05/05 - EN_10002532
+*            Make FORMATTING a separate service.
+*            PART 1 :- Determine Carrier from APPLICATION.HANDOFF (ie., making
+*                      it a part of transaction management)
+*
+*            - Call SERVICE.CONTROL to update delivery ref in the Activation file
+*              of respective carriers.
+*            - No more separate call to DE.MAP.MSG during preview
+*            - F.READ on DE.PARM, DE.MESSAGE, DE.MAPPING, DE.CARRIER, DE.ADDRESS,
+*              DE.PRODUCT, DFS, DFP, DE.BIC are all changed to CACHE.READ
+*            - Changed the routine names of the following
+*            (i) I_HANDOFF.COMMON to I_DE.HANDOFF.COMMON
+*            (ii) UPDATE.DELIVERY.FILES to DE.UPDATE.DELIVERY.FILES
+*            (iii) UPDATIONS.AFTER.MAPPING.PROCESS to DE.HANDOFF.COMPLETION.PROCESS
+*            (iv) UPDATIONS.BEFORE.MAPPING.PROCESS to DE.UPDATIONS.BEFORE.MAP.PROCESS
+*            (v) UPDATE.ORIGINAL.HANDOFF.FIELDS to DE.UPDATE.ORIGINAL.HANDOFF.FLDS
+*
+* 22/08/05 - EN_10002641
+*            FORMATTING SERVICE - Part 3 - Changes w.r.t resubmit,
+*            reroute of messages
+*
+* 19/08/05 - BG_100009422
+*            Update F.DE.O.HOLD.KEY when msg is placed in HOLD by DE.PRODUCT
+*
+* 21/08/06 - BG_100011873
+*            Message disposition  remains  UNFORMATTED.
+*
+* 15/11/06 - CI_10045497
+*            When we reverse a MD Deal where commission has already been recovered,
+*            the reversal advice gets generated with the field DELIVERY.REF getting
+*            updated with the delivery reference but the message goes to repair with
+*            the error message "ERROR - Invalid service name supplied to service control: 0.OUT".
+*            The condition for calling the SERVICE.CONTROL routine has been changed.
+*
+* 12/06/07 - CI_10049690
+*            When a DE.PRODUCT record has both carriers(PRINT and SWIFT),and if the
+*            SWIFT address does not exist the SWIFT message goes to Repair for the Customer
+*            but the Message Disposition remains in UNFORMATTED status in DE.O.HEADER.
+*            Changes done in the cd CI_10045497 has been reverted.
+*
+* 30/08/07 - CI_10051106
+*            CARRIER.LIST is initialised in APPLICATION.HANDOFF.So reverting
+*            fix done in CI_10049690.
+*
+* 11/09/07 - CI_10051312
+*            Messages are not formatted but remain in UNFORMATTED stage because
+*            DE.O.PRI file (or activation file) that is first updated here is picked
+*            by Formatting phantom/service even before DE.O.HEADER is updated (chances to happen)
+*            Hence, the change to write into DE.O.HEADER first and then to write into DE.O.PRI.
+*
+* 18/04/09 - EN_10004036
+*            For cover messages (202C,205C), the MSG.CLASSIFICATION field in
+*            DE.O.HEADER is updated as 'COVER' to identify it as a cover message.
+*            REF:Swift 2009 changes(SAR-2008-12-19-0007)
+*
+* 25/06/10 - Task 61746
+*            Defect - 61042
+*            Swift takes long time resulting in timeout during formatting of a message with
+*            multiple carriers
+*
+************************************************************************
+*
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_DE.HANDOFF.COMMON
+    $INSERT I_DEOCOM
+    $INSERT I_F.DE.HEADER
+    $INSERT I_F.USER
+    $INSERT I_DE.DETERMINE.CARRIER.COMMON
+    $INSERT I_F.DE.CARRIER
+
+
+* Write into handoff record
+    CALL F.WRITE(FN.DE.O.HANDOFF,V$KEY,OUTPUT)
+
+    STMT.TYPES = "940":VM:"941":VM:"942":VM:"950" ;* Initialise the variable to identify the statement messages
+
+* Write into F.DE.O.MSG file
+    CALL F.WRITE(FN.DE.O.MSG, V$KEY, DETAIL)
+
+    COVER.MESSAGES ='202C':VM:'205C'    ;* list of cover messages that are produced
+
+* Update the header record
+    GOSUB UPDATE.HEADER.REC
+
+
+    IF ERR.MSG THEN
+* Error handling...
+        IF NOT(REPAIR.Q.UPDATED) THEN   ;* Update in REPAIR Q, if not already done.
+            R.HEAD(DE.HDR.ERROR.CODE) = 'ERROR - ':ERR.MSG
+            R.HEAD(DE.HDR.DISPOSITION) = 'REPAIR'
+
+* Write into F.DE.O.REPAIR
+            CALL DE.UPDATE.O.REPAIR(V$KEY,'')
+        END
+
+    END
+* No errors...
+
+* Write into F.DE.O.HEADER files
+    CALL F.MATWRITE(FN.DE.O.HEADER, V$KEY, MAT R.HEAD, HEADER.SIZE)
+
+* Write the delivery ref into activation file, <carrier>.OUT.LIST, by
+* calling SERVICE.CONTROL rtn for the service, <carrier>.OUT
+
+    ACTIVITY.CONTENT = ''
+    FORMAT.MODULE = ''
+
+    IF CARRIER.LIST NE '' THEN
+        SERVICE.ID = ''
+
+        NO.OF.CAR = DCOUNT(CARRIER.LIST, FM)
+        FOR CARRIER.INDEX = 1 TO NO.OF.CAR
+            CARRIER.ID = FIELD(CARRIER.LIST<CARRIER.INDEX>, '-', 1)
+            MV.POS = FIELD(CARRIER.LIST<CARRIER.INDEX>, '-', 2)
+
+            CALL CACHE.READ('F.DE.CARRIER', CARRIER.ID, R.DE.CARR, READ.ERR)    ;* Identify the format module
+            IF READ.ERR = '' THEN
+                FORMAT.MODULE = R.DE.CARR<DE.CARR.FORMAT.MODULE>
+            END
+
+            IF CARRIER.ID <> 'STATUS DELETED' THEN          ;* Only if MSG Status is not 'DELETE', update activation file.
+                GOSUB GET.DELIV.ID
+
+* Check if it is a swift statement and populate the activation file with id as the delivery id and the content as <del.id>:MV.POS1:MV.POS2...
+                IF R.HEAD(DE.HDR.MESSAGE.TYPE) MATCHES STMT.TYPES AND FORMAT.MODULE = "SWIFT" THEN
+                    IF NOT(INDEX(ACTIVITY.CONTENT,':',1)) THEN
+                        ACTIVITY.CONTENT = V$KEY:":":MV.POS
+                    END ELSE
+                        ACTIVITY.CONTENT : = ":":MV.POS
+                    END
+                END
+
+                GOSUB UPDATE.ACTIVATION.FILE.AND.REPAIR.QUEUE
+            END
+
+        NEXT CARRIER.INDEX
+
+    END
+
+    RETURN
+
+
+UPDATE.HEADER.REC:
+******************
+
+    IF R.HEAD(DE.HDR.MESSAGE.TYPE) = '' THEN
+        R.HEAD(DE.HDR.MESSAGE.TYPE) = MESSAGE.TYPE
+        IF R.HEAD(DE.HDR.MESSAGE.TYPE) MATCHES COVER.MESSAGES THEN    ;* if the message is a cover message (202C,205C)
+            R.HEAD(DE.HDR.MESSAGE.TYPE) = R.HEAD(DE.HDR.MESSAGE.TYPE)[1,3]      ;* the message type is the first three characters(202,205)
+            R.HEAD(DE.HDR.MSG.CLASSIFICATION) = 'COVER'     ;* Update the MSG.CLASSIFICATION as 'COV' to identify it as a Cover message
+        END
+    END
+    IF R.HEAD(DE.HDR.APPLICATION) = '' THEN
+        R.HEAD(DE.HDR.APPLICATION) = APPLIC.
+    END
+    IF R.HEAD(DE.HDR.DISPOSITION) = '' THEN
+        R.HEAD(DE.HDR.DISPOSITION) = 'UNFORMATTED'
+    END
+    IF R.HEAD(DE.HDR.BANK.DATE) = '' THEN
+        R.HEAD(DE.HDR.BANK.DATE) = TODAY
+    END
+    IF R.HEAD(DE.HDR.PRIORITY) = "" THEN
+        R.HEAD(DE.HDR.PRIORITY) = "N"
+    END
+
+    R.HEAD(DE.HDR.DIM + 2) = 1
+    R.HEAD(DE.HDR.DIM + 3) = '1_SYSTEM'
+    TEMP.TIME = OCONV(TIME(),'MT')
+    TEMP.DATE = OCONV(DATE(),'D2 E')
+    R.HEAD(DE.HDR.DIM + 4) = TEMP.DATE[7,2]:TEMP.DATE[4,2]:TEMP.DATE[1,2]:TEMP.TIME[1,2]:TEMP.TIME[4,2]
+    R.HEAD(DE.HDR.DIM + 5) = '1_SYSTEM'
+    R.HEAD(DE.HDR.DIM + 6) = ID.COMPANY
+    R.HEAD(DE.HDR.DIM + 7) = R.USER<EB.USE.DEPARTMENT.CODE>
+
+    RETURN
+
+WRITE.HOLD.KEY:
+***************
+
+    SAVE.R.KEY = R.KEY
+    SAVE.AV = AV
+
+    R.KEY = V$KEY
+    AV = MV.POS
+
+    CALL DE.O.WRITE.HOLD.KEY
+
+    R.KEY = SAVE.R.KEY
+    AV = SAVE.AV
+
+    RETURN
+*-----------------------------------------------------------------------------
+*============
+GET.DELIV.ID:
+*============
+    IF MV.POS THEN
+        DELIV.ID = V$KEY:".":MV.POS
+    END ELSE
+        DELIV.ID = V$KEY
+    END
+    RETURN
+*-----------------------------------------------------------------------------
+**=======================================
+UPDATE.ACTIVATION.FILE.AND.REPAIR.QUEUE:
+*=======================================
+    IF CARRIER.ID = 'STATUS HOLD' THEN  ;* If MSG Status is 'HOLD', update F.DE.O.HOLD.KEY (msg still unformatted).
+        GOSUB WRITE.HOLD.KEY
+    END ELSE
+* Update activation file
+
+        IF R.HEAD(DE.HDR.MESSAGE.TYPE) MATCHES STMT.TYPES AND FORMAT.MODULE = "SWIFT" THEN
+            SERVICE.ID<1> = FORMAT.MODULE:".OUT"  ;* Batch/Service name of the Formatting Service for each carrier
+            SERVICE.ID<2> = "DE.OUTWARD"          ;* Common job name of the Formatting Service
+            SERVICE.ID<3> = FIELD(DELIV.ID,".",1) ;* If it is a swift stmt, then id is just <del.id>
+            CALL SERVICE.CONTROL(SERVICE.ID,'',ACTIVITY.CONTENT)      ;*Content is <del.id>:MV.POS1:MV.POS2...etc
+        END ELSE
+            SERVICE.ID<1> = CARRIER.ID:".OUT"     ;* Batch/Service name of the Formatting Service for each carrier
+            SERVICE.ID<2> = "DE.OUTWARD"          ;* Common job name of the Formatting Service
+            SERVICE.ID<3> = DELIV.ID    ;* ID of the Activation file is the same delivery ref - EN_10002641 -s/e
+            CALL SERVICE.CONTROL(SERVICE.ID,'',DELIV.ID)
+        END
+
+        IF ETEXT THEN
+* Write into REPAIR Q
+            R.HEAD(DE.HDR.ERROR.CODE) = 'ERROR - ':ETEXT
+            R.HEAD(DE.HDR.DISPOSITION) = 'REPAIR'
+            CALL DE.UPDATE.O.REPAIR(V$KEY,'')
+* Write into F.DE.O.HEADER files
+            CALL F.MATWRITE(FN.DE.O.HEADER, V$KEY, MAT R.HEAD, HEADER.SIZE)
+        END
+    END
+    RETURN
+*-------------------------------------------------------------------------------
+END

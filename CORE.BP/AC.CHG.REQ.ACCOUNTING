@@ -1,0 +1,541 @@
+*-----------------------------------------------------------------------------
+* <Rating>-147</Rating>
+*-----------------------------------------------------------------------------
+* Version 5 26/06/01  GLOBUS Release No. G12.0.00 29/06/01
+*
+    SUBROUTINE AC.CHG.REQ.ACCOUNTING(TYPE)
+***********************************************************************
+*  a program to raise the accounting entries for the AC.CHARGE.REQUEST
+*  application - PJG 5 MAY 00
+*
+***********************************************************************
+**  M O D I F I C A T I O N S.
+***********************************************************************
+*
+* 07/06/00 - GB0001407 - PJG
+*            Re-work after first phase of testing - not displaying the
+*            category codes
+* 12/11/02 - CI_10004628
+*          - Wrong display of DEPT.CODE in STMT.ENTRY. This PIF
+*          - rectifies the bug.
+*
+* 23/11/04 - CI_10024894
+*            Stmt entries should not be raised for zero amount.
+*
+* 04/08/05 - CI_10033093
+*            When a foreign currency account is used in AC.CHARGE.REQUEST
+*            and if the charge involves TAX component, then the system would
+*            post the tax amount to an internal account, which is in
+*            local currency. In this condition, the system throws an error
+*            "AC.RTN.ERR.DEBIT.A/C.CURR.STMT.ENT.CURR". Fix has been done
+*            to resolve this issue.
+*
+* 07/10/05 - CI_10035415
+*            When the txn is reversed, call EB.ACCOUNTING without
+*            entries and type set to REV
+*
+* 10/01/06 - CI_10038109
+*            When QUOTATION.CODE is given for a CCY and tax is charged
+*            through AC.CHARGE.REQUEST the LCCY conversion is not happening
+*            based on the Q.C value instead on the MID.REVAL.RATE.
+*            Fix done to consider the Q.C if given in the CURRENCY record.
+*
+* 28/02/06 - CI_10039243
+*            when using AC.CHARGE.REQUEST, stmt.entry for the tax amount booked into the
+*            LCY internal account is reflecting the FCY amount when the charge account
+*            is in FCY.This is because, in routine AC.CHG.REQ.ACCOUNTING, under para
+*            RAISE.AC.ENTRY, the ENTRY array is populated with fcy.amount without any
+*            check on the currency of the account.
+*
+* 21/10/10 - Task 100341
+*            Assign the TAX details in to the NARRATIVE field for the tax related entries.
+*
+* 28/10/10 - Task 101438
+*            TXn is inputting with INTERNAL ACCOUNT,CUSTOMER and CHARGE.CODE. The CHARGE.CODE is 
+*            is having the TAX.CODE with "*" appending to tax record. The error message is throwing.
+*            Unable to commit the record.
+*
+******************************************************************************************
+*
+***  Insert files
+*
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.ACCOUNT
+    $INSERT I_F.DATES
+    $INSERT I_F.STMT.ENTRY
+    $INSERT I_F.USER
+    $INSERT I_F.FT.CHARGE.TYPE
+    $INSERT I_F.FT.COMMISSION.TYPE
+    $INSERT I_F.AC.CHARGE.REQUEST
+*
+***   Main processing
+*
+    GOSUB INITIALISATION
+    IF TYPE = "REV" THEN      ;* CI_10035415 S
+        CALL EB.ACCOUNTING(PGM, TYPE, '', YERR)
+        IF YERR THEN
+            ETEXT = YERR
+            CALL ERR
+        END
+    END ELSE        ;* CI_10035415 E
+
+* determine how many charge types to process, the ones actually enterd
+        LIST.OF.CHARGES = R.NEW(CHG.CHARGE.CODE)<1>
+        NOC = DCOUNT(LIST.OF.CHARGES<1>,@VM)
+
+        FOR FN2 = 1 TO NOC
+
+* get the charge details
+            GOSUB GET.CHARGE.DETAILS
+            IF ETEXT THEN
+                RETURN
+            END
+* get the charges indavidually for each one entered on the screen
+            GOSUB CALCULATE.CHARGE
+
+            NO.OF.CHARGES = DCOUNT(T.DATA<2>,@VM) ;* all the charges so it loops thru them all
+
+            FOR FN1 = 1 TO NO.OF.CHARGES
+
+                IF TYPE MATCHES VALID.TYPES THEN
+                    GOSUB PRODUCE.ENTRIES
+                END
+
+            NEXT FN1          ;* next charge type
+
+        NEXT FN2    ;* next charge code
+
+* call accounting with all the entries
+        YERR = ""
+        CALL EB.ACCOUNTING(PGM, TYPE, MULTI.ENTRIES, YERR)
+        IF YERR THEN
+            ETEXT = YERR
+            CALL ERR
+        END
+    END   ;* CI_10035415 S/E
+
+    RETURN          ;* main return
+*
+*************************************************************************
+*                                                                       *
+*  Local subroutines.                                                   *
+*                                                                       *
+*************************************************************************
+*
+****************
+PRODUCE.ENTRIES:
+****************
+*
+* Set the corresponding variabls here,
+* then a call to the specific item...
+
+* we need to discover if the possible tax associated with this charge
+* has a MINUS tax on it. CALCULATE.CHARGE doesn't do the minusing bit!!! so...
+    BIT.TO.SEARCH = T.DATA<14>
+    LOCATE "MINUS" IN BIT.TO.SEARCH<1,1> SETTING POS THEN
+* so there is a minus tax, aha...
+* The figure entered by the user on the screen is the total to be charged
+* inclusive of tax so we need to remove the tax from the charge so that
+* the correct amounts get posted to P&L.
+        IF T.DATA<5,FN1> NE "" THEN
+* it is a foreign currency deal so reduce that
+            T.DATA<5,1> = R.NEW(CHG.CHARGE.AMOUNT)<1,FN2> - R.NEW(CHG.TAX.AMT)<1,FN2>     ;* correct charge less tax
+            T.DATA<5,2> = R.NEW(CHG.TAX.AMT)<1,FN2>
+            EXCHANGE.RATE = ''
+            LCCY.AMOUNT = ''
+            CALL MIDDLE.RATE.CONV.CHECK(T.DATA<5,1>,R.NEW(CHG.CHARGE.CCY),EXCHANGE.RATE,"1",LCCY.AMOUNT,"","")
+            CALL EB.ROUND.AMOUNT(LCCY,LCCY.AMOUNT,"","")
+            T.DATA<4,1> = LCCY.AMOUNT   ;* exchange rate based on quotation code if given
+            T.DATA<6,FN1> = EXCHANGE.RATE
+            EXCHANGE.RATE = ''
+            LCCY.AMOUNT = ''
+            CALL MIDDLE.RATE.CONV.CHECK(T.DATA<5,2>,R.NEW(CHG.CHARGE.CCY),EXCHANGE.RATE,"1",LCCY.AMOUNT,"","")
+            CALL EB.ROUND.AMOUNT(LCCY,LCCY.AMOUNT,"","")
+            T.DATA<4,2> = LCCY.AMOUNT   ;* need to adjust the lcy as well else it could be reported wrong
+        END ELSE
+* It's local cuurency so
+            T.DATA<4,1> = R.NEW(CHG.CHARGE.AMOUNT)<1,FN2> - R.NEW(CHG.TAX.AMT)<1,FN2>
+            T.DATA<4,2> = R.NEW(CHG.TAX.AMT)<1,FN2>
+        END
+    END
+
+* Set things to be used later in the program
+    LCY.AMOUNT = T.DATA<4,FN1>          ;* local currency amouunt
+    FCY.AMOUNT = T.DATA<5,FN1>          ;* foreign currency amount
+    EXCH.RATE = T.DATA<6,FN1> ;* exchange rate used i think
+    ACCOUNT.NO = ''
+*
+    IF LCY.AMOUNT THEN
+        IF NOT(NUM(T.DATA<3,FN1>[1,3])) THEN      ;* This is an internal account
+            ACCOUNT.NO = T.DATA<3,FN1>
+            IF T.DATA<2,FN1> = "TAX" THEN
+                IF T.DATA<12,FN1> NE "" THEN
+                    TAX.NARRATIVE = RAISE(T.DATA<12,FN1>)
+                END
+            END
+            GOSUB RAISE.AC.ENTRY
+        END ELSE
+            GOSUB RAISE.CATEG.ENTRY
+        END
+
+        GOSUB REVERSE.AMOUNTS ;* to debit the customer account with
+
+* Now debit the client.
+        ACCOUNT.NO = R.NEW(CHG.DEBIT.ACCOUNT)     ;* The account number
+        TAX.NARRATIVE = ''
+        GOSUB RAISE.AC.ENTRY
+    END
+
+    RETURN
+***************
+INITIALISATION:
+***************
+*
+***   Open files.
+*
+    FN.ACCOUNT = "F.ACCOUNT"
+    F.ACCOUNT = ""
+    CALL OPF(FN.ACCOUNT,F.ACCOUNT)
+
+* get some account information
+    R.ACCOUNT = ""
+    YERR = ''
+    CALL F.READ(FN.ACCOUNT, R.NEW(CHG.DEBIT.ACCOUNT),R.ACCOUNT,F.ACCOUNT,YERR)
+
+*
+***   Set relivant dates here
+*
+
+    VALUE.DATE = R.NEW(CHG.CHARGE.DATE)
+
+    PROCESS.DATE = TODAY
+*
+    REVERSAL = 0
+    IF TYPE = "REV" THEN
+        REVERSAL = '1'
+    END
+    FORWARD.ENTRY = 0
+
+    IF PROCESS.DATE > R.DATES(EB.DAT.PERIOD.END) THEN
+        FORWARD.ENTRY = 1
+    END
+*
+    MULTI.ENTRIES = ''
+    MULTI.FORWARD.ENTRIES = ''
+*
+    AMOUNT = ''
+    CRF.TYPE = ''
+    CRF.TXN.CODE = ''
+    CRF.MAT.DATE = ''
+    PGM = "AC"
+    PL.CATEGORY = ""
+    VALID.TYPES = "CHG":VM:"VAL":VM:"VALAUT":VM:"SAO":VM:"SNP":VM:"ADD":VM:"ADD.AUT":VM:"REV":VM:"DEL":VM:"AUT"
+    TAX.NARRATIVE = ''
+
+    RETURN
+
+*******************
+GET.CHARGE.DETAILS:
+*******************
+
+* Set the Transaction code and the PL category as defined on the CHG/COM
+* record.
+    FN.FT.CHARGE.TYPE = "F.FT.CHARGE.TYPE"
+    F.FT.CHARGE.TYPE = ""
+    CALL OPF(FN.FT.CHARGE.TYPE,F.FT.CHARGE.TYPE)
+
+    YERR = '' ; YR.CHG = '' ; YR.COM = ''
+    YCHG.CODE = LIST.OF.CHARGES<1,FN2>
+    PL.CAT = '' ; YC.ACCT = ''
+    CALL F.READ(FN.FT.CHARGE.TYPE, YCHG.CODE, YR.CHG, F.FT.CHARGE.TYPE,YERR)
+
+    IF YERR = '' THEN
+        PL.CAT = YR.CHG<FT5.CATEGORY.ACCOUNT>
+        GOSUB CHECK.CUS.EXIST
+    END ELSE
+        YERR = ''
+        FN.FT.COMMISSION.TYPE = "F.FT.COMMISSION.TYPE"
+        F.FT.COMMISSION.TYPE = ""
+        CALL OPF(FN.FT.COMMISSION.TYPE,F.FT.COMMISSION.TYPE)
+        CALL F.READ(FN.FT.COMMISSION.TYPE, YCHG.CODE, YR.COM, F.FT.COMMISSION.TYPE, YERR)
+        IF YERR = '' THEN
+            PL.CAT = YR.COM<FT4.CATEGORY.ACCOUNT>
+            GOSUB CHECK.CUS.EXIST
+        END ELSE
+* Should not happen - unable to find CHG or COM record...
+            TEXT = YCHG.CODE:"- Both FT.CHARGE.TYPE and FT.COMMISSION.TYPE missing"
+            CALL TRANSACTION.ABORT
+            CALL FATAL.ERROR("AC.CHARGE.REQUEST - ACCOUNTING")
+        END
+    END
+
+    RETURN
+
+*****************
+CALCULATE.CHARGE:
+*****************
+*
+** call calculate charge to get the P&L things
+    T.DATA = ""
+    T.DATA<1> = LIST.OF.CHARGES<1,FN2>  ;* list of entered charge codes
+    T.DATA<2> = ""  ;* optional list of codes, returned if null
+    CUSTOMER = R.NEW(CHG.CUSTOMER.NO)
+    DEAL.AMOUNT = R.NEW(CHG.CHARGE.AMOUNT)<1,FN2>
+    DEAL.CURRENCY = R.NEW(CHG.CHARGE.CCY)         ;* main currency
+    DRAWDOWN.CURRENCY = R.NEW(CHG.CHARGE.CCY)     ;* ditto
+    CURRENCY.MARKET = 1
+    CROSS.RATE = ""
+    CROSS.CURRENCY = ""
+    CUST.COND = ""
+    TOT.CHARGE.LCCY = ""
+    TOT.CHARGE.FCCY = ""
+*
+** put our charge amount in CUST COND, it is easier than working out if it's flat rate or not
+    CUST.COND<1,1> = ""       ;* spec %tage (we not use eeet)
+    CUST.COND<2,1> = DEAL.CURRENCY      ;* we're only allowing the a/c currency
+    CUST.COND<3,1> = DEAL.AMOUNT        ;* this is the special amt they want calculated
+
+    CALL CALCULATE.CHARGE(CUSTOMER, DEAL.AMOUNT, DEAL.CURRENCY, CURRENCY.MARKET, CROSS.RATE,CROSS.CURRENCY,DRAWDOWN.CURRENCY,T.DATA,CUST.COND,TOT.CHARGE.LCCY,TOT.CHARGE.FCCY)
+
+    IF ETEXT THEN
+* do error processing
+        CALL ERR
+    END
+
+    RETURN
+
+****************
+RAISE.AC.ENTRY:
+****************
+*
+    GOSUB BUILD.BASE.ENTRY
+*
+    ENTRY<AC.STE.AMOUNT.LCY> = LCY.AMOUNT
+    IF ENTRY<AC.STE.CURRENCY> <> LCCY THEN
+        ENTRY<AC.STE.AMOUNT.FCY> = FCY.AMOUNT
+        ENTRY<AC.STE.EXCHANGE.RATE> = EXCH.RATE
+    END
+    ENTRY<AC.STE.ACCOUNT.NUMBER> = ACCOUNT.NO
+    ENTRY<AC.STE.TRANSACTION.CODE> = T.DATA<8,FN1>          ;* DR the customer A/C
+*
+    GOSUB APPEND.ENTRIES
+*
+    RETURN
+
+****************
+RAISE.CRF.ENTRY:
+****************
+*
+    GOSUB BUILD.BASE.ENTRY
+*
+    ENTRY<AC.STE.AMOUNT.LCY> = LCY.AMOUNT
+    ENTRY<AC.STE.AMOUNT.FCY> = FCY.AMOUNT
+    ENTRY<AC.STE.EXCHANGE.RATE> = EXCH.RATE
+    ENTRY<AC.STE.CRF.TYPE> = CRF.TYPE
+    ENTRY<AC.STE.CRF.TXN.CODE> = CRF.TXN.CODE
+    ENTRY<AC.STE.CRF.MAT.DATE> =CRF.MAT.DATE
+
+*
+    GOSUB APPEND.ENTRIES
+*
+    RETURN
+*
+******************
+RAISE.CATEG.ENTRY:
+******************
+*
+*  Only live categ.entry
+*
+    GOSUB BUILD.BASE.ENTRY
+*
+    ENTRY<AC.STE.AMOUNT.LCY> = LCY.AMOUNT
+    ENTRY<AC.STE.PL.CATEGORY> = PL.CAT
+    ENTRY<AC.STE.AMOUNT.FCY> = FCY.AMOUNT
+    ENTRY<AC.STE.EXCHANGE.RATE> = EXCH.RATE
+    ENTRY<AC.STE.TRANSACTION.CODE> = T.DATA<7,FN1>          ;* CR the P&L
+*
+    GOSUB APPEND.LIVE.ENTRIES
+*
+    RETURN
+***************
+APPEND.ENTRIES:
+***************
+*
+    IF FORWARD.ENTRY THEN
+        GOSUB APPEND.FORWARD.ENTRIES
+    END ELSE
+        GOSUB APPEND.LIVE.ENTRIES
+    END
+*
+    RETURN
+*
+********************
+APPEND.LIVE.ENTRIES:
+********************
+
+***********************************************************
+*  Append accounting and crf entries to an array of       *
+*  entries.
+*  If REVERSAL is set then reverse the sign of the Local  *
+*  and Foreign CCY amounts.                               *
+***********************************************************
+*
+    IF REVERSAL THEN
+        ENTRY<AC.STE.AMOUNT.LCY> = -ENTRY<AC.STE.AMOUNT.LCY>
+        IF ENTRY<AC.STE.AMOUNT.FCY> THEN
+            ENTRY<AC.STE.AMOUNT.FCY> = -ENTRY<AC.STE.AMOUNT.FCY>
+        END
+    END
+*
+    MULTI.ENTRIES<-1> = LOWER(ENTRY)
+*
+    RETURN
+*
+***********************
+APPEND.FORWARD.ENTRIES:
+***********************
+*
+***********************************************************
+*  Append forward entries to an array of entries          *
+*  If REVERSAL is set then reverse the sign of the Local  *
+*  and Foreign CCY amounts.                               *
+***********************************************************
+*
+    IF REVERSAL THEN
+        ENTRY<AC.STE.AMOUNT.LCY> = -ENTRY<AC.STE.AMOUNT.LCY>
+        IF ENTRY<AC.STE.AMOUNT.FCY> THEN
+            ENTRY<AC.STE.AMOUNT.FCY> = -ENTRY<AC.STE.AMOUNT.FCY>
+        END
+    END
+*
+    MULTI.FORWARD.ENTRIES<-1> = LOWER(ENTRY)
+*
+    RETURN
+*
+*************************************************************************
+DETERMINE.CCY.AMOUNTS:
+**********************
+*
+*  Foreign CCY / Local CCY Conversion.
+*
+    IF DEAL.CCY = LCCY THEN
+        LCY.AMOUNT = AMOUNT
+        FCY.AMOUNT = ""
+    END ELSE
+        FCY.AMOUNT = AMOUNT
+        CALL MIDDLE.RATE.CONV.CHECK(FCY.AMOUNT,DEAL.CCY,EXCH.RATE,"1",LCY.AMOUNT,"","")
+        CALL EB.ROUND.AMOUNT(LCCY,LCY.AMOUNT,"","")
+    END
+
+    RETURN
+*
+****************
+REVERSE.AMOUNTS:
+****************
+*
+*  Revese signs of lcy.amount and fcy.amount
+*
+    LCY.AMOUNT = -LCY.AMOUNT
+    IF FCY.AMOUNT THEN
+        FCY.AMOUNT = -FCY.AMOUNT
+    END
+*
+    RETURN
+*
+**************
+RESET.AMOUNTS:
+**************
+*
+*  Lcy.amount and fcy.amount should be unsigned
+*
+    LCY.AMOUNT = ABS(LCY.AMOUNT)
+    IF FCY.AMOUNT THEN
+        FCY.AMOUNT = ABS(FCY.AMOUNT)
+    END
+*
+    RETURN
+
+*****************
+BUILD.BASE.ENTRY:
+*****************
+*
+***********************************************************
+*  Build base STMT.ENTRY entry fields.                    *
+***********************************************************
+*
+***   read some info before setting up the array
+*
+    YERR = ''
+    ENTRY = ""
+*
+    ENTRY<AC.STE.ACCOUNT.NUMBER> = ""   ;* later
+    ENTRY<AC.STE.COMPANY.CODE> = ID.COMPANY
+    ENTRY<AC.STE.AMOUNT.LCY> = 0
+    ENTRY<AC.STE.TRANSACTION.CODE> = ''
+    ENTRY<AC.STE.THEIR.REFERENCE> = ID.NEW
+    ENTRY<AC.STE.NARRATIVE> = TAX.NARRATIVE
+    ENTRY<AC.STE.PL.CATEGORY> = ""      ;* later
+    ENTRY<AC.STE.CUSTOMER.ID> = CUSTOMER          ;* Set a value here
+    ENTRY<AC.STE.ACCOUNT.OFFICER> = R.ACCOUNT<AC.ACCOUNT.OFFICER>     ;* Set a value here
+    ENTRY<AC.STE.PRODUCT.CATEGORY> = R.ACCOUNT<AC.CATEGORY> ;* Set a value here
+    ENTRY<AC.STE.VALUE.DATE> = VALUE.DATE
+    ENTRY<AC.STE.CURRENCY> = R.NEW(CHG.CHARGE.CCY)          ;* Set a value here
+* For internal accounts take the currency from the account's 1st 3 chars.
+    IF ACCOUNT.NO AND NOT(NUM(ACCOUNT.NO[1,3])) THEN
+        ENTRY<AC.STE.CURRENCY> = ACCOUNT.NO[1,3]
+    END
+    ENTRY<AC.STE.AMOUNT.FCY> = ""
+    ENTRY<AC.STE.EXCHANGE.RATE> = ""
+    ENTRY<AC.STE.POSITION.TYPE> = 'TR'
+    ENTRY<AC.STE.OUR.REFERENCE> = ID.NEW
+    ENTRY<AC.STE.CURRENCY.MARKET> = '1'
+    ENTRY<AC.STE.DEPARTMENT.CODE> = R.USER<EB.USE.DEPARTMENT.CODE>    ;* Set a value here ; * CI_10004628 S/E
+    ENTRY<AC.STE.SYSTEM.ID> = "AC"
+    ENTRY<AC.STE.BOOKING.DATE> = TODAY
+    ENTRY<AC.STE.CRF.TYPE> = ""
+    ENTRY<AC.STE.CRF.TXN.CODE> = ""
+    ENTRY<AC.STE.CRF.MAT.DATE> = ""
+    ENTRY<AC.STE.TRANS.REFERENCE> = ID.NEW
+*
+    IF REVERSAL THEN
+        ENTRY<AC.STE.REVERSAL.MARKER> = "R"
+    END ELSE
+        ENTRY<AC.STE.REVERSAL.MARKER> = ""
+    END
+*
+
+    RETURN
+
+*************************************************************************
+*                                                                       *
+*  Error Handling                                                       *
+*                                                                       *
+*************************************************************************
+*
+************
+FATAL.ERROR:
+************
+*
+    TEXT = ETEXT
+    CALL FATAL.ERROR("AC.CHG.REQ.ACCOUNTING")
+*
+    RETURN
+*
+*************************************************************************
+CHECK.CUS.EXIST:
+***************
+    IF YR.CHG THEN
+        CHG.COM.TAX.CODE=YR.CHG<FT5.TAX.CODE>
+    END ELSE
+        CHG.COM.TAX.CODE=YR.COM<FT4.TAX.CODE>
+    END
+    IF CHG.COM.TAX.CODE[1,1] = "*" AND NOT(NUM(R.NEW(CHG.DEBIT.ACCOUNT))) AND R.NEW(CHG.CUSTOMER.NO) EQ "" THEN
+        ETEXT = "FT-ACRC.MISSING.CUST"
+        AF = CHG.CUSTOMER.NO
+        CALL STORE.END.ERROR
+    END
+    RETURN
+************************************************************************
+*
+END

@@ -1,0 +1,1028 @@
+* Version n dd/mm/yy  GLOBUS Release No. 200508 29/07/05
+*-----------------------------------------------------------------------------
+* <Rating>637</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE IAS.UPDATE.BALANCES.INFO(R.APPLICATION.PARAM,APPL, TRAN.ID, R.RECORD.APPL, APPL.MULTI.VALUE, BASE.APPL, RECORD.ID, R.RECORD.BASE, R.CONTRACT.BALANCES,PRODUCT.GROUP,R.PRODUCT.GROUP, ACTION)
+*
+*************************************************************************
+* Modification History:
+*
+* 16/06/03 - EN_10001867
+*            New IAS Program.
+*
+* 24/06/03 - BG_100004624
+*           R.CONTRACT.BALANCES.PASS was not initialised.LOCATE wrongly
+*           specified in RATE.TYPES. Changed to process amount types
+*           with routine when CALC.ALSO is not there.
+*
+* 25/06/03 - BG_100004652
+*            For a Multi-value field - does not pick up value correctly.
+*            When CALC.ORDER and CALC.ALSO are present the RTN is called
+*            twice.When AMOUNT.TYPE is a CALC.TYPE -still there can be a
+*            BALANCES.FIELD - so mapping has to be done before these AMT.
+*            TYPES are calculated.
+*
+* 28/08/03 - EN_10001979
+*            Update the local ccy balances fields only if
+*            CALC.LCY.EQUIV in IAS.AMOUNT.TYPE is not set to N.
+*
+* 30/08/04 - BG_100007021
+*            Change of field name TYPE.REF.RT.KEY  to TYPE.REF.RT
+*
+* 31/08/04 - EN_10002335
+*            IAS MULTIKEYS Enhancement
+*
+* 21/02/05 - EN_10002412
+*            IAS - Generic Accounting for FX.
+*
+* 20/05/05 - BG_100008680
+*            Bug fixes for generic accounting
+*
+* 21/05/07 - BG_100015244
+*            Changes so that foreign amounts stored for P/L purposes.
+*            means that foregn amount needs to be calculated from local
+*            amount under certains circumstances.
+*            The logic around AMOUNT.TYPE fileds for local equivalent
+*            and local amount type reviewed.
+*            Changes to mature deal in the modify processing if
+*            mat date for this run.
+*            Change wrong goto in MODIFY.BALANCES
+*
+* 24/06/09 - BG_100024238
+*            While calculating amount type, system fails to fetch base
+*            contracts amount and only negative sign with a value of '-1' is getting updated.
+*
+* 15/10/09 - CI_10066837
+*            If the contract is local currency then also update the TYPE.LAST.BAL
+*            field to raise accounting entries for the derived amount types.
+*************************************************************************
+*
+* This program updates the IAS.CONTRACT.BALANCES record  with balance
+* Information.It is called with 11 Parameters from the Program IAS.BUILD
+* CONTRACT.BAL.
+* Input Parameters :
+*-------------------
+*
+* R.APPLICATION.PARAM  - The IAS.APPLICATION.PARAM Record for the APPL.
+*
+* APPL   - This is the APPLICATION to which the CONTRACT for which IAS.
+*          CONTRACT.BALANCES should get updated belongs.
+*
+* TRAN.ID  - This is the ID of the Main CONTRACT which has been Input.
+*
+* R.RECORD.APPL  - This is the Main Transaction Record.
+*
+* APPL.MULTIVALUE  - If a BASE.KEY is present and this is Multi-Valued,
+*                    then this is the MULTI.VALUE Number.
+*
+* BASE.APPL  - This is the BASE Specified in the IAS.APPLICATION.PARAM
+*             for APPL.
+*
+* RECORD.ID  - This is the ID of the IAS.CONTRACT.BALANCES file which has
+*              to be built / modified. Either it will be the ID of the
+*              CALLING.APPLN or if a BASE is specified then it will be
+*              the ID of the BASE.
+*
+* R.RECORD.BASE  - If a BASE is specified in IAS.APPLICATION.PARAM, then
+*                 this is the Record of the BASE Application.
+*
+* R.CONTRACT.BALANCES - This is the IAS.CONTRACT.BALANCES Array which
+*                       will already be updated with the static Info
+*                       and the RATE.TYPES.
+*
+* ACTION - The ACTION can either be BUILD / MODIFY / REV.
+*
+*************************************************************************
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.IAS.APPLICATION.PARAM
+    $INSERT I_F.IAS.PRODUCT.GROUP
+    $INSERT I_F.IAS.CONTRACT.BALANCES
+    $INSERT I_F.DATES
+    $INSERT I_F.STANDARD.SELECTION
+    $INSERT I_F.IAS.AMOUNT.TYPE
+    $INSERT I_IAS.BUILD.CONTRACT.BAL.COMMON
+*
+************************* Main Processing Section ***********************
+
+    GOSUB INITIALISE
+
+    BEGIN CASE
+
+    CASE ACTION = 'REV'
+        GOSUB REVERSE.BALANCES
+    CASE ACTION = 'BUILD'
+        GOSUB SORT.AMOUNT.ARRAY
+        GOSUB BUILD.BALANCES
+    CASE ACTION = 'MODIFY'
+        GOSUB MODIFY.BALANCES
+
+    END CASE
+    RETURN
+******************** Main Processing ends *****************************
+INITIALISE:
+***********
+*
+    R.CONTRACT.BALANCES.CURRENT = R.CONTRACT.BALANCES
+*
+* Get PERIOD.END from Dates
+    PERIOD.END = R.DATES(EB.DAT.PERIOD.END)
+    DEAL.CCY = R.CONTRACT.BALANCES<IAS.CB.CURRENCY>
+    DEAL.MARKET = R.CONTRACT.BALANCES<IAS.CB.CURRENCY.MARKET>
+    MAT.DATE = R.CONTRACT.BALANCES<IAS.CB.MATURITY.DATE>
+* Maturity processing
+    IF MAT.DATE GE TODAY AND MAT.DATE LE PERIOD.END THEN
+        MAT.FLAG = '1'
+    END ELSE
+        MAT.FLAG = ''
+    END
+*
+    BALANCES.FUNCTION = ''
+    CALC.AMT.TYPES = ''
+    SCHED.PROCESSING = ''
+    IF ACTION = 'MOD' THEN
+        ACTION = 'MODIFY'
+        SCHED.PROCESSING = 1
+    END
+
+    R.SS.CONTRACT.BALANCES = ''
+    CALL GET.STANDARD.SELECTION.DETS('IAS.CONTRACT.BALANCES',R.SS.CONTRACT.BALANCES)
+*
+    RETURN
+*
+**********************************************************************
+*
+* In this Paragraph all the AMOUNT.TYPES from the IAS.APPLICATION.PARAM
+* Record for the APPLICATION are obtained and if a CALC.ORDER is present
+* they are sorted according to the order - so that the highest CALC.ORDER
+* (which will have CALC.ALSO) appears last. Also if the AMOUNT.TYPES are
+* CALC.AMT.TYPES they are stored in the end.
+*
+******************
+SORT.AMOUNT.ARRAY:
+******************
+*
+    INIT.AMOUNT.TYPES = R.APPLICATION.PARAM<IAS.AP.AMOUNT.TYPE>
+    SORTED.IND.AMOUNT.TYPES = ''
+    CALC.AMOUNT.TYPES = ''
+    YR.IAS.AMOUNT.TYPE = ''
+    INDEX.SORT.ORDER = ''
+
+    LOOP
+
+        REMOVE AMOUNT.TYPE FROM INIT.AMOUNT.TYPES SETTING POS
+
+    WHILE AMOUNT.TYPE:POS
+
+        GOSUB READ.AMOUNT.TYPE
+        GOSUB PROCESS.SORT.AMOUNT.TYPE
+
+    REPEAT
+
+    AMOUNT.TYPES = ''
+
+*--- the independant ones first
+    AMOUNT.TYPES<-1> = SORTED.IND.AMOUNT.TYPES
+*--- the calculated ones later.
+    IF CALC.AMT.TYPES <> '' THEN
+        AMOUNT.TYPES<-1> = CALC.AMT.TYPES
+    END
+
+    CONVERT FM TO VM IN AMOUNT.TYPES
+    R.CONTRACT.BALANCES<IAS.CB.AMOUNT.TYPE> = AMOUNT.TYPES
+*--- When ACTION = 'BUILD' then the AMOUNT.TYPES fields in the CONTRACT
+*--- BALANCES Record will not be there - so it is safe to assign it here.
+*--- without risk of overwriting.
+
+    RETURN
+*
+*************************************************************************
+PROCESS.SORT.AMOUNT.TYPE:
+*************************************************************************
+*
+    IF NOT(RUNNING.UNDER.BATCH) AND YR.IAS.AMOUNT.TYPE<IAS.AT.NO.ONLINE.REVAL> = 'YES' THEN
+        RETURN
+    END
+
+    IF YR.IAS.AMOUNT.TYPE<IAS.AT.REL.RATE.TYPE> THEN
+        RATE.TYPES = YR.IAS.AMOUNT.TYPE<IAS.AT.REL.RATE.TYPE>
+        GOSUB APPEND.RATE.TYPES
+    END
+    IF YR.IAS.AMOUNT.TYPE<IAS.AT.CALC.AMT.TYPE> THEN
+*--- Calculated amount type - move into CALC.AMOUNT.TYPES
+        CALC.AMT.TYPES<-1> = AMOUNT.TYPE
+    END ELSE
+
+        LOCATE AMOUNT.TYPE IN R.APPLICATION.PARAM<IAS.AP.AMOUNT.TYPE,1> SETTING POSN THEN
+
+            CALC.ORDER = R.APPLICATION.PARAM<IAS.AP.CALC.ORDER,POSN>
+            CALC.ALSO = R.APPLICATION.PARAM<IAS.AP.CALC.ALSO, POSN>
+
+            IF CALC.ORDER ELSE
+                CALC.ORDER = 0
+            END
+
+            CALC.ARRAY = CALC.ORDER :".":CALC.ALSO
+
+            LOCATE CALC.ARRAY IN INDEX.SORT.ORDER<1> BY "AL" SETTING POSN ELSE
+                NULL
+            END
+
+            INS CALC.ARRAY BEFORE INDEX.SORT.ORDER<POSN>
+            INS AMOUNT.TYPE BEFORE SORTED.IND.AMOUNT.TYPES<POSN>
+*--- The AMOUNT.TYPES will be stored in the sorted order in which the CALC
+*--- .ORDER is.
+        END
+    END
+    RETURN
+
+*
+*************************************************************************
+*
+*--- This calls for the mapping of  TYPE.LAST.BALANCE of the R.CONTRACT.
+*--- BALANCES record.
+*--- The other Balances Information related fields are calculated and
+*--- Stored in the R.CONTRACT.BALANCES Record.
+*
+***************
+BUILD.BALANCES:
+***************
+*--- Obtain the value for the TYPE.LAST.BAL field of CONTRACT.BALANCES
+*--- Record
+
+    GOSUB CALCULATE.BALANCES
+
+    AMOUNT.TYPES = R.CONTRACT.BALANCES<IAS.CB.AMOUNT.TYPE>
+
+    LOOP
+        REMOVE AMOUNT.TYPE FROM AMOUNT.TYPES SETTING MORE
+
+    WHILE AMOUNT.TYPE:MORE
+
+        GOSUB READ.AMOUNT.TYPE          ;* read again to be safe as LCY.AMT.TYP is not reset.
+
+        GOSUB INIT.BALANCE.VARIABLES
+
+        LOCATE AMOUNT.TYPE IN R.CONTRACT.BALANCES<IAS.CB.AMOUNT.TYPE, 1> SETTING TYPE.POSN THEN
+
+            TYPE.LAST.BALANCE = R.CONTRACT.BALANCES<IAS.CB.TYPE.LAST.BAL, TYPE.POSN>
+            TYPE.LAST.LCL.BAL = R.CONTRACT.BALANCES<IAS.CB.TYP.LAST.LCL.BL, TYPE.POSN>
+        END
+
+        BALANCES.FUNCTION = 'BUILD'
+
+*--- For each of the AMOUNT.TYPES in the CONTRACT.BALANCES Record,
+*--- obtain the other Balance Information Related fields.........
+        GOSUB CALCULATE.OTHER.BALANCES
+
+*--- ........and assign them to the CONTRACT.BALANCES Array.
+        GOSUB ASSIGN.NEW.VALUES
+
+
+    REPEAT
+
+    RETURN
+*************************************************************************
+*
+*--- In this Paragraph , the TYPE.LAST.BAL field's value for all the
+*--- AMOUNT.TYPES present in the CONTRACT.BALANCES Record are obtained
+*--- and assigned to the CONTRACT.BALANCES Array.
+*--- The TYPE.LAST.BAL field could be got as a :
+*--- (1)  CALC.AMT.TYPE - specifed in the IAS.AMOUNT.TYPE record. OR
+*--- (2)  It could be obtained through MAPPING OR
+*--- (3)  It could be obtained after calculation by a Subroutine.
+*
+*******************
+CALCULATE.BALANCES:
+*******************
+    IF R.CONTRACT.BALANCES<IAS.CB.RATE.TYPE> THEN
+        CALL IAS.UPDATE.STATIC.INFO (R.APPLICATION.PARAM,APPL,TRAN.ID,R.RECORD.APPL,APPL.MULTI.VALUE,BASE.APPL,RECORD.ID,R.RECORD.BASE,R.CONTRACT.BALANCES,PRODUCT.GROUP,R.PRODUCT.GROUP,ACTION,"RATE.TYPES")
+    END
+
+    AMOUNT.TYPES = R.CONTRACT.BALANCES<IAS.CB.AMOUNT.TYPE>
+
+    LOOP
+        REMOVE AMOUNT.TYPE FROM AMOUNT.TYPES SETTING MORE
+
+    WHILE AMOUNT.TYPE:MORE
+
+        LOCATE AMOUNT.TYPE IN R.CONTRACT.BALANCES<IAS.CB.AMOUNT.TYPE,1> SETTING CB.POSN ELSE
+            NULL
+        END
+
+        GOSUB READ.AMOUNT.TYPE
+
+* Need to accounting only on value date for amount types whose stage is AT-REV
+* Changes to cater for deals maturing this run when processing not required.
+        MAT.PROCESS = '1'
+        BEGIN CASE
+        CASE NOT(MAT.FLAG)
+            IF ACCTNG.STAGE = 'AT-REV' THEN
+                MAT.PROCESS = '0'
+            END
+        CASE OTHERWISE
+            IF ACCTNG.STAGE <> 'AT-REV' THEN
+                MAT.PROCESS = '0'
+            END
+        END CASE
+
+        IF MAT.PROCESS THEN
+            GOSUB PROCESS.CALCULATE.BALANCES
+        END
+
+    REPEAT
+
+    RETURN
+
+***************************
+PROCESS.CALCULATE.BALANCES:
+***************************
+* Need to do accounting everyday for amount types whose stage is AT-INP or ''
+*
+    TYPE.LAST.BALANCE = ''
+    TYPE.LAST.LCL.BAL = ''
+    LOCATE AMOUNT.TYPE IN R.APPLICATION.PARAM<IAS.AP.AMOUNT.TYPE,1> SETTING APP.PARAM.POSN ELSE
+        NULL
+    END
+
+*--- This is the name of the FIELD in the CONTRACT whose value is to
+*--- be obtained.
+    BALANCE.FIELD = '' ; BALANCE.FLD.LCL = ''
+
+    BALANCE.FIELD = R.APPLICATION.PARAM<IAS.AP.BALANCE.FIELD,APP.PARAM.POSN>
+
+    IF BALANCE.FIELD THEN
+        OLD.BALANCE = R.CONTRACT.BALANCES<IAS.CB.TYPE.LAST.BAL,CB.POSN>
+        GOSUB PERFORM.MAPPING
+        TYPE.LAST.BALANCE = MAPPED.BALANCE
+    END
+
+    BALANCE.FIELD = R.APPLICATION.PARAM<IAS.AP.BALANCE.FLD.LCL,APP.PARAM.POSN>
+
+    IF BALANCE.FIELD THEN
+        OLD.BALANCE = R.CONTRACT.BALANCES<IAS.CB.TYP.LAST.LCL.BL,CB.POSN>
+        GOSUB PERFORM.MAPPING
+        TYPE.LAST.LCL.BAL = MAPPED.BALANCE
+    END
+
+    IF YR.IAS.AMOUNT.TYPE<IAS.AT.CALC.AMT.TYPE> THEN
+
+        GOSUB CALC.AMOUNT.TYPE          ;* Calculated AMOUNT.TYPE
+    END ELSE
+        CALC.ORDER = R.APPLICATION.PARAM<IAS.AP.CALC.ORDER,APP.PARAM.POSN>
+        CALC.ALSO = R.APPLICATION.PARAM<IAS.AP.CALC.ALSO,APP.PARAM.POSN>
+
+        IF CALC.ALSO THEN
+            CONVERT SM TO FM IN CALC.ALSO
+        END
+
+*--- This is the name of the API which calculated the final value of the
+*--- TYPE.LAST.BAL field for this AMOUNT.TYPE and this will be stored in
+*--- the CONTRACT.BALANCES Record in both LOCAL as well as the CONTRACT
+*--- Currency.
+
+        IF ACTION = 'BUILD' OR ACTION = 'REV' THEN
+            AMT.CALC.RTN = R.APPLICATION.PARAM<IAS.AP.BUILD.AMT.RTN,APP.PARAM.POSN>
+        END ELSE
+            IF ACTION = 'MODIFY' OR ACTION = 'REV' THEN
+                AMT.CALC.RTN = R.APPLICATION.PARAM<IAS.AP.MODIFY.AMT.RTN,APP.PARAM.POSN>
+            END
+        END
+
+        IF AMT.CALC.RTN THEN
+            REF.RATE.KEYS = ''
+*--- Get the Keys to the Reference Rate Table.
+            GOSUB GET.RATE.TYPES
+        END
+
+        IF CALC.ORDER THEN    ;* ie has associated amount types
+            IF CALC.ALSO THEN ;*only to be called with the last one ie the one where calc.also is set
+
+*--- Call the API to calculate TYPE.LAST.BALs for all the Associated
+*--- AMOUNT.TYPES.
+                GOSUB PROCESS.MULTI.TYPES
+            END ELSE
+                CALC.ALSO.TYPES = R.APPLICATION.PARAM<IAS.AP.CALC.ALSO>
+                CONVERT SM TO VM IN CALC.ALSO.TYPES
+                CONVERT FM TO VM IN CALC.ALSO.TYPES
+                LOCATE AMOUNT.TYPE IN CALC.ALSO.TYPES<1,1> SETTING CALC.POS ELSE
+                    IF AMT.CALC.RTN THEN
+
+                        AMOUNT.TYPE.PASS = AMOUNT.TYPE
+                        AMOUNT.BALANCE.PASS = TYPE.LAST.BALANCE:VM:TYPE.LAST.LCL.BAL
+                        R.CONTRACT.BALANCES.PASS = R.CONTRACT.BALANCES
+
+                        CALL @AMT.CALC.RTN( AMOUNT.TYPE.PASS, AMOUNT.BALANCE.PASS, REF.RATE.KEYS,R.APPLICATION.PARAM,APPL, TRAN.ID, R.RECORD.APPL, APPL.MULTI.VALUE, BASE.APPL, R.RECORD.BASE,R.CONTRACT.BALANCES.PASS,R.PRODUCT.GROUP, ACTION)
+
+                        AMOUNT.BALANCE.LCL = AMOUNT.BALANCE.PASS<1,2>
+                        AMOUNT.BALANCE.PASS = AMOUNT.BALANCE.PASS<1,1>
+                        TYPE.LAST.BALANCE = AMOUNT.BALANCE.PASS
+                        IF AMOUNT.BALANCE.LCL THEN
+                            TYPE.LAST.LCL.BAL = AMOUNT.BALANCE.LCL
+                        END
+
+                    END
+                END
+            END
+        END ELSE
+            IF AMT.CALC.RTN THEN
+                AMOUNT.TYPE.PASS = AMOUNT.TYPE
+                AMOUNT.BALANCE.PASS = TYPE.LAST.BALANCE:VM:TYPE.LAST.LCL.BAL
+                R.CONTRACT.BALANCES.PASS = R.CONTRACT.BALANCES
+
+                CALL @AMT.CALC.RTN( AMOUNT.TYPE.PASS, AMOUNT.BALANCE.PASS, REF.RATE.KEYS,R.APPLICATION.PARAM,APPL, TRAN.ID, R.RECORD.APPL, APPL.MULTI.VALUE, BASE.APPL, R.RECORD.BASE,R.CONTRACT.BALANCES.PASS,R.PRODUCT.GROUP, ACTION)
+
+                AMOUNT.BALANCE.LCL = AMOUNT.BALANCE.PASS<1,2>
+                AMOUNT.BALANCE.PASS = AMOUNT.BALANCE.PASS<1,1>
+                TYPE.LAST.BALANCE = AMOUNT.BALANCE.PASS
+                IF AMOUNT.BALANCE.LCL THEN
+                    TYPE.LAST.LCL.BAL = AMOUNT.BALANCE.LCL
+                END
+            END
+
+*--- The TYPE.LAST.BALANCE field is the only one which can be modified
+*--- by the AMT.CALC.RTN.
+
+        END
+    END
+    IF NOT(TYPE.LAST.LCL.BAL) THEN
+* Changed code here to cater for calculate of foreign
+* amount from the local this will happen for Revalautions.
+        BEGIN CASE
+        CASE DEAL.CCY = LCCY
+            TYPE.LAST.LCL.BAL = TYPE.LAST.BALANCE
+        CASE LCY.AMT.TYP
+* Calculate Foreign amount
+            TYPE.LAST.LCL.BAL = TYPE.LAST.BALANCE
+            TYPE.LAST.BALANCE = ''
+            IF TYPE.LAST.LCL.BAL THEN
+                CALL MIDDLE.RATE.CONV.CHECK(TYPE.LAST.BALANCE, DEAL.CCY, '', DEAL.MARKET, TYPE.LAST.LCL.BAL, '','')
+            END
+        CASE TYPE.LAST.BALANCE NE 0 AND YR.IAS.AMOUNT.TYPE<IAS.AT.CALC.LCY.EQUIV> EQ 'YES'
+            CALL MIDDLE.RATE.CONV.CHECK(TYPE.LAST.BALANCE, DEAL.CCY, '', DEAL.MARKET, TYPE.LAST.LCL.BAL, '','')
+        CASE 1
+            TYPE.LAST.LCL.BAL = TYPE.LAST.BALANCE
+        END CASE
+
+    END
+*UPDATE.BAL.FIELDS
+    R.CONTRACT.BALANCES<IAS.CB.TYPE.LAST.BAL,CB.POSN> = TYPE.LAST.BALANCE
+    R.CONTRACT.BALANCES<IAS.CB.TYP.LAST.LCL.BL,CB.POSN> = TYPE.LAST.LCL.BAL
+    RETURN
+
+*
+*************************************************************************
+*
+*--- If the AMOUNT.TYPE is a CALC.AMOUNT.TYPE (i.e. it is derived from
+*--- other AMOUNT.TYPES) then this Paragraph calculated the AMOUNT.TYPE
+*--- and returns the value of TYPE.LAST.BAL.
+*--- Note: The AMOUNT.TYPES which are used to calculate this main AMOUNT
+*          .TYPE should already have been calculated.
+*****************
+CALC.AMOUNT.TYPE:
+*****************           IF TYPE.LAST.BALANCE = '' THEN TYPE.LAST.BALANCE = 0
+
+
+    IF TYPE.LAST.BALANCE = '' THEN
+        TYPE.LAST.BALANCE = 0
+    END
+    IF TYPE.LAST.LCL.BAL = '' THEN
+        TYPE.LAST.LCL.BAL = 0
+    END
+
+    AMOUNT.TYPES.CALC = YR.IAS.AMOUNT.TYPE<IAS.AT.CALC.AMT.TYPE>
+    AMOUNT.TYPES.TOT = DCOUNT(AMOUNT.TYPES.CALC, VM)
+
+    CALC.OPERAND = '' ; CALC.AMT = '' ; CALC.AMT.LCL = '' ; CALC.AMT.OP = ''
+
+    FOR AMOUNT.TYPES.CTR = 1 TO AMOUNT.TYPES.TOT
+
+        AMT.TYPE.CALC = YR.IAS.AMOUNT.TYPE<IAS.AT.CALC.AMT.TYPE,AMOUNT.TYPES.CTR>
+
+        LOCATE AMT.TYPE.CALC IN R.CONTRACT.BALANCES<IAS.CB.AMOUNT.TYPE, 1> SETTING CALC.POSN THEN
+*--- Get the value of the TYPE.LAST.BAL field for this AMOUNT.TYPE to use
+*--- to calculate the Main AMOUNT.TYPE.
+            CALC.AMT = R.CONTRACT.BALANCES<IAS.CB.TYPE.LAST.BAL,CALC.POSN>
+* Calculate local as well regardless
+            CALC.AMT.LCL = R.CONTRACT.BALANCES<IAS.CB.TYP.LAST.LCL.BL,CALC.POSN>
+            CALC.AMT.OP = YR.IAS.AMOUNT.TYPE<IAS.AT.CALC.AMT.OP,AMOUNT.TYPES.CTR>
+        END
+
+        IF CALC.AMT.OP THEN
+            CALC.OPERAND = CALC.AMT.OP  ;* Use previous operand itself if not specified.
+        END
+
+        BEGIN CASE
+        CASE CALC.OPERAND = "PLUS"
+            TYPE.LAST.BALANCE += CALC.AMT
+            TYPE.LAST.LCL.BAL += CALC.AMT.LCL
+        CASE CALC.OPERAND = "MINUS"
+            TYPE.LAST.BALANCE -= CALC.AMT
+            TYPE.LAST.LCL.BAL -= CALC.AMT.LCL
+        CASE CALC.OPERAND = "MULTIPLY"
+            TYPE.LAST.BALANCE = TYPE.LAST.BALANCE * CALC.AMT
+            TYPE.LAST.LCL.BAL = TYPE.LAST.LCL.BAL * CALC.AMT.LCL
+        CASE CALC.OPERAND = "DIVIDE"
+            TYPE.LAST.BALANCE = TYPE.LAST.BALANCE / CALC.AMT
+            TYPE.LAST.LCL.BAL = TYPE.LAST.LCL.BAL / CALC.AMT.LCL
+
+        END CASE
+
+    NEXT AMOUNT.TYPES.CTR
+
+* Changes for cal foreign from local or local from foreign or leave as cal above
+    BEGIN CASE
+
+    CASE DEAL.CCY EQ LCCY
+        * If the contract is local currency then also update the TYPE.LAST.BAL
+        * field to raise accounting entries for the derived amount types.
+        TYPE.LAST.LCL.BAL = TYPE.LAST.BALANCE
+
+    CASE YR.IAS.AMOUNT.TYPE<IAS.AT.LCY.AMT.TYPE> = 'YES'
+* Set last bal to null because if local is null then this
+* also needs to be null
+        TYPE.LAST.BALANCE = ''
+        IF TYPE.LAST.LCL.BAL  THEN
+            CALL MIDDLE.RATE.CONV.CHECK(TYPE.LAST.BALANCE, DEAL.CCY, '', DEAL.MARKET, TYPE.LAST.LCL.BAL, '','')
+        END
+
+    CASE YR.IAS.AMOUNT.TYPE<IAS.AT.CALC.LCY.EQUIV> EQ 'YES'
+        TYPE.LAST.LCL.BAL = ''
+        IF TYPE.LAST.BALANCE THEN
+            CALL MIDDLE.RATE.CONV.CHECK(TYPE.LAST.BALANCE, DEAL.CCY, '', DEAL.MARKET, TYPE.LAST.LCL.BAL, '','')
+        END
+
+    END CASE
+    RETURN
+
+*************************************************************************
+*
+*--- If a BALANCE field (a field from the CONTRACT) is specified for the
+*--- AMOUNT.TYPE, then get its value to MAP.
+*
+*--- For Multikeys , BALANCE field can be from another IAS.APPLICATION.PARAM.
+*
+****************
+PERFORM.MAPPING:
+****************
+*
+*--- The BALANCE field will be in in either the form:
+*--- (1)  BASE*FLD.NAME  - e.g. - BASE*CURRENCY or
+*--- (2)  MAIN*FLD.NAME - e.g. - MAIN*CURRENCY.MARKET
+*--- (3)  IAS.APPLICATION.PARAM ID*AMOUNT.TYPE*FLD.NAME - e.g.- FOREX-BUY*FAIR.VALUE*TYPE.LAST.BAL
+
+    NEG.BALANCE = ''
+
+    IF INDEX(BALANCE.FIELD,'(',1) THEN
+        BALANCE.FIELD = TRIM(BALANCE.FIELD,'(')
+        BALANCE.FIELD = TRIM(BALANCE.FIELD,')')
+        NEG.BALANCE = 1
+    END
+
+    BALANCE.FLD = BALANCE.FIELD
+    BALANCE.AMT.TYPE = ''
+    RECORD.APPL = ''
+    MULTIVAL.NO = ''
+    ID.REC = ''
+
+    IF FIELD(BALANCE.FIELD, '*', 2) THEN
+        BALANCE.APPL = FIELD(BALANCE.FIELD,'*',1)
+
+        IF FIELD(BALANCE.APPL,'-',2) THEN         ;* For Applicatios with subtypes
+            CONT.BAL.ID = TRAN.ID:'-':FIELD(BALANCE.APPL,'-',2)
+            BALANCE.AMT.TYPE = FIELD(BALANCE.FIELD,'*',2)
+            BALANCE.FLD = FIELD(BALANCE.FIELD,'*',2)
+        END ELSE    ;* For Applications without Sub types
+            CONT.BAL.ID = TRAN.ID
+            BALANCE.FLD = FIELD(BALANCE.FIELD,'*',2)
+        END
+
+        IF INDEX(BALANCE.APPL,'-',1) THEN         ;* Read IAS.CONTRACT.BALANCES records
+            CALL F.READ(FN.IAS.CONTRACT.BALANCES,CONT.BAL.ID,R.IAS.CONTRACT.BALANCES,F.IAS.CONTRACT.BALANCES,RET.ERR)
+            IF NOT(RET.ERR) THEN
+                LOCATE BALANCE.AMT.TYPE IN R.IAS.CONTRACT.BALANCES<IAS.CB.AMOUNT.TYPE,1> SETTING AMTPOS ELSE
+                    AMTPOS = ''
+                END
+                IF AMTPOS THEN
+                    BALANCE.AMT = R.IAS.CONTRACT.BALANCES<IAS.CB.TYPE.LAST.BAL,AMTPOS>
+                    MAPPED.BALANCE = BALANCE.AMT
+                END
+            END ELSE
+                RETURN        ;* do nothing if IAS.CONTRACT.BALANCES exists.
+            END
+
+        END ELSE    ;* Read Base records or Main records
+            IF BALANCE.APPL = 'BASE' THEN
+                RECORD.APPL = R.RECORD.BASE
+                BALANCE.APPL = R.APPLICATION.PARAM<IAS.AP.BASE.APPLICATION>
+                ID.REC = RECORD.ID
+            END ELSE
+                IF SCHED.PROCESSING AND R.RECORD.APPL = '' THEN
+                    MAPPED.BALANCE = OLD.BALANCE
+                    RETURN
+                END
+                RECORD.APPL = R.RECORD.APPL
+                BALANCE.APPL = APPL
+                IF APPL.MULTI.VALUE THEN
+                    MULTIVAL.NO = APPL.MULTI.VALUE
+                END
+                ID.REC = TRAN.ID
+            END
+            GOSUB MAP.BALANCE
+
+        END
+    END
+    IF NEG.BALANCE THEN
+        MAPPED.BALANCE = (-1) * MAPPED.BALANCE
+    END
+    RETURN
+
+*-----------
+MAP.BALANCE:
+*----------
+*--- The below case should ideally not occur - but just in case
+
+    IF NOT (RECORD.APPL) THEN
+        RECORD.APPL = R.RECORD.APPL
+        BALANCE.APPL = APPL
+        IF APPL.MULTI.VALUE THEN
+            MULTIVAL.NO = APPL.MULTI.VALUE
+        END
+        ID.REC = RECORD.ID
+    END
+    FN.BALANCE.APPL = 'F.':BALANCE.APPL
+    F.BALANCE.APPL = ''
+    CALL OPF(FN.BALANCE.APPL,F.BALANCE.APPL)
+
+    R.SS = ''
+
+    CALL GET.STANDARD.SELECTION.DETS(BALANCE.APPL,R.SS)
+    FIELD.NO = ''
+    FIELD.TYPE = ''
+    LOCATE BALANCE.FLD IN R.SS<SSL.SYS.FIELD.NAME,1> SETTING POS THEN
+        FIELD.NO = R.SS<SSL.SYS.FIELD.NO,POS>
+        FIELD.TYPE = R.SS<SSL.SYS.TYPE,POS>
+        SINGLE.MULTI = R.SS<SSL.SYS.SINGLE.MULT,POS>
+    END
+    IF FIELD.NO ELSE
+        LOCATE BALANCE.FLD IN R.SS<SSL.USR.FIELD.NAME,1> SETTING U.POS THEN
+            FIELD.NO = R.SS<SSL.USR.FIELD.NO,U.POS>
+            FIELD.TYPE = R.SS<SSL.SYS.TYPE,POS>
+            SINGLE.MULTI = R.SS<SSL.SYS.SINGLE.MULT,POS>
+
+        END
+    END
+
+    IF FIELD.TYPE = "D" THEN  ;* DATA FIELD
+        IF SINGLE.MULTI = "S" THEN
+            MAPPED.BALANCE = RECORD.APPL<FIELD.NO>
+        END ELSE
+            IF APPL.MULTI.VALUE THEN
+                MAPPED.BALANCE = RECORD.APPL<FIELD.NO,MULTIVAL.NO>
+            END ELSE
+                MAPPED.BALANCE = RECORD.APPL<FIELD.NO,1>
+            END
+        END
+    END ELSE        ;* I DESCRIPTOR
+
+        CALL IDESC(FN.BALANCE.APPL, ID.REC,RECORD.APPL, BALANCE.FLD, RESULT)
+        MAPPED.BALANCE = RESULT
+    END
+
+    RETURN
+
+*************************************************************************
+*
+*--- In this Paragraph the REL.RATE.TYPES for this AMOUNT.TYPE is read
+*--- from the IAS.AMOUNT.TYPES record and if this RATE.TYPE is present in
+*--- the CONTRACT.BALANCEs Record , then the keys to the Reference rate
+*--- file (PERIODIC.INTEREST) are read and stored in the REF.RATE.KEYS
+*--- Array for using in the Subroutine for the TYPE.LAST.BAL calculation.
+*
+***************
+GET.RATE.TYPES:
+***************
+*
+    REF.RATE.KEYS = ''
+    RELATED.RATE.TYPES = YR.IAS.AMOUNT.TYPE<IAS.AT.REL.RATE.TYPE>
+    LOOP
+        REMOVE RATE.TYPE FROM RELATED.RATE.TYPES SETTING MORE.REL.TYPE
+    WHILE RATE.TYPE:MORE.REL.TYPE
+        LOCATE RATE.TYPE IN R.CONTRACT.BALANCES<IAS.CB.RATE.TYPE,1> SETTING RATE.TYPE.POSN THEN
+*--- If this RATE.TYPE is found in the CONTRACT.BALANCES Record then
+*--- store the key to the Reference Rate Table.
+            REF.RATE.KEYS<-1> = R.CONTRACT.BALANCES<IAS.CB.TYPE.REF.RT, RATE.TYPE.POSN>
+        END
+    REPEAT
+
+    RETURN
+*
+*************************************************************************
+*
+*--- This Paragraph is to perform calculations for the AMOUNT.TYPE which
+*--- has a CALC.ALSO - if it has then it means that this AMOUNT.TYPE and
+*--- the Associated (CALC.ALSO)AMOUNT.TYPES are to be calculated together
+*--- by calling the same Subroutine once.
+*
+*-------------------
+PROCESS.MULTI.TYPES:
+*-------------------
+*      AMOUNT.TYPES.PASS = AMOUNT.TYPE:CALC.ALSO
+    AMOUNT.TYPES.PASS = AMOUNT.TYPE
+    AMOUNT.TYPES.PASS<-1> = CALC.ALSO
+*--- AMOUNT.TYPES.PASS now has all the AMOUNT.TYPES which are to be
+*--- calculated.
+    AMOUNT.BALANCES.PASS = TYPE.LAST.BALANCE:VM:TYPE.LAST.LCL.BAL
+
+    LOOP
+        REMOVE AMT.TYPE.ASSOC FROM CALC.ALSO SETTING MORE.ASSOC
+
+    WHILE AMT.TYPE.ASSOC:MORE.ASSOC
+
+        ASSOC.PASS.BAL = ''
+        LOCATE AMT.TYPE.ASSOC IN R.CONTRACT.BALANCES<IAS.CB.AMOUNT.TYPE,1> SETTING ASSOC.POSN THEN
+            ASSOC.PASS.BAL = R.CONTRACT.BALANCES<IAS.CB.TYPE.LAST.BAL,ASSOC.POSN>
+        END
+        AMOUNT.BALANCES.PASS<-1> = ASSOC.PASS.BAL
+    REPEAT
+*--- AMOUNT.BALANCES.PASS now has all the TYPE.LAST.BALANCES of the
+*--- AMOUNT.TYPES
+
+    R.CONTRACT.BALANCES.PASS = R.CONTRACT.BALANCES
+
+    CALL @AMT.CALC.RTN( AMOUNT.TYPES.PASS, AMOUNT.BALANCES.PASS, REF.RATE.KEYS,R.APPLICATION.PARAM,APPL, TRAN.ID, R.RECORD.APPL, APPL.MULTI.VALUE, BASE.APPL, R.RECORD.BASE,R.CONTRACT.BALANCES.PASS,R.PRODUCT.GROUP, ACTION)
+
+*--- The TYPE.LAST.BALANCE field is the only one which can be modified
+*--- by the AMT.CALC.RTN.
+
+    AMOUNT.TYPES.TOT = DCOUNT(AMOUNT.TYPES.PASS,FM)
+
+    TYPE.LAST.BALANCE = AMOUNT.BALANCES.PASS<1,1> ;* not expecting a change in order
+    TYPE.LAST.LCL.BAL = AMOUNT.BALANCES.PASS<1,2>
+
+    FOR AMOUNT.BALANCES.CTR = 2 TO AMOUNT.TYPES.TOT
+
+        LOCATE AMOUNT.TYPES.PASS<AMOUNT.BALANCES.CTR> IN R.CONTRACT.BALANCES<IAS.CB.AMOUNT.TYPE, 1> SETTING ASSOC.POSN THEN
+*--- Store the TYPE.LAST.BAL fields for the Associated AMOUNT.TYPES.
+            R.CONTRACT.BALANCES<IAS.CB.TYPE.LAST.BAL,ASSOC.POSN>= AMOUNT.BALANCES.PASS<AMOUNT.BALANCES.CTR,1>
+            R.CONTRACT.BALANCES<IAS.CB.TYP.LAST.LCL.BL,ASSOC.POSN> = AMOUNT.BALANCES.PASS<AMOUNT.BALANCES.CTR,2>
+        END
+
+    NEXT AMOUNT.BALANCES.CTR
+
+    RETURN
+*
+*---------------------------------------------------------------------------------------
+*
+*--- This Paragraph is called when the ACTION = 'MODIFY' and will perform
+*--- all the necessary calculations. The TYPE.LAST.BAL will get updated.
+*--- Also the values in the other Balance Information fields are calcula-
+*--- ted and stored in the CONTRACT.BALANCES Record for each of the
+*--- AMOUNT.TYPES present in the CONTRACT.BALANCES Record.
+*
+*---------------
+MODIFY.BALANCES:
+*---------------
+*
+* This updates the balances in the TYPE.LAST.BALANCE
+* The values in the other fields are calculated and stored in the contract balances record.
+*
+    GOSUB CALCULATE.BALANCES  ;* Populate TYPE.LAST.BAL for all AMOUNT.TYPES in CB Record.
+
+    AMOUNT.TYPES = R.CONTRACT.BALANCES<IAS.CB.AMOUNT.TYPE>
+
+    LOOP
+        REMOVE AMOUNT.TYPE FROM AMOUNT.TYPES SETTING MORE
+    WHILE AMOUNT.TYPE:MORE
+
+        GOSUB READ.AMOUNT.TYPE
+        GOSUB PROCESS.MODIFY.BALANCES
+
+    REPEAT
+
+    RETURN
+*-----------------------
+PROCESS.MODIFY.BALANCES:
+*-----------------------
+*
+    IF ACCTNG.STAGE = 'AT-REV' AND NOT(MAT.FLAG) THEN
+        RETURN
+    END
+
+    IF ACCTNG.STAGE = 'NO-REV' AND MAT.FLAG THEN
+        RETURN
+    END
+
+    GOSUB INIT.BALANCE.VARIABLES
+
+    GOSUB READ.EXISTING.VALUES
+*--- Get the Existing Balance field Information.
+
+    LOCATE AMOUNT.TYPE IN R.CONTRACT.BALANCES<IAS.CB.AMOUNT.TYPE, 1> SETTING TYPE.POSN THEN
+
+        TYPE.LAST.BALANCE = R.CONTRACT.BALANCES<IAS.CB.TYPE.LAST.BAL, TYPE.POSN>
+* Set last local
+        TYPE.LAST.LCL.BAL = R.CONTRACT.BALANCES<IAS.CB.TYP.LAST.LCL.BL, TYPE.POSN>
+    END
+
+    BALANCES.FUNCTION = 'MODIFY'
+
+    GOSUB CALCULATE.OTHER.BALANCES
+
+    IF LAST.VALUE.MVMT THEN
+        IF LAST.VALUE.MVMT < 0 THEN
+            LAST.PROFIT.LOSS.IND = 'LOSS'
+        END ELSE
+            LAST.PROFIT.LOSS.IND = 'PROFIT'
+        END
+    END
+
+*--- In the PRODUCT.GROUP table we can specify a LINK.PRFT.TYPE, for each
+*--- of the AMOUNT.TYPES defined there - this is the AMOUNT.TYPE whose
+*--- value the System must check to determine if this particular AMOUNT.
+*--- TYPE is booked as profit/loss.For e.g. if overall the unrealised
+*--- FAIR value is a loss but the CREDIT.RISK element is a profit, then
+*--- the CREDIT.RISK should be reported under the loss categories.
+
+    LOCATE AMOUNT.TYPE IN R.PRODUCT.GROUP<IAS.PG.AMOUNT.TYPE, 1> SETTING PROD.POSN THEN
+        LINK.PRFT.TYPE = R.PRODUCT.GROUP<IAS.PG.LINK.PRFT.TYPE,PROD.POSN>
+        IF LINK.PRFT.TYPE THEN
+            LOCATE LINK.PRFT.TYPE IN R.CONTRACT.BALANCES<IAS.CB.AMOUNT.TYPE, 1> SETTING LINK.TYPE.POSN THEN
+                LAST.PROFT.LOSS.IND = R.CONTRACT.BALANCES<IAS.CB.PRFT.LOSS.FLAG, LINK.TYPE.POSN>
+            END
+        END
+    END
+
+    GOSUB ASSIGN.NEW.VALUES
+
+    RETURN
+*----------------
+REVERSE.BALANCES:
+*----------------
+*
+* This updates the TYPE.LAST.BALANCE of the R.CONTRACT.BALANCES record to
+* the AMOUNT for which reversal Accounting has to happen.The values in
+* the other fields are calculated and stored in the Contract Balances
+* Record.
+*
+    AMOUNT.TYPES = R.CONTRACT.BALANCES<IAS.CB.AMOUNT.TYPE>
+
+    LOOP
+        REMOVE AMOUNT.TYPE FROM AMOUNT.TYPES SETTING MORE
+    WHILE AMOUNT.TYPE:MORE
+
+        SAVE.AMOUNT.TYPE = AMOUNT.TYPE
+
+        GOSUB INIT.BALANCE.VARIABLES
+        GOSUB READ.EXISTING.VALUES
+        GOSUB READ.AMOUNT.TYPE
+
+        BEGIN CASE
+
+        CASE ACCTNG.STAGE = 'AT-INP'    ;* Need to do reverseal acctng for the already the existing entries
+            TYPE.LAST.BALANCE = 0
+            TYPE.LAST.BAL.LCL = 0
+            BALANCES.FUNCTION = 'MODIFY'
+
+        CASE ACCTNG.STAGE = 'AT-REV'    ;* Need to do accounting only at reversal.
+            BALANCES.FUNCTION = 'BUILD'
+            GOSUB CALCULATE.BALANCES
+
+        END CASE
+
+* No need to process / reverse accounting at reversal.
+        IF ACCTNG.STAGE <> "NO-REV" THEN
+            AMOUNT.TYPE = SAVE.AMOUNT.TYPE        ;* as this value is getting null in calculate balances.
+            GOSUB CALCULATE.OTHER.BALANCES
+            GOSUB ASSIGN.NEW.VALUES
+        END
+
+    REPEAT
+
+    RETURN
+*----------------------
+INIT.BALANCE.VARIABLES:
+*----------------------
+* New values
+    TYPE.ORIG.BALANCE = 0
+    TYPE.ORIG.LCL.BAL = 0
+    LAST.PROFIT.LOSS.IND = ''
+    TYPE.LAST.BALANCE = ''
+    TYPE.LAST.LCL.BAL = 0
+    LAST.VALUE.MVMT = 0
+    LAST.VALUE.MVMT.LCL = 0
+    LAST.VALUE.MVMT.DATE = 0
+
+    RETURN
+*-----------------
+APPEND.RATE.TYPES:
+*-----------------
+
+    LOOP
+        REMOVE RATE.TYPE FROM RATE.TYPES SETTING MORE.TYPES
+    WHILE RATE.TYPE:MORE.TYPES
+        LOCATE RATE.TYPE IN R.CONTRACT.BALANCES<IAS.CB.RATE.TYPE,1> SETTING FOUND.POS ELSE
+            R.CONTRACT.BALANCES<IAS.CB.RATE.TYPE,-1> = RATE.TYPE
+            R.CONTRACT.BALANCES<IAS.CB.TYPE.REF.RT,-1> = ''
+        END
+    REPEAT
+    RETURN
+
+*--------------------
+READ.EXISTING.VALUES:
+*--------------------
+
+    LOCATE AMOUNT.TYPE IN R.CONTRACT.BALANCES.CURRENT<IAS.CB.AMOUNT.TYPE,1> SETTING EXISTING.TYPE.POSN THEN
+        EXIST.TYPE.ORIG.BALANCE = R.CONTRACT.BALANCES.CURRENT<IAS.CB.TYPE.ORIG.BAL,EXISTING.TYPE.POSN>
+        EXIST.TYPE.ORIG.LCY.BAL = R.CONTRACT.BALANCES.CURRENT<IAS.CB.TYP.ORG.LCY.BAL,EXISTING.TYPE.POSN>
+        EXIST.LAST.PROFIT.LOSS.IND = R.CONTRACT.BALANCES.CURRENT<IAS.CB.PRFT.LOSS.FLAG,EXISTING.TYPE.POSN>
+        EXIST.TYPE.LAST.BALANCE = R.CONTRACT.BALANCES.CURRENT<IAS.CB.TYPE.LAST.BAL,EXISTING.TYPE.POSN>
+        EXIST.TYPE.LAST.LCL.BAL = R.CONTRACT.BALANCES.CURRENT<IAS.CB.TYP.LAST.LCL.BL,EXISTING.TYPE.POSN>
+        EXIST.LAST.VALUE.MVMT = R.CONTRACT.BALANCES.CURRENT<IAS.CB.LAST.VALUE.MVMT,EXISTING.TYPE.POSN>
+        EXIST.LAST.VALUE.MVMT.LCL = R.CONTRACT.BALANCES.CURRENT<IAS.CB.LST.VAL.MVT.LCL,EXISTING.TYPE.POSN>
+        EXIST.LAST.MVMT.DATE = R.CONTRACT.BALANCES.CURRENT<IAS.CB.LAST.MVMT.DATE,EXISTING.TYPE.POSN>
+    END
+
+    RETURN
+
+*------------------------
+CALCULATE.OTHER.BALANCES:
+*------------------------
+
+* Calculate LCL fileds as well the IAS.AMOUNT.TYPE parameters used
+* to calculate main local field but here we should be using the main fields
+* which have be set above.
+
+    IF BALANCES.FUNCTION = 'BUILD' THEN
+        TYPE.ORIG.BALANCE = TYPE.LAST.BALANCE
+        TYPE.ORIG.LCY.BAL = TYPE.LAST.LCL.BAL
+    END
+    IF BALANCES.FUNCTION = 'MODIFY' THEN
+        LAST.VALUE.MVMT = TYPE.LAST.BALANCE - EXIST.TYPE.LAST.BALANCE
+        LAST.VALUE.MVMT.LCL = TYPE.LAST.LCL.BAL - EXIST.TYPE.LAST.LCL.BAL
+
+        IF LAST.VALUE.MVMT THEN
+            LAST.VALUE.MVMT.DATE = R.DATES(EB.DAT.TODAY)
+        END
+    END
+
+    RETURN
+*
+*----------------
+READ.AMOUNT.TYPE:
+*----------------
+
+    YR.IAS.AMOUNT.TYPE = '' ; RET.ERR = ''
+    ACCTNG.STAGE = '' ; LCY.AMT.TYP = ''
+    CALL F.READ(FN.IAS.AMOUNT.TYPE,AMOUNT.TYPE,YR.IAS.AMOUNT.TYPE,F.IAS.AMOUNT.TYPE,RET.ERR)
+
+    ACCTNG.STAGE = YR.IAS.AMOUNT.TYPE<IAS.AT.ACCTNG.STAGE>
+    IF YR.IAS.AMOUNT.TYPE<IAS.AT.LCY.AMT.TYPE> = 'YES' THEN
+        LCY.AMT.TYP = 1
+    END
+
+    RETURN
+
+*-----------------
+ASSIGN.NEW.VALUES:
+*-----------------
+*
+* Calculate LCL fileds as well the IAS.AMOUNT.TYPE parameters used
+* to calculate main local field but here we should be using the main fields
+* which have be set above
+
+    LOCATE AMOUNT.TYPE IN R.CONTRACT.BALANCES<IAS.CB.AMOUNT.TYPE,1> SETTING TYPE.POSN THEN
+        GOSUB READ.AMOUNT.TYPE
+
+        IF BALANCES.FUNCTION = 'BUILD' THEN
+            R.CONTRACT.BALANCES<IAS.CB.TYPE.ORIG.BAL,TYPE.POSN> = TYPE.ORIG.BALANCE
+            R.CONTRACT.BALANCES<IAS.CB.TYP.ORG.LCY.BAL,TYPE.POSN> = TYPE.ORIG.LCY.BAL
+        END
+
+        IF LAST.PROFIT.LOSS.IND THEN
+            R.CONTRACT.BALANCES<IAS.CB.PRFT.LOSS.FLAG,TYPE.POSN> = LAST.PROFIT.LOSS.IND
+        END
+
+        IF LAST.VALUE.MVMT THEN
+            R.CONTRACT.BALANCES<IAS.CB.LAST.VALUE.MVMT,TYPE.POSN> = LAST.VALUE.MVMT
+            R.CONTRACT.BALANCES<IAS.CB.LST.VAL.MVT.LCL,TYPE.POSN> = LAST.VALUE.MVMT.LCL
+            R.CONTRACT.BALANCES<IAS.CB.LAST.MVMT.DATE,TYPE.POSN> = LAST.VALUE.MVMT.DATE
+        END
+
+* Need not calculate local equiv if the amount type itself is a local.amt.lcy
+        IF NOT(LCY.AMT.TYP) THEN
+* LOCAL.CURRENCY is set to 'Y' when CALC.LCY.EQUIV is set to 'Y' and vice versa.
+            IF YR.IAS.AMOUNT.TYPE<IAS.AT.CALC.LCY.EQUIV> <> "" THEN
+                IF YR.IAS.AMOUNT.TYPE<IAS.AT.CALC.LCY.EQUIV> = "YES" THEN
+                    R.CONTRACT.BALANCES<IAS.CB.LOCAL.CURRENCY,TYPE.POSN> = 'Y'
+                END
+                IF YR.IAS.AMOUNT.TYPE<IAS.AT.CALC.LCY.EQUIV> = "NO" THEN
+                    R.CONTRACT.BALANCES<IAS.CB.LOCAL.CURRENCY,TYPE.POSN> = 'N'
+                END
+            END
+        END
+    END
+    RETURN
+*
+*-------------------------------------------------------------------------
+END

@@ -1,0 +1,600 @@
+*-----------------------------------------------------------------------------
+* <Rating>-303</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE MF.ARCHIVAL(SEC.POS.KEY)
+****************************************************************************
+* Multi-threaded job that runs as a T24 service.
+* Batch : MF.ARCHIVAL
+* Main routine that handles the Archival process in MF.
+****************************************************************************
+* 20/12/06 - EN_10003154
+*            Archival process in MF.
+*
+* 30/12/08 - BG_100021472
+*            If Security Position does not belongs to Mutual Fund
+*            should not be picked for processing.
+*
+* 11/11/09 - 7632
+*            Read / Write / Delete are attempted with the null key
+*
+****************************************************************************
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.MF.TRADE
+    $INSERT I_F.MF.ORDER
+    $INSERT I_F.MF.ORDER.BY.CUST
+    $INSERT I_F.MF.PARAMETER
+    $INSERT I_F.SC.TRANS.TYPE
+    $INSERT I_F.SECURITY.TRANS
+    $INSERT I_F.SECURITY.POSITION
+    $INSERT I_F.TRN.CON.TRADE.DATE
+    $INSERT I_F.TRN.CON.VALUE.DATE
+    $INSERT I_MF.ARCHIVAL.COMMON
+****************************************************************************
+
+    SM.ID = FIELDS(SEC.POS.KEY,'.',2,1)
+    MF.ERROR = '' ; R.MF.FUND.MASTER = ''
+    CALL F.READ(FN.MF.FUND.MASTER,SM.ID,R.MF.FUND.MASTER,FV.MF.FUND.MASTER,MF.ERROR)
+    IF NOT(R.MF.FUND.MASTER) THEN
+        RETURN
+    END
+
+    GOSUB INITIALISE
+    GOSUB PROCESS
+
+    RETURN          ;* Exit program
+****************************************************************************
+INITIALISE:
+
+    IF NOT(PURGE.DATE) THEN
+        PURGE.DATE = R.MF.PARAMETER<MF.PARAM.LAST.ARCH.DATE>
+    END
+    IF COST.BASIS = "VALUE.DATE" THEN
+        CONCAT.DATETIME = SC.TCV.DATETIME
+        CONCAT.SEC.TRANS.KEY = SC.TCV.SEC.TRANS.KEY
+    END ELSE
+        CONCAT.DATETIME = SC.TCT.DATETIME
+        CONCAT.SEC.TRANS.KEY = SC.TCT.SEC.TRANS.KEY
+    END
+
+    PORTFOLIO.ID = FIELD(SEC.POS.KEY,'.',1)
+
+* Customer positions will only get updated in TRN.CON.TRADE.DATE or TRN.CON.VALUE.DATE
+* Hence only those are read from the concat file.
+
+    R.TRN.CON.CONCAT.DATE = '' ; CONCAT.DATE.ERR = ''
+    CALL F.READ(FN.TRN.CON.CONCAT.DATE,SEC.POS.KEY,R.TRN.CON.CONCAT.DATE,FV.TRN.CON.CONCAT.DATE,CONCAT.DATE.ERR)
+    IF NOT(R.TRN.CON.CONCAT.DATE) THEN
+        E = 'SC-REC.NOT.FOUND.ON.FILE':FM:SEC.POS.KEY:VM:FN.TRN.CON.CONCAT.DATE
+        GOSUB FATAL.ERR
+    END
+
+    R.TRN.CON.DATE = '' ; ER = ''
+    CALL SC.READ.TRN.CON.DATE(SEC.POS.KEY,R.TRN.CON.DATE,ER)
+    IF ER THEN
+        E = 'SC-REC.NOT.FOUND.ON.FILE':FM:SEC.POS.KEY:VM:FN.TRN.CON.DATE
+        GOSUB FATAL.ERR
+    END
+
+* Archiving process will only be run during online,when COB is not running.Hence SECURITY.POSITION.ORG file
+* will not get updated and hence there is no need to process the file.
+
+    SP.ID = SEC.POS.KEY
+    LOCK.RECORD = 0 ; PROCESS.MAIN.SP = 1
+    GOSUB READ.SEC.POSITION
+    IF SP.RECORD THEN
+        R.ORIG.SECURITY.POSITION = SP.RECORD
+        SP.RECORD = '' ; SP.RECORD.ORG = ''
+    END ELSE
+        E = 'SC-REC.NOT.FOUND.ON.FILE':FM:SEC.POS.KEY:VM:FN.SECURITY.POSITION
+        GOSUB FATAL.ERR
+    END
+
+    RETURN
+****************************************************************************
+PROCESS:
+
+* R.NEW.TRN.CON.DATE and R.NEW.TRN.CON.CONCAT.DATE - contains transactions until the purge date
+* to be updated in the $ARC files.
+
+    END.LOOP = '' ; R.NEW.TRN.CON.DATE = '' ; R.NEW.TRN.CON.CONCAT.DATE = '' ; XX = 0
+    R.TRN.CON.DATE.INS = '' ; TXNS.ARCHIVED = 0
+    LAST.TXN.TRADE.DATE = '' ; LAST.TXN.VALUE.DATE = ''
+    LOOP
+        IF R.TRN.CON.CONCAT.DATE<2,1> = '' THEN
+            END.LOOP = 1
+        END
+        SEC.TRANS.ID = R.TRN.CON.CONCAT.DATE<2,1>
+        IF SEC.TRANS.ID THEN
+            GOSUB SET.END.OF.PROCESS.LOOP
+        END
+    UNTIL END.LOOP = 1 DO
+
+        TXNS.ARCHIVED += 1
+
+        LAST.TXN.TRADE.DATE = TRADE.DATE ; LAST.TXN.VALUE.DATE = VALUE.DATE
+
+        IF R.SEC.TRANS<SC.SCT.REVERSAL.DATE> THEN
+            GOSUB PURGE.TRN.CON.DATE    ;* Purge records from TRN.CON.DATE
+            GOSUB PURGE.TRANSACTION.DATA          ;* Purge records from corresponding transaction files / other related files
+            CONTINUE
+        END
+
+        DR.CODE = '' ; CR.CODE = '' ; TRANS.KEY = ''
+        TRANS.CODE = R.SEC.TRANS<SC.SCT.TRANS.TYPE>
+
+        R.SC.TRA.CODE = '' ; YERR = ''
+        CALL CACHE.READ(FN.SC.TRA.CODE,TRANS.CODE,R.SC.TRA.CODE,YERR)
+        TRANS.KEY = R.SC.TRA.CODE<1>
+
+        R.SC.TRANS.TYPE = '' ; YERR = ''
+        CALL CACHE.READ(FN.SC.TRANS.TYPE,TRANS.KEY,R.SC.TRANS.TYPE,YERR)
+        DR.CODE = R.SC.TRANS.TYPE<SC.TRN.SECURITY.DR.CODE>
+        CR.CODE = R.SC.TRANS.TYPE<SC.TRN.SECURITY.CR.CODE>
+
+        GOSUB UPDATE.SEC.POS  ;* Update Security Position balances.
+
+        LOCAL2 = 'REBUILD'
+        APPLICATION = 'CD.TRADE'
+        SETTLEMENT = 'CONTRACTUAL'
+
+        CALL SC.POS.UPDATE('AUT', SEC.TRANS.ID, R.SEC.TRANS, DR.CODE, CR.CODE, SETTLEMENT)
+        LOCAL2 = '' ; APPLICATION = ''
+
+        GOSUB PURGE.TRN.CON.CONCAT.DATE ;* Purge records from TRN.CON.TRADE.DATE / VALUE.DATE
+
+        GOSUB PURGE.TRN.CON.DATE        ;* Purge records from TRN.CON.DATE
+
+        GOSUB PURGE.TRANSACTION.DATA    ;* Purge records from corresponding transaction files / other related files
+
+    REPEAT          ;*  Next SECURITY.TRANS Key
+
+    GOSUB DELETE.REVERSED.TXNS
+
+    IF TXNS.ARCHIVED > 0 THEN
+        GOSUB ARCHIVE.PROCESS
+    END
+
+    RETURN
+****************************************************************************
+SET.END.OF.PROCESS.LOOP:
+
+    R.SEC.TRANS = '' ; SEC.TRANS.ERR = ''
+    CALL F.READ(FN.SECURITY.TRANS,SEC.TRANS.ID,R.SEC.TRANS,FV.SECURITY.TRANS,SEC.TRANS.ERR)
+    IF NOT(R.SEC.TRANS) THEN
+        E = 'SC-REC.NOT.FOUND.ON.FILE':FM:SEC.TRANS.ID:VM:FN.SECURITY.TRANS
+        GOSUB FATAL.ERR
+    END
+
+    TRADE.DATE = R.SEC.TRANS<SC.SCT.TRADE.DATE>
+    VALUE.DATE = R.SEC.TRANS<SC.SCT.VALUE.DATE>
+    DATE.UPDATED = R.SEC.TRANS<SC.SCT.DATE.UPDATED>
+
+* Exit the loop if there is a transaction other than those given in the below condition.
+* The archiving process for this Security position stops here and wont proceed further.
+    IF SEC.TRANS.ID[1,4] NE 'MFTR' THEN
+        END.LOOP = 1
+    END
+
+* Exit the loop if Trade date or Value date is after the Purge date.
+    IF COST.BASIS = "VALUE.DATE" THEN
+        IF (VALUE.DATE > PURGE.DATE) THEN
+            END.LOOP = 1
+        END
+    END ELSE
+        IF (TRADE.DATE > PURGE.DATE) THEN
+            END.LOOP = 1
+        END
+    END
+
+    RETURN
+****************************************************************************
+ARCHIVE.PROCESS:
+
+* Read SECURITY.POSITION record.This would now contain the base position until the purge date
+* and hence would be updated in SEC.POS.BASE file.
+
+    SP.ID = SEC.POS.KEY ; R.SECURITY.POSITION = ''
+    LOCK.RECORD = 1 ; PROCESS.MAIN.SP = 1
+    GOSUB READ.SEC.POSITION
+    R.SECURITY.POSITION = SP.RECORD
+    SP.RECORD.ORG = ''
+
+* Update TRN.CON.DATE, TRN.CON.TRADE.DATE / TRN.CON.VALUE.DATE and corresponding $ARC files.
+
+    IF R.TRN.CON.CONCAT.DATE<CONCAT.SEC.TRANS.KEY,1> THEN
+        CALL F.WRITE(FN.TRN.CON.CONCAT.DATE,SEC.POS.KEY,R.TRN.CON.CONCAT.DATE)
+    END ELSE
+        CALL F.DELETE(FN.TRN.CON.CONCAT.DATE,SEC.POS.KEY)
+    END
+    CALL F.WRITE(FN.TRN.CON.CONCAT.DATE.ARC,SEC.POS.KEY,R.NEW.TRN.CON.CONCAT.DATE)
+
+    IF R.TRN.CON.DATE THEN
+        CALL F.WRITE(FN.TRN.CON.DATE,SEC.POS.KEY,R.TRN.CON.DATE)
+    END ELSE
+        CALL F.DELETE(FN.TRN.CON.DATE,SEC.POS.KEY)
+    END
+    CALL F.WRITE(FN.TRN.CON.DATE.ARC,SEC.POS.KEY,R.NEW.TRN.CON.DATE)
+
+* Restore the Original Security position record back on to the file.
+
+    SP.ID = SEC.POS.KEY
+    SP.RECORD = R.ORIG.SECURITY.POSITION
+    SP.RECORD.ORG = ''
+    LOCK.AND.READ = 1
+    GOSUB WRITE.SEC.POSITION
+
+* Update SEC.POS.BASE file with the position that is rebuilt until the purge date.
+
+    R.SECURITY.POSITION<SC.SCP.DATE.LAST.TRADED> = LAST.TXN.TRADE.DATE
+    R.SECURITY.POSITION<SC.SCP.VALUE.DATED.POSN> = R.SECURITY.POSITION<SC.SCP.CLOSING.BAL.NO.NOM>
+    R.SECURITY.POSITION<SC.SCP.VALUE.DATED.COST> = R.SECURITY.POSITION<SC.SCP.COST.INVST.SEC.CCY>
+    R.SECURITY.POSITION<SC.SCP.VALUE.DAT.COST.REF> = R.SECURITY.POSITION<SC.SCP.COST.INVST.REF.CCY>
+    R.SECURITY.POSITION<SC.SCP.VALUE.DAT.COST.BSE> = R.SECURITY.POSITION<SC.SCP.COST.INVST.BSE.CCY>
+    R.SECURITY.POSITION<SC.SCP.VAL.DAT.BOOK.COST> = R.SECURITY.POSITION<SC.SCP.BOOK.COST.SEC.CCY>
+    R.SECURITY.POSITION<SC.SCP.VAL.DAT.BKCOST.REF> = R.SECURITY.POSITION<SC.SCP.BOOK.COST.REF.CCY>
+    R.SECURITY.POSITION<SC.SCP.VAL.DAT.BKCOST.BSE> = R.SECURITY.POSITION<SC.SCP.BOOK.COST.BSE.CCY>
+    R.SECURITY.POSITION<SC.SCP.VALUE.DT.OPEN.BAL> = R.SECURITY.POSITION<SC.SCP.CLOSING.BAL.NO.NOM>
+    R.SECURITY.POSITION<SC.SCP.TRADE.DT.OPEN.BAL> = R.SECURITY.POSITION<SC.SCP.CLOSING.BAL.NO.NOM>
+
+    CALL F.WRITE(FN.SEC.POS.BASE,SEC.POS.KEY,R.SECURITY.POSITION)
+
+    RETURN
+****************************************************************************
+UPDATE.SEC.POS:
+
+    XX = XX + 1
+    SP.ID = SEC.POS.KEY ; R.SEC.POS = ''
+    LOCK.RECORD = 1 ; PROCESS.MAIN.SP = 1
+    GOSUB READ.SEC.POSITION
+    R.SEC.POS = SP.RECORD
+    SP.RECORD.ORG = ''
+
+    IF XX = 1 THEN
+        R.SEC.POS.BASE = '' ; YERR = ''
+        CALL F.READ(FN.SEC.POS.BASE,SEC.POS.KEY,R.SEC.POS.BASE,FV.SEC.POS.BASE,YERR)
+        GOSUB BUILD.SEC.POS
+    END
+
+    IF R.SEC.TRANS<SC.SCT.TRANS.TYPE> = CR.CODE AND XX # 1 THEN
+        * Calling SC.WRITE.POSITION here to just release the record.Hence setting SP.RECORD and SP.RECORD.ORG to null.
+        SP.ID = SEC.POS.KEY ; LOCK.AND.READ = 1 ; SP.RECORD = '' ; SP.RECORD.ORG = ''
+        GOSUB WRITE.SEC.POSITION
+        RETURN
+    END ELSE
+        IF R.SEC.TRANS<SC.SCT.TRANS.TYPE> # CR.CODE AND (R.SEC.TRANS<SC.SCT.CONTRA.TRANS> NE 'YES') THEN
+            R.SEC.POS<SC.SCP.CLOSING.BAL.NO.NOM> = R.SEC.POS<SC.SCP.CLOSING.BAL.NO.NOM> - R.SEC.TRANS<SC.SCT.NO.NOMINAL.TOTAL>
+        END
+    END
+
+    SP.ID = SEC.POS.KEY
+    SP.RECORD = R.SEC.POS
+    SP.RECORD.ORG = ''
+    LOCK.AND.READ = 1
+    GOSUB WRITE.SEC.POSITION
+
+    RETURN
+****************************************************************************
+BUILD.SEC.POS:
+
+    IF R.SEC.POS.BASE THEN
+        R.SEC.POS<SC.SCP.CLOSING.BAL.NO.NOM> = R.SEC.POS.BASE<SC.SCP.CLOSING.BAL.NO.NOM>
+        R.SEC.POS<SC.SCP.VALUE.DT.LONG.POS> = R.SEC.POS.BASE<SC.SCP.VALUE.DT.LONG.POS>
+        R.SEC.POS<SC.SCP.VALUE.DT.SHORT.POS> = R.SEC.POS.BASE<SC.SCP.VALUE.DT.SHORT.POS>
+        R.SEC.POS<SC.SCP.TRADE.DT.OPEN.BAL> = R.SEC.POS<SC.SCP.TRADE.DT.OPEN.BAL>
+        FOR XXX = SC.SCP.COST.INVST.SEC.CCY TO SC.SCP.INCOME.CURR.PERIOD
+            R.SEC.POS<XXX> = R.SEC.POS.BASE<XXX>
+        NEXT XXX
+        FOR XXX = SC.SCP.GROSS.COST.SEC.CCY TO SC.SCP.YTD.INVST.REF.CCY
+            R.SEC.POS<XXX> = R.SEC.POS.BASE<XXX>
+        NEXT XXX
+        FOR XXX = SC.SCP.BOOK.COST.SEC.CCY TO SC.SCP.GR.BK.COST.BSE.CCY
+            R.SEC.POS<XXX> = R.SEC.POS.BASE<XXX>
+        NEXT XXX
+    END ELSE
+        R.SEC.POS<SC.SCP.CLOSING.BAL.NO.NOM> = 0
+        R.SEC.POS<SC.SCP.VALUE.DT.LONG.POS> = 0
+        R.SEC.POS<SC.SCP.VALUE.DT.SHORT.POS> = 0
+        R.SEC.POS<SC.SCP.TRADE.DT.OPEN.BAL> = 0
+        FOR XXX = SC.SCP.COST.INVST.SEC.CCY TO SC.SCP.INCOME.CURR.PERIOD
+            R.SEC.POS<XXX> = 0
+        NEXT XXX
+        FOR XXX = SC.SCP.GROSS.COST.SEC.CCY TO SC.SCP.YTD.INVST.REF.CCY
+            R.SEC.POS<XXX> = 0
+        NEXT XXX
+        FOR XXX = SC.SCP.BOOK.COST.SEC.CCY TO SC.SCP.GR.BK.COST.BSE.CCY
+            R.SEC.POS<XXX> = 0
+        NEXT XXX
+    END
+
+    RETURN
+****************************************************************************
+READ.SEC.POSITION:
+
+    REV1 = '' ; REV2 = '' ; REV3 = '' ; REV4 = ''
+    READ.ERROR = '' ; SP.RECORD = '' ; SP.RECORD.ORG = ''
+
+    CALL SC.READ.POSITION(SP.ID,LOCK.RECORD,PROCESS.MAIN.SP,REV1,REV2,SP.RECORD,SP.RECORD.ORG,READ.ERROR,REV3,REV4)
+
+    RETURN
+****************************************************************************
+WRITE.SEC.POSITION:
+
+    REV1 = '' ; REV2 = '' ; REV3 = '' ; REV4 = ''
+    MSG = ''
+    CALL SC.WRITE.POSITION(SP.ID,SP.RECORD,SP.RECORD.ORG,LOCK.AND.READ,REV1,REV2,MSG,REV3,REV4)
+
+    RETURN
+****************************************************************************
+PURGE.TRN.CON.CONCAT.DATE:
+
+    TRN.CON.CONCAT.DATE.TIME = ''
+    TRN.CON.CONCAT.DATE.TIME = R.TRN.CON.CONCAT.DATE<CONCAT.DATETIME,1>
+    DEL R.TRN.CON.CONCAT.DATE<CONCAT.DATETIME,1>
+    DEL R.TRN.CON.CONCAT.DATE<CONCAT.SEC.TRANS.KEY,1>
+    IF TRN.CON.CONCAT.DATE.TIME THEN
+        LOCATE TRN.CON.CONCAT.DATE.TIME IN R.NEW.TRN.CON.CONCAT.DATE<CONCAT.DATETIME,1> BY 'AL' SETTING NEW.POS ELSE
+            R.NEW.TRN.CON.CONCAT.DATE = INSERT(R.NEW.TRN.CON.CONCAT.DATE,CONCAT.DATETIME,NEW.POS;TRN.CON.CONCAT.DATE.TIME)
+            R.NEW.TRN.CON.CONCAT.DATE = INSERT(R.NEW.TRN.CON.CONCAT.DATE,CONCAT.SEC.TRANS.KEY,NEW.POS;SEC.TRANS.ID)
+        END
+    END
+
+    RETURN
+****************************************************************************
+PURGE.TRN.CON.DATE:
+
+    NEW.POS = ''
+    TRN.CON.DATE.RECORD = SEC.POS.KEY:'.':TRADE.DATE:'.':VALUE.DATE:'.':DATE.UPDATED:'.':SEC.TRANS.ID
+    LOCATE TRN.CON.DATE.RECORD IN R.TRN.CON.DATE BY 'AL' SETTING NEW.POS THEN
+        R.NEW.TRN.CON.DATE<-1> = R.TRN.CON.DATE<NEW.POS>
+        DEL R.TRN.CON.DATE<NEW.POS>
+    END
+
+    RETURN
+****************************************************************************
+DELETE.REVERSED.TXNS:
+
+* Delete transactions which are reversed. These transactions will not be in TRN.CON.TRADE.DATE / TRN.CON.VALUE.DATE
+
+    IF R.TRN.CON.DATE.INS THEN
+        R.TRN.CON.DATE = R.TRN.CON.DATE.INS :FM: R.TRN.CON.DATE
+    END
+    R.TRN.CON.DATE.INS = ''
+    END.REV.LOOP = ''
+    LOOP
+        GOSUB SET.END.OF.REV.LOOP
+    UNTIL END.REV.LOOP = 1 DO
+        GOSUB PROCESS.REV.TXNS
+    REPEAT
+    IF R.TRN.CON.DATE.INS THEN
+        R.TRN.CON.DATE = INSERT(R.TRN.CON.DATE,1;R.TRN.CON.DATE.INS)
+    END
+
+    RETURN
+****************************************************************************
+SET.END.OF.REV.LOOP:
+
+    K.REV.SEC.TRANS = R.TRN.CON.DATE<1>
+    IF K.REV.SEC.TRANS = '' THEN
+        END.REV.LOOP = 1
+        RETURN
+    END
+    DOT.POS = COUNT(K.REV.SEC.TRANS,'.')
+    REV.SEC.TRANS.ID = FIELD(K.REV.SEC.TRANS,'.',DOT.POS,2)
+    R.REV.SEC.TRANS = '' ; ETEXT = ''
+    CALL F.READ(FN.SECURITY.TRANS,REV.SEC.TRANS.ID,R.REV.SEC.TRANS,FV.SECURITY.TRANS,ETEXT)
+    R.TRADE.DATE = R.REV.SEC.TRANS<SC.SCT.TRADE.DATE>
+    R.VALUE.DATE = R.REV.SEC.TRANS<SC.SCT.VALUE.DATE>
+    R.DATE.UPDATED = R.REV.SEC.TRANS<SC.SCT.DATE.UPDATED>
+    IF COST.BASIS = "VALUE.DATE" THEN
+        IF (R.VALUE.DATE >= PURGE.DATE) AND (R.TRADE.DATE >= PURGE.DATE) THEN
+            END.REV.LOOP = 1
+        END
+    END ELSE
+        IF (R.TRADE.DATE >= PURGE.DATE) THEN
+            END.REV.LOOP = 1
+        END
+    END
+
+
+    RETURN
+****************************************************************************
+PROCESS.REV.TXNS:
+
+    TXNS.ARCHIVED += 1
+    IF R.REV.SEC.TRANS<SC.SCT.REVERSAL.DATE> THEN
+        SEC.TRANS.ID = REV.SEC.TRANS.ID
+        R.SEC.TRANS = R.REV.SEC.TRANS
+        GOSUB PURGE.TRANSACTION.DATA
+        R.NEW.TRN.CON.DATE<-1> = K.REV.SEC.TRANS
+        DEL R.TRN.CON.DATE<1>
+    END ELSE
+        IF R.TRN.CON.DATE.INS THEN
+            R.TRN.CON.DATE.INS = R.TRN.CON.DATE.INS :FM: K.REV.SEC.TRANS
+        END ELSE
+            R.TRN.CON.DATE.INS = K.REV.SEC.TRANS
+        END
+        DEL R.TRN.CON.DATE<1>
+    END
+
+    RETURN
+****************************************************************************
+PURGE.TRANSACTION.DATA:
+
+* Purge all transaction files and other related files and update the $ARC files.
+
+    BEGIN CASE
+        CASE SEC.TRANS.ID[1,4] = 'MFTR'
+            APPL = 'MF.TRADE'
+    END CASE
+
+    APPL.FILES = '' ; APPL.POS = ''
+    LOCATE APPL IN MF.APPLICATIONS<1> SETTING APPL.POS THEN
+        APPL.FILES = MF.APPL.FILES<APPL.POS>
+    END
+
+    R.MF.TRADE = '' ; R.MF.ORDER = '' ; R.MF.ORDER.HIS = ''
+    APPL.FILES.COUNT = DCOUNT(APPL.FILES,',')
+    FOR CNT = 1 TO APPL.FILES.COUNT
+        MF.FILE = FIELD(APPL.FILES,',',CNT,1)
+        IF MF.FILE EQ APPL THEN
+            GOSUB PURGE.APPL.FILES
+        END ELSE
+            GOSUB GET.RECORD.ID.AND.PURGE
+        END
+    NEXT CNT
+
+    COMMON.FILES.COUNT = DCOUNT(MF.COMMON.FILES,',')
+    FOR CNT = 1 TO COMMON.FILES.COUNT
+        MF.FILE = FIELD(MF.COMMON.FILES,',',CNT,1)
+        GOSUB GET.RECORD.ID.AND.PURGE
+    NEXT CNT
+
+    GOSUB PURGE.SECURITY.TRANS
+
+    RETURN
+****************************************************************************
+PURGE.APPL.FILES:
+
+* Purge records from application files. For ex: If APPL is 'MF.TRADE',
+* then purge and archive reccords from MF.TRADE,MF.TRADE$NAU and MF.TRADE$HIS files.
+
+    IF MF.FILE EQ 'MF.TRADE' THEN
+        RECORD.ID = R.SEC.TRANS<SC.SCT.REF.NO.SEQUENCE>
+    END
+
+    FN.MF.FILE = 'F.':MF.FILE
+    GOSUB CHECK.AND.PURGE.RECORD
+
+    BEGIN CASE
+        CASE MF.FILE EQ 'MF.TRADE'
+            R.MF.TRADE = R.MF.RECORD
+        CASE MF.FILE EQ 'MF.ORDER'
+            R.MF.ORDER = R.MF.RECORD
+    END CASE
+
+    FN.MF.FILE = 'F.':MF.FILE:'$NAU'
+    GOSUB CHECK.AND.PURGE.RECORD
+
+    GOSUB PURGE.HIST.RECS
+* MF.ORDER record may not be in live.If then,take it from history.
+    IF MF.FILE EQ 'MF.ORDER' AND NOT(R.MF.ORDER) THEN
+        R.MF.ORDER = R.MF.ORDER.HIS
+    END
+
+    RETURN
+****************************************************************************
+PURGE.HIST.RECS:
+
+* Purge history records.
+
+    FN.MF.FILE = 'F.':MF.FILE:'$HIS'
+    REC.ID = RECORD.ID
+    CTR = 0
+    LOOP
+        CTR += 1
+        RECORD.ID = REC.ID:';':CTR
+        IF MF.FILE EQ 'MF.ORDER' THEN
+            R.MF.ORDER.HIS = R.MF.RECORD
+        END
+        GOSUB READ.MF.RECORD
+    UNTIL R.MF.RECORD = '' DO
+        GOSUB PURGE.AND.ARCHIVE.RECORD
+    REPEAT
+
+    RETURN
+****************************************************************************
+PURGE.SECURITY.TRANS:
+
+    CALL F.DELETE(FN.SECURITY.TRANS,SEC.TRANS.ID)
+    CALL F.WRITE(FN.SECURITY.TRANS.ARC,SEC.TRANS.ID,R.SEC.TRANS)
+
+    RETURN
+****************************************************************************
+CHECK.AND.PURGE.RECORD:
+
+    GOSUB READ.MF.RECORD
+    IF R.MF.RECORD THEN
+        GOSUB PURGE.AND.ARCHIVE.RECORD
+    END
+
+    RETURN
+****************************************************************************
+READ.MF.RECORD:
+
+    FV.MF.FILE = '' ; R.MF.RECORD = '' ; MF.ERR = ''
+    CALL F.READ(FN.MF.FILE,RECORD.ID,R.MF.RECORD,FV.MF.FILE,MF.ERR)
+
+    RETURN
+****************************************************************************
+PURGE.AND.ARCHIVE.RECORD:
+
+    FN.ARC.FILE = FN.MF.FILE:'$ARC'
+    CALL F.DELETE(FN.MF.FILE,RECORD.ID)
+    CALL F.WRITE(FN.ARC.FILE,RECORD.ID,R.MF.RECORD)
+
+    RETURN
+****************************************************************************
+GET.RECORD.ID.AND.PURGE:
+
+* Form the record id for files which have record id different from transaction id.
+* Purge the files then.
+
+    BEGIN CASE
+        CASE MF.FILE EQ 'MF.ORDER'
+            IF R.MF.TRADE THEN
+                RECORD.ID = R.MF.TRADE<MF.TRD.CU.ORDER.NO>
+                IF RECORD.ID THEN
+                    GOSUB PURGE.APPL.FILES
+                END
+            END
+
+        CASE MF.FILE EQ 'MF.ORDER.BY.CUST'
+            IF R.MF.ORDER THEN
+                GOSUB CHECK.AND.ARCHIVE.MF.OBC
+            END
+
+        CASE MF.FILE EQ 'SEC.TRANS.INFO'
+            FN.MF.FILE = 'F.':MF.FILE
+            RECORD.ID = APPL:'*':R.SEC.TRANS<SC.SCT.REF.NO.SEQUENCE>
+            GOSUB CHECK.AND.PURGE.RECORD
+    END CASE
+
+    RETURN
+****************************************************************************
+CHECK.AND.ARCHIVE.MF.OBC:
+
+    RECORD.ID = R.MF.ORDER<MF.ORD.CUST.ORDER.ID>
+    IF RECORD.ID EQ '' THEN
+        RETURN
+    END
+    FN.MF.FILE = 'F.':MF.FILE
+    GOSUB READ.MF.RECORD
+
+* If plans are defined in the record,check if all plans are executed before purge date.
+* i.e. The Plan End Date of last multi-value should be within the purge date.
+
+    IF R.MF.RECORD THEN
+        PLAN.COUNT = DCOUNT(R.NEW(MF.OBC.PLAN.TYPE),VM)
+        IF PLAN.COUNT GT 0 THEN
+            IF R.NEW(MF.OBC.PLAN.END.DATE)<1,PLAN.COUNT> LT PURGE.DATE THEN
+                GOSUB PURGE.AND.ARCHIVE.RECORD
+            END
+        END ELSE
+            GOSUB PURGE.AND.ARCHIVE.RECORD
+        END
+    END
+
+    FN.MF.FILE = 'F.':MF.FILE:'$NAU'
+    GOSUB CHECK.AND.PURGE.RECORD
+
+    GOSUB PURGE.HIST.RECS
+
+    RETURN
+****************************************************************************
+FATAL.ERR:
+
+    TEXT = E
+    CALL FATAL.ERROR('MF.ARCHIVAL')
+****************************************************************************
+    END

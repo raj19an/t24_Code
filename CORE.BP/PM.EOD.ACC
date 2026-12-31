@@ -1,0 +1,612 @@
+*-----------------------------------------------------------------------------
+* <Rating>-162</Rating>
+*-----------------------------------------------------------------------------
+* Version 7 18/05/01  GLOBUS Release No. G14.0.00 03/07/03
+*
+*************************************************************************
+*
+    SUBROUTINE PM.EOD.ACC(ACC.ID)
+*
+* This program is part the PM.EOD.ACC suite to replace PM.AC.REBUILD
+* for multi threaded batch applications.
+*
+* It performs the batch processing for account movements
+* previously done by PM.AC.REBUILD and PM.ACCOUNT.MOVEMENT
+*
+*************************************************************************
+*
+* CHANGE CONTROL
+* --------------
+*
+* 24/03/98 - GB9800229
+*            If an auto payment account has replaced an account number
+*            in an entry the currency for that account will be passed
+*            to this program from the PM.ACCOUNT.MOVEMENT program and
+*            this currency must be used in updating the matrix.
+*            The position in which the auto account's currency is
+*            sent is 10.
+*
+
+* 09/06/99 - GB9900808
+*            merge fixes from previous PIF's
+*            GB981062
+*            Add EURO equivalent fields
+*
+* 18/08/99 - GB9901155
+*            Set up pm dates corerctly
+*
+* 17/03/00 - GB0000480
+*            Use - standard multi-thread - hence key list is key only
+*
+* 01/07/04 - EN_10002299
+*            To rebuild PM from CRF or ACCOUNT according to the setting
+*            in PM.AC.PARAM
+*
+* 14/11/05 - CI_10036104
+*            pixk up open available bal from account, write out a tran activity
+*
+* 18/04/05 - CI_10040510
+*            work out the value dated balance from ACCT.ACTIVITY just as it was done
+*            in AC.STATIC.UPDATE, open available was not correct, missed out ic cap
+*
+* 12/02/08 - CI_10053679
+*            Don't need to update drill down
+*
+* 23/06/08 - CI_10056265
+*            pick up the open actual balance from the account to match the CRF.
+*            The PM applications must decide based on trade / value date whether to retain
+*            data- value dated = keep it until value date, trade datedd lose it on booking date
+*
+* 02/07/08 - CI_10056461
+*            remove the setting of report locks in the version record
+*
+* 20/05/11 - Enhancement - 182581 / Task- 191536
+*            Moving Balances to ECB from Account Balance Fields.
+*
+*************************************************************************
+*
+*
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_BATCH.FILES
+    $INSERT I_PM.COMMON
+    $INSERT I_PM.EOD.ACC.COMMON
+    $INSERT I_F.COMPANY
+    $INSERT I_F.DATES
+    $INSERT I_F.PM.PARAMETER
+    $INSERT I_F.PM.AC.PARAM
+    $INSERT I_F.PM.TRAN.ACTIVITY
+    $INSERT I_F.PM.DLY.POSN.CLASS
+    $INSERT I_F.ACCOUNT
+    $INSERT I_F.ACCOUNT.PARAMETER
+    $INSERT I_F.CURRENCY
+    $INSERT I_F.CONSOLIDATE.ASST.LIAB
+    $INSERT I_AccountService_OpenActualBalance
+*
+    COMMON /PMTMP/ACCTOT
+*
+*************************************************************************
+*
+* Main Section
+*
+    GOSUB INITIALISE
+
+    IF ACC.ID[1,3] EQ 'AC.' THEN
+        CRF.KEY = ACC.ID
+        GOSUB PROCESS.CRF
+    END ELSE
+        GOSUB PROCESS.ACCOUNT
+    END
+
+    PM.CALLING.PROGRAM = ""
+    PM.TODAY = STORE.PM.TODAY
+    PM.NEXT.WKG.DAY = STORE.PM.NEXT.WKG.DAY
+
+    RETURN
+*
+*************************************************************************
+INITIALISE:
+***********
+
+    PM.CALLING.PROGRAM = "PM.EOD.ACC"
+    SYS.ID = 'AC'
+    TXN.REF = ''
+    DLR.DESK = '00'
+    STORE.PM.TODAY = PM.TODAY
+    STORE.PM.NEXT.WKG.DAY = PM.NEXT.WKG.DAY
+    ACC.MOVS = ''
+    PM.TODAY = R.DATES(EB.DAT.NEXT.WORKING.DAY)   ;* Used for AC balances
+    IF TODAY NE C$BATCH.START.DATE THEN ;* We are running in the SOD
+        PM.TODAY = TODAY
+    END
+
+    PM.NEXT.WKG.DAY = PM.TODAY
+    CURR.YR = PM.TODAY[1,4]
+    CURR.MNTH = PM.TODAY[5,2]
+    CURR.DAY = PM.TODAY[7,2]
+    CURR.YR.MNTH = PM.TODAY[1,6]
+
+    CALL CDT("", PM.NEXT.WKG.DAY, "+1C")
+    VAL.DATE = '1'
+    CRF.KEY = ''
+*
+* The dynamic array ACC.MOVS is set up to hold all the movement entries.
+* It is also used in the call to PM.ACCOUNT.MOVEMENT to return the
+* entries that that returns.  It's values are :-
+*
+*             Fields (Sub Values)
+*
+*                 1     - Amount
+*                 2     - Position Class
+*                 3     - Value Date
+*                 4     - Interest rate/link
+*                 5     - Asset/Liability Code
+*                 6     - Currency
+*                 7     - Local equivelant of amount in (1)
+*                 8     - Currency market
+*                 9     - Position Type
+*
+*
+* default the POS.TYPE
+*
+    POS.TYPE = 'TR'
+
+    RETURN
+
+*************************************************************************
+PROCESS.ACCOUNT:
+****************
+
+    CALL F.READ(FN.ACCOUNT,ACC.ID,ACC.REC, F.ACCOUNT,ER)
+*
+* put it in common
+*
+    PM.ACCOUNT.RECORD = ACC.REC
+
+    ACC.MOVS = ''
+    NON.SPRD = ''
+    INT.TYP = ''
+    CCY = ACC.REC<AC.CURRENCY>
+    CCY.MKT = ACC.REC<AC.CURRENCY.MARKET>
+    POS.TYPE = ACC.REC<AC.POSITION.TYPE>
+
+*
+* Call PM.ACCOUNT.MOVEMENT with the open value dated balance
+*
+    GOSUB GET.ACCOUNT.BALANCE
+
+    IF AMT GE 0 THEN
+        AL.CODE = 2
+    END ELSE
+        AL.CODE = 1
+    END
+
+    IF AMT THEN
+        GOSUB CALL.PM.ACC.MOV
+    END
+*
+* Call PM.ACCOUNT.MOVEMENT with the total credit accrual amount
+*
+    TMP.AMT1 = ACC.REC<AC.ACCR.CR.AMOUNT>
+    TMP.AMT2 = ACC.REC<AC.ACCR.CR2.AMOUNT>
+    AMT = SUM(TMP.AMT1) + SUM(TMP.AMT2)
+    NON.SPRD = '1'
+    INT.TYP = '1'
+    AL.CODE = '2'
+
+    IF AMT THEN
+        GOSUB CALL.PM.ACC.MOV
+    END
+*
+* Call PM.ACCOUNT.MOVEMENT with the total debit accrual amount
+*
+    TMP.AMT1 = ACC.REC<AC.ACCR.DR.AMOUNT>
+    TMP.AMT2 = ACC.REC<AC.ACCR.DR2.AMOUNT>
+    AMT = SUM(TMP.AMT1) + SUM(TMP.AMT2)
+    NON.SPRD = '1'
+    INT.TYP = '1'
+    AL.CODE = '1'
+
+    IF AMT THEN
+        GOSUB CALL.PM.ACC.MOV
+    END
+*
+* If there are any movements then update the pm DLY position class
+* records.
+*
+    IF ACC.MOVS THEN
+        GOSUB UPDATE.R.DLY.REC
+    END
+
+    RETURN
+
+*************************************************************************
+PROCESS.CRF:
+************
+
+    ACC.MOVS = ''
+
+    CALL F.READ(FN.CONSOLIDATE.ASST.LIAB,ACC.ID,CONS.REC,F.CONSOLIDATE.ASST.LIAB,ER)
+
+    PM.ACCOUNT.RECORD = CONS.REC
+
+    ACC.MOVS = ''
+    NON.SPRD = ''
+    INT.TYP = ''
+    AL.CODE = ''
+    CCY = CONS.REC<RE.ASL.CURRENCY>
+    CCY.MKT = CONS.REC<RE.ASL.CURRENCY.MARKET>
+    POS.TYPE = CONS.REC<RE.ASL.POSITION.TYPE>
+    DEBIT.AMT = 0
+    DEBIT.LCY.AMT = 0
+    CREDIT.AMT = 0
+    CREDIT.LCY.AMT = 0
+    DEBIT.INT = 0
+    DEBIT.LCY.INT = 0
+    CREDIT.INT = 0
+    CREDIT.LCY.INT = 0
+
+
+    IND = 0
+    LOOP
+        IND +=1
+    WHILE CONS.REC<RE.ASL.TYPE,IND>
+        ASST.TYPE = CONS.REC<RE.ASL.TYPE,IND>
+        * Get the Principal portion
+        BEGIN CASE
+                * Debit Balance
+            CASE ASST.TYPE EQ 'DEBIT'  OR ASST.TYPE EQ 'SUSPENS'
+
+                DEBIT.AMT += CONS.REC<RE.ASL.DEBIT.MOVEMENT,IND> + CONS.REC<RE.ASL.CREDIT.MOVEMENT,IND> + CONS.REC<RE.ASL.BALANCE,IND>
+
+                DEBIT.LCY.AMT += CONS.REC<RE.ASL.LOCAL.DEBIT.MVE,IND> + CONS.REC<RE.ASL.LOCAL.CREDT.MVE,IND> +CONS.REC<RE.ASL.LOCAL.BALANCE,IND>
+
+                * Credit Balance
+            CASE ASST.TYPE  EQ 'CREDIT'
+
+                CREDIT.AMT = CONS.REC<RE.ASL.DEBIT.MOVEMENT,IND> + CONS.REC<RE.ASL.CREDIT.MOVEMENT,IND> + CONS.REC<RE.ASL.BALANCE,IND>
+                CREDIT.LCY.AMT = CONS.REC<RE.ASL.LOCAL.DEBIT.MVE,IND> + CONS.REC<RE.ASL.LOCAL.CREDT.MVE,IND> +CONS.REC<RE.ASL.LOCAL.BALANCE,IND>
+
+                * Debit Accruals
+            CASE ASST.TYPE EQ '51000' OR ASST.TYPE EQ '51100'
+                DEBIT.INT+= CONS.REC<RE.ASL.DEBIT.MOVEMENT,IND> + CONS.REC<RE.ASL.CREDIT.MOVEMENT,IND> + CONS.REC<RE.ASL.BALANCE,IND>
+
+                DEBIT.LCY.INT+= CONS.REC<RE.ASL.LOCAL.DEBIT.MVE,IND> + CONS.REC<RE.ASL.LOCAL.CREDT.MVE,IND> + CONS.REC<RE.ASL.LOCAL.BALANCE,IND>
+
+
+                * Credit Accruals
+            CASE ASST.TYPE EQ '50000' OR ASST.TYPE EQ '50100'
+                CREDIT.INT += CONS.REC<RE.ASL.DEBIT.MOVEMENT,IND> + CONS.REC<RE.ASL.CREDIT.MOVEMENT,IND> + CONS.REC<RE.ASL.BALANCE,IND>
+                CREDIT.LCY.INT += CONS.REC<RE.ASL.LOCAL.DEBIT.MVE,IND> + CONS.REC<RE.ASL.LOCAL.CREDT.MVE,IND> + CONS.REC<RE.ASL.LOCAL.BALANCE,IND>
+
+
+        END CASE
+
+    REPEAT
+
+    IF CREDIT.AMT THEN
+        NON.SPRD  = '1'
+        AL.CODE = '2'
+        AMT = CREDIT.AMT
+        CRF.LCY.AMT = CREDIT.LCY.AMT
+        GOSUB CALL.PM.ACC.MOV
+    END
+
+    IF DEBIT.AMT  THEN
+        NON.SPRD = '1'
+        AL.CODE = '1'
+        AMT = DEBIT.AMT
+        CRF.LCY.AMT = DEBIT.LCY.AMT
+        GOSUB CALL.PM.ACC.MOV
+    END
+
+    IF CREDIT.INT THEN
+        NON.SPRD = '1'
+        INT.TYP = '1'
+        AL.CODE = '2'
+        AMT = CREDIT.INT
+        CRF.LCY.AMT = CREDIT.LCY.INT
+        GOSUB CALL.PM.ACC.MOV
+    END
+
+    IF DEBIT.INT THEN
+        NON.SPRD = '1'
+        INT.TYP = '1'
+        AL.CODE = '1'
+        AMT = DEBIT.INT
+        CRF.LCY.AMT = DEBIT.LCY.INT
+        GOSUB CALL.PM.ACC.MOV
+    END
+
+
+    IF ACC.MOVS THEN
+        GOSUB UPDATE.R.DLY.REC
+    END
+
+    RETURN
+
+*************************************************************************
+GET.ACCOUNT.BALANCE:
+********************
+* Use the open actual balance of the account to match the crf, it could have a mix of trade and value dated updates
+*get balance using service routine.
+    accountKey = ACC.ID
+    response.Details = ''
+    openActualBal = ''
+    CALL AccountService.getOpenActualBalance(accountKey, openActualBal, response.Details)
+    AMT = openActualBal<Balance.openActualBal>
+
+    RETURN
+*************************************************************************
+CALL.PM.ACC.MOV:
+****************
+
+    TMP.ACC.MOVS = ''
+
+    CALL PM.ACCOUNT.MOVEMENT(SYS.ID,ACC.ID,ABS(AMT),VAL.DATE,NON.SPRD,'',INT.TYP,AL.CODE,TMP.ACC.MOVS)
+
+    IF TMP.ACC.MOVS THEN
+
+        NO.OF.MVS = DCOUNT(TMP.ACC.MOVS,FM)
+
+        FOR J = 1 TO NO.OF.MVS
+            TMP.ACC.MOVS<J,6> = CCY
+            TMP.ACC.MOVS<J,8> = CCY.MKT
+            TMP.ACC.MOVS<J,9> = POS.TYPE
+            IF CRF.KEY THEN
+                TMP.ACC.MOVS<J,7> = CRF.LCY.AMT
+            END
+        NEXT J
+
+        IF ACC.MOVS THEN
+            ACC.MOVS := FM:TMP.ACC.MOVS
+        END ELSE
+            ACC.MOVS = TMP.ACC.MOVS
+        END
+
+    END
+    CRF.LCY.AMT = ''
+
+    RETURN
+*
+**************************************************************************
+UPDATE.R.DLY.REC:
+*****************
+* Update the DLY position record for this account.  First build the
+* key to the PM.DLY.POSN.CLASS file, then read in the record, then
+* update it with the new amounts and rates.  Do this for each entry
+* in the ACC.MOVS.ARRAY
+*
+    NO.OF.MVS = DCOUNT(ACC.MOVS,FM)
+
+    FOR I = 1 TO NO.OF.MVS
+
+        POSN.CLASS = ACC.MOVS<I,2>
+        VALUE.DATE = ACC.MOVS<I,3>
+
+        IF ACC.MOVS<I,10> THEN
+            CCY = ACC.MOVS<I,10>
+        END ELSE
+            CCY = ACC.MOVS<I,6>
+        END
+
+        CCY.MKT = ACC.MOVS<I,8>
+        POS.TYPE = ACC.MOVS<I,9>
+        AMT = ACC.MOVS<I,1>
+        AMT.LCY = ACC.MOVS<I,7>
+        RATE = ACC.MOVS<I,4>
+        AL.CODE = ACC.MOVS<I,5>
+
+        GOSUB READ.R.DLY.REC
+
+        GOSUB UPDATE.AMT.RATES
+
+        GOSUB WRITE.R.DLY.REC
+
+    NEXT I
+
+    RETURN
+*
+**************************************************************************
+READ.R.DLY.REC:
+***************
+* Build the key to the DLY position record and read it in.
+*
+    IF CCY.MKT = '' THEN
+        CCY.MKT = 1 ;*Default Market
+    END
+*
+    IF POS.TYPE = '' THEN
+        POS.TYPE = 'TR'       ;*Default Trading Position
+    END
+*
+    DLY.CLS.KEY = POSN.CLASS:'.':CCY.MKT:'.':DLR.DESK:'.':POS.TYPE
+    DLY.CLS.KEY := '.':CCY:'.':VALUE.DATE
+    DLY.CLS.KEY := '.':SESSION.NO
+    R.DLY.REC = ''
+
+*
+* Make this a readu in case of contention during multi threading
+*
+    CALL F.READU(FN.PM.DLY.POSN.CLASS,DLY.CLS.KEY,R.DLY.REC,F.PM.DLY.POSN.CLASS,ER,"")
+
+    IF R.DLY.REC<PM.DPC.AMOUNT,1,1> EQ '' THEN
+        R.DLY.REC<PM.DPC.AMOUNT,1,1> = 0
+        R.DLY.REC<PM.DPC.AMOUNT,1,3> = 0
+    END
+
+    IF R.DLY.REC<PM.DPC.AMOUNT,2,1> EQ '' THEN
+        R.DLY.REC<PM.DPC.AMOUNT,2,1> = 0
+        R.DLY.REC<PM.DPC.AMOUNT,2,3> = 0
+
+    END
+
+    RETURN
+*
+**************************************************************************
+UPDATE.AMT.RATES:
+*****************
+* Update the DLY position class record with the new amounts and rates
+*
+    R.DLY.REC<PM.DPC.ASST.LIAB.CD,AL.CODE,1> = AL.CODE
+    R.DLY.REC<PM.DPC.AMT.CODE,AL.CODE,1> = '1'
+    R.DLY.REC<PM.DPC.AMOUNT,AL.CODE,1> = R.DLY.REC<PM.DPC.AMOUNT,AL.CODE,1> + AMT
+*
+* Update the equivalent ammounts for non lcy movements
+*
+    IF AMT.LCY THEN
+        R.DLY.REC<PM.DPC.AMT.CODE,AL.CODE,3> = '3'
+        R.DLY.REC<PM.DPC.AMOUNT,AL.CODE,3> = R.DLY.REC<PM.DPC.AMOUNT,AL.CODE,3> + AMT.LCY
+    END
+
+    IF RATE THEN
+        GOSUB UPDATE.RATES
+    END
+    RETURN
+*
+*************************************************************************************************
+UPDATE.RATES:
+*************
+
+    IF NUM(RATE) THEN
+        AMT.CODE = 'FIXED'
+    END ELSE
+        AMT.CODE = RATE
+    END
+
+    LOCATE AMT.CODE IN R.DLY.REC<PM.DPC.AMT.CODE,AL.CODE,10> BY 'AL' SETTING POS THEN
+        AMT.RATE = R.DLY.REC<PM.DPC.AMT.RATE,AL.CODE,POS>
+        OLD.AMT = R.DLY.REC<PM.DPC.AMOUNT,AL.CODE,POS>
+        NEW.AMT = OLD.AMT + AMT
+
+        IF AMT.CODE EQ 'FIXED' THEN
+            NEW.AMT.RATE = AMT.RATE + (RATE * AMT)
+            IF NEW.AMT THEN
+                NEW.RATE = NEW.AMT.RATE / NEW.AMT
+            END ELSE
+                NEW.RATE = ''
+            END
+
+            R.DLY.REC<PM.DPC.AVG.RATE,AL.CODE,POS> = NEW.RATE
+            R.DLY.REC<PM.DPC.AMT.RATE,AL.CODE,POS> = NEW.AMT.RATE
+        END
+
+        R.DLY.REC<PM.DPC.AMOUNT,AL.CODE,POS> = NEW.AMT
+
+    END ELSE
+
+        NEW.RATE = ''
+        NEW.AMT.RATE = ''
+
+        IF AMT.CODE EQ 'FIXED' THEN
+            NEW.RATE = RATE
+            NEW.AMT.RATE = RATE * AMT
+        END
+
+        R.DLY.REC<PM.DPC.AMT.CODE> = INSERT(R.DLY.REC<PM.DPC.AMT.CODE>,1,AL.CODE,POS,AMT.CODE)
+        R.DLY.REC<PM.DPC.AMOUNT> = INSERT(R.DLY.REC<PM.DPC.AMOUNT>,1,AL.CODE,POS,AMT)
+        R.DLY.REC<PM.DPC.AVG.RATE> = INSERT(R.DLY.REC<PM.DPC.AVG.RATE>,1,AL.CODE,POS,NEW.RATE)
+        R.DLY.REC<PM.DPC.AMT.RATE> = INSERT(R.DLY.REC<PM.DPC.AMT.RATE>,1,AL.CODE,POS,NEW.AMT.RATE)
+
+    END
+
+
+    RETURN
+*
+**************************************************************************
+*
+WRITE.R.DLY.REC:
+*
+* Write away the DLY position class record.
+*
+    CALL F.WRITE(FN.PM.DLY.POSN.CLASS,DLY.CLS.KEY,R.DLY.REC)
+*
+* ONLY CREATE A PM TRAN FOR AC CLASSES
+*
+    IF DLY.CLS.KEY[1,2] NE 'AC' THEN
+        RETURN
+    END
+
+    DLY.POSN.CLASS.ID = DLY.CLS.KEY
+    DLY.POSN.CLASS.REC = R.DLY.REC
+    CCY = DLY.POSN.CLASS.ID[".",5,1]
+
+    R.PTA = ''      ;* Rebuild from the latest record
+    W.POSN.CNT = 0
+    FOR ASST.LIAB = 1 TO 2
+        W.INTYPE.CNT = DCOUNT(DLY.POSN.CLASS.REC<PM.DPC.AMT.CODE,ASST.LIAB> , SM)
+        IF W.INTYPE.CNT GE 10 THEN
+            STARTYPE.CNT = 10
+        END ELSE
+            STARTYPE.CNT = 1
+            IF W.INTYPE.CNT NE 0 THEN
+                W.INTYPE.CNT = 1        ;* Only want FCY AMT.
+            END
+        END
+
+        FOR INT.TYPE = STARTYPE.CNT TO W.INTYPE.CNT
+            IF DLY.POSN.CLASS.REC<PM.DPC.AMOUNT,ASST.LIAB,INT.TYPE> THEN
+                GOSUB CHECK.INT.TYPE
+            END
+        NEXT INT.TYPE
+    NEXT ASST.LIAB
+
+    IF R.PTA THEN
+        CALL F.WRITE(FN.PM.TRAN.ACTIVITY,DLY.POSN.CLASS.ID,R.PTA)
+    END
+
+    RETURN
+
+************************************************************************
+CHECK.INT.TYPE:
+***************
+
+    W.POSN.CNT += 1
+
+    R.PTA<PM.CURRENCY.MARKET,W.POSN.CNT> = FIELD(DLY.POSN.CLASS.ID,'.',2)
+    R.PTA<PM.DEALER.DESK,W.POSN.CNT> = FIELD(DLY.POSN.CLASS.ID,'.',3)
+    R.PTA<PM.POSN.TYPE,W.POSN.CNT> = FIELD(DLY.POSN.CLASS.ID,'.',4)
+    R.PTA<PM.ASST.LIAB.CD,W.POSN.CNT> = ASST.LIAB
+    TEMP.DATE = FIELD(DLY.POSN.CLASS.ID,'.',6)
+    R.PTA<PM.VALUE.DATE,W.POSN.CNT> = TEMP.DATE
+    R.PTA<PM.VALUE.DATE.SFX,W.POSN.CNT> = FIELD(DLY.POSN.CLASS.ID,'.',7)
+    R.PTA<PM.POSN.CLASS,W.POSN.CNT> = FIELD(DLY.POSN.CLASS.ID,'.',1)
+    R.PTA<PM.CURRENCY,W.POSN.CNT> = FIELD(DLY.POSN.CLASS.ID,'.',5)
+    R.PTA<PM.CCY.AMT,W.POSN.CNT> = DLY.POSN.CLASS.REC<PM.DPC.AMOUNT,ASST.LIAB,INT.TYPE>
+    INCCY = R.PTA<PM.CURRENCY,W.POSN.CNT>
+    IN.AMT = R.PTA<PM.CCY.AMT,W.POSN.CNT>
+    GOSUB FIXED.CALC
+    R.PTA<PM.FIXED.CCY,W.POSN.CNT> = FIXCCY
+    R.PTA<PM.FIXED.AMT,W.POSN.CNT> = FIX.AMT
+    R.PTA<PM.RATE,W.POSN.CNT> = DLY.POSN.CLASS.REC<PM.DPC.AVG.RATE,ASST.LIAB,INT.TYPE>
+    IF INT.TYPE GE 10 THEN
+        R.PTA<PM.INT.KEY,W.POSN.CNT> = DLY.POSN.CLASS.REC<PM.DPC.AMT.CODE,ASST.LIAB,INT.TYPE>
+    END
+
+    RETURN
+
+*************************************************************************
+FIXED.CALC:
+***********
+
+    CCY.ID = INCCY
+    CALL CACHE.READ('F.CURRENCY',CCY.ID,CURRENCY.RECORD,ER)
+
+    FIXCCY = CURRENCY.RECORD<EB.CUR.FIXED.CCY>
+    FIXRATE = CURRENCY.RECORD<EB.CUR.FIXED.RATE>
+
+    IF FIXCCY THEN
+        FIX.DEC = 'NO.OF.DECIMALS' ; CALL UPD.CCY(FIXCCY, FIX.DEC)
+        FIX.AMT = ''
+        CALL EXCHRATE('1',INCCY,IN.AMT,FIXCCY,FIX.AMT,'',FIXRATE,'', '','')
+    END ELSE
+        FIXCCY = ''
+        FIX.AMT = ''
+    END
+
+    RETURN
+
+**************************************************************************
+
+    END
+

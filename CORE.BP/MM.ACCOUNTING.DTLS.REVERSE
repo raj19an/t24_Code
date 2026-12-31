@@ -1,0 +1,1261 @@
+*-----------------------------------------------------------------------------
+* <Rating>2989</Rating>
+*-----------------------------------------------------------------------------
+* Version 1 01/02/06  GLOBUS Release No. 200607
+*
+    SUBROUTINE MM.ACCOUNTING.DTLS.REVERSE(RET.CODE)
+
+*** <region name= Routine Description>
+*** <desc> </desc>
+
+************************************************************************
+*  Routine     :  MM.ACCOUNTING.DTLS.REVERSE                           *
+************************************************************************
+*  Description :  This subroutine is called from MM.ACCOUNTING.DTLS    *
+*                                                                      *
+*  Performs the following tasks:                                       *
+*  a) Raise accounting entries for reversal of MM deals.               *
+*  b) Reversal accounting entries consists of Charges, Brokerage, Tax  *
+*     and drawdown entry update.                                       *
+*  c) Updates the LMM.Account.Balances record.                         *
+*  e) Update the Limits for reverse deals.                             *
+*                                                                      *
+************************************************************************
+*** </region>
+
+*
+*** <region name= Modification Log>
+*** <desc> </desc>
+
+* Modification Log:
+* =================
+*
+* 01/02/06 - EN_10002802
+*            Splitting up of MM.Accounting.Dtls - SAR-2005-08-18-0006
+*            Restructure MM.ACCOUNTING routines
+*
+* 02/04/06 - BG_100010936
+*            Trans.reference in statement entry updated with curr.no.
+*
+* 04/09/06 - EN_10002964
+*             The intereset dates should be picked from EB.CONTRACT.BALANCES
+*
+* 23/07/07 - EN_10003462
+*            Monthly interest settlement is decided at contract level
+*
+* 10/10/07 - EN_10003517
+*             Daily amortisation of charges. - SAR-2007-05-18-0006.
+*
+* 09/11/07 - BG_100015703
+*            Reversal of Charge Amortisatsion does not happen for same charges
+*            entered on the same Day.
+*
+* 20/03/08 - CI_10054327
+*            Unbalanced accounting entries due to the change in automatically
+*            opened Suspense account depends upon the User's DEPT.CODE,
+*            during the liquidation of the contract.
+*
+* 14/07/10 - EN 15131 / Task 32050
+*            NON LINEAR ACCRUAL FOR MM AND REPO TRANSACTIONS
+*
+* 29/12/10 - Defect-122405 / Task-123680
+*            Narrative field in STMT Entry for PI/PD is not populated.
+*            Entry array is updated with narrative based on PI/PD for loan/deposit contracts.
+*
+* 22/07/11 - Defect 243491 / Task 248700
+*            Wrong customer id is getting populated in STMT.ENTRY when we given an
+*            ACCOUNT NUMBER of a customer , who is difffernt  from the contract Customer.
+************************************************************************
+*** </region>
+
+*
+*** <region name= Region of INSERTS>
+*** <desc> </desc>
+
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.USER
+    $INSERT I_F.DATES
+    $INSERT I_F.BROKER
+    $INSERT I_F.COMPANY
+    $INSERT I_F.ACCOUNT
+    $INSERT I_F.CURRENCY
+    $INSERT I_F.CUSTOMER
+    $INSERT I_F.ACCOUNT.CLASS
+    $INSERT I_F.MM.MONEY.MARKET
+    $INSERT I_F.LMM.INSTALL.CONDS
+    $INSERT I_F.LMM.ACCOUNT.BALANCES
+    $INSERT I_F.FT.CHARGE.TYPE
+    $INSERT I_F.FT.COMMISSION.TYPE
+    $INSERT I_F.STMT.ENTRY
+    $INSERT I_F.EB.CONTRACT.BALANCES
+    $INSERT I_GTS.COMMON
+    $INSERT I_CMM.COMMON
+    $INSERT I_F.DEPT.ACCT.OFFICER
+    $INSERT I_MM.COMMON
+    $INSERT I_MM.CHG.ACC.COMMON
+
+*** </region>
+
+*
+    GOSUB INITIALISE
+    GOSUB SETUP.CCY.MKTS
+    GOSUB OPEN.FILES
+    GOSUB SETUP.DEAL.DETAILS
+    GOSUB SETUP.CRF.TYPES
+    GOSUB CHECK.UNAUTH
+    IF R.ACCOUNT.BALANCES THEN
+        MAT CONTRACT.REC = MAT R.OLD
+        GOSUB HANDLE.REVERSAL
+        GOSUB ACCRECSETUP
+        MM$CHG.ACC.FLAG = 0   ;* Clear this flag once reversal processing is finished.
+    END
+
+V$EXIT:
+
+    RETURN
+*************************************************************************
+*                        S U B R O U T I N E S                          *
+*************************************************************************
+
+*-----------------------------------------------------------------------------
+*** <region name= HANDLE.REVERSAL>
+HANDLE.REVERSAL:
+*** <desc> </desc>
+
+
+    GOSUB REVERSE.INIT
+
+    IF R.NEW(MM.STATUS) # "FWD" AND R.OLD(MM.CURR.NO) GT "1" THEN
+        * Reverse the charge and the charge tax entries.
+        CALL MM.REVE.CHG.TAX.ENTRIES
+        MAT CONTRACT.REC = MAT R.OLD
+    END
+
+    GOSUB INTEREST.REVERSALS
+
+    RETURN
+
+*** </region>
+*-----------------------------------------------------------------------------
+*
+*** <region name= ACCRECSETUP>
+ACCRECSETUP:
+*** <desc> </desc>
+*
+*  Generate accounting statement entries.
+*
+    IF FORWARD.VALUE.DATE THEN
+        CALL MM.RAISE.BROKER.ENTRIES(RET.CODE)
+        IF YR.MULTI.STMT THEN
+            GOSUB CALL.ACCOUNTING
+        END ELSE
+            IF NOT(ID.OLD) AND V$FUNCTION # "D" AND R.NEW.LAST(MM.STMT.NO) = "VAL" THEN
+                Y.SAVE.FUNCTION = V$FUNCTION
+                V$FUNCTION = "D"
+                GOSUB CALL.ACCOUNTING
+                V$FUNCTION = Y.SAVE.FUNCTION
+            END
+        END
+    END ELSE
+
+        GOSUB PRINCIPAL.MVMT.REVERSAL
+        *
+        CALL MM.RAISE.CHG.TAX.ENTRIES(RET.CODE)
+        CALL MM.RAISE.BROKER.ENTRIES(RET.CODE)
+        *
+        GOSUB CALL.ACCOUNTING
+        *
+    END
+
+    IF RET.CODE NE "1" THEN
+        GOSUB UPDATE.ACCOUNT.BALANCES
+    END
+
+    RETURN
+
+*** </region>
+*
+*-----------------------------------------------------------------------------
+*** <region name= INITIALISE>
+INITIALISE:
+*** <desc> </desc>
+
+*
+* Set up variables
+*
+    DIM LAST.MATRIX ( MM.AUDIT.DATE.TIME )
+    DIM CONTRACT.REC ( MM.AUDIT.DATE.TIME )
+    MAT LAST.MATRIX = ""
+    MAT CONTRACT.REC = ""
+*
+    DIM LAST.HIST.REC (MM.AUDIT.DATE.TIME)
+    MAT LAST.HIST.REC = ""
+*
+    TEXT = ""
+    ETEXT = ""
+    ACC.CCY = ""
+    CURRENCY = ""
+    YEFF.DATE = ""
+    INT.METHOD = ""
+    NO.OF.DAYS = ""
+    NEW.IR.CURR = ""
+    LD.CON.TYPE = ""
+    LD.C.TYPE = ''
+    UPPER.LIMIT = ""
+    RETURN.CODE = ""
+    ACCRUAL.DATE = ""
+    INTEREST.KEY = ""
+    YR.MULTI.STMT = ""
+    EXCHANGE.RATE = ""
+    REQUIRED.DATE = ""
+    AMOUNT.PASSED = ""
+    ON.UNAUTH.FILE = "0"
+    ACCT.AMT.VAL.DT = ""
+    INTEREST.AMOUNT = ""
+    INTEREST.SPREAD = ""
+    LOAN.OR.DEPOSIT = ""
+    ACCOUNTING.FAILED = "0"
+    INTERNAL.MAT.DATE = ""
+    INTERNAL.DRAW.DATE = ""
+    APP.DRAW.DATE = ""
+    INTERNAL.VAL.DATE = ""
+    APPROPRIATE.BASIS = ""
+    LIMITS.CHECK.FLAG = ""
+    FIELD.WAS.INCREASED = ""
+    PARTIAL.CALCULATION = ""
+    INCREASE.TO.PROCESS = ""
+    REPAY.TYPE = ""
+    REPAY.AMT = ""
+*
+    STE.AMOUNT.LCY = ""       ;* Store local equiv for entries
+*
+    LIMITS.ALREADY.CALLED = "0"
+*
+    IF ID.OLD THEN
+        ALREADY.AUTHORISED = 1
+    END ELSE
+        ALREADY.AUTHORISED = 0
+    END
+*
+    Y.SAVE.FUNCTION = V$FUNCTION
+
+    SUPPRESS.UPDATIONS = ''   ;* Trigger to suppress any updation of entries/balances file
+    SAVE.R.ACCOUNT.BALANCES = ''        ;* To save R.ACCOUNT.BALANCES content at needed time
+    NEW.R.ACCOUNT.BALANCES = ''         ;* Has only the needed details of Balance file to be physically written
+    CALLED.FROM.REPO = ''
+    IF CMM$PARENT.ID[1,2] EQ 'RP' THEN  ;* called from repo
+        CALLED.FROM.REPO = 1
+    END
+    STE.NARRATIVE = ''
+
+    RETURN
+
+*** </region>
+*
+*-----------------------------------------------------------------------------
+*** <region name= SETUP.CCY.MKTS>
+SETUP.CCY.MKTS:
+*** <desc> </desc>
+*=============
+* The movements are deal, brokerage, charge/commission, interest & tax.
+*  Principal movement is deal.
+*
+    DEAL.CCY.MKT = ''
+    PASSED.MARKET = R.NEW(MM.CURRENCY.MARKET) ; MVMT.TYPE = "DEAL"
+    GOSUB CALL.FIND.CCY.MKT
+    DEAL.CCY.MKT = RETURNED.MARKET
+*
+* Broker currency market
+*
+    IF R.NEW(MM.BROKER.AMOUNT) THEN
+        BROKERAGE.CCY.MKT = ''
+        MVMT.ID = "BROKERAGE" ; PASSED.MARKET = R.NEW(MM.INT.CCY.MKT)
+        GOSUB CALL.FIND.CCY.MKT
+        BROKERAGE.CCY.MKT = RETURNED.MARKET
+    END
+*
+* Commission and charges currency market
+*
+    COMM.CHRG.CCY.MKT = '' ; MVMT.TYPE = "COMM.CHRG"
+    PASSED.MARKET = R.NEW(MM.INT.CCY.MKT)
+    GOSUB CALL.FIND.CCY.MKT
+    COMM.CHRG.CCY.MKT = RETURNED.MARKET
+*
+* Interest currency market
+*
+    INTEREST.CCY.MKT = ''
+    MVMT.TYPE = "INTEREST" ; PASSED.MARKET = R.NEW(MM.INT.CCY.MKT)
+    GOSUB CALL.FIND.CCY.MKT
+    INTEREST.CCY.MKT = RETURNED.MARKET
+*
+    RETURN
+
+*** </region>
+*
+*-----------------------------------------------------------------------------
+*** <region name= CALL.FIND.CCY.MKT>
+CALL.FIND.CCY.MKT:
+*** <desc> </desc>
+*=================
+** Find ccy market
+*
+    FND.CCY.MKT = ''
+    RETURN.CODE = ''
+    ERROR.MESSAGE = ''
+    RETURNED.MARKET = ""
+
+    CALL FIND.CCY.MKT('MM', 4, MVMT.TYPE, FND.CCY.MKT, PASSED.MARKET,
+    RETURN.CODE, ERROR.MESSAGE)
+
+    IF RETURN.CODE > 0 THEN
+        TEXT = ERROR.MESSAGE ;
+        CALL FATAL.ERROR("MM.ACCOUNTING.DTLS") ;
+    END ELSE
+        RETURNED.MARKET = FND.CCY.MKT ;
+    END
+*
+    RETURN
+
+*** </region>
+*
+*-----------------------------------------------------------------------------
+
+OPEN.FILES:
+*
+* Open the required files
+*
+    F.ACCOUNT = ''
+    CALL OPF("F.ACCOUNT",F.ACCOUNT)
+
+    F.INSTALL.CONDS = ''
+    CALL OPF("F.LMM.INSTALL.CONDS",F.INSTALL.CONDS)
+
+    F.ACCOUNT.BALANCES = ''
+    CALL OPF("F.LMM.ACCOUNT.BALANCES",F.ACCOUNT.BALANCES)
+
+    F.BROKER.NAME = 'F.BROKER' ; F.BROKER = ''
+    CALL OPF(F.BROKER.NAME,F.BROKER)
+
+    F.EB.CONTRACT.BALANCES = ''
+    CALL OPF('F.EB.CONTRACT.BALANCES',F.EB.CONTRACT.BALANCES)
+*
+* Open $HIS to read history record for reversals
+*
+    F.MONEY.MARKET$HIS = ""
+    CALL OPF("F.MM.MONEY.MARKET$HIS",F.MONEY.MARKET$HIS)
+
+    F.FT.CHARGE.TYPE = "F.FT.CHARGE.TYPE" ; YF.FT.CHARGE.TYPE = ''
+    CALL OPF(F.FT.CHARGE.TYPE, YF.FT.CHARGE.TYPE)
+
+    F.FT.COMMISSION.TYPE = "F.FT.COMMISSION.TYPE" ; YF.FT.COMMISSION.TYPE = ''
+    CALL OPF(F.FT.COMMISSION.TYPE, YF.FT.COMMISSION.TYPE)
+
+    RETURN
+*
+**********************************************************************
+*
+SETUP.DEAL.DETAILS:
+*
+* Find the type of loan or deposit
+*
+    CALL MM.CONTYPE ( R.NEW(MM.CATEGORY), LOAN.OR.DEPOSIT , LD.CON.TYPE ,
+    LOWER.LIMIT , UPPER.LIMIT )
+*
+* Fiduciary deposits
+*
+    FID.PROCESS.REQ = LD.CON.TYPE[1,3] = "FID"
+*
+* Get default debit and credit account numbers.
+*
+    GOSUB GET.DEFAULT.ACCOUNTS
+*
+* Read install.conditions to pick up any category codes required
+*
+    R.INSTALL.CONDS = ""
+*
+    DIM.R.INSTALL.CONDS = ""
+    CALL EB.READ.PARAMETER("F.LMM.INSTALL.CONDS", "N", DIM.R.INSTALL.CONDS, R.INSTALL.CONDS, "", F.INSTALL.CONDS, "")   ;* EN_10002188 S/E ; * BG_100006194 - E
+*
+    IF NOT(R.INSTALL.CONDS) THEN
+        ETEXT ="MM.RTN.FATAL.ERROR.NO.INSTALL.CONDITIONS.TABLE"
+        RET.CODE = "1"
+        RETURN
+    END
+*
+    R.CONTRACT.BALANCES = ''
+    CALL F.READ('F.EB.CONTRACT.BALANCES',ID.NEW,R.CONTRACT.BALANCES,
+    F.EB.CONTRACT.BALANCES,'')
+*
+    Y.INT.END.DATE = ''
+    UPD.DATE = ''
+    IF R.NEW(MM.SPEC.INT.METHOD) = 'YES' THEN
+        Y.INTERIM.PAY = 1
+    END ELSE
+        Y.INTERIM.PAY = 0
+    END
+*
+* Fixed interest schedules : The objective of having one more day in UPD.DATE is to find the interest for one more
+* day, than for normal interest calculation. This will be updated to the variable Y.INT.END.DATE before interest calculation.
+
+    IF LEN(R.NEW(MM.MATURITY.DATE)) LE 3 THEN
+        MAT.DATE = R.NEW(MM.INT.DUE.DATE)[1,8]
+    END ELSE
+        IF R.NEW(MM.ROLLOVER.MARKER) THEN
+            IF R.NEW(MM.ROLLOVER.MARKER) = 1 AND Y.INTERIM.PAY THEN
+                MAT.DATE = R.NEW(MM.INT.SCHEDULE)[1,8]
+            END ELSE
+                MAT.DATE = R.NEW(MM.ROLLOVER.DATE)
+            END
+            IF Y.INTERIM.PAY THEN
+                UPD.DATE = MAT.DATE
+                CALL CDT('',UPD.DATE,'+01C')
+            END
+        END ELSE
+            IF R.NEW(MM.INT.SCHEDULE) AND R.NEW(MM.INT.SCHEDULE)[1,8] LT R.NEW(MM.MATURITY.DATE) THEN         ;* EN_10002694  S
+                MAT.DATE = R.NEW(MM.INT.SCHEDULE)[1,8]
+                IF Y.INTERIM.PAY THEN
+                    UPD.DATE = MAT.DATE
+                    CALL CDT('',UPD.DATE,'+01C')
+                END
+            END ELSE
+                MAT.DATE = R.NEW(MM.MATURITY.DATE)
+            END
+        END
+    END
+*
+    IF R.NEW(MM.VALUE.DATE) GT TODAY THEN
+        FORWARD.VALUE.DATE = 1
+    END ELSE
+        *
+        * When Value date is changed from FWD to processdate for an Unauth.
+        * contract MM.STATUS is still FWD.
+        *
+        IF ID.OLD THEN
+            IF R.NEW(MM.VALUE.DATE) = TODAY AND R.NEW(MM.STATUS) = "FWD" THEN
+                FORWARD.VALUE.DATE = 1
+            END ELSE
+                FORWARD.VALUE.DATE = 0
+            END
+        END ELSE
+            FORWARD.VALUE.DATE = 0
+        END
+        *
+    END
+*
+    IF LOAN.OR.DEPOSIT = "LOAN" THEN
+        PRINCIPAL.ON.CONT = R.NEW(MM.PRINCIPAL) * (-1)
+    END ELSE
+        PRINCIPAL.ON.CONT = R.NEW(MM.PRINCIPAL)
+    END
+*
+    CONTRACT.NUMBER = ID.NEW : "00"
+*
+* Get brokerage details
+*
+    BROKER.AMT = R.NEW(MM.BROKER.AMOUNT)
+    BROKER.CCY = R.NEW(MM.BROKER.CCY)
+*
+    IF BROKER.AMT THEN
+        BRK.REC = '' ; ER = ''
+        CALL F.READ(F.BROKER.NAME,R.NEW(MM.BROKER.CODE),BRK.REC,
+        F.BROKER,ER)
+
+        IF ER THEN
+            ETEXT ='MM.RTN.BROKER.MISS.BROKER.FILE'
+            RET.CODE = 1
+            RETURN
+        END
+
+        CHECKFILE1 = "ACCOUNT.CLASS"
+        CHECKFILE1 <2> = AC.CLS.CATEGORY
+        CHECKFILE1 <3> = ".A.S"
+        *
+        APP.CATEGORY.CODE = ""
+        CALL DBR( CHECKFILE1 , "BROKER" , APP.CATEGORY.CODE )
+        IF NOT(APP.CATEGORY.CODE) THEN
+            ETEXT ="MM.RTN.ERROR.BROKER.REC.NOT.ON.ACCOUNT.CLASS.FILE"
+            RET.CODE = "1"
+            RETURN
+        END
+        *
+        BROKER.SUB.DIVISION = FMT(BRK.REC<FX.BKR.BROKER.SUB.DIV>,"4'0'R")
+        *
+        * Make a call to CALCULATE.BROKERAGE to get the latest transaction code
+        *
+        ENTRY.INFO = ''
+        CALL CALCULATE.BROKERAGE('MM', R.NEW(MM.BROKER.CODE), R.NEW(MM.CATEGORY), R.NEW(MM.CURRENCY), R.NEW(MM.PRINCIPAL), R.NEW(MM.VALUE.DATE), R.NEW(MM.MATURITY.DATE), R.NEW(MM.CUSTOMER.ID), '', ENTRY.INFO, '', '')
+        BROKER.TRN.CODE = ENTRY.INFO<AC.STE.TRANSACTION.CODE>
+        *
+        BRK.CCY = BRK.REC<FX.BKR.CCY.FOR.PAYMENT>
+        BKR.ACC = BRK.REC<FX.BKR.PAYMENT.ACCOUNT>
+        LOCATE BROKER.CCY IN BRK.CCY<1,1> SETTING POSN ELSE
+            POSN = ''
+        END
+        BROKER.CREDIT.ACCT = BKR.ACC<1,POSN>
+        IF BROKER.CREDIT.ACCT ELSE
+            BROKER.CREDIT.ACCT = BROKER.CCY:APP.CATEGORY.CODE:BROKER.SUB.DIVISION
+        END
+        BROKER.LCY.AMT = ''
+
+        IF NOT(BROKER.CREDIT.ACCT) THEN
+            ETEXT ='MM.RTN.NO.BROKER.CR.ACCT'
+            RET.CODE = 1
+            RETURN
+        END
+        IF NOT(BROKER.TRN.CODE) THEN
+            ETEXT ='MM.RTN.NO.BROKER.CR.TRANSACTION.CODE.ON.BROKER.FILE'
+            RET.CODE = 1
+            RETURN
+        END
+
+        IF BROKER.CCY NE LCCY THEN
+            CALL EXCHRATE(BROKERAGE.CCY.MKT,BROKER.CCY,BROKER.AMT,
+            LCCY,BROKER.LCY.AMT,'','','','','')
+        END
+    END
+*
+    R.ACCOUNT.BALANCES = ""
+*
+    CALL F.READ ("F.LMM.ACCOUNT.BALANCES", CONTRACT.NUMBER,
+    R.ACCOUNT.BALANCES, F.ACCOUNT.BALANCES, "")
+*
+    RETURN
+*
+**********************************************************************
+*
+GET.DEFAULT.ACCOUNTS:
+*
+    CHECKFILE1 = "ACCOUNT.CLASS"
+    CHECKFILE1 <2> = AC.CLS.CATEGORY
+    CHECKFILE1 <3> = ".A.S"
+*
+    F.MM.MONEY.MARKET$HIS = ""
+    CALL OPF("F.MM.MONEY.MARKET$HIS",F.MM.MONEY.MARKET$HIS)
+    R.CONTRACT.HIS = ""
+    CONTRACT.ID.HIS = ID.NEW:";":1
+    MM.HIS.ERR = ''
+    CALL F.READ ('F.MM.MONEY.MARKET$HIS', CONTRACT.ID.HIS, R.CONTRACT.HIS, F.MM.MONEY.MARKET$HIS, MM.HIS.ERR)
+    IF NOT(MM.HIS.ERR) THEN
+        USER.DEPT = R.CONTRACT.HIS<MM.DEPT.CODE>
+    END ELSE
+        F.MM.MONEY.MARKET = ''
+        CALL OPF("F.MM.MONEY.MARKET",F.MM.MONEY.MARKET)
+        R.CONTRACT = ""
+        MM.ERR = ''
+        CALL F.READ ('F.MM.MONEY.MARKET', ID.NEW, R.CONTRACT, F.MM.MONEY.MARKET, MM.ERR)
+        IF NOT(MM.ERR) THEN
+            USER.DEPT = R.CONTRACT<MM.DEPT.CODE>
+        END ELSE
+            USER.DEPT = R.USER<EB.USE.DEPARTMENT.CODE>
+        END
+    END
+    IF LEN(USER.DEPT) GT 4 THEN
+        CALL DBR("DEPT.ACCT.OFFICER":FM:EB.DAO.DEPARTMENT:FM:".A", R.USER<EB.USE.DEPARTMENT.CODE>, USER.DEPT)
+    END
+    IF LEN(USER.DEPT) LT 4 THEN
+        USER.DEPT = FMT(USER.DEPT,"4'0'R")
+    END
+
+    APP.ACC.CLASS = "SUSPLMMDR"
+    APP.CATEGORY.CODE = ""
+    CALL DBR( CHECKFILE1 , APP.ACC.CLASS , APP.CATEGORY.CODE )
+    APP.CATEGORY.CODE = APP.CATEGORY.CODE <1,1>
+    IF NOT(APP.CATEGORY.CODE) THEN
+        DEFAULT.DEBIT.ACCT = "UNKNOWN"
+        DEFAULT.INT.DEBIT.ACCT = 'UNKNOWN'
+    END ELSE
+        DEFAULT.DEBIT.ACCT = R.NEW(MM.CURRENCY)
+        DEFAULT.DEBIT.ACCT := APP.CATEGORY.CODE
+        DEFAULT.DEBIT.ACCT := USER.DEPT
+        *
+        DEFAULT.INT.DEBIT.ACCT = R.NEW(MM.INT.CCY)
+        DEFAULT.INT.DEBIT.ACCT := APP.CATEGORY.CODE
+        DEFAULT.INT.DEBIT.ACCT := USER.DEPT
+    END
+*
+    APP.ACC.CLASS = "SUSPLMMCR"
+    APP.CATEGORY.CODE = ""
+    CALL DBR( CHECKFILE1 , APP.ACC.CLASS , APP.CATEGORY.CODE )
+    APP.CATEGORY.CODE = APP.CATEGORY.CODE <1,1>
+    IF NOT(APP.CATEGORY.CODE) THEN
+        DEFAULT.CREDIT.ACCT = "UNKNOWN"
+        DEFAULT.INT.CREDIT.ACCT = 'UNKNOWN'
+    END ELSE
+        DEFAULT.CREDIT.ACCT = R.NEW(MM.CURRENCY)
+        DEFAULT.CREDIT.ACCT := APP.CATEGORY.CODE
+        DEFAULT.CREDIT.ACCT := USER.DEPT
+        *
+        DEFAULT.INT.CREDIT.ACCT = R.NEW(MM.INT.CCY)
+        DEFAULT.INT.CREDIT.ACCT := APP.CATEGORY.CODE
+        DEFAULT.INT.CREDIT.ACCT := USER.DEPT
+    END
+*
+    RETURN
+*
+**********************************************************************
+*
+GET.TRANSACTION.CODE:
+*
+    IF V$FUNCTION = "R" THEN
+        TRANSACTION.CODE = "460"
+    END ELSE
+        IF INCREASE.TO.PROCESS THEN
+            TRANSACTION.CODE = "409"
+        END ELSE
+            BEGIN CASE
+                CASE LD.CON.TYPE EQ "DEPOSIT"
+                    TRANSACTION.CODE = "401"
+                CASE LD.CON.TYPE EQ "LOAN"
+                    TRANSACTION.CODE = "402"
+                CASE LD.CON.TYPE EQ "PLACEMENT"
+                    TRANSACTION.CODE = "403"
+                CASE LD.CON.TYPE EQ "FID.PLACEMENT"
+                    TRANSACTION.CODE = "403"
+                CASE LD.CON.TYPE EQ "FID.DEPOSIT"
+                    TRANSACTION.CODE = "404"
+                CASE LD.CON.TYPE EQ "ACC.REC"
+                    TRANSACTION.CODE = "405"
+                CASE LD.CON.TYPE EQ "SUNDRY"
+                    TRANSACTION.CODE = "406"
+                CASE LD.CON.TYPE EQ "COMMITMENT"
+                    TRANSACTION.CODE = "407"
+                CASE LD.CON.TYPE EQ "SYND.LOAN"
+                    TRANSACTION.CODE = "410"
+                CASE LD.CON.TYPE EQ "SYND.COMMITMENT"
+                    TRANSACTION.CODE = "411"
+                CASE 1
+                    TRANSACTION.CODE = "NONE"
+            END CASE
+        END
+    END
+*
+    RETURN
+*
+*********************************
+SETUP.CRF.TYPES:
+*
+* Setup crf movement types and transaction codes
+*
+    CRF.TYP.FWD.CR = 'FORWARDCR'
+    CRF.TYP.FWD.DB = 'FORWARDDB'
+
+    IF FID.PROCESS.REQ THEN
+        CRF.TYP.CUR.CR = 'MMFIDCR'
+        CRF.TYP.CUR.DB = 'MMFIDDB'
+    END ELSE
+        CRF.TYP.CUR.CR = 'LIVECR'
+        CRF.TYP.CUR.DB = 'LIVEDB'
+    END
+*
+    CRF.TYP.INT.REC = R.INSTALL.CONDS<LD30.PL.O.SET.IR..CUR>
+    CRF.TYP.INT.PAY = R.INSTALL.CONDS<LD30.PL.O.SET.IP..CUR>
+    CRF.TYP.COM.REC = R.INSTALL.CONDS<LD30.PL.O.SET.CR..CUR>
+
+    IF R.INSTALL.CONDS<LD30.MM.ACCRUAL.ASSET.TYPE> = "MAIN.ASSET.TYPE" AND CALLED.FROM.REPO AND R.NEW(MM.EFF.INT.RATE) NE '' THEN
+        BEGIN CASE
+            CASE LOAN.OR.DEPOSIT = 'LOAN'
+                CRF.TYP.INT.REC = "LIVEDB"
+            CASE LOAN.OR.DEPOSIT = 'DEPOSIT'
+                CRF.TYP.INT.PAY = "LIVECR"
+            CASE 1
+        END CASE
+    END
+
+*
+    CRF.TXN.NEW = 'LNW'
+    CRF.TXN.INC = 'LIN'
+    CRF.TXN.REP = 'LRP'
+    CRF.TXN.MAT = 'MAT'
+    CRF.TXN.APP = 'APP'
+    CRF.TXN.ACC = 'ACC'
+*
+    RETURN
+*
+**********************************************************************
+*
+CHECK.UNAUTH:
+*
+
+    IF R.NEW(MM.RECORD.STATUS)[2,2] EQ "NA" AND R.ACCOUNT.BALANCES THEN
+        IF NOT(CALLED.FROM.REPO) THEN
+            ON.UNAUTH.FILE = 1
+        END ELSE
+            IF R.NEW.LAST(1) OR V$FUNCTION = 'D' THEN
+                ON.UNAUTH.FILE = 1
+            END
+        END
+    END
+    RETURN
+*
+**********************************************************************
+UPDATE.ACCOUNT.BALANCES:
+*
+    CALL F.WRITE ("F.LMM.ACCOUNT.BALANCES", CONTRACT.NUMBER, R.ACCOUNT.BALANCES)
+*
+    IF RET.CODE # "1" THEN
+        RET.CODE = "0"
+    END
+*
+    RETURN
+*
+**********************************************************************
+*
+CALL.ACCOUNTING:
+*
+    IF RET.CODE # "1" THEN
+        IF V$FUNCTION = "D" THEN
+            YTYPE = "DEL"
+        END ELSE
+            IF ON.UNAUTH.FILE THEN
+                IF R.NEW.LAST(MM.STATUS) = "FWD" THEN
+                    YTYPE = "VAL"
+                END ELSE
+                    *
+                    IF R.NEW.LAST(MM.STMT.NO) = "VAL" THEN
+                        YTYPE = "CHG"
+                    END ELSE
+                        YTYPE = "VAL"
+                    END
+                    *
+                END
+            END ELSE
+                YTYPE = "VAL"
+            END
+        END
+        IF FID.PROCESS.REQ THEN
+            GOSUB REMOVE.PL
+        END
+        *
+        IF YR.MULTI.STMT OR (V$FUNCTION = 'D' AND R.NEW(MM.STMT.NO) = 'VAL') THEN
+            *
+
+            * Set the UPDATE.ACTIVITY flag.
+            IF OFS$GLOBMAN.ACTIVE AND NOT(RUNNING.UNDER.BATCH) THEN
+                CALL EB.ACCOUNTING('MM',YTYPE:FM:FM:'UPDATE.ACTIVITY',YR.MULTI.STMT,'')
+            END ELSE
+                CALL EB.ACCOUNTING('MM',YTYPE,YR.MULTI.STMT,'')
+            END
+
+        END
+        *
+        ACCOUNTING.FAILED = 0
+        IF TEXT = "NO" THEN
+            RET.CODE = "1"
+            ACCOUNTING.FAILED = 1
+            ETEXT ="MM.RTN.ACCOUNTING.FAILED"
+            CALL MM.PERFORM.LIMIT.CHECKS(RET.CODE)
+        END
+    END
+*
+    RETURN
+*
+**********************************************************************
+*
+**************************************************************
+GET.ACCOUNT.CURRENCY:
+*
+    IF ACCOUNT MATCHES "1N" THEN
+        GOSUB GET.DEFAULT.ACCOUNT
+        ACCOUNT.CURRENCY = ACCOUNT[1,3]
+        ACC.CAT = ACCOUNT[4,5]
+    END ELSE
+        IF ACCOUNT MATCHES "0N" THEN
+            CHECKFILE1 = "ACCOUNT"
+            CHECKFILE1 <2> = AC.CURRENCY
+            CHECKFILE1 <3> = ".A.S"
+            *
+            ACCOUNT.CURRENCY = ""
+            CALL DBR(CHECKFILE1 , ACCOUNT , ACCOUNT.CURRENCY)
+            IF NOT(ACCOUNT.CURRENCY) THEN
+                ETEXT ="MM.RTN.ERROR.AC.NOT.ON.FILE"
+                ETEXT <2> = ACCOUNT
+                RET.CODE = "1"
+                RETURN
+            END
+
+            ACC.CAT = ''
+            CHECKFILE1 = 'ACCOUNT':FM:AC.CATEGORY:FM:'A.S'
+            CALL DBR(CHECKFILE1,ACCOUNT,ACC.CAT)
+
+        END ELSE
+            ACCOUNT.CURRENCY = ACCOUNT[1,3]
+            ACC.CAT = ACCOUNT[4,5]
+        END
+    END
+*
+    ACC.CCY = ACCOUNT.CURRENCY
+*
+    RETURN
+*************************************************************
+GET.DEFAULT.ACCOUNT:
+*
+    IF LOAN.OR.DEPOSIT = "LOAN" THEN
+        IF APP.ACCT.NO = MM.DRAWDOWN.ACCOUNT THEN
+            ACCOUNT = DEFAULT.CREDIT.ACCT
+        END ELSE
+            ACCOUNT = DEFAULT.INT.DEBIT.ACCT
+        END
+    END ELSE
+        IF APP.ACCT.NO = MM.DRAWDOWN.ACCOUNT THEN
+            ACCOUNT = DEFAULT.DEBIT.ACCT
+        END ELSE
+            ACCOUNT = DEFAULT.INT.CREDIT.ACCT
+        END
+    END
+*
+    RETURN
+*
+*************************************************************
+*
+REMOVE.PL:
+*
+* Categ entries are not raised for fiduciary as there are no accruals
+* But for fiduciary charges we need to raise categ entries (input &
+* reversal). Check for transaction code of 422/460.
+*
+    NO.ENTRIES = DCOUNT(YR.MULTI.STMT, FM)
+    FOR ENTRY.NO = 1 TO NO.ENTRIES
+        IF NOT(YR.MULTI.STMT<ENTRY.NO,AC.STE.ACCOUNT.NUMBER>) AND YR.MULTI.STMT<ENTRY.NO, AC.STE.PL.CATEGORY> THEN
+            FIDUCIARY.CHARGE.CATEG = ""
+            IF YR.MULTI.STMT<ENTRY.NO,AC.STE.TRANSACTION.CODE> = "422" THEN
+                FIDUCIARY.CHARGE.CATEG = 1
+            END
+            IF YR.MULTI.STMT<ENTRY.NO,AC.STE.TRANSACTION.CODE> = "460" THEN
+                FIDUCIARY.CHARGE.CATEG = 1
+            END
+            IF NOT(FIDUCIARY.CHARGE.CATEG) THEN
+                DEL YR.MULTI.STMT<ENTRY.NO>
+                NO.ENTRIES -=1
+                ENTRY.NO -= 1
+            END
+        END
+    NEXT ENTRY.NO
+
+    RETURN
+*
+**********************************************************************
+GENERATE.ENTRY:
+*
+    ENTRY.REC = ''
+    CRF.RECORD = ''
+
+    ENTRY.REC<AC.STE.ACCOUNT.NUMBER> = STE.ACCOUNT
+    ENTRY.REC<AC.STE.COMPANY.CODE> = ID.COMPANY
+    ENTRY.REC<AC.STE.TRANSACTION.CODE> = STE.TRANS.CODE
+    ENTRY.REC<AC.STE.THEIR.REFERENCE> = STE.THEIR.REF
+    ENTRY.REC<AC.STE.NARRATIVE> = STE.NARRATIVE
+    IF ENTRY.REC<AC.STE.ACCOUNT.NUMBER> THEN
+        ENTRY.REC<AC.STE.PL.CATEGORY> = ''
+    END ELSE
+        ENTRY.REC<AC.STE.PL.CATEGORY> = STE.PL.CAT
+    END
+    ENTRY.REC<AC.STE.CUSTOMER.ID> = STE.CUST.ID
+    ENTRY.REC<AC.STE.ACCOUNT.OFFICER> = STE.ACC.OFF
+    ENTRY.REC<AC.STE.PRODUCT.CATEGORY> = STE.PROD.CAT
+    ENTRY.REC<AC.STE.VALUE.DATE> = STE.VAL.DATE
+    ENTRY.REC<AC.STE.CURRENCY> = STE.CCY
+    ENTRY.REC<AC.STE.OUR.REFERENCE> = CONTRACT.NUMBER[1,12]
+    ENTRY.REC<AC.STE.CURRENCY.MARKET> = STE.CCY.MKT
+    ENTRY.REC<AC.STE.DEPARTMENT.CODE> = R.USER<EB.USE.DEPARTMENT.CODE>          ;* CI_10025250 S/E
+    ENTRY.REC<AC.STE.TRANS.REFERENCE> = STE.TRANS.REF
+    ENTRY.REC<AC.STE.SYSTEM.ID> = YSYS.ID
+    ENTRY.REC<AC.STE.BOOKING.DATE> = TODAY
+    ENTRY.REC<AC.STE.DEALER.DESK> = R.NEW(MM.DEALER.DESK)
+
+    IF V$FUNCTION EQ 'R' THEN
+        ENTRY.REC<AC.STE.REVERSAL.MARKER> = 'R'
+        STE.AMOUNT = STE.AMOUNT * (-1)
+        IF STE.AMOUNT.LCY THEN STE.AMOUNT.LCY = STE.AMOUNT.LCY * (-1)
+        *
+
+        * Do not update PD STMT.ENTRY fields if REVERSAL
+        *
+    END ELSE
+        *
+        ** Add PD information
+        *
+        ENTRY.REC<AC.STE.LIQUIDATION.MODE> = R.NEW(MM.LIQUIDATION.MODE)
+        ENTRY.REC<AC.STE.REPAYMENT.DATE> = STE.VAL.DATE
+        ENTRY.REC<AC.STE.REPAYMENT.TYPE> = REPAY.TYPE
+        ENTRY.REC<AC.STE.REPAYMENT.AMT> = REPAY.AMT
+        ENTRY.REC<AC.STE.OUTSTANDING.BAL> = R.ACCOUNT.BALANCES<LD27.OUTS.CURR.PRINC, DCOUNT(R.ACCOUNT.BALANCES<LD27.OUTS.CURR.PRINC>,VM)>
+        ENTRY.REC<AC.STE.CONTRACT.INT.RATE> = R.NEW(MM.INTEREST.RATE)
+        ENTRY.REC<AC.STE.CONTRACT.INT.KEY> = R.NEW(MM.INTEREST.KEY)
+        *
+    END
+    ENTRY.REC<AC.STE.CRF.PROD.CAT> = R.NEW(MM.CATEGORY)
+
+
+    IF STE.CCY NE LCCY THEN
+        *
+        IF STE.AMOUNT.LCY THEN          ;* Use the passed local equiv
+            *
+            BUY.AMT = STE.AMOUNT.LCY
+            EXCHANGE.RATE = ""
+            CALL CALC.ERATE.LOCAL(BUY.AMT, STE.CCY, STE.AMOUNT, EXCHANGE.RATE)
+            *
+        END ELSE
+            *
+
+            BUY.AMT = ""
+            EXCHANGE.RATE = ""
+            RETURN.CODE = ""
+
+            CALL EXCHRATE(STE.CCY.MKT, LCCY, BUY.AMT, STE.CCY, STE.AMOUNT,'',
+            EXCHANGE.RATE, '', LCY.AMT, RETURN.CODE)
+
+            IF RETURN.CODE<1> NE '' THEN
+                ETEXT ='MM.RTN.INT.CCY.MKT.NOT.DEFINED':FM:R.OLD(MM.CURRENCY)
+                GOTO PROGRAM.ABORT
+            END
+            *
+        END
+
+        ENTRY.REC<AC.STE.AMOUNT.LCY> = BUY.AMT
+        ENTRY.REC<AC.STE.AMOUNT.FCY> = STE.AMOUNT
+        ENTRY.REC<AC.STE.EXCHANGE.RATE> = EXCHANGE.RATE
+
+    END ELSE
+        ENTRY.REC<AC.STE.AMOUNT.LCY> = STE.AMOUNT
+    END
+*
+    YTEMP.AMOUNT = ENTRY.REC<AC.STE.AMOUNT.LCY>
+    CALL SC.FORMAT.CCY.AMT(LCCY, YTEMP.AMOUNT)
+    ENTRY.REC<AC.STE.AMOUNT.LCY> = YTEMP.AMOUNT
+
+    IF ENTRY.REC<AC.STE.AMOUNT.FCY> THEN
+        YTEMP.AMOUNT = ENTRY.REC<AC.STE.AMOUNT.FCY>
+        CALL SC.FORMAT.CCY.AMT (STE.CCY , YTEMP.AMOUNT)
+        ENTRY.REC<AC.STE.AMOUNT.FCY> = YTEMP.AMOUNT
+    END
+*
+* If CRF.TYPE then create a CRF record
+*
+    IF STE.CRF.TYPE THEN
+        CRF.RECORD = ENTRY.REC
+        CRF.RECORD<AC.STE.CRF.TYPE> = STE.CRF.TYPE
+
+        IF V$FUNCTION EQ 'R' THEN
+            STE.CRF.TXN = 'REV'
+        END
+        *Add counter party ID in spec entry
+        CRF.RECORD<AC.STE.COUNTERPARTY> = R.NEW(MM.CUSTOMER.ID)
+        CRF.RECORD<AC.STE.CRF.TXN.CODE> = STE.CRF.TXN
+        CRF.RECORD<AC.STE.CRF.MAT.DATE> = STE.CRF.MAT.DTE
+        CRF.RECORD<AC.STE.CRF.PROD.CAT> = R.NEW(MM.CATEGORY)
+        CRF.RECORD<AC.STE.AMOUNT.LCY> = CRF.RECORD<AC.STE.AMOUNT.LCY> * (-1)
+        CRF.RECORD<AC.STE.AMOUNT.FCY> = CRF.RECORD<AC.STE.AMOUNT.FCY> * (-1)
+        *
+        IF STE.CCY NE STE.CRF.CCY THEN  ;* BEF/LUF situation
+            IF (STE.CCY = 'BEF' AND STE.CRF.CCY = 'LUF') OR (STE.CCY = 'LUF' AND STE.CRF.CCY = 'BEF') THEN
+                CRF.RECORD<AC.STE.CURRENCY> = STE.CRF.CCY
+                IF STE.CRF.CCY = LCCY THEN        ;* Clear the Foriegn business
+                    CRF.RECORD<AC.STE.AMOUNT.FCY> = ""
+                    CRF.RECORD<AC.STE.EXCHANGE.RATE> = ""
+                END ELSE      ;! GB9400611 - Start
+                    CRF.RECORD<AC.STE.AMOUNT.FCY> = CRF.RECORD<AC.STE.AMOUNT.LCY>
+                    CRF.RECORD<AC.STE.EXCHANGE.RATE> = 1.00
+                END
+            END
+        END
+
+        CRF.RECORD<AC.STE.ACCOUNT.NUMBER> = ''
+        CRF.RECORD<AC.STE.PL.CATEGORY> = ''
+        CONVERT FM TO VM IN CRF.RECORD
+    END
+
+    CONVERT FM TO VM IN ENTRY.REC
+*
+    RETURN
+*
+******************************************************************************************************************************
+
+*-----------------------------------------------------------------------------
+*** <region name= CALL.EB.DETERMINE.MAT.DATE>
+CALL.EB.DETERMINE.MAT.DATE:
+*** <desc> </desc>
+
+
+    INT.DATE = ""
+    CALL EB.DETERMINE.MAT.DATE(CONTRACT.NUMBER[1,2], CONTRACT.NUMBER[1,12], R.CONTRACT.BALANCES,  STE.CRF.TYPE, INT.DATE)
+
+    RETURN
+
+*** </region>
+
+*
+*-----------------------------------------------------------------------------
+
+*** <region name= REVERSE.INIT>
+REVERSE.INIT:
+*** <desc> </desc>
+    BASIS = ""
+    CURRENCY = ""
+    INT.RATE = ""
+    PRINC.AMT = ""
+    INT.OR.COMM = ""
+    PREV.YR.BAL = ""
+    ACTION.DATE = ""
+    CURR.MTH.BAL = ""
+    PREV.MTH.BAL = ""
+    UPDATE.ACCBAL = ""
+    INTEREST.TYPE = ""
+    INT.NEW.IR.CURR = ""
+    COMM.NEW.IR.CURR = ""
+    CONTRACT.VAL.DATE = ""
+    Y.SAVE.ACCBAL = R.ACCOUNT.BALANCES
+
+    RETURN
+*** </region>
+
+
+*-----------------------------------------------------------------------------
+
+*** <region name= INTEREST.REVERSALS>
+INTEREST.REVERSALS:
+*** <desc> </desc>
+*
+* Reverse interest
+*
+    INT.OR.COMM = "I"
+    CURRENCY = R.OLD(MM.CURRENCY)
+    INT.RATE = R.OLD(MM.INTEREST.RATE)
+    CONTRACT.VAL.DATE = R.OLD(MM.VALUE.DATE)
+    BASIS = R.OLD(MM.INTEREST.BASIS)
+    INTEREST.TYPE = R.OLD(MM.INT.RATE.TYPE)
+    ACTION.DATE = R.ACCOUNT.BALANCES<LD27.START.PERIOD.INT>
+*
+    STE.ACCOUNT = ''
+    STE.TRANS.CODE = '460'
+    STE.THEIR.REF = R.OLD(MM.CUSTOMER.REF)
+    STE.CUST.ID = R.OLD(MM.CUSTOMER.ID)
+    STE.ACC.OFF = R.OLD(MM.MIS.ACCT.OFFICER)
+    STE.PROD.CAT = R.OLD(MM.CATEGORY)
+    STE.VAL.DATE = R.OLD(MM.VALUE.DATE)
+    STE.CCY = R.OLD(MM.CURRENCY)
+    STE.CCY.MKT = INTEREST.CCY.MKT
+    STE.DEP.CODE = R.OLD(MM.DEPT.CODE)
+    STE.TRANS.REF = CONTRACT.NUMBER[1,12]
+    STE.AMOUNT = ''
+    STE.CRF.AMT = ''
+    STE.CRF.TYPE = ''
+    STE.CRF.TXN = CRF.TXN.ACC
+    STE.CRF.CCY = R.OLD(MM.CURRENCY)
+*
+    IF NOT(FID.PROCESS.REQ) THEN
+        CALL MM.ACCRUAL.REVERSAL(ACTION.DATE, INT.OR.COMM, BASIS,
+        CONTRACT.VAL.DATE, R.ACCOUNT.BALANCES, CURR.MTH.BAL,
+        PREV.MTH.BAL, PREV.YR.BAL)
+    END
+
+    MAT CONTRACT.REC = MAT R.OLD
+*
+** The amounts are returned with correct sign so no need to * -1
+*
+    PREV.YR.BAL = PREV.YR.BAL
+    PREV.MTH.BAL = PREV.MTH.BAL
+    CURR.MTH.BAL = CURR.MTH.BAL
+    INT.NEW.IR.CURR = ABS(PREV.YR.BAL) + ABS(PREV.MTH.BAL) + ABS(CURR.MTH.BAL)
+*
+* Setup entry for previous year interest
+*
+    IF PREV.YR.BAL THEN
+        STE.AMOUNT = PREV.YR.BAL * -1
+        IF LOAN.OR.DEPOSIT EQ "LOAN" THEN
+            STE.PL.CAT = R.INSTALL.CONDS<LD30.PL.OS.IR.CUR.PRV.Y>
+            STE.CRF.TYPE = CRF.TYP.INT.REC
+        END ELSE
+            STE.PL.CAT = R.INSTALL.CONDS<LD30.PL.OS.IP.CUR.PRV.Y>
+            STE.CRF.TYPE = CRF.TYP.INT.PAY
+        END
+        GOSUB CALL.EB.DETERMINE.MAT.DATE
+        STE.CRF.MAT.DTE = INT.DATE[1,8]
+        YSYS.ID = 'MMI'
+        GOSUB GENERATE.ENTRY
+        YR.MULTI.STMT<-1> = ENTRY.REC
+        IF CRF.RECORD THEN
+            YR.MULTI.STMT<-1> = CRF.RECORD
+        END
+    END
+*
+* Setup entry for previous month interest
+*
+    IF PREV.MTH.BAL THEN
+        STE.AMOUNT = PREV.MTH.BAL * -1
+        IF LOAN.OR.DEPOSIT EQ "LOAN" THEN
+            STE.PL.CAT = R.INSTALL.CONDS<LD30.PL.OS.IR.CUR.PRV.M>
+            STE.CRF.TYPE = CRF.TYP.INT.REC
+        END ELSE
+            STE.PL.CAT = R.INSTALL.CONDS<LD30.PL.OS.IP.CUR.PRV.M>
+            STE.CRF.TYPE = CRF.TYP.INT.PAY
+        END
+        GOSUB CALL.EB.DETERMINE.MAT.DATE
+        STE.CRF.MAT.DTE = INT.DATE[1,8]
+        YSYS.ID = 'MMI'
+        GOSUB GENERATE.ENTRY
+        YR.MULTI.STMT<-1> = ENTRY.REC
+        IF CRF.RECORD THEN
+            YR.MULTI.STMT<-1> = CRF.RECORD
+        END
+    END
+*
+* Setup entry for current month interest
+*
+    IF CURR.MTH.BAL THEN
+        STE.AMOUNT = CURR.MTH.BAL * -1
+        IF LOAN.OR.DEPOSIT EQ "LOAN" THEN
+            STE.PL.CAT = R.INSTALL.CONDS<LD30.PL.OS.IR.CUR.CUR.M>
+            STE.CRF.TYPE = CRF.TYP.INT.REC
+        END ELSE
+            STE.PL.CAT = R.INSTALL.CONDS<LD30.PL.OS.IP.CUR.CUR.M>
+            STE.CRF.TYPE = CRF.TYP.INT.PAY
+        END
+        GOSUB CALL.EB.DETERMINE.MAT.DATE
+        STE.CRF.MAT.DTE = INT.DATE[1,8]
+        YSYS.ID = 'MMI'
+        GOSUB GENERATE.ENTRY
+        YR.MULTI.STMT<-1> = ENTRY.REC
+        IF CRF.RECORD THEN
+            YR.MULTI.STMT<-1> = CRF.RECORD
+        END
+    END
+*
+* Update principal and interest fields in accbal here
+*
+    IF LOAN.OR.DEPOSIT = "LOAN" THEN
+        IF R.ACCOUNT.BALANCES<LD27.OUTS.ACCRUED.INT> THEN
+            R.ACCOUNT.BALANCES<LD27.OUTS.ACCRUED.INT> = R.ACCOUNT.BALANCES<LD27.OUTS.ACCRUED.INT> + INT.NEW.IR.CURR
+        END
+        R.ACCOUNT.BALANCES<LD27.TRANS.PRIN.AMT,-1> = R.OLD(MM.PRINCIPAL)
+    END ELSE
+        R.ACCOUNT.BALANCES<LD27.TRANS.PRIN.AMT,-1> = "-":R.OLD(MM.PRINCIPAL)
+        IF R.ACCOUNT.BALANCES<LD27.OUTS.CUR.ACC.I.PAY> THEN
+            R.ACCOUNT.BALANCES<LD27.OUTS.CUR.ACC.I.PAY> = R.ACCOUNT.BALANCES<LD27.OUTS.CUR.ACC.I.PAY> - INT.NEW.IR.CURR
+        END
+    END
+
+    R.ACCOUNT.BALANCES<LD27.EFFECTIVE.DATE,-1> = R.NEW(MM.VALUE.DATE)
+    R.ACCOUNT.BALANCES<LD27.DATE.FROM,-1> = TODAY
+    R.ACCOUNT.BALANCES<LD27.OUTS.FWD.PRINC,-1> = "0"
+    R.ACCOUNT.BALANCES<LD27.OUTS.CURR.PRINC,-1> = "0"
+    R.ACCOUNT.BALANCES<LD27.OUTS.OD.PRINC,-1> = "0"
+*
+    CALL MM.PERFORM.LIMIT.CHECKS(RET.CODE)
+
+
+    RETURN
+*** </region>
+
+
+*-----------------------------------------------------------------------------
+
+*** <region name= PRINCIPAL.MVMT.REVERSAL>
+PRINCIPAL.MVMT.REVERSAL:
+*** <desc> </desc>
+
+*
+* Setup drawdown entry
+*
+    ACCOUNT = CONTRACT.REC (MM.DRAWDOWN.ACCOUNT)
+    APP.ACCT.NO = MM.DRAWDOWN.ACCOUNT
+    GOSUB GET.TRANSACTION.CODE
+    GOSUB GET.ACCOUNT.CURRENCY
+
+    STE.ACCOUNT = ACCOUNT
+    STE.TRANS.CODE = TRANSACTION.CODE
+    STE.THEIR.REF = CONTRACT.REC(MM.CUSTOMER.REF)
+    STE.PL.CAT = ''
+    STE.CUST.ID = CONTRACT.REC(MM.CUSTOMER.ID)
+    STE.ACC.OFF = CONTRACT.REC(MM.MIS.ACCT.OFFICER)
+    STE.PROD.CAT = ACC.CAT
+    STE.VAL.DATE = CONTRACT.REC(MM.VALUE.DATE)
+    STE.CCY = ACC.CCY
+    STE.CCY.MKT = DEAL.CCY.MKT
+    STE.DEP.CODE = CONTRACT.REC(MM.DEPT.CODE)
+    STE.TRANS.REF = CONTRACT.NUMBER[1,12]
+    STE.AMOUNT = CONTRACT.REC(MM.PRINCIPAL)
+    STE.CRF.TXN = CRF.TXN.NEW
+    STE.CRF.CCY = CONTRACT.REC(MM.CURRENCY)
+    STE.CRF.MAT.DTE = ""
+
+    IF LOAN.OR.DEPOSIT EQ 'DEPOSIT' THEN
+        STE.CRF.AMT = STE.AMOUNT
+        STE.AMOUNT = STE.AMOUNT * (-1)
+        STE.CRF.TYPE = CRF.TYP.CUR.CR
+    END ELSE
+        STE.CRF.AMT = STE.AMOUNT * (-1)
+        STE.CRF.TYPE = CRF.TYP.CUR.DB
+    END
+
+    PRIN.MOVE.COUNT = COUNT(R.ACCOUNT.BALANCES<LD27.TRANS.PRIN.AMT>, @VM)
+    LAST.PRIN.TOTAL = 0
+    FOR MOVE.NO = 1 TO PRIN.MOVE.COUNT
+        CURR.PRIN.AMT = R.ACCOUNT.BALANCES<LD27.OUTS.CURR.PRINC,MOVE.NO>
+        OD.PRIN.AMT = R.ACCOUNT.BALANCES<LD27.OUTS.OD.PRINC,MOVE.NO>
+        IF LOAN.OR.DEPOSIT = 'LOAN' THEN
+            STE.AMOUNT = LAST.PRIN.TOTAL - CURR.PRIN.AMT - OD.PRIN.AMT
+        END ELSE
+            STE.AMOUNT = CURR.PRIN.AMT + OD.PRIN.AMT - LAST.PRIN.TOTAL
+        END
+        IF STE.AMOUNT THEN
+            IF LOAN.OR.DEPOSIT EQ 'DEPOSIT' THEN
+                STE.CRF.AMT = STE.AMOUNT
+                STE.AMOUNT = STE.AMOUNT * (-1)
+            END ELSE
+                STE.CRF.AMT = STE.AMOUNT * (-1)
+            END
+            STE.NARRATIVE = ''
+            BEGIN CASE
+                CASE LOAN.OR.DEPOSIT EQ 'DEPOSIT'
+                    IF STE.AMOUNT < 0 THEN
+                        STE.NARRATIVE = "Deposit - Principal Increase"
+                    END ELSE
+                        STE.NARRATIVE = "Deposit - Principal Decrease"
+                    END
+
+                CASE LOAN.OR.DEPOSIT EQ 'LOAN'
+                    IF STE.AMOUNT < 0 THEN
+                        STE.NARRATIVE = "Loan - Principal Decrease"
+
+                    END ELSE
+                        STE.NARRATIVE = "Loan - Principal Increase"
+                    END
+
+            END CASE
+            STE.VAL.DATE = R.ACCOUNT.BALANCES<LD27.EFFECTIVE.DATE,MOVE.NO>
+            YSYS.ID = 'MM'
+            GOSUB GENERATE.ENTRY
+            Y.INT.ACCT = ''
+            Y.INT.ACCT = ENTRY.REC<1,AC.STE.ACCOUNT.NUMBER>
+            Y.INT.ACC.FLAG = ''
+            CALL INT.ACC(Y.INT.ACCT,Y.INT.ACC.FLAG)
+            *system will pick the corresponding Customer id related to customer a/c except internal a/c
+            IF NOT(Y.INT.ACC.FLAG) THEN
+                ENTRY.REC<1,AC.STE.CUSTOMER.ID> = ''
+            END
+            ENTRY.REC<1,AC.STE.OVERRIDE> = LOCAL5<1>
+            YR.MULTI.STMT <-1> = ENTRY.REC
+            IF CRF.RECORD THEN
+                YR.MULTI.STMT<-1> = CRF.RECORD
+            END
+            LAST.PRIN.TOTAL = CURR.PRIN.AMT + OD.PRIN.AMT
+        END
+    NEXT MOVE.NO
+
+    RETURN
+*** </region>
+
+PROGRAM.ABORT:
+*******************
+    CRT 'MM.ACCOUNTING.DTLS - PROGRAM.ABORTing...'
+    RETURN TO PROGRAM.ABORT
+*
+**************************************************
+
+
+*-----------------------------------------------------------------------------
+
+
+    END
+

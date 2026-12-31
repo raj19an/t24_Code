@@ -1,0 +1,545 @@
+*-----------------------------------------------------------------------------
+* <Rating>-238</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE DAS.DX.TRANSACTION(THE.LIST, THE.ARGS, TABLE.SUFFIX)
+*-----------------------------------------------------------------------------
+* Data Access Servive for DX.TRANSACTION
+* Implements the query definition for all queries that can be used against
+* the DX.TRANSACTION table.
+* The method signature must remain:
+* THE.LIST, THE.ARGS, TABLE.SUFFIX
+* where
+* THE.LIST     - Passes in the name of the query and is held in MY.CMD. Returns the ley list.
+* THE.ARGS     - Variable parts of selection data, normally field delimited.
+* TABLE.SUFFIX - $NAU, $HIS or blank. Used to access non-live tables.
+*-----------------------------------------------------------------------------
+* Modifications:
+* -------------
+* 02/05/2006 - EN_10002921
+*              Created for SAR-2006-04-18-0001
+*
+* 21/11/2006 - EN_10003113
+*              Extra queries added for SAR-2006-09-05-0004
+*
+* 01/02/2007 - BG_100012281
+*              dasDxTransactionTransactionsFromDeals does not match the select
+*              statement within DX.ONLINE.RP.REBUILD
+*
+* 09/02/2007 - EN_10003193
+*              Use dasWildcard instead of ...
+*              Query added for COB processing.
+*
+* 11/04/07 - CI_10048363
+*            Problem with RUN.CONVERSION.PGMS
+*
+* 24/04/07 - CI_10048612
+*            Remove unneccessary sort to improve performance.
+*
+* 19/09/07 - BG_100015205
+*            extra queries added for to support expiry
+*
+* 27/11/2007 - CI_10052592
+*              For new cob job DX.COB.TRANS.ARCHIVE
+*
+* 16/06/10 - RTC 58883
+*            Extra DX.CLOSEOUT gets generated during COB, when runs in multiple agents
+*
+* 06/01/12 - Defect-159839 / Task-335114
+*            COB crashes in the job DX.COB.REVALUE with error reading
+*            transaction record
+*
+*----------------------------------------------------------------------------
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_DAS.DX.TRANSACTION
+    $INSERT I_DAS.DX.TRANSACTION.NOTES
+    $INSERT I_DAS
+*-----------------------------------------------------------------------------
+BUILD.DATA:
+    MY.TABLE = 'DX.TRANSACTION' : TABLE.SUFFIX
+
+    IF MY.CMD = DAS.DX.TRANSACTION$TODAYS.ACTIVE.TXNS THEN
+        MY.CMD = dasDxTransactionTodaysActiveTxns
+    END
+
+    BEGIN CASE
+        CASE MY.CMD EQ dasAllIds ;* Standard to return all keys
+
+        CASE MY.CMD EQ dasDxTransactionTodaysActiveTxns
+            * 1. Creates constraints required to return todays active DX.TRANSACTIONs
+            GOSUB GET.TODAYS.ACTIVE.TRANSACTIONS
+
+        CASE MY.CMD EQ dasDxTransactionOptionEligibleForAssignmentByPortCustId
+            * 2. Selects transactions for Options which are ready for assignment sorted by portfolio
+            GOSUB GET.OPTIONS.READY.FOR.ASSIGNMENT
+
+        CASE MY.CMD EQ dasDxTransactionOptionEligibleForExerciseByPortfolio
+            * 3. Selects transactions for Options which are ready to Exercise with optional
+            *    Customer & Portfolio parameters sorted BY portfolio
+            GOSUB GET.OPTIONS.READY.FOR.EXERCISE
+
+        CASE MY.CMD EQ dasDxTransactionOptionEligibleForExpiryByPortfolio
+            * 4. Selects transactions for Options which are ready to Expire with optional
+            *    Customer & Portfolio parameters sorted BY portfolio
+            GOSUB GET.OPTIONS.READY.TO.EXPIRE
+
+        CASE MY.CMD EQ dasDxTransactionForSettlementWithOptionalParametersByTransaction
+            * 5. Selects transactions eligable for settlement with optional parameters sorted by Transaction ID.
+            GOSUB GET.TRANS.ELIGABLE.FOR.SETTLEMENT
+
+        CASE MY.CMD EQ dasDxTransactionOptionContractForExerciseByPortfolio
+            * 6. Selects transactions for an Option Contract which are ready to Exercise
+            *    sorted BY portfolio, contract, maturity DATE etc.
+            GOSUB GET.TRANS.FOR.OPTION.READY.TO.EXERCISE
+
+        CASE MY.CMD EQ dasDxTransactionTransactionsFromDeals
+            * 7. Selects all transactions resulting from deals, where this is the latest transaction in the family.
+            GOSUB GET.LATEST.TRANSACTIONS.FROM.DEALS.ONLINE
+
+        CASE MY.CMD EQ dasDxTransactionAllTransactionsForSpecificDeal
+            * 8. Selects all transactions for a specific deal.
+
+            MY.FIELDS = '@ID'
+            MY.OPERANDS = 'LK'
+            MY.DATA = THE.ARGS<1>:dasWildcard
+
+        CASE MY.CMD EQ dasDxTransactionAllLiveTransactions
+            * 9. Selects all live transactions
+
+            MY.FIELDS = 'REVERSAL.DATE'
+            MY.OPERANDS = 'EQ'
+            MY.DATA = ''
+        CASE MY.CMD EQ dasDxTransactionTransactionsFromDealsCOB
+            GOSUB GET.LATEST.TRANSACTIONS.FROM.DEALS.COB
+
+        CASE MY.CMD EQ dasDxTransactionExpiryWithCustomer
+            GOSUB GET.TRANS.FOR.EXPIRY.CUSTOMER                ; * BG_100015205 - S
+
+        CASE MY.CMD EQ dasDxTransactionExpiryWithPortfolio
+            GOSUB GET.TRANS.FOR.EXPIRY.PORTFOLIO               ; * BG_100015205 - E
+
+        CASE MY.CMD = dasDxTransactionAppStatus                 ; * CI_10052592 - S
+            MY.FIELDS = "APP.STATUS":FM:"APP.STATUS"
+            MY.OPERANDS = "EQ":FM:"EQ"
+            APP.STATUS = THE.ARGS
+            MY.DATA = APP.STATUS
+            MY.JOINS = "OR"
+            ADD.TO.CACHE = 0                                   ; * CI_10052592 - E
+
+            * Selects the active option trades for system exercise / expiry
+        CASE MY.CMD = dasDxTransactionSysExeExp
+            GOSUB GET.LIVE.OPTION.TXNS
+
+        CASE OTHERWISE
+            ERROR.MSG = 'UNKNOWN.QUERY'
+    END CASE
+    RETURN
+
+*-----------------------------------------------------------------------------
+
+*** <region name= GET.LIVE.TXNS.WITH.NO.PENDING.CLOSOUTS>
+GET.LIVE.TXNS.WITH.NO.PENDING.CLOSOUTS:
+*** <desc>Selects live transactions for trades with no pending closeouts</desc>
+* no pending closeouts
+    MY.FIELDS = 'TRA.PND.SETT'
+    MY.OPERANDS = 'EQ'
+    MY.DATA = ''
+    MY.JOINS = 'AND'
+* authorised
+    MY.FIELDS<2> = 'APP.STATUS'
+    MY.OPERANDS<2> = 'EQ'
+    MY.DATA<2> = 'AUT'
+    MY.JOINS<2> = 'AND'
+* trade
+    MY.FIELDS<3> = 'SOURCE.REF'
+    MY.OPERANDS<3> = 'EQ'
+    MY.DATA<3> = 'DXTRA'
+    MY.JOINS<3> = 'AND'
+* not reveresed
+    MY.FIELDS<4> = 'REVERSAL.DATE'
+    MY.OPERANDS<4> = 'EQ'
+    MY.DATA<4> = ''
+    MY.JOINS<4> = 'AND'
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= GET.TODAYS.ACTIVE.TRANSACTIONS>
+GET.TODAYS.ACTIVE.TRANSACTIONS:
+*** <desc>Creates constraints required to return todays active DX.TRANSACTIONs</desc>
+    THIS.DATE = TODAY     ; * the current working day
+    GOSUB GET.JULIAN.DATE ; * converts date to YYDDD
+    MY.FIELDS = '@ID'     ; * the transaction id
+    MY.OPERANDS = 'LK'
+    MY.DATA = 'DXTRA':THIS.JULIAN.DATE:dasWildcard
+    MY.JOINS = 'AND'
+    MY.FIELDS<2> = 'REVERSAL.DATE'
+    MY.OPERANDS<2> = 'EQ'
+    MY.DATA<2> = ''
+    MY.JOINS<2> = 'AND'
+    MY.FIELDS<3> = 'APP.STATUS'
+    MY.OPERANDS<3> = 'EQ'
+    MY.DATA<3> = 'AUT'
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------   ; * BG_100015205 - S
+*** <region name= GET.TRANS.FOR.EXPIRY.CUSTOMER>
+GET.TRANS.FOR.EXPIRY.CUSTOMER:
+*** <desc>Selects transactions for expiry given the customer number</desc>
+
+    GOSUB GET.LIVE.OPTION.TXNS
+
+    MY.FIELDS<8> = 'CUSTOMER'
+    MY.OPERANDS<8> = 'EQ'
+    MY.DATA<8> = THE.ARGS<5>
+    MY.JOINS<8> = 'AND'
+
+    GOSUB GET.ASSIGNMENT.DEFAULT
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= GET.TRANS.FOR.EXPIRY.CUSTOMER>
+GET.TRANS.FOR.EXPIRY.PORTFOLIO:
+*** <desc>Selects transactions for expiry given the customer number</desc>
+
+    GOSUB GET.LIVE.OPTION.TXNS
+
+    MY.FIELDS<8> = 'PORT.CUST.ID'
+    MY.OPERANDS<8> = 'EQ'
+    MY.DATA<8> = THE.ARGS<5>
+    MY.JOINS<8> = 'AND'
+
+    GOSUB GET.ASSIGNMENT.DEFAULT
+
+    RETURN
+*** </region>                                                                   ; * BG_100015205 - E
+
+*-----------------------------------------------------------------------------
+
+*** <region name= GET.OPTIONS.READY.FOR.ASSIGNMENT>
+GET.OPTIONS.READY.FOR.ASSIGNMENT:
+*** <desc> Selects transactions for Options which are ready for assignment sorted by portfolio</desc>
+    GOSUB GET.LIVE.OPTION.TXNS
+
+    MY.FIELDS<8> = 'BUY.SELL'
+    MY.OPERANDS<8> = 'EQ'
+    MY.DATA<8> = 'SELL'
+    MY.JOINS<8> = 'AND'
+
+    GOSUB GET.ASSIGNMENT.DEFAULT        ; * BG_100015205 - S/E
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+* BG_100015205 - S
+*** <region name= GET.ASSIGNMENT.DEFAULT>
+GET.ASSIGNMENT.DEFAULT:
+*** <desc> Select transactions for given contract code, mat date , strike and call/put </desc>
+
+    MY.FIELDS<9> = 'CONTRACT.CODE'
+    MY.OPERANDS<9> = 'EQ'
+    MY.DATA<9> = THE.ARGS<1>
+    MY.JOINS<9> = 'AND'
+
+    MY.FIELDS<10> = 'MATURITY.DATE'
+    MY.OPERANDS<10> = 'EQ'
+    MY.DATA<10> = THE.ARGS<2>
+    MY.JOINS<10> = 'AND'
+
+    MY.FIELDS<11> = 'INT.STRIKE'
+    MY.OPERANDS<11> = 'EQ'
+    MY.DATA<11> = THE.ARGS<3>
+    MY.JOINS<11> = 'AND'
+
+    MY.FIELDS<12> = 'CALL.PUT'
+    MY.OPERANDS<12> = 'EQ'
+    MY.DATA<12> = THE.ARGS<4>
+
+    MY.SORT = ' BY PORT.CUST.ID'
+    RETURN
+*** </region>
+* BG_100015205 - E
+
+*-----------------------------------------------------------------------------
+
+*** <region name= GET.OPTIONS.READY.FOR.EXERCISE>
+GET.OPTIONS.READY.FOR.EXERCISE:
+*** <desc>Selects transactions for Options which are ready to Exercise with optional Customer & Portfolio parameters sorted BY portfolio</desc>
+    GOSUB GET.LIVE.OPTION.TXNS
+
+    MY.FIELDS<8> = 'BUY.SELL'
+    MY.OPERANDS<8> = 'EQ'
+    MY.DATA<8> = 'BUY'
+    MY.JOINS<8> = 'AND'
+
+    MY.FIELDS<9> = 'CUSTOMER'
+    MY.OPERANDS<9> = 'EQ'
+    MY.DATA<9> = THE.ARGS<1>
+    MY.OPTIONAL.FIELDS<9> = dasIsAnOptionalField
+    MY.JOINS<9> = 'AND'
+
+    MY.FIELDS<10> = 'PORT.CUST.ID'
+    MY.OPERANDS<10> = 'EQ'
+    MY.DATA<10> = THE.ARGS<2>
+    MY.OPTIONAL.FIELDS<10> = dasIsAnOptionalField
+    MY.JOINS<10> = 'AND'
+
+    MY.FIELDS<11> = 'CONTRACT.CODE'
+    MY.OPERANDS<11> = 'EQ'
+    MY.DATA<11> = THE.ARGS<3>
+    MY.JOINS<11> = 'AND'
+
+    MY.FIELDS<12> = 'MATURITY.DATE'
+    MY.OPERANDS<12> = 'EQ'
+    MY.DATA<12> = THE.ARGS<4>
+    MY.JOINS<12> = 'AND'
+
+    MY.FIELDS<13> = 'INT.STRIKE'
+    MY.OPERANDS<13> = 'EQ'
+    MY.DATA<13> = THE.ARGS<5>
+    MY.JOINS<13> = 'AND'
+
+    MY.FIELDS<14> = 'CALL.PUT'
+    MY.OPERANDS<14> = 'EQ'
+    MY.DATA<14> = THE.ARGS<6>
+
+    MY.SORT = ' BY PORT.CUST.ID'
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= GET.OPTIONS.READY.TO.EXPIRE>
+GET.OPTIONS.READY.TO.EXPIRE:
+*** <desc>Selects transactions for Options which are ready to Expire with optional Customer & Portfolio parameters sorted BY portfolio</desc>
+    GOSUB GET.LIVE.OPTION.TXNS
+
+    MY.FIELDS<8> = 'CUSTOMER'
+    MY.OPERANDS<8> = 'EQ'
+    MY.DATA<8> = THE.ARGS<1>
+    MY.OPTIONAL.FIELDS<8> = dasIsAnOptionalField
+    MY.JOINS<8> = 'AND'
+
+    MY.FIELDS<9> = 'PORT.CUST.ID'
+    MY.OPERANDS<9> = 'EQ'
+    MY.DATA<9> = THE.ARGS<2>
+    MY.OPTIONAL.FIELDS<9> = dasIsAnOptionalField
+    MY.JOINS<9> = 'AND'
+
+    MY.FIELDS<10> = 'CONTRACT.CODE'
+    MY.OPERANDS<10> = 'EQ'
+    MY.DATA<10> = THE.ARGS<3>
+    MY.JOINS<10> = 'AND'
+
+    MY.FIELDS<11> = 'MATURITY.DATE'
+    MY.OPERANDS<11> = 'EQ'
+    MY.DATA<11> = THE.ARGS<4>
+    MY.JOINS<11> = 'AND'
+
+    MY.FIELDS<12> = 'INT.STRIKE'
+    MY.OPERANDS<12> = 'EQ'
+    MY.DATA<12> = THE.ARGS<5>
+    MY.JOINS<12> = 'AND'
+
+    MY.FIELDS<13> = 'CALL.PUT'
+    MY.OPERANDS<13> = 'EQ'
+    MY.DATA<13> = THE.ARGS<6>
+
+    MY.SORT = ' BY PORT.CUST.ID'
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= GET.TRANS.ELIGABLE.FOR.SETTLEMENT>
+GET.TRANS.ELIGABLE.FOR.SETTLEMENT:
+*** <desc>Selects transactions eligable for settlement with optional parameters sorted by Transaction ID.</desc>
+    GOSUB GET.LIVE.TXNS.WITH.NO.PENDING.CLOSOUTS
+
+    MY.FIELDS<5> = 'CUSTOMER'
+    MY.OPERANDS<5> = 'EQ'
+    MY.DATA<5> = THE.ARGS<1>
+    MY.OPTIONAL.FIELDS<5> = dasIsAnOptionalField
+    MY.JOINS<5> = 'AND'
+
+    MY.FIELDS<6> = 'PORT.CUST.ID'
+    MY.OPERANDS<6> = 'EQ'
+    MY.DATA<6> = THE.ARGS<2>
+    MY.OPTIONAL.FIELDS<6> = dasIsAnOptionalField
+    MY.JOINS<6> = 'AND'
+
+    MY.FIELDS<7> = 'EXCHANGE.CODE'
+    MY.OPERANDS<7> = 'EQ'
+    MY.DATA<7> = THE.ARGS<3>
+    MY.OPTIONAL.FIELDS<7> = dasIsAnOptionalField
+    MY.JOINS<7> = 'AND'
+
+    MY.FIELDS<8> = 'MATURITY.DATE'
+    MY.OPERANDS<8> = 'EQ'
+    MY.DATA<8> = THE.ARGS<4>
+    MY.OPTIONAL.FIELDS<8> = dasIsAnOptionalField
+    MY.JOINS<8> = 'AND'
+
+    MY.FIELDS<9> = 'CONTRACT.CODE'
+    MY.OPERANDS<9> = 'EQ'
+    MY.DATA<9> = THE.ARGS<5>
+    MY.OPTIONAL.FIELDS<9> = dasIsAnOptionalField
+    MY.JOINS<9> = 'AND'
+
+    MY.FIELDS<10> = 'STRIKE'
+    MY.OPERANDS<10> = 'EQ'
+    MY.DATA<10> = THE.ARGS<6>
+    MY.OPTIONAL.FIELDS<10> = dasIsAnOptionalField
+    MY.JOINS<10> = 'AND'
+
+    MY.FIELDS<11> = 'PRIMARY.TXN'    ;*RTC 58883
+    MY.OPERANDS<11> = 'EQ'
+    MY.DATA<11> = 'YES'
+    MY.OPTIONAL.FIELDS<11> = dasIsAnOptionalField
+
+* Remove sort to increase performance - CI_10048612 - S/E
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= GET.TRANS.FOR.OPTION.READY.TO.EXERCISE>
+GET.TRANS.FOR.OPTION.READY.TO.EXERCISE:
+*** <desc>Selects transactions for an Option Contract which are ready to Exercise sorted BY portfolio, contract, maturity DATE etc.</desc>
+    GOSUB GET.LIVE.OPTION.TXNS
+
+    MY.FIELDS<8> = 'BUY.SELL'
+    MY.OPERANDS<8> = 'EQ'
+    MY.DATA<8> = 'BUY'
+    MY.JOINS<8> = 'AND'
+
+    MY.FIELDS<9> = 'DEC.DATE'
+    MY.OPERANDS<9> = 'LE'
+    MY.DATA<9> = TODAY
+    MY.JOINS<9> = 'AND'
+
+    MY.FIELDS<10> = 'CONTRACT.CODE'
+    MY.OPERANDS<10> = 'EQ'
+    MY.DATA<10> = THE.ARGS<1>
+    MY.JOINS<10> = 'AND'
+
+    MY.FIELDS<11> = 'MATURITY.DATE'
+    MY.OPERANDS<11> = 'EQ'
+    MY.DATA<11> = THE.ARGS<2>
+
+    MY.SORT = 'BY PORT.CUST.ID BY CONTRACT.CODE BY MATURITY.DATE BY INT.STRIKE BY CALL.PUT'
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= GET.LATEST.TRANSACTIONS.FROM.DEAL.ONLINE>
+GET.LATEST.TRANSACTIONS.FROM.DEALS.ONLINE:
+*** <desc>Selects all transactions resulting from deals, where this is the latest transaction in the family.</desc>
+
+    MY.FIELDS = 'REVERSAL.DATE'
+    MY.OPERANDS = 'EQ'
+    MY.DATA = ''
+
+    MY.JOINS = 'AND'
+
+    MY.FIELDS<2> = 'SOURCE.REF'
+    MY.OPERANDS<2> = 'EQ'
+    MY.DATA<2> = 'DXTRA'
+
+    MY.JOINS<2> = 'AND'
+
+    MY.FIELDS<3> = 'LOTS'
+    MY.OPERANDS<3> = 'GT'   ;*CI_10048363 -S/E
+    MY.DATA<3> = '0'
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= GET.LATEST.TRANSACTIONS.FROM.DEAL.COB>
+GET.LATEST.TRANSACTIONS.FROM.DEALS.COB:
+*** <desc>Selects all transactions resulting from deals, where this is the latest transaction in the family.</desc>
+
+    MY.FIELDS = '(REVERSAL.DATE'
+    MY.OPERANDS = 'EQ'
+    MY.DATA = ''
+
+    MY.JOINS = 'AND'
+
+    MY.FIELDS<2> = 'SOURCE.REF'
+    MY.OPERANDS<2> = 'EQ'
+    MY.DATA<2> = 'DXTRA)'
+
+    MY.JOINS<2> = 'AND'
+
+    MY.FIELDS<3> = '(LOTS'
+    MY.OPERANDS<3> = 'GT'
+    MY.DATA<3> = '0'
+
+    MY.JOINS<3> = 'OR'
+
+    MY.FIELDS<4> = '(LOTS'
+    MY.OPERANDS<4> = 'EQ'
+    MY.DATA<4> = '0'
+
+    MY.JOINS<4> = 'AND'
+
+    MY.FIELDS<5> = 'CO.PV.DATE'
+    MY.OPERANDS<5> = 'GE'
+    MY.DATA<5> = TODAY:'))' ; * BG_100012881 S/E
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= GET.JULIAN.DATE>
+GET.JULIAN.DATE:
+***
+    THIS.JULIAN.DATE = ''
+    I.DATE = ICONV(THIS.DATE,'D4YYYYMMDD')
+    THIS.YEAR = OCONV(I.DATE,'DY2')
+    THIS.JDAY = FMT(OCONV(I.DATE,'DJ3'),'R%3')
+    THIS.JULIAN.DATE = THIS.YEAR:THIS.JDAY
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= GET.LIVE.OPTION.TXNS>
+GET.LIVE.OPTION.TXNS:
+*** <desc>Creates base selection criteria for a live transaction for an option</desc>
+    GOSUB GET.LIVE.TXNS.WITH.NO.PENDING.CLOSOUTS
+* option
+    MY.FIELDS<5> = 'TRANS.NAME'
+    MY.OPERANDS<5> = 'EQ'
+    MY.DATA<5> = 'OPTION'
+    MY.JOINS<5> = 'AND'
+* positive number of lots
+    MY.FIELDS<6> = 'LOTS'
+    MY.OPERANDS<6> = 'GT'
+    MY.DATA<6> = '0'
+    MY.JOINS<6> = 'AND'
+* primary txn
+    MY.FIELDS<7> = 'PRIMARY.TXN'
+    MY.OPERANDS<7> = 'EQ'
+    MY.DATA<7> = 'YES'
+    MY.JOINS<7> = 'AND'
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+* Fin
+
+    END
+

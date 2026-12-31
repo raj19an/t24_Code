@@ -1,0 +1,237 @@
+* Version 4 07/06/01  GLOBUS Release No. G12.0.00 29/06/01
+*-----------------------------------------------------------------------------
+* <Rating>1025</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE EB.EXTRACT.ONLINE(JOURNAL.ID,R.JOURNAL)
+*
+*
+* This routine is called from JOURNAL.UPDATE and is used to extract data records
+* from the write cache, which are flagged for extraction.
+* There will be one record per JOURNAL transaction, which could include data records
+* from several files.
+* EB.EXTRACT.PARAMETER, ONLINE record contains details of files to be extracted.
+* It is possible to have a trigger field which indicates that extraction only takes
+* place if the field has changed, otherwise the record will be extracted.
+*
+*************************************************************************
+*
+* 14/07/98 - GB9800884
+*            New Program
+*
+* 21/03/02 - CI_10001286
+*            When a FT is authorised a EB.EXTRACT record is created, but only when
+*            2 authorisers are required or overrides classes are authorised. To
+*            avoid this check V$FUNCTION before doing comparison
+*
+* 07/08/02 - CI_10003001
+*            Check if the record is input for first time.
+*
+* 22/10/02 - CI_10004255
+*            Delimeter character should not replace the standard UNIVERSE
+*            delimeters of Value Mark & Sub Value Mark.
+*
+* 17/04/08 - CI_10054781
+*            EB.EXTRACT record created even though record not amended.
+*************************************************************************
+*
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.SPF
+    $INSERT I_EB.EXTRACT.COMMON
+    $INSERT I_F.EB.EXTRACT.PARAMETER
+    $INSERT I_F.STANDARD.SELECTION
+*
+*
+    GOSUB INITIALISE
+*
+    GOSUB PROCESS.TRANSACTION
+*
+    RETURN
+*
+************************************************************************
+INITIALISE:
+    E.FWT = R.JOURNAL<1>
+    E.FWC = R.JOURNAL<2>
+    CONVERT CHARX(28) TO FM IN E.FWC
+    ESC = CHARX(27)
+*
+    CALL OPF("F.EB.EXTRACT",F.EB.EXTRACT)
+    RETURN
+*
+************************************************************************
+PROCESS.TRANSACTION:
+* Loop through the E.FWT (contains file and id's to be updated) and
+* write corresponding record entry from the E.FWC (uses ESC as a field
+* separator).
+*
+    R.EXTRACT = ""
+    TRANS.SUB = 1
+    LOOP
+        REMOVE FILE.NAME FROM E.FWT SETTING R.POS
+        ID.REC = FIELD( FILE.NAME, ' ', 2)        ;* Record @ID
+        OPER = FIELD(FILE.NAME,' ',3)   ;* operation to perform
+        FILE.NAME=FIELD(FILE.NAME,' ',1)
+        FULL.FILE.NAME = FILE.NAME      ;* e.g. FBNK.FUNDS.TRANSFER$NAU
+        FILE.SUFFIX = FIELD(FILE.NAME,'$',2)
+        FILE.NAME = FIELD(FILE.NAME,'$',1)
+        LIVE.FILE.NAME = FILE.NAME      ;* e.g. FBNK.FUNDS.TRANSFER
+        FILE.NAME = FIELD(FILE.NAME,'.',2,99)
+        R.REC = FIELD(E.FWC,ESC,TRANS.SUB)
+*
+        IF OPER[1,1] NE "W" OR R.REC = 'DELETE' THEN        ;*if it's not write operation
+            GOTO NEXT.E.FWT   ;* don't need to do anything
+        END
+*
+* check to see if the file is to be extracted
+*
+        LOCATE FILE.NAME IN C$R.EB.EXP<EB.EXP.FILE.NAME,1> SETTING POS ELSE
+            POS = 0
+            GOTO NEXT.E.FWT   ;* no extract required
+        END
+*
+* check to see if it is the correct type
+*
+        IF FILE.SUFFIX = "" THEN FILE.SUFFIX = "LVE"
+        LOCATE FILE.SUFFIX IN C$R.EB.EXP<EB.EXP.FILE.SUFFIX,POS,1> SETTING POS2 ELSE
+            POS2 = 0
+            GOTO NEXT.E.FWT   ;* not this file type
+        END
+*
+* Check to see if any field checks need to be made
+* Only applicable to NAU updates
+*
+        IF FILE.SUFFIX = "NAU" THEN
+            IF V$FUNCTION = "A" OR V$FUNCTION = "A2"        ;* CI_10001286
+            THEN GOTO NEXT.E.FWT        ;* CI_10001286
+            DIFFERENCE = ""
+            GOSUB CHECK.FIELDS
+*
+            IF NOT(DIFFERENCE) THEN
+                GOTO NEXT.E.FWT         ;* check fields same as live
+            END
+        END
+*
+* Add on any idescriptor enrichments
+*
+        GOSUB ADD.ENRICHMENTS
+
+*
+* Convert Universe Delimiters
+*
+        DELIM = C$R.EB.EXP<EB.EXP.DELIMITER>
+        CONVERT FM TO CHARX(DELIM) IN R.REC
+*
+* CI_10004255 S/E
+* Conversion of standard UNIVERSE delimeters of Value Mark(VM) &
+* Sub Value Mark(SM) to delimeter character has been removed.
+*
+        CONVERT CHARX(251) TO CHARX(DELIM) IN R.REC         ;* text mark
+*
+* All data for each record is on a separate line
+*
+        IF R.EXTRACT THEN
+            R.EXTRACT := CHARX(10):FILE.NAME:CHARX(32):ID.REC:CHARX(32):R.REC
+        END ELSE
+            R.EXTRACT = FILE.NAME:CHARX(32):ID.REC:CHARX(32):R.REC
+        END
+*
+*
+NEXT.E.FWT:
+        TRANS.SUB += 1
+    WHILE R.POS DO
+    REPEAT
+*
+* All the files in the transaction have been processed
+*
+    IF R.EXTRACT THEN
+        EXTRACT.KEY = "J.":JOURNAL.ID
+        WRITE R.EXTRACT ON F.EB.EXTRACT, EXTRACT.KEY
+    END
+    RETURN
+*
+    RETURN
+*
+************************************************************************
+*
+CHECK.FIELDS:
+*
+    NO.FIELDS = DCOUNT(C$R.EB.EXP<EB.EXP.FIELD.NAME,POS>,SM)
+    IF NOT(NO.FIELDS) THEN
+        DIFFERENCE = 1        ;* no field checking required
+        RETURN
+    END
+*
+* read exisitng live record
+*
+    CALL OPF(LIVE.FILE.NAME,LIVE.FILE)
+    LIVE.REC = ""
+    READ LIVE.REC FROM LIVE.FILE, ID.REC ELSE LIVE.REC = ""
+    IF LIVE.REC = "" THEN
+        IF R.NEW.LAST(V-8) EQ '' THEN DIFFERENCE = 1        ;* CI_10003001
+        RETURN      ;* If first input extract
+    END
+*
+* check each field for a difference between old and new
+*
+    FOR I = 1 TO NO.FIELDS
+        FIELD.NAME = C$R.EB.EXP<EB.EXP.FIELD.NAME,POS,I>
+        FIELD.NAME = FILE.NAME:'>':FIELD.NAME
+*
+* get data item for new record
+*
+        CALL FIELD.JOIN(FILE.NAME,ID.REC,R.REC,FIELD.NAME,NEW.FIELD.DATA)
+*
+* get data item for existing live record
+*
+        CALL FIELD.JOIN(FILE.NAME,ID.REC,LIVE.REC,FIELD.NAME,OLD.FIELD.DATA)
+*
+* Check for difference
+*
+        IF NEW.FIELD.DATA NE OLD.FIELD.DATA THEN
+            DIFFERENCE = 1    ;* difference so extract
+            RETURN
+        END
+    NEXT I
+    RETURN
+*
+************************************************************************
+*
+ADD.ENRICHMENTS:
+*
+* Get STANDARD.SELECTION Record (maybe in common)
+*
+    ETEXT = ""
+    CALL GET.STANDARD.SELECTION.DETS(FILE.NAME,R.SS)
+    IF R.SS = "" THEN
+        RETURN
+    END
+*
+    R.ENRI = ""
+*
+* parse all fields looking for types J and I
+*
+    NO.FLDS = DCOUNT(R.SS<SSL.SYS.FIELD.NAME>,VM)
+    FOR I = 1 TO NO.FLDS
+        FIELD.TYPE = R.SS<SSL.SYS.TYPE,I>
+        IF FIELD.TYPE = "J" OR FIELD.TYPE = "I" THEN
+            FIELD.NAME = R.SS<SSL.SYS.FIELD.NAME,I>
+*
+* get the data from the dictionary
+*
+            CALL IDESC(FULL.FILE.NAME,ID.REC,R.REC,FIELD.NAME,R.DATA)
+*
+* build up enrichment string separated by space
+*
+            R.ENRI := CHARX(32):R.DATA
+        END
+    NEXT I
+*
+* tag it onto end of record
+*
+    R.REC := R.ENRI
+*
+    RETURN
+*
+************************************************************************
+*
+END

@@ -1,0 +1,793 @@
+* Version 14 26/02/01  GLOBUS Release No. G11.2.00 28/03/01
+*-----------------------------------------------------------------------------
+* <Rating>1462</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE FD.EOD.NOTICE.SCHEDULES(PROCESS.ID)
+*
+** This routine runs at end of day before the schedule processing.
+** It is driven by the file FD.GROUP.TODAY which holds the ids of the
+** FD.GROUP.PAYMENT records which are changed during the day. This
+** routine will process all placements linked to the GROUP.PAYMENT record
+** and regenerate the next set of schedules for those contracts.
+** The placement contracts are obtained by selecting the file
+** FD.GROUP.PLACEMENT, which has the id
+** Fid bank . ccy . mat date - contract id
+*
+* 26/05/93- GB9300957 & GB9300995
+*           Set up ID.NEW so that the error can be idientified
+*           If the new settlement date is equal to the Value Date of a
+*           contract, there should be no interest to calculate as the
+*           period is effectively zero days.
+*
+* 16/06/93 - GB9301032
+*            Allow for Forward Valued contracts with the value date GT
+*            the first repayment with a frequency. The Interest schedule
+*            for the contract should be deleted wneh changed
+*
+* 12/07/93 - GB9301181
+*            Check that the reimbursement has been approved. Allow for
+*            reimbursement to be changed. Correct mis-spelling
+*            Ensure that if a NEW GROUP is entered with a settlement
+*            date, and that settlement date is removed, the placements
+*            linked are updated
+*
+* 19/10/93 - GB9301463
+*            Ensure that reimbursement schedules are not overwritten when
+*            the settlement falls on the same day as reimbursement.
+*
+* 02/12/93 - GB9301708
+*            Write the FD.BALANCES record back to ensure that changes to
+*            the dates are reflected.
+*
+* 22/07/94 - GB9400917
+*            Rebuild schedules and contracts individually rather than
+*            attemptingto do so on a group basis
+*
+** 25/07/96 - GB9601040
+**            A typing error causes update of the balances with the rate
+**            in date field
+*
+* 10/09/96 - GB9601219
+*            Modifications to allow notice orders to be pooled.
+*
+* 25/09/96 - GB9601323
+*            Further modifications to allow notice orders to be pooled.
+*
+* 14/07/00 - GB0001296
+*            For forward valued contracts any rate change before the start
+*            date of the contract should be given the value date
+*
+* 20/10/00 - GB0002713
+*            Interest payment dates for call fiduciary didn't take care of holidays
+*
+* 30/03/01 - GB0101148
+*            Add new method to calculate the interest for notice
+*            if AUTO.CHG.RATE is Y, we use FD.CHANGE.RATE for new method
+*
+* 06/11/01 - GLOBUS_EN_10000384 NIR
+*            Update record SETTLEMENT.RATES with the new interest pay date
+*            when currency of an income accounts diffrent from transaction currency.
+*
+* 02/08/02 - EN10000898
+*            Multithreding this job
+*
+* 06 Mar 2003 - GLOBUS_CI_10007219
+*            Statement Entries not generated for Principal
+*            Increase in FIDUCIARY ORDER.
+*
+* 19 Mar 2003 - GLOBUS_CI_10007542
+*            FD commission not recalculated after change in
+*            interest payment date.
+*
+* 26 Mar 2003 - GLOBUS_CI_10007727
+*            Changes to GLOBUS_CI_10007542
+*
+* 31 Mar 2003 - GLOBUS_CI_10007777
+*           Inconsistent Change of Interest Rate indication
+*           on fiduciary Contracts.
+*
+* 22 Apr 2003 - GLOBUS_CI_10009446
+*            Commission amount not getting recalculated
+*            when the Interest Settle Date is Changed to
+*            Today.
+*
+* 28 Apr 2003 - GLOBUS_CI_10010772
+*           Inconsistent Change of Interest Rate indication
+*           on fiduciary Contracts.
+*
+* 16/03/05 - EN_10002456
+*            Non Stop processing for FD
+*
+* 13/04/05 - CI_10029245
+*            Rate change is not applied on FWD status FD Notice contracts.
+*
+* 03/07/08 - CI_10056545
+*            Delivery message for the first interest effective date
+*            raised twice
+*
+* 19/06/09 - CI_10063864
+*            When a future dated order is inputted for an existing placement with interest
+*            settle date in FD.GROUP.PAYMENT less than the value date of order, system
+*            updates the field INTEREST.PAY.DATE with the interest settle date
+*
+* 06/08/09 - BG_100024760
+*            In FD.BALANCES - END.INT.PERIOD is ratained for an order after crossing the INT.PAY.DATE.
+*
+* 25/11/11 - Defect 311076 Task 314409
+*            WITHOLD.TAX.AMT field is not recalculated when changes in commited interest amount. 
+*            
+*****************************************************************************
+*
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.FD.FIDUCIARY
+    $INSERT I_F.FD.FID.ORDER
+    $INSERT I_F.FD.GROUP.PAYMENT
+    $INSERT I_F.FD.SCHEDULES
+    $INSERT I_F.FD.PARAMETER
+    $INSERT I_F.FD.BALANCES
+    $INSERT I_F.CUSTOMER
+    $INSERT I_F.ACCOUNT
+    $INSERT I_F.DATES
+    $INSERT I_FD.ACTIVITY.CODES
+    $INSERT I_F.FD.TXN.CODES
+    $INSERT I_FID.COMMON
+    $INSERT I_F.EB.ACCRUAL.DATA
+    $INSERT I_F.CURRENCY
+    $INSERT I_F.FD.CHARGE.PARAMETER
+    $INSERT I_F.COMPANY
+    $INSERT I_FD.EOD.NOTICE.SCHEDULES.COMMON
+*
+    IF PROCESS.ID THEN
+        GOSUB NS.CHECK        ;* EN_10002456 S
+        IF NS.CONTRACT THEN RETURN      ;* EN_10002456 E
+        GOSUB INITIALISE
+        GOSUB PROCESS.ID
+    END
+    RETURN
+*
+*------------------------------------------------------------------------------
+*
+NS.CHECK:
+*========
+    CONTRACT.ID = FIELD(PROCESS.ID,'$',1)
+    CALL NS.CONTRACT.CHECK(CONTRACT.ID, NS.CONTRACT)
+
+    RETURN
+*----------------------------------------------------------------------------
+
+
+INITIALISE:
+*==========
+    DIM R.OLD.PLACEMENT(FD.AUDIT.DATE.TIME),R.OLD.ORDER(FD.ORD.AUDIT.DATE.TIME)
+    DIM R.FWD.BALANCES(FD.BAL.ENTRY.IDS)
+    MAT R.OLD.PLACEMENT = "" ; MAT R.OLD.ORDER = ""
+    MAT R.FWD.BALANCES = ""
+*
+    EOD.USER = "GROUP.SCHEDULES"
+*
+    ACCT.FIELDS = FD.INTEREST.AMT:FM:FD.INTEREST.PAY.DATE   ;* Flag for fwd acct
+    ACCT.DATE.FIELDS = FD.REIMBURSE.DATE:FM:FD.RATE.EFF.DATE:FM:FD.INTEREST.PAY.DATE
+*
+    RETURN
+*
+*-----------------------------------------------------------------------
+PROCESS.ID:
+*===================
+*
+    PLCMT = FIELD(PROCESS.ID,'$',1)     ;* Placement id
+    GROUP.ID = FIELD(PROCESS.ID,'$',2)  ;* Group id
+    CCY = FIELD(GROUP.ID,".",2)
+* Read the Group record which is to be used thro out
+    CALL F.READ("F.FD.GROUP.PAYMENT", GROUP.ID, GROUP.REC, F.FD.GROUP.PAYMENT, "")
+*
+    GOSUB READ.PLACEMENT
+    GOSUB PROCESS.PLACEMENT.AND.ORDER
+*
+    RETURN
+*
+READ.PLACEMENT:
+*==============
+*
+    MAT FD$R.PLACEMENT = "" ; YERR = ""
+    CALL F.MATREAD("F.FD.FIDUCIARY", PLCMT, MAT FD$R.PLACEMENT, FD.AUDIT.DATE.TIME, F.FD.FIDUCIARY, YERR)
+    IF YERR THEN
+        TEXT = "MISSING F.FD.FIDUCIARY RECORD &":FM:PLCMT
+        GOTO FATAL.ERROR
+    END
+    MAT R.OLD.PLACEMENT = MAT FD$R.PLACEMENT
+    FD$TYPE = FD$R.PLACEMENT(FD.FID.TYPE)
+*
+    RETURN
+*
+*-----------------------------------------------------------------------
+READ.ORDER:
+*==========
+*
+    MAT FD$R.ORDER = "" ; YERR = ""
+    CALL F.MATREAD("F.FD.FID.ORDER", ORDER.ID, MAT FD$R.ORDER, FD.ORD.AUDIT.DATE.TIME, F.FD.FID.ORDER, YERR)
+    IF YERR THEN
+        TEXT = "MISSING F.FD.FID.ORDER &":FM:ORDER.ID
+        GOTO FATAL.ERROR
+    END
+    MAT R.OLD.ORDER = MAT FD$R.ORDER
+*
+    RETURN
+*
+*-----------------------------------------------------------------------
+READ.BALANCES:
+*=============
+*
+    MAT FD$R.BALANCES = "" ; YERR = ""
+    CALL F.MATREAD("F.FD.BALANCES", CONTRACT.ID, MAT FD$R.BALANCES, FD.BAL.ENTRY.IDS, F.FD.BALANCES, YERR)
+    IF YERR THEN
+        TEXT = "MISSING FD.BALANCES &":FM:CONTRACT.ID
+        GOTO FATAL.ERROR
+    END
+*
+    RETURN
+*
+*-----------------------------------------------------------------------
+WRITE.BALANCES:
+*==============
+** Update the balances records
+*
+    CALL F.MATWRITE("F.FD.BALANCES", CONTRACT.ID, MAT FD$R.BALANCES, FD.BAL.ENTRY.IDS)
+*
+    RETURN
+*
+*------------------------------------------------------------------------
+PROCESS.PLACEMENT.AND.ORDER:
+*===========================
+** The processing for the placement should be as follows
+** 1) Update the rates and effective dates on the contract
+** 2) Update the INT.SETTLEMENT.DATE
+**    Calculate the committed interest for the placement
+** 3) Raise Rate change schedules, and/or Int payment schedules. If any
+**    of these events are back valued, schedules should be raised until
+**    an event greater than today is found
+** 4) If the next event is not back valued, call FWD.ACCOUNTING
+** 5) Write to the FD.ENT.TODAY.FILE for those placements with the next
+**    event forward, so that the FD.RE.BALANCES record is updated.
+**    BAck valued events will be processed in the schedule maintenance
+**    routine
+*
+    COMM.SCHED = ""
+    CONTRACT.ID = PLCMT
+    GOSUB READ.BALANCES
+*
+** Ensure that the new interest rates match those on the group record
+** All future rates should be added, any back valued changes already
+** effective will have been performed online for a new contract
+*
+    IF FD$R.PLACEMENT(FD.VALUE.DATE) LT TODAY THEN
+        LOCATE FD$R.PLACEMENT(FD.VALUE.DATE) IN GROUP.REC<FD.GP.RATE.EFF.DATE,1> BY "AR" SETTING YI ELSE
+            YI -= 1 ;* Should never be 1
+        END
+        FIRST.EFF.DATE = GROUP.REC<FD.GP.RATE.EFF.DATE, YI>
+    END ELSE
+        NO.CHANGES = DCOUNT(GROUP.REC<FD.GP.RATE.EFF.DATE>,VM)        ;* Rate changs this period
+        FIRST.EFF.DATE = GROUP.REC<FD.GP.RATE.EFF.DATE,NO.CHANGES>    ;* Latest period
+    END
+*
+    FOR YI = FD.NEW.INT.RATE TO FD.BACK.VAL.CHG ; FD$R.PLACEMENT(YI) = "" ; NEXT YI
+*
+    YI = 1
+    LOOP
+    WHILE GROUP.REC<FD.GP.NEW.RATE.EFF,YI> NE ""
+*
+*****************GB0101148s************************************
+        IF GROUP.REC<FD.GP.AUTO.CHG.RATE> = "Y" THEN
+            NEW.AUTO.RATE = ""
+            YBID.RATE = GROUP.REC<FD.GP.NEW.INT.RATE,YI>
+            CALL FD.CHANGE.RATE(YBID.RATE, NEW.AUTO.RATE)
+            NEW.RATE = NEW.AUTO.RATE
+            NEW.DATE = TODAY
+        END ELSE
+            YBID.RATE = ""
+            NEW.RATE = GROUP.REC<FD.GP.NEW.INT.RATE,YI>
+            NEW.DATE = GROUP.REC<FD.GP.NEW.RATE.EFF,YI>
+        END
+*************************GB0101148e*******************************
+*
+*        BEGIN CASE
+* CI_10010772 START
+*  Only the New Interest Rates whose Effective Dates, greater than the Value date of the
+*  Contracts should be updated in NEW.INT.RATE & RATE.EFF.DATE fields of FD.FIDUCIARY.
+*
+*            CASE NEW.DATE = FD$R.PLACEMENT(FD.VALUE.DATE)
+*               IF NEW.RATE NE FD$R.PLACEMENT(FD.INTEREST.RATE) THEN    ; * Only if rate has changed
+*                  FD$R.PLACEMENT(FD.RATE.EFF.DATE)<1,-1> = NEW.DATE
+*                  FD$R.PLACEMENT(FD.NEW.INT.RATE)<1,-1> = NEW.RATE
+*                  FD$R.PLACEMENT(FD.BACK.VAL.CHG)<1,-1> = ""
+*                  ************************GB0101148s******************************
+*                  FD$R.PLACEMENT(FD.BID.RATE) = YBID.RATE
+************************GB0101148e******************************
+*               END
+*
+*        CASE NEW.DATE GT FD$R.PLACEMENT(FD.VALUE.DATE)
+* New rates to be updated in forword status contract, even though the interest effective
+* date is less than contract value date.
+        IF NEW.DATE GT FD$R.PLACEMENT(FD.VALUE.DATE) OR (NEW.DATE GE TODAY AND FD$R.PLACEMENT(FD.FID.STATUS) EQ 'FWD') THEN       ;* CI_10029245 S/E
+            FD$R.PLACEMENT(FD.RATE.EFF.DATE)<1,-1> = NEW.DATE
+            FD$R.PLACEMENT(FD.NEW.INT.RATE)<1,-1> = NEW.RATE
+            FD$R.PLACEMENT(FD.BACK.VAL.CHG)<1,-1> = ""
+************************GB0101148s******************************
+            FD$R.PLACEMENT(FD.BID.RATE) = YBID.RATE
+************************GB0101148e******************************
+
+        END         ;* CI_10029245 S/E
+*
+*            CASE NEW.DATE GE FIRST.EFF.DATE AND GROUP.REC<FD.GP.NEW.RATE.EFF, YI+1> = ""
+*               IF NEW.DATE GE FD$R.PLACEMENT(FD.VALUE.DATE) THEN
+*                  FD$R.PLACEMENT(FD.RATE.EFF.DATE)<1,-1> = NEW.DATE
+*               END ELSE                  ; * The earliest date should be the value date
+*                  FD$R.PLACEMENT(FD.RATE.EFF.DATE)<1,-1> = FD$R.PLACEMENT(FD.VALUE.DATE)
+*               END
+*               FD$R.PLACEMENT(FD.NEW.INT.RATE)<1,-1> = NEW.RATE
+*               FD$R.PLACEMENT(FD.BACK.VAL.CHG)<1,-1> = ""
+*               ************************GB0101148s******************************
+*             FD$R.PLACEMENT(FD.BID.RATE) = YBID.RATE
+************************GB0101148e******************************
+*
+*            CASE NEW.DATE GE FIRST.EFF.DATE AND GROUP.REC<FD.GP.NEW.RATE.EFF,YI+1> GE FD$R.PLACEMENT(FD.VALUE.DATE)
+*               IF NEW.RATE NE FD$R.PLACEMENT(FD.INTEREST.RATE) THEN    ; * Not the same
+*                  FD$R.PLACEMENT(FD.RATE.EFF.DATE)<1,-1> = FD$R.PLACEMENT(FD.VALUE.DATE)
+*                  FD$R.PLACEMENT(FD.NEW.INT.RATE)<1,-1> = FD$R.PLACEMENT(FD.INTEREST.RATE)
+*                 FD$R.PLACEMENT(FD.BACK.VAL.CHG)<1,-1> = ""
+*                  ************************GB0101148s******************************
+*                  FD$R.PLACEMENT(FD.BID.RATE) = YBID.RATE
+************************GB0101148e******************************
+*               END
+* CI_10010772 END
+*
+*        END CASE
+        YI += 1
+    REPEAT
+*
+** Check that the interest settlement date is the same as the GROUP
+** record since this may have changed
+*
+    BEGIN CASE
+    CASE GROUP.REC<FD.GP.INT.SETTLE.DATE> = ""
+        FD$R.PLACEMENT(FD.INTEREST.PAY.DATE) = ""
+*
+    CASE GROUP.REC<FD.GP.INT.SETTLE.DATE> MATCHES "8N"
+        IF GROUP.REC<FD.GP.INT.SETTLE.DATE> LE FD$R.PLACEMENT(FD.VALUE.DATE) THEN
+            FD$R.PLACEMENT(FD.INTEREST.PAY.DATE) = ""
+        END ELSE
+            FD$R.PLACEMENT(FD.INTEREST.PAY.DATE) = GROUP.REC<FD.GP.INT.SETTLE.DATE>
+        END
+*
+    CASE 1          ;* Frequency ; find date after value date
+        COMI = GROUP.REC<FD.GP.INT.SETTLE.DATE>
+        FORWARD.BACKWARD = GROUP.REC<FD.GP.FORWARD.BACKWARD>
+        LOOP
+        UNTIL COMI[1,8] GT FD$R.PLACEMENT(FD.VALUE.DATE)
+*
+            W.INTEREST.PAY.DATE = COMI[1,8]
+            LOOP
+                GOSUB NEXT.INT.PAYMENT.DATE
+            UNTIL W.CYCLE = ""
+            REPEAT
+
+        REPEAT
+        FD$R.PLACEMENT(FD.INTEREST.PAY.DATE) = COMI
+*
+    END CASE
+*
+    FD$R.PLACEMENT(FD.FORWARD.BACKWARD) = GROUP.REC<FD.GP.FORWARD.BACKWARD>
+*
+* Calculate the interest for the placement. The interest for the order is updated in PROCESS.ORDERS
+*
+    ID.NEW = PLCMT
+    GOSUB CALC.COMMITTED.INTEREST
+    FD$R.PLACEMENT(FD.INTEREST.AMT) = R.FWD.BALANCES(FD.BAL.OTS.INTEREST)
+
+* Now call the forward accounting for the placement
+
+    GOSUB CALL.FWD.ACCOUNTING
+
+* Now process each order on the placement. Fwd accounting for the
+* Orders is processed here as well.
+*
+    GOSUB PROCESS.ORDERS
+*
+** Now raise the new schedules and delete the old. If there is a
+** reimbursement date on the contract we should then we should
+** not raise schedules for anything forward of that date.
+** The ORDER record linked to the placement should be checked to see
+** if the commission is taken in ARREAS or not, ie if it is added to the
+** schedule.
+** Always delete the old first
+*
+** Check for REIMBURSEMENT
+*
+    IF FD$R.PLACEMENT(FD.REIMBURSE.DATE) AND FD$R.PLACEMENT(FD.REIMBURSE.STATUS) NE "REQUESTED" THEN
+        REIMBURSE.DATE = FD$R.PLACEMENT(FD.REIMBURSE.DATE)
+    END ELSE
+        REIMBURSE.DATE = ""
+    END
+*
+** Delete the old schedules for repayment of interest and rate changes
+** if these differ from the new
+*
+    SCHED.DATES = "" ; SCHED.REC = "" ; SCHED.FUNC = ""
+    SCH.CNT = ""    ;* Counter
+*
+** First check interest payment date
+*
+    IF R.OLD.PLACEMENT(FD.INTEREST.PAY.DATE) NE FD$R.PLACEMENT(FD.INTEREST.PAY.DATE) THEN
+        IF R.OLD.PLACEMENT(FD.INTEREST.PAY.DATE) THEN       ;* Delete
+            COMI = R.OLD.PLACEMENT(FD.INTEREST.PAY.DATE)
+            LOOP
+                IF COMI[1,8] NE REIMBURSE.DATE THEN         ;* Leave Reimbursement
+                    SCH.CNT += 1
+                    SCHED.REC<SCH.CNT, FD.SCH.REPAYMENT.SCH> = "I"
+                    SCHED.FUNC<SCH.CNT> = "DEL"
+                    SCHED.DATES<SCH.CNT> = COMI[1,8]
+                END
+                IF LEN(COMI) = 8 THEN COMI = ""
+            WHILE COMI[1,8] LT R.DATES(EB.DAT.NEXT.WORKING.DAY) AND COMI
+                CALL CFQ
+            REPEAT
+        END
+    END
+*
+*
+    IF R.OLD.PLACEMENT(FD.NEW.INT.RATE):R.OLD.PLACEMENT(FD.RATE.EFF.DATE) NE FD$R.PLACEMENT(FD.NEW.INT.RATE):FD$R.PLACEMENT(FD.RATE.EFF.DATE) THEN
+        YI = 1
+        LOOP
+        WHILE R.OLD.PLACEMENT(FD.RATE.EFF.DATE)<1,YI>
+            IF (R.OLD.PLACEMENT(FD.RATE.EFF.DATE)<1,YI> NE FD$R.PLACEMENT(FD.RATE.EFF.DATE)<1,YI>) OR (R.OLD.PLACEMENT(FD.NEW.INT.RATE)<1,YI> AND R.OLD.PLACEMENT(FD.NEW.INT.RATE)<1,YI> NE FD$R.PLACEMENT(FD.NEW.INT.RATE)<1,YI>) THEN         ;* CI_10056545 S/E Process only when the corresponding multivalue changes
+                SCH.CNT += 1
+                SCHED.REC<SCH.CNT,FD.SCH.RATE.CHG.SCH> = "Y"
+                SCHED.DATES<SCH.CNT> = R.OLD.PLACEMENT(FD.RATE.EFF.DATE)<1,YI>
+                SCHED.FUNC<SCH.CNT> = "DEL"
+            END
+            YI += 1
+        REPEAT
+    END
+*
+    IF R.OLD.PLACEMENT(FD.INTEREST.PAY.DATE) NE FD$R.PLACEMENT(FD.INTEREST.PAY.DATE) THEN
+        IF FD$R.PLACEMENT(FD.INTEREST.PAY.DATE) THEN        ;* Add new
+            COMI = FD$R.PLACEMENT(FD.INTEREST.PAY.DATE)
+            LOOP
+                IF REIMBURSE.DATE = "" OR REIMBURSE.DATE GE COMI[1,8] THEN      ;* Don't go past maturity
+                    SCH.CNT += 1
+                    SCHED.FUNC<SCH.CNT> = "ADD"
+                    SCHED.DATES<SCH.CNT> = COMI[1,8]
+                    IF REIMBURSE.DATE = COMI[1,8] THEN      ;* Maturity
+                        SCHED.REC<SCH.CNT, FD.SCH.REPAYMENT.SCH> = "PI"         ;* Prin + Int
+                        SCHED.REC<SCH.CNT, FD.SCH.REPAY.ADV, -1> = COMI[1,8]:"-NP":FD.ACT.CON.MAT
+                    END ELSE
+                        SCHED.REC<SCH.CNT, FD.SCH.REPAYMENT.SCH> = "I"
+                        SCHED.REC<SCH.CNT, FD.SCH.REPAY.ADV, -1> = COMI[1,8]:"-NP":FD.ACT.INT.PAY
+                    END
+                    SCHED.REC<SCH.CNT, FD.SCH.REPAY.COMM.CHG> = COMM.SCHED      ;* Add commission orders created in PROCESS.ORDERS
+*
+** Calculate the date for the advice to receive for the NOSTRO
+*
+                    YDATE = COMI[1,8] ; GOSUB CALC.PAYMENT.DATE
+                    SCHED.REC<SCH.CNT, FD.SCH.REPAY.ADV, -1> = YDATE:"-NP":FD.ACT.RECEIVE
+                END
+                IF LEN(COMI) = 8 THEN COMI = ""   ;* Do not process further
+            WHILE COMI LE TODAY AND COMI
+                CALL CFQ
+            REPEAT
+        END
+    END
+*
+    IF R.OLD.PLACEMENT(FD.NEW.INT.RATE):R.OLD.PLACEMENT(FD.RATE.EFF.DATE) NE FD$R.PLACEMENT(FD.NEW.INT.RATE):FD$R.PLACEMENT(FD.RATE.EFF.DATE) THEN
+*
+** Add the new changes
+*
+        YI = 1 ; NO.CHANGES = DCOUNT(FD$R.PLACEMENT(FD.RATE.EFF.DATE),VM)
+        LOOP
+        WHILE FD$R.PLACEMENT(FD.RATE.EFF.DATE)<1,YI>
+            IF (R.OLD.PLACEMENT(FD.RATE.EFF.DATE)<1,YI> NE FD$R.PLACEMENT(FD.RATE.EFF.DATE)<1,YI>) OR (R.OLD.PLACEMENT(FD.NEW.INT.RATE)<1,YI> AND R.OLD.PLACEMENT(FD.NEW.INT.RATE)<1,YI> NE FD$R.PLACEMENT(FD.NEW.INT.RATE)<1,YI>) THEN         ;* CI_10056545 S/E Process only when the corresponding multivalue changes
+                SCH.CNT += 1
+                SCHED.REC<SCH.CNT, FD.SCH.RATE.CHG.SCH> = "Y"
+                YDATE = FD$R.PLACEMENT(FD.RATE.EFF.DATE)<1,YI> ; GOSUB CALC.DAYS.PRIOR.EVENT
+                SCHED.REC<SCH.CNT, FD.SCH.RATE.CHG.ADV> = YDATE:"-NP":FD.ACT.RATE.CHG
+                SCHED.FUNC<SCH.CNT> = "ADD"
+                SCHED.DATES<SCH.CNT> = FD$R.PLACEMENT(FD.RATE.EFF.DATE)<1,YI>
+            END
+            IF FD$R.PLACEMENT(FD.RATE.EFF.DATE)<1,YI> GT TODAY THEN
+                YI = NO.CHANGES+1       ;* Only raise the next forward sched
+            END ELSE
+                YI += 1
+            END
+        REPEAT
+*
+    END
+*
+    IF SCHED.DATES THEN
+        CALL EB.MAINTAIN.SCHEDULES("FD.FIDUCIARY", PLCMT, SCHED.DATES, SCHED.REC, SCHED.FUNC, "",
+        "F.FD.SCHEDULES", F.FD.SCHEDULES, "F.FD.SCHEDULE.DATES", F.FD.SCHEDULE.DATES, "F.FD.EOD.LIST", F.FD.EOD.LIST)
+    END
+*
+** Write back and update the ORDER and PLACEMENT
+*
+    CALL FD.AUTH.AND.HIST.WRITE("FD.FIDUCIARY", PLCMT, MAT R.OLD.PLACEMENT, EOD.USER)
+*
+    RETURN
+*
+*-----------------------------------------------------------------------
+PROCESS.ORDERS:
+*==============
+** Each order on the placement contract needs to ;
+**
+** 1) Have the next interest payment date updated for it.
+** 2) Have the committed interest calculated for it.
+** 3) Update any commission schedules if needed.
+**
+
+* Loop through each order
+
+    XI = 1
+    LOOP
+        ORDER.ID = FD$R.PLACEMENT(FD.ORDER.NOS)<1,XI>
+    WHILE ORDER.ID
+
+* Read record
+
+        GOSUB READ.ORDER
+        ID.NEW = ORDER.ID
+
+* Set date
+
+        IF (FD$R.PLACEMENT(FD.INTEREST.PAY.DATE)[1,8] GT FD$R.ORDER(FD.ORD.VALUE.DATE)) OR (FD$R.ORDER(FD.ORD.FID.TYPE) EQ "NOTICE" AND NOT(FD$R.PLACEMENT(FD.INTEREST.PAY.DATE))) THEN       ;* Interest pay date should be updated in order when the pay date is greater than value date or pay date is null
+            FD$R.ORDER(FD.ORD.INTEREST.PAY.DATE) = FD$R.PLACEMENT(FD.INTEREST.PAY.DATE)
+        END
+
+* Forward/Backward flag
+
+        FD$R.ORDER(FD.ORD.FORWARD.BACKWARD) = FD$R.PLACEMENT(FD.FORWARD.BACKWARD)
+
+* Calc interest.
+		RECALC.WITHOLD.TAX=@FALSE
+        GOSUB CALC.COMMITTED.INTEREST
+        IF FD$R.ORDER(FD.ORD.COMMITTED.INT) NE R.FWD.BALANCES(FD.BAL.OTS.INTEREST) THEN
+         RECALC.WITHOLD.TAX=@TRUE
+        END
+        FD$R.ORDER(FD.ORD.COMMITTED.INT) = R.FWD.BALANCES(FD.BAL.OTS.INTEREST)
+        FD$R.PLACEMENT(FD.ORDER.INT)<1,XI> = R.FWD.BALANCES(FD.BAL.OTS.INTEREST)
+
+* Check if commission schedule will be required.
+
+        IF FD$R.ORDER(FD.ORD.COMM.TAKEN) MATCHES "ARREARS-INT":VM:"ARREARS-BOTH" THEN
+            IF COMM.SCHED THEN
+                COMM.SCHED = COMM.SCHED : FM : ORDER.ID
+            END ELSE
+                COMM.SCHED = ORDER.ID
+            END
+* CI_10007727 Start
+* CI_10007542 Start
+*            FD$R.ORDER(FD.ORD.COMM.AMOUNT) = ""
+          IF RECALC.WITHOLD.TAX THEN 
+             CALL FD.COMM.CHG("INT.PAYMENT","","")
+          END
+* CI_10007542 End
+* CI_10007727 End
+*
+        END
+*S GLOBUS_EN_10000384 NIR
+*Check currencies accounts if its don't match update SETTLEMENT.RATES.
+
+        ACC.CCY = ""
+        CALL DBR ("ACCOUNT":FM:AC.CURRENCY, FD$R.ORDER(FD.ORD.INT.LIQ.ACCT), ACC.CCY)
+
+        DRAWDOWN.CCY = ""
+        CALL DBR ("ACCOUNT":FM:AC.CURRENCY, FD$R.ORDER(FD.ORD.DRAWDOWN.ACCT), DRAWDOWN.CCY)
+
+        IF ACC.CCY <> DRAWDOWN.CCY THEN GOSUB CALL.WRITE.INCOME
+
+*E GLOBUS_EN_10000384 NIR
+
+* Do the forward accounting for the order here
+        GOSUB CALL.ORDER.FWD.ACCOUNTING
+*
+
+        CALL FD.AUTH.AND.HIST.WRITE("FD.FID.ORDER", ORDER.ID, MAT R.OLD.ORDER, EOD.USER)
+
+* Then loop to next order.
+
+        XI += 1
+    REPEAT
+
+* Get the list down to sv level to include in schedule record.
+
+    CONVERT FM TO SM IN COMM.SCHED
+
+    ID.NEW = ''
+    RETURN
+
+*S GLOBUS_EN_10000384 NIR-----------------------------------------------
+CALL.WRITE.INCOME:
+*=================
+
+    CCY.MKT = FD$R.ORDER(FD.ORD.SETTLEMENT.MARKET)
+    AMOUNT = FD$R.ORDER(FD.ORD.COMMITTED.INT)
+    XRATE = ""
+    XDATE.NEW = FD$R.ORDER(FD.ORD.INTEREST.PAY.DATE)[1,8]
+    CALL FD.WRITE.INCOME("WRITE",ORDER.ID[1,16],CCY.MKT,AMOUNT,ACC.CCY,DRAWDOWN.CCY,XRATE,XDATE.NEW,"")
+
+    RETURN
+
+*E GLOBUS_EN_10000384 NIR
+*-----------------------------------------------------------------------
+CALL.FWD.ACCOUNTING:
+*===================
+** See if fields affecting the Forward accounting have changed. There is
+** no need to call FWD.ACCOUNTING if a back dated rate change or
+** settlement has been entered as this will be processed in the schedule
+** processing during the batch.
+*
+    CALL.FWD.ACCOUNTING = ""
+    ACCT.DATE.FIELDS = ACCT.DATE.FIELDS
+    LOOP REMOVE YFLD FROM ACCT.DATE.FIELDS SETTING YD
+        IF FD$R.PLACEMENT(YFLD)<1,1>[1,8] LE TODAY AND FD$R.PLACEMENT(YFLD) THEN GOTO FWD.ACCT.END
+    WHILE YD
+    REPEAT
+*
+    ACCT.FIELDS = ACCT.FIELDS
+    LOOP REMOVE YFLD FROM ACCT.FIELDS SETTING YD
+        IF R.OLD.PLACEMENT(YFLD) NE FD$R.PLACEMENT(YFLD) THEN
+            CALL.FWD.ACCOUNTING = 1
+        END
+    WHILE YD
+    REPEAT
+*
+    IF CALL.FWD.ACCOUNTING THEN
+        FWD.ACCT.DATA = "" ; FWD.CRF.DATA = ""
+        CALL FD.PLACE.FWD.ACCT(FWD.ACCT.DATA, FWD.CRF.DATA, PLCMT, TODAY, MAT R.OLD.PLACEMENT)
+*
+* CI_10007219 Start
+*       CALL FD.ACCOUNTING("", "INPUT", FWD.ACCT.DATA, FWD.CRF.DATA, "FD.FIDUCIARY", PLCMT)
+        CALL FD.ACCOUNTING("", "INPUT.AUTH", FWD.ACCT.DATA, FWD.CRF.DATA, "FD.FIDUCIARY", PLCMT)
+* CI_10007219 End
+*
+        GOSUB WRITE.BALANCES
+*
+* Update the static files
+*
+        READV DUM FROM F.FD.ENT.TODAY, PLCMT, 0 ELSE
+            CALL F.MATWRITE("F.FD.ENT.TODAY", PLCMT, MAT R.OLD.PLACEMENT, FD.AUDIT.DATE.TIME)
+        END
+    END
+*
+FWD.ACCT.END:
+    RETURN
+*
+*-----------------------------------------------------------------------
+CALL.ORDER.FWD.ACCOUNTING:
+*=========================
+
+    IF CALL.FWD.ACCOUNTING OR (FD$R.PLACEMENT(FD.INTEREST.PAY.DATE)[1,8] EQ TODAY AND R.OLD.PLACEMENT(FD.INTEREST.PAY.DATE) NE FD$R.PLACEMENT(FD.INTEREST.PAY.DATE)) THEN ;* CI_10009446
+        CONTRACT.ID = ORDER.ID          ;* Update for the order
+        GOSUB READ.BALANCES
+*
+* CI_10007727 Start
+        FD$R.ORDER(FD.ORD.COMM.AMOUNT) = ""
+        CALL FD.COMM.CHG("INT.PAYMENT","","")
+* CI_10007727 End
+*
+        FWD.ACCT.DATA = "" ; FWD.CRF.DATA = ""
+        CALL FD.ORDER.FWD.ACCT(FWD.ACCT.DATA, FWD.CRF.DATA, ORDER.ID, MAT R.OLD.ORDER)
+*
+* CI_10007219 Start
+*       CALL FD.ACCOUNTING("", "INPUT", FWD.ACCT.DATA, FWD.CRF.DATA, "FD.FID.ORDER", ORDER.ID)
+        CALL FD.ACCOUNTING("", "INPUT.AUTH", FWD.ACCT.DATA, FWD.CRF.DATA, "FD.FID.ORDER", ORDER.ID)
+* CI_10007219 End
+*
+        GOSUB WRITE.BALANCES
+*
+* Update the static files
+*
+        READV DUM FROM F.FD.ORD.ENT.TODAY, ORDER.ID, 0 ELSE
+            CALL F.MATWRITE("F.FD.ORD.ENT.TODAY", ORDER.ID, MAT R.OLD.ORDER, FD.ORD.AUDIT.DATE.TIME)
+        END
+
+    END
+    RETURN
+*-----------------------------------------------------------------------
+CALC.PAYMENT.DATE:
+*=================
+** Calculate n days from the passed date based on the days delivery
+** for the currency
+*
+    DAYS.DELIV = ""
+    CALL DBR("CURRENCY":FM:EB.CUR.DAYS.DELIVERY, CCY, DAYS.DELIV)
+    GOSUB CALL.WORKING.DAY
+    IF YDATE THEN   ;* Deduct 1 calender day
+        CALL CDT("", YDATE, "-1C")
+    END
+*
+    RETURN
+*
+*-----------------------------------------------------------------------
+CALC.DAYS.PRIOR.EVENT:
+*=====================
+** Determine the number of days that the rate change advice is required
+** ahead of the rate change from the DAYS.PRIOR.CONF field
+*
+    DAYS.DELIV = GROUP.REC<FD.GP.DAYS.PRIOR.CONF>
+    IF DAYS.DELIV THEN
+        GOSUB CALL.WORKING.DAY
+    END
+*
+    RETURN
+*
+*-----------------------------------------------------------------------
+CALL.WORKING.DAY:
+*================
+*
+    RETURN.DATE = "" ; RETURN.CODE = ""
+    COUNTRY.CODE = CCY[1,2]
+    IF COUNTRY.CODE[1,2] NE LOCAL.COUNTRY[1,2] THEN COUNTRY.CODE := FM:LOCAL.COUNTRY[1,2]
+    CALL WORKING.DAY("" , YDATE, "-", DAYS.DELIV, "", COUNTRY.CODE, "", RETURN.DATE, RETURN.CODE, "")
+    IF ETEXT THEN
+        TEXT = ETEXT ; GOTO FATAL.ERROR
+    END ELSE
+        YDATE = RETURN.DATE
+    END
+*
+    RETURN
+*
+*------------------------------------------------------------------------
+CALC.COMMITTED.INTEREST:
+*=======================
+** All information should be on the contract
+*
+* ID.NEW is set before this is called.
+    NEXT.PAY.DATE = FD$R.PLACEMENT(FD.INTEREST.PAY.DATE)[1,8]         ;*  May have FQU
+    CALL FD.FORWARD.VIEW(NEXT.PAY.DATE, MAT R.FWD.BALANCES)
+*
+    RETURN
+*
+*------------------------------------------------------------------------
+FATAL.ERROR:
+*==========
+*
+    CALL FATAL.ERROR("FD.EOD.NOTICE.SCHEDULES")
+    RETURN
+
+
+*------------------------------------------------------------------------
+NEXT.INT.PAYMENT.DATE:
+*------------------------------------------------------------------------
+    W.CYCLE = ""
+    CALL CFQ
+    IF FORWARD.BACKWARD <> '' THEN
+        COUNTRY.CODE = ""
+        CALL DBR('CURRENCY':FM:EB.CUR.COUNTRY.CODE:FM:'L.A.S',CCY,COUNTRY.CODE)
+*         IF COUNTRY.CODE#LOCAL.COUNTRY THEN COUNTRY.CODE<2>=LOCAL.COUNTRY
+        IF FORWARD.BACKWARD = 2 THEN
+            W.SIGN = "-"
+        END ELSE
+            W.SIGN = '+'
+        END
+        RETURN.DATE = "" ; RETURN.CODE = ""
+        CALL WORKING.DAY('',COMI[1,8],W.SIGN,'0W','',COUNTRY.CODE,'00',
+        RETURN.DATE, RETURN.CODE, '')
+        IF RETURN.CODE NE 'ERR' THEN
+            IF RETURN.DATE[5,2] <> COMI[5,2] AND FORWARD.BACKWARD = 3 THEN
+                RETURN.DATE = "" ; RETURN.CODE = ""
+                CALL WORKING.DAY('',COMI[1,8],'-','0W','',COUNTRY.CODE,'00',
+                RETURN.DATE, RETURN.CODE, '')
+            END
+            IF RETURN.CODE NE 'ERR' THEN
+                IF RETURN.DATE LE W.INTEREST.PAY.DATE THEN
+                    W.CYCLE = "Y"
+                END ELSE
+                    COMI = RETURN.DATE:COMI[9,5]
+                END
+            END
+        END
+    END
+    RETURN
+
+*******
+END
+

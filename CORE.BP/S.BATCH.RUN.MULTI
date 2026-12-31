@@ -1,0 +1,149 @@
+* Version 6 13/06/01  GLOBUS Release No. 200511 31/10/05
+*-----------------------------------------------------------------------------
+* <Rating>-139</Rating>
+*-----------------------------------------------------------------------------
+      SUBROUTINE S.BATCH.RUN.MULTI(RECORD.ROUTINE, THIS.SESSION.NO)
+*
+*-----------------------------------------------------------------
+*
+* 06/11/97 - GB9701264
+*            It is poor practive to call subroutines with an active select
+*            list - replace with readlist/remove
+*
+* 04/10/99 - GB9901319
+*            If all the records are locked pass back RECORD.ROUTINE as
+*            null to tell S.BATCH.RUN to kill the flag....
+
+* 24/12/99 - GB0000361
+*            Determine which portion of the list this thread should process, extract it
+*            and process it. If you let all the threads compete for the same records then
+*            they end up spending more time doing that then actually processing the records.
+*            Stay in here - reselecting until there are too few keys to process (saves having
+*            a hundred comos)
+*            Merry Christmas
+*
+* 12/06/01 - GB0101735
+*            In Multi-threaded EOD, record locks for LD
+*            and LMM.SCHEDULES.PAST are not released
+*            properly. As a result teh EOD gets stuck.
+*            This can be fixed by using a RELEASE command
+*            after finishing the record
+*
+* 11/09/02 - EN_10001339
+*            Remove check for ERROR as threads will restart in case of FATAL.ERROR.
+* changes to core batch routine for commitment control
+*-----------------------------------------------------------------
+*
+$INSERT I_COMMON
+$INSERT I_EQUATE
+$INSERT I_F.SPF
+$INSERT I_BATCH.FILES
+$INSERT I_F.COMPANY
+*------------------------------------------------------------------
+
+      GOSUB INITIALISE
+      GOSUB SLEEPY.TIME                  ; * Avoid select contention
+      CALL @LOAD.COMMON                  ; * Load common for record routine
+
+      LOOP
+         GOSUB SELECT.KEYS WHILE NUMBER.OF.KEYS > 4          ; *  NUMBER.OF.SESSIONS   ;* Too small - let main controller mop up
+         GOSUB PROCESS.LIST
+         IF NUMBER.OF.KEYS LE (NUMBER.OF.SESSIONS*2) THEN    ; * Nearing the end - don't select too often
+            GOSUB SLEEPY.TIME
+         END
+      REPEAT
+
+      RETURN
+*
+*-----------------------------------------------------------------
+INITIALISE:
+
+      LOAD.COMMON = RECORD.ROUTINE : '.LOAD'
+*
+      FN.LIST.NAME = 'F.' : RECORD.ROUTINE : '.LIST'
+      F.LIST.NAME = ''
+      CALL OPF(FN.LIST.NAME, F.LIST.NAME)
+      BATCH.LIST.NAME = FN.LIST.NAME     ; * For FATAL.ERROR note:- full file name
+      CALL OPF('F.BATCH.STATUS',F.BATCH.STATUS)
+
+      NUMBER.OF.SESSIONS = R.SPF.SYSTEM<SPF.BATCH.SESSIONS>  ; * Used to determine how many
+      LISTS.PROCESSED = 0                ; * Keep a count of the number of lists processed
+      LAST.LIST.COUNT = 0                ; * So we can show throughput
+      STIME = TIME()
+
+      FLAG.ID = R.COMPANY(EB.COM.MNEMONIC) : '/' : RECORD.ROUTINE
+
+      RETURN
+*-----------------------------------------------------------------
+SELECT.KEYS:
+
+      SEL.CMD = 'SELECT ' : FN.LIST.NAME:' SAMPLE 100000'
+      ID.LIST = ''
+      CALL EB.READLIST(SEL.CMD, ID.LIST, '', NUMBER.OF.KEYS, '')
+
+* Temp till I get the changed code form Andre.
+      READ CONTROL.LIST FROM F.BATCH.STATUS, FLAG.ID ELSE    ; * In case we are restarting
+         CONTROL.LIST = ""               ; * First time through for this job
+      END
+
+      RETURN
+*-----------------------------------------------------------------------------
+PROCESS.LIST:
+
+      NUMBER.TO.PROCESS = INT((NUMBER.OF.KEYS/NUMBER.OF.SESSIONS)+0.5)           ; * my thread should process
+      OFFSET = (NUMBER.TO.PROCESS * THIS.SESSION.NO)- NUMBER.TO.PROCESS          ; * My portion of the list
+      ID.LIST = ID.LIST[@FM,OFFSET,NUMBER.TO.PROCESS]        ; * Extract it
+      CRT 'Processing....':NUMBER.TO.PROCESS:' [':OFFSET:']'
+
+      LOOP
+         REMOVE LIST.KEY FROM ID.LIST SETTING YD
+      WHILE LIST.KEY:YD
+         IF LIST.KEY THEN
+            READU LIST.RECORD FROM F.LIST.NAME, LIST.KEY LOCKED        ; * Another thread has this - move on
+            END THEN
+               GOSUB PROCESS.RECORD      ; * Do it then
+            END ELSE
+               RELEASE F.LIST.NAME, LIST.KEY       ; * Not there - May already be processed
+            END
+            RELEASE                      ; * GB0101735 - in case the 'application' has left a few untidy locks
+         END
+      REPEAT
+
+      RETURN
+
+*-----------------------------------------------------------------------------
+PROCESS.RECORD:
+* Loop through the list record and process each contract - there should be max 100
+* contracts per list record
+
+      CALL EB.TRANS('START',RMSG)        ; * Wrap a transaction around the processing of the list
+
+      LOOP REMOVE CONTRACT$ID FROM LIST.RECORD SETTING D WHILE CONTRACT$ID:D
+         IF CONTRACT$ID THEN
+            KEY.TO.PASS = CONTRACT$ID    ; * Copy in case the routine changes it
+            BATCH.THREAD.KEY = LIST.KEY:' ':CONTRACT$ID      ; * Store in common - in case of crash
+            CALL @RECORD.ROUTINE (KEY.TO.PASS)     ; * Do it
+         END
+      REPEAT
+      DELETE F.LIST.NAME, LIST.KEY       ; * Signal we've done this list record
+      CALL EB.TRANS('END',RMSG)          ; * Commit it
+
+      LISTS.PROCESSED +=1                ; * We've done another list
+      IF TIME() - STIME GE 60 THEN
+         STIME = TIME()
+         CRT OCONV(TIME(),'MTS'):' Processed ':LISTS.PROCESSED:' lists [':LISTS.PROCESSED-LAST.LIST.COUNT:']'
+         LAST.LIST.COUNT = LISTS.PROCESSED
+      END
+      RETURN
+*-----------------------------------------------------------------------------
+SLEEPY.TIME:
+
+      SLEEPER = INT(RND(10)+1)           ; * Sleep 1-10 seconds
+      SLEEP SLEEPER                      ; * Otherwise all the threads try to do the select at once!
+
+      RETURN
+*----------------------------------------------------------------
+PROGRAM.ABORT:
+      RETURN TO PROGRAM.ABORT
+*---------------------------------------------------------------
+   END

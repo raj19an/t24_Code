@@ -1,0 +1,1290 @@
+*-----------------------------------------------------------------------------
+* <Rating>-454</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE DX.CALL.LIMIT.CHECK
+*-----------------------------------------------------------------------------
+* Program Description :
+*-----------------------------------------------------------------------------
+*** <region name= Program Description>
+***
+*
+* Routine is called from DX.TRANS.UPDATE and performs three main functions:
+*
+* a)  Calls LIMIT.CHECK to update customer's credit line(s)
+*
+* No arguments, *but* must have DX.TRANSACTION record and associated source
+* application record in R$TRANSACTION and R$APP in DX.COMMON.
+*
+* Key application field positions must also be set as common variables in
+* DX.COMMON
+*
+* Returns Limits overrides in R.NEW
+*
+* Roughly speaking:
+* DX.TRANS.UPDATE & DX.DETERMINE.EVENT.TYPE sort out which events are occurring
+* DX.CALL.LIMIT.CHECK looks at the event and decides how to adjust the customer's
+* limit.
+*
+* Sets 'E' if a problem is encountered
+*
+*** </region>
+*-----------------------------------------------------------------------------
+* Modification History :
+*-----------------------------------------------------------------------------
+*** <region name= Modifications>
+***
+*
+* 21/09/01 - EN_10000176
+*            Initial version
+*
+* 14/10/01 - EN_10000230
+*            Prevent double updates to limits during zero authorise versions
+*
+* 04/03/02 - BG_100000332
+*            In case of overrides, changed to update limits during Input for Close
+*            outs and reversals and not at Authorisation.
+*
+* 12/08/02 - BG_100001812
+*            Recalculate limit amount from R.OLD if Delete function performed on
+*            INAU Trade record
+*
+* 27/08/02 - BG_10001907
+*            Fix for double updation to limits during amendment
+*            in self auth version
+*
+* 23/10/02 - GLOBUS_EN_10001447
+*          Conversion Of all Error Messages to Error Codes
+
+* 29/05/03 - CI_10009501
+*            Fix for LIMIT updates getting doubled.
+*
+* 17/02/034 - CI_10017429
+*            Fix for LIMIT.CHECK fatal error during Closeout.
+*
+* 03/08/04 - CI_10021785
+*            Unable to close position after corporate action
+*
+* 10/08/04 - BG_100007067
+*            Problem with closing position after corporate action
+* 26/10/04 - EN_10002314
+*            Remove all instances of DX_END.OF.EXCHANGE and switch to
+*            new application DX.COB.WORKFILE
+*
+* 28/12/06 - BG_100012664
+*            Convert direct read of DX.PARAMETER to call to EB.READ.PARAMETER
+*
+* 08/03/07 - CI_10047800
+*            Crash in LIMIT.CHECK during exercise of option after a corporate
+*            event.
+*
+*11/05/07 - CI_10049009
+*           FATAL ERROR IN DX.TRADE
+*
+* 29/01/08 - BG_100016874 - aleggett@temenos.com
+*            Convert CACHE.READ of CUSTOMER to F.READ as this is a frequently
+*            used file and causes cache overflow.
+*
+* 20/08/08 - BG_100019614 - aleggett@temenos.com
+*            Convert CACHE.READs and CACHE.DBRs for non-parameter tables to F.READs
+*            Cache should only be used for small tables of static data.  Overuse of
+*            cache adversely affects system performance.
+*
+* 04/11/08 - CI_10058665 - aleggett@temenos.com
+*            Fatal error when attempting partial closeout.  ORIG.LOTS should be
+*            taken from BASE.LOTS or ORIG.LOTS, not TX.LOTS.
+*
+* 17/03/09 - BG_100022765
+*            Crash in LIMIT.CHECK during exercise of option after a corporate
+*            event.
+*
+* 05/11/09 - WI 6353
+*            Original limits are not restored when INAU tranaction is deleted
+*            during UNAUTH.PROCESSING
+*
+* 12/11/09  - RTC WI 7377
+*             While amending trade after amendment of holiday table trade fatal out for LIMIT check
+*
+* 05/07/11 - Defect - 227041 / Task - 230038
+*            When the closeout of  a trade is done for a Customer  by DX.CO.MANUAL.INPUT,
+*            LIMIT.TXNS is  still holding the transaction details of that particular Customer.
+*
+* 21/12/12 - Defect - 312753 / Task - 320025
+*            When the closeout of  a trade is done for a Customer limit amount set for trade
+*            was not cleared after closeout.
+*
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= Inserts>
+***
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_DX.COMMON
+    $INSERT I_DX.CO.COMMON
+    $INSERT I_F.DX.TRANSACTION
+    $INSERT I_F.DX.TRADE
+    $INSERT I_F.DX.CONTRACT.MASTER
+    $INSERT I_F.DX.EXCHANGE.MASTER
+    $INSERT I_F.DX.PARAMETER
+    $INSERT I_CustomerService_Parent
+    $INSERT I_F.DX.CLOSEOUT
+    $INSERT I_BATCH.FILES
+
+*** </region>
+*-----------------------------------------------------------------------------
+
+    GOSUB INITIALISE
+    GOSUB CHECK.CUST.DURING.INAU.DELETION         ;*CI_10049009 -S/E
+    IF NOT(RETURN.CODE) THEN
+        GOSUB MAIN.PROCESS
+    END
+
+* Housekeeping if error encountered
+    IF RETURN.CODE THEN
+        GOSUB TRANSLATE.RETURN.CODE
+    END
+
+    RETURN
+*
+*----------------------------------------------------------------------------
+*** <region name= CHECK.CUST.DURING.INAU.DELETION>
+***
+CHECK.CUST.DURING.INAU.DELETION:        *CI_10049009 -S
+*-------------------------------
+
+**When deleting the ammended trade,the previous trade value has to be restored.But is the message will be VAL
+**If it is VAL limit wont get updated for the previous trade customers.So messge is temporarily made as null
+**Then finally the message is restored back as it it is common variable
+
+    IF APPLICATION EQ "DX.TRADE" THEN   ;*CI_10049009 -S
+        CUST.ARR = R.NEW(DX.TRA.PRI.CUST.NO):VM:R.NEW(DX.TRA.SEC.CUST.NO)
+        LOCATE CUST.NO IN CUST.ARR<1,1> SETTING CUST.POS THEN
+        END ELSE
+            TEMP.MESSAGE = MESSAGE
+            MESSAGE = ''
+        END
+    END   ;*CI_10049009 -E
+
+    RETURN
+
+
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= INITIALISE>
+***
+*
+INITIALISE:
+*
+* Open files required
+*
+    FN.DX.CONTRACT.MASTER = "F.DX.CONTRACT.MASTER"
+    F.DX.CONTRACT.MASTER = ""
+    CALL OPF(FN.DX.CONTRACT.MASTER, F.DX.CONTRACT.MASTER)
+
+    FN.DX.PARAMETER = 'F.DX.PARAMETER'  ;* BG_100012664 S
+    F.DX.PARAMETER = ''
+    CALL OPF(FN.DX.PARAMETER,F.DX.PARAMETER)
+
+    FN.DX.EXCHANGE.MASTER = 'F.DX.EXCHANGE.MASTER'
+    F.DX.EXCHANGE.MASTER = ''
+    CALL OPF(FN.DX.EXCHANGE.MASTER,F.DX.EXCHANGE.MASTER)    ;* BG_100012664 E
+
+    FN.DX.TRADE = 'F.DX.TRADE'
+    F.DX.TRADE = ''
+    CALL OPF(FN.DX.TRADE,F.DX.TRADE)
+
+* Initialise variables
+*
+    ETEXT = ''
+    TEXT = ''
+    EVENT.TYPE = ''
+    RETURN.CODE = ''
+    ALL.EVENT.TYPES = ''
+    ALL.EVENT.TYPES = R$TRANSACTION(DX.TX.EVENT.TYPE)
+    NO.OF.EVENTS = ''
+    NO.OF.EVENTS = DCOUNT(ALL.EVENT.TYPES, VM)
+    LIM.AMOUNT.TYPE = ''
+    INT.PRICE = ''
+    NO.OF.LOTS = ''
+    CONTRACT.ID = ''
+    MATURITY.TYPE = ''
+    CONTRACT.CCY = ''
+    DATE.FORMAT = "LCD,CAL"       ;* Format to get last calendar date for monthly maturity contract
+    RETURN.CODE = ''
+    REMAIN.LOTS = ''
+    ACTION.LOTS = ''
+    PND.LOTS = ''
+    DIM SAVE.R.NEW(C$SYSDIM)
+    MAT SAVE.R.NEW = ''
+*
+* Parameters to LIMIT.CHECK
+    LIAB.NO = ''
+    CUST.NO = R$TRANSACTION(DX.TX.CUSTOMER)
+    REF.NO = ''     ;* LIMIT.REFERENCE id
+    PSER.NO = ''    ;* LIMIT serial number
+    TXN.REF = ''    ;* Transaction reference  (unique for trade AND customer)
+    TXN.DATE = ''   ;* Maturity Date
+    TXN.CCY = ''    ;* Trade currency
+    TXN.AMT = ''    ;* Amount to update Limits
+    OTH.CCY.OR.COMMITM = ''
+    DEAL.DESK = '' ; ACC.CO = ''
+    ACC.NO = '' ; ACC.BAL = ''
+    ACC.CCY = '' ; OVR.NO = ''
+    FIND.REC = '' ; CALL.TIME = ''
+    CALL.ID = ''    ;* Update method to perform in Limits
+    LC.RETURN = ''  ;* Limit check return code
+    CUST.POS = 0    ;*CI_10049009 -S/E
+    TEMP.MESSAGE = ''         ;*CI_10049009 -S/E
+
+
+*
+    RETURN
+*
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= MAIN.PROCESS>
+***
+*
+MAIN.PROCESS:
+*   Loop through all the event types, but only process those relevent to LIMITS
+*   update
+*
+    GOSUB GET.PARAMETER.SYSTEM
+*
+    GOSUB GET.LIAB.CUSTOMER
+*
+    EVENT.COUNT = 1
+
+    LOOP
+    UNTIL (EVENT.COUNT > NO.OF.EVENTS) OR RETURN.CODE OR (TEXT = "NO")
+
+        THIS.EVENT.TYPE = R$TRANSACTION(DX.TX.EVENT.TYPE)<1,EVENT.COUNT>
+        CALL.ID = '' ; TXN.AMT = 0
+        * Updation of LIMIT for RP event type
+        IF THIS.EVENT.TYPE = "CS" OR THIS.EVENT.TYPE = "SR" OR THIS.EVENT.TYPE = "RP" THEN
+            GOSUB PROCESS.CLOSEOUTS
+        END ELSE
+            GOSUB PROCESS.TRADE.EVENT
+        END
+
+
+        IF C$DIAGS.RUNNING THEN
+            GOSUB SXXX4.DEBUG.LIMIT.CALLS
+        END
+
+        EVENT.COUNT += 1
+
+    REPEAT
+
+    RETURN
+*
+*** </region>
+*--------------------------------------------------------
+LIMIT.PROCESS.RP:
+*--------------------------------------------------------
+    IF NOT(INDEX(R$TRANSACTION(DX.TX.EVENT.TYPE),"SR",1)) THEN
+        IF C$APP.CO.DEL.REV NE "D" THEN
+            GOSUB TRADE.SETTLEMENT
+        END ELSE
+            GOSUB DELETE.UNAUTH.CO
+        END
+    END
+    RETURN
+*-----------------------------------------------------------------------------
+*** <region name= PROCESS.CLOSEOUTS>
+***
+*
+PROCESS.CLOSEOUTS:
+* Update limits at Input of Close out or settlement reversal (for correct processing of overrides)
+*
+    IF MESSAGE = "AUT" AND C$CO.FUNCTION NE "A" THEN
+
+        BEGIN CASE
+            CASE THIS.EVENT.TYPE = "CS"
+                GOSUB PROCESS.CLOSEOUT.FOR.CS
+            CASE THIS.EVENT.TYPE = "RP"
+                GOSUB LIMIT.PROCESS.RP
+            CASE THIS.EVENT.TYPE = "SR"
+                GOSUB SETTLEMENT.REVERSAL
+        END CASE
+
+    END
+
+    RETURN
+*
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= PROCESS.CLOSEOUT.FOR.CS>
+***
+PROCESS.CLOSEOUT.FOR.CS:
+
+* Filter out 'CS' which occur with 'SR' events - they relate to reversing closeouts
+
+    IF NOT(INDEX(R$TRANSACTION(DX.TX.EVENT.TYPE),"SR",1)) THEN
+        IF C$APP.CO.DEL.REV NE "D" THEN
+            GOSUB TRADE.SETTLEMENT
+        END ELSE
+            GOSUB DELETE.UNAUTH.CO
+        END
+    END
+
+    RETURN
+*
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= TRADE.SETTLEMENT>
+***
+*
+TRADE.SETTLEMENT:
+*
+* The Trade (or a portion of it) is neutralised by settlement, so available
+* Limit should be increased proportionately
+
+    GOSUB GET.DATA.FROM.TRANS
+
+    GOSUB SUBSTITUTE.CLOSEOUT.REC       ;* Replace R,NEW with DX.CLOSEOUT record
+
+    NO.OF.SETTS = DCOUNT(R$TRANSACTION(DX.TX.TRASETTLOTS),VM)
+    ORIG.LIM.AMT = R$TRANSACTION(DX.TX.ORIG.LIMIT.AMOUNT)
+* BG_100007067 S
+    BASE.LOTS = ''
+    BASE.LOTS = R$TRANSACTION(DX.TX.BASE.LOTS)
+    IF BASE.LOTS THEN
+        ORIG.LOTS = BASE.LOTS
+    END ELSE
+        ORIG.LOTS = R$TRANSACTION(DX.TX.ORIGINAL.LOTS)
+    END
+* BG_100007067 E
+
+* BG_100022765 - S
+
+* Currently, we use ORIG.LOTS, TRASETT.LOTS and PND.LOTS to determine limit amount.
+* Out of this, ORIG.LOTS and TRASETT.LOTS are not impacted by DX.ENTITLEMENT.
+
+* While doing a closeout after stock split, open lots has become more than ORIG.LOTS
+* and it gives absurd results causing LIMIT to crash
+
+* So, stock split ration is applied on ORIG.LOTS before it is used to determine
+* the limit amount to be reversed and apportion the limit amount for reminaing lots after closeout.
+
+    IF R$TRANSACTION(DX.TX.ENTITLEMENT) THEN
+        LOT.RATIO = R$TRANSACTION(DX.TX.LOTS)/ORIG.LOTS
+        ORIG.LOTS = ORIG.LOTS * LOT.RATIO
+    END
+* BG_100022765 - E
+
+    TOT.SETT.LOTS = 0         ;* Previously settled lots
+
+    SETT.COUNT = 1
+    LOOP
+    WHILE SETT.COUNT <= NO.OF.SETTS
+        TOT.SETT.LOTS += R$TRANSACTION(DX.TX.TRASETTLOTS)<1,SETT.COUNT>
+        SETT.COUNT += 1
+    REPEAT
+    REMAIN.LOTS = ORIG.LOTS - TOT.SETT.LOTS
+
+    IF REMAIN.LOTS THEN       ;* CI_10017429 S/E
+        CALL.ID = "DEL"
+        GOSUB CALC.CLOSEOUT.AMOUNT
+    END   ;* CI_10017429 S/E
+
+    IF C$DIAGS.RUNNING THEN
+        GOSUB SXXX4.DEBUG.LIMIT.CALLS
+    END
+*
+*     Latest Closeout lots are stored in pending field
+    REMAIN.LOTS = ORIG.LOTS - (TOT.SETT.LOTS + R$TRANSACTION(DX.TX.TRA.PND.LOTS))
+*     Create the new "pro-rata" limit amount (as long as ALL lots have NOT been closed out)
+    IF REMAIN.LOTS THEN
+        CALL.ID = "VAL"
+        GOSUB CALC.CLOSEOUT.AMOUNT
+    END
+
+    GOSUB RESET.CO.MANUAL.INPUT         ;* Replace original contents of R.NEW
+
+    RETURN
+*
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= SETTLEMENT.REVERSAL>
+***
+SETTLEMENT.REVERSAL:
+*
+*     The closeout has been Reversed so available Limit should be reduced
+
+    GOSUB GET.DATA.FROM.LAST.TRANS
+*
+    NO.OF.SETTS = DCOUNT(R$LAST.TRANSACTION(DX.TX.TRASETTLOTS),VM)
+* BG_100007067 S
+    BASE.LOTS = ''
+    BASE.LOTS = R$LAST.TRANSACTION(DX.TX.BASE.LOTS)
+    IF BASE.LOTS THEN
+        ORIG.LOTS = BASE.LOTS
+    END ELSE
+        ORIG.LOTS = R$LAST.TRANSACTION(DX.TX.ORIGINAL.LOTS)
+    END
+* BG_100007067 E
+    ORIG.LIM.AMT = R$LAST.TRANSACTION(DX.TX.ORIG.LIMIT.AMOUNT)
+    TOT.SETT.LOTS = 0
+*
+*     Remove the old "pro-rata" limit amount. Because this is not stored must calculate
+*     by accumulating previous closed lots.
+
+    SETT.COUNT = 1
+    LOOP
+    WHILE SETT.COUNT <= NO.OF.SETTS
+        TOT.SETT.LOTS += R$LAST.TRANSACTION(DX.TX.TRASETTLOTS)<1,SETT.COUNT>
+        SETT.COUNT += 1
+    REPEAT
+    REMAIN.LOTS = ORIG.LOTS - TOT.SETT.LOTS
+    IF REMAIN.LOTS THEN
+        CALL.ID = "DEL"
+        GOSUB CALC.CLOSEOUT.AMOUNT
+    END
+*
+    IF C$DIAGS.RUNNING THEN
+        GOSUB SXXX4.DEBUG.LIMIT.CALLS
+    END
+*     Now work out the limit value just before latest Close out lots (stored in last multivalue).
+*     This amount is then reapplied to Limits
+    REMAIN.LOTS = ORIG.LOTS - (TOT.SETT.LOTS - R$LAST.TRANSACTION(DX.TX.TRASETTLOTS)<1,NO.OF.SETTS>)
+    CALL.ID = "VAL"
+    GOSUB CALC.CLOSEOUT.AMOUNT
+*     Keep common updated with any generated overrides
+    IF TEXT = "Y" THEN
+        DX$CO.COMM.REC(DX.CO.OVERRIDE) = R.NEW(DX.CO.OVERRIDE)
+    END
+*
+    RETURN
+*
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= DELETE.UNAUTH.CO>
+***
+*
+DELETE.UNAUTH.CO:
+
+    GOSUB GET.DATA.FROM.TRANS
+
+    ORIG.LIM.AMT = R$LAST.TRANSACTION(DX.TX.ORIG.LIMIT.AMOUNT)
+* BG_100007067 S
+    BASE.LOTS = ''
+    BASE.LOTS = R$LAST.TRANSACTION(DX.TX.BASE.LOTS)
+    IF BASE.LOTS THEN
+        ORIG.LOTS = BASE.LOTS
+    END ELSE
+        ORIG.LOTS = R$LAST.TRANSACTION(DX.TX.ORIGINAL.LOTS)
+    END
+* BG_100007067 E
+    TOT.SETT.LOTS = 0         ;* Previously settled lots
+*
+*     Reconstruct the limit amount from previously settled lots
+    NO.OF.SETTS = DCOUNT(R$LAST.TRANSACTION(DX.TX.TRASETTLOTS),VM)
+    SETT.COUNT = 1
+    LOOP
+    WHILE SETT.COUNT <= NO.OF.SETTS
+        TOT.SETT.LOTS += R$LAST.TRANSACTION(DX.TX.TRASETTLOTS)<1,SETT.COUNT>
+        SETT.COUNT += 1
+    REPEAT
+*     Add on the unauthorised pending lots - then subtract from original trade lots
+    REMAIN.LOTS = ORIG.LOTS - (TOT.SETT.LOTS + R$LAST.TRANSACTION(DX.TX.TRA.PND.LOTS))
+
+    IF REMAIN.LOTS THEN
+        CALL.ID = "DEL"
+        GOSUB CALC.CLOSEOUT.AMOUNT
+    END
+*     'Remove' the unauthorised pending lots to recreate the previous limit amount
+    REMAIN.LOTS += R$LAST.TRANSACTION(DX.TX.TRA.PND.LOTS)
+    IF REMAIN.LOTS THEN
+        CALL.ID = "VAL"
+        GOSUB CALC.CLOSEOUT.AMOUNT
+    END
+*     Keep common area updated with any generated overrides
+    IF TEXT = "Y" THEN
+        DX$CO.COMM.REC(DX.CO.OVERRIDE) = R.NEW(DX.CO.OVERRIDE)
+    END
+
+    RETURN
+*
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= SUBSTITUTE.CLOSEOUT.REC>
+***
+*
+SUBSTITUTE.CLOSEOUT.REC:
+*     Set R.NEW and ID to the DX.CLOSEOUT record
+*
+    MAT SAVE.R.NEW = MAT R.NEW
+    MAT R.NEW = ''
+    MAT R.NEW = MAT DX$CO.COMM.REC
+    SAVE.V = V
+    V = DX$CO.APP.V
+    SAVE.ID = ID.NEW
+    ID.NEW = R$TRANSACTION(DX.TX.TRA.PND.SETT)
+
+    OVR.NO = COUNT(R.NEW(DX.CO.OVERRIDE),VM) + (R.NEW(DX.CO.OVERRIDE) NE '')
+    OVR.NO += 1
+
+    RETURN
+*
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= RESET.CO.MANUAL.INPUT>
+***
+*
+RESET.CO.MANUAL.INPUT:
+
+    MAT DX$CO.COMM.REC = MAT R.NEW
+
+*     Reset R.NEW with saved DX.CO.MANUAL.INPUT record
+    MAT R.NEW = MAT SAVE.R.NEW
+    V = SAVE.V
+    ID.NEW = SAVE.ID
+
+    RETURN
+*
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= CALC.CLOSEOUT.AMOUNT>
+***
+*
+CALC.CLOSEOUT.AMOUNT: 
+*
+* Work out proportion of no. of lots still to be closed out to update Limits
+    IF ORIG.LOTS THEN
+        PRO.RATA.LOTS = REMAIN.LOTS / ORIG.LOTS
+        * To get back the actual limit after performing the reversal of  a closeout
+        IF  APPLICATION = "DX.CLOSEOUT"  THEN
+            GOSUB CO.DEL.REV.LIMIT
+        END ELSE
+            PND.LOTS = PRO.RATA.LOTS * ORIG.LOTS
+            TXN.AMT = NEG(PND.LOTS * INT.PRICE)
+        END
+        *
+        OVR.NO = COUNT(R.NEW(DX.CO.OVERRIDE),VM) + (R.NEW(DX.CO.OVERRIDE) NE '')
+        OVR.NO += 1
+        *
+        GOSUB PROCESS.LIMIT
+    END ELSE
+        RETURN.CODE = "-8"
+    END
+*
+    RETURN
+*
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= PROCESS.TRADE.EVENT>
+***
+*
+PROCESS.TRADE.EVENT:
+*
+*  Events relating to DX.TRADE
+
+    BEGIN CASE
+
+        CASE THIS.EVENT.TYPE = "CA"
+            *        Filter out "Zero" authorise versions (MESSAGE = "AUT")
+            IF MESSAGE = '' THEN
+                GOSUB TRADE.AMENDED
+            END
+
+        CASE THIS.EVENT.TYPE = "CC"
+            GOSUB TRADE.CANCELED
+
+        CASE THIS.EVENT.TYPE = "CD"
+            GOSUB TRADE.DELETED
+
+        CASE THIS.EVENT.TYPE = "CI"
+            *        Filter out "Zero" authorise versions (MESSAGE = "AUT"), which were causing
+            *        limits to be updated twice
+            IF MESSAGE = '' THEN
+                GOSUB TRADE.INITIATED
+            END
+
+        CASE THIS.EVENT.TYPE = "CR"
+            GOSUB TRADE.REVERSED
+
+    END CASE
+
+    IF CALL.ID THEN
+        GOSUB CALCULATE.AMOUNT
+
+        *        Always use Overrides from the current record
+        OVR.NO = COUNT(R.NEW(DX.TRA.OVERRIDE),VM) + (R.NEW(DX.TRA.OVERRIDE) NE '')
+        OVR.NO += 1
+
+        GOSUB PROCESS.LIMIT
+        IF NOT(RETURN.CODE) THEN
+            R$TRANSACTION(DX.TX.ORIG.LIMIT.AMOUNT) = TXN.AMT
+        END
+    END
+
+**Message is restored here back finally
+    IF TEMP.MESSAGE THEN      ;*CI_10049009 -S
+        MESSAGE = TEMP.MESSAGE
+    END   ;*CI_10049009 -E
+
+
+    RETURN
+*
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= TRADE.AMENDED>
+***
+*
+TRADE.AMENDED:
+* Event type "CA"
+*
+    BEGIN CASE
+            *
+        CASE V$FUNCTION = 'I'
+            *        Amend an AUTH Trade (updating with new value)
+            CALL.ID = "VAL"
+            GOSUB GET.DATA.FROM.TRANS
+            *
+    END CASE
+
+    RETURN
+*
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= TRADE.CANCELLED>
+***
+*
+TRADE.CANCELED:
+* Event type "CC"
+*
+    BEGIN CASE
+            *
+        CASE V$FUNCTION = 'A'
+            *        Authorised Trade Reversal
+            CALL.ID = "DEL"
+            GOSUB GET.DATA.FROM.TRANS
+
+        CASE V$FUNCTION = 'R' AND MESSAGE = "AUT"
+            *        Authorised Trade Reversal
+            CALL.ID = "DEL"
+            GOSUB GET.DATA.FROM.TRANS
+
+            **When a trade is ammended ,for example if a customer is changed then the limit has to be nullified for
+            **old customer and updated for new customer
+            **Here it will nullify limit for old customer
+        CASE V$FUNCTION = 'I' AND APPLICATION EQ "DX.TRADE"     ;*CI_10049009 -S
+            CALL.ID = "DEL"
+            GOSUB GET.DATA.FROM.TRANS       ;*CI_10049009 -E
+
+    END CASE
+
+    RETURN
+*
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= TRADE.DELETED>
+***
+*
+TRADE.DELETED:
+* Event type "CD"
+*
+    BEGIN CASE
+            *
+        CASE V$FUNCTION = 'D'
+            *        "INAU" Trade record deleted
+            CALL.ID = "DEL"
+            GOSUB GET.DATA.FROM.TRANS
+            POS = ''    ;*CI_10049009 -S/E
+
+            UNAUTH.PROCESS = INDEX(BATCH.INFO<3>,'UNAUTH.PROCESS',1)      ;* Generic Unauth processing
+            GOSUB GET.LIVE.TRADE  ;*Get previous version of DX.TRADE
+
+            *
+            *           Reset original limit amount from OLD record
+            * CI_10009501
+            * EN_10002314            IF NOT(APPLICATION = 'DX.END.OF.EXCHANGE') AND NOT(RUNNING.UNDER.BATCH) THEN
+            IF (NOT(APPLICATION = 'DX.COB.WORKFILE') AND NOT(RUNNING.UNDER.BATCH) AND ID.OLD) OR UNAUTH.PROCESS THEN
+
+                GOSUB CALCULATE.AMOUNT
+                GOSUB PROCESS.LIMIT
+                CALL.ID = ''      ;*CI_10049009 -S/E
+
+                GOSUB GET.VALUES.TO.UPDATE.LIMIT
+            END
+            *
+        CASE V$FUNCTION = "I"
+            *        Trade amended (removing previous value)
+            *
+            *        Can't use R$TRANSACTION because we need the previous TRADE details held in R.NEW.LAST
+            CALL.ID = "DEL"
+            *
+            POS = ''    ;*CI_10049009 -S/E
+
+            CONTRACT.ID = R.NEW.LAST(DX.TRA.CONTRACT.CODE)
+            GOSUB GET.CONTRACT
+            *
+            *              Secondary side customer
+            IF CUST.NO = R.NEW.LAST(DX.TRA.SEC.CUST.NO) THEN
+                IF CONTRACT.TYPE = "OPTION" AND R.NEW.LAST(DX.TRA.SEC.BUY.SELL) = "SELL" THEN
+                    INT.PRICE = R.NEW.LAST(DX.TRA.INT.STRIKE.PRICE)
+                END ELSE
+                    INT.PRICE = R.NEW.LAST(DX.TRA.SEC.INT.PRICE)
+                END
+                NO.OF.LOTS = R.NEW.LAST(DX.TRA.SEC.LOTS)
+                REF.NO = FIELD(R.NEW.LAST(DX.TRA.SEC.LIMIT.REF),".",1)
+                SER.NO = FIELD(R.NEW.LAST(DX.TRA.SEC.LIMIT.REF),".",2)
+            END ELSE
+                *              Primary side customer
+                LOCATE CUST.NO IN R.NEW.LAST(DX.TRA.PRI.CUST.NO)<1,1> SETTING POS THEN        ;*CI_10049009 -S
+                    NO.OF.LOTS = R.NEW.LAST(DX.TRA.PRI.LOTS)<1,POS>
+                    REF.NO = FIELD(R.NEW.LAST(DX.TRA.PRI.LIMIT.REF)<1,POS>,".",1)
+                    SER.NO = FIELD(R.NEW.LAST(DX.TRA.PRI.LIMIT.REF)<1,POS>,".",2)
+                END
+                IF CONTRACT.TYPE = "OPTION" AND R.NEW.LAST(DX.TRA.PRI.BUY.SELL) = "SELL" THEN
+                    INT.PRICE = R.NEW.LAST(DX.TRA.INT.STRIKE.PRICE)
+                END ELSE
+                    INT.PRICE = R.NEW.LAST(DX.TRA.PRI.INT.PRICE)
+                END     ;*CI_10049009 -E
+            END
+            *
+            DEAL.DESK = R.NEW.LAST(DX.TRA.DEALER.DESK)
+            TXN.CCY = R.NEW.LAST(DX.TRA.TRADE.CCY)
+            TXN.DATE = R.NEW.LAST(DX.TRA.MATURITY.DATE)
+            IF MATURITY.TYPE = "MONTHLY" THEN
+                GOSUB GET.MONTH.END.DATE
+            END
+            *
+    END CASE
+
+    RETURN
+*
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= GET.VALUES.TO.UPDATE.LIMIT>
+***
+GET.VALUES.TO.UPDATE.LIMIT:   *CI_10049009 -S
+*--------------------------
+
+    IF CUST.NO = LIVE.TRADE<DX.TRA.SEC.CUST.NO> THEN
+        IF CONTRACT.TYPE = "OPTION" AND LIVE.TRADE<DX.TRA.SEC.BUY.SELL> = "SELL" THEN
+            INT.PRICE = LIVE.TRADE<DX.TRA.INT.STRIKE.PRICE>
+        END ELSE
+            INT.PRICE = LIVE.TRADE<DX.TRA.SEC.INT.PRICE>
+        END
+        NO.OF.LOTS = LIVE.TRADE<DX.TRA.SEC.LOTS>
+        REF.NO = FIELD(LIVE.TRADE<DX.TRA.SEC.LIMIT.REF>,".",1)
+        SER.NO = FIELD(LIVE.TRADE<DX.TRA.SEC.LIMIT.REF>,".",2)
+        CALL.ID = "VAL"       ;*CI_10049009 -S/E
+
+    END ELSE
+        LOCATE CUST.NO IN LIVE.TRADE<DX.TRA.PRI.CUST.NO,1> SETTING POS THEN     ;*CI_10049009 -S
+            NO.OF.LOTS = LIVE.TRADE<DX.TRA.PRI.LOTS><1,POS>
+            REF.NO = FIELD(LIVE.TRADE<DX.TRA.PRI.LIMIT.REF><1,POS>,".",1)
+            SER.NO = FIELD(LIVE.TRADE<DX.TRA.PRI.LIMIT.REF><1,POS>,".",2)
+            CALL.ID = "VAL"
+        END ELSE
+            CALL.ID = ''
+        END
+    END
+    IF CONTRACT.TYPE = "OPTION" AND LIVE.TRADE<DX.TRA.PRI.BUY.SELL> = "SELL" THEN
+        INT.PRICE = LIVE.TRADE<DX.TRA.INT.STRIKE.PRICE>
+    END ELSE
+        INT.PRICE = LIVE.TRADE<DX.TRA.PRI.INT.PRICE>
+    END   ;*CI_10049009 -E
+
+    DEAL.DESK = LIVE.TRADE<DX.TRA.DEALER.DESK>
+    TXN.CCY = LIVE.TRADE<DX.TRA.TRADE.CCY>
+    TXN.DATE = LIVE.TRADE<DX.TRA.MATURITY.DATE>
+    IF MATURITY.TYPE = "MONTHLY" THEN
+        GOSUB GET.MONTH.END.DATE
+    END
+
+    RETURN          ;*CI_10049009 -E
+
+*** </region>
+*------------------------------------------------------------------------------
+*** <region name= TRADE.INITIATED>
+***
+*
+TRADE.INITIATED:
+* Event type "CI"
+*
+    BEGIN CASE
+            *
+        CASE V$FUNCTION = 'I'
+            *        Brand new Trade entered, or Trade amended
+            CALL.ID = "VAL"
+            GOSUB GET.DATA.FROM.TRANS
+            *
+        CASE V$FUNCTION = "D"
+
+            *        Restore previous Authorised Trade after deleting Unauthorised Trade
+
+            POS = ''    ;*CI_10049009 -S/E
+
+            *        Can't use R$TRANSACTION because we need the old Trade details held in R.OLD
+            CALL.ID = "VAL"
+            *
+            CONTRACT.ID = R.OLD(DX.TRA.CONTRACT.CODE)
+            GOSUB GET.CONTRACT
+            *
+            *              Secondary side customer
+            IF CUST.NO = R.OLD(DX.TRA.SEC.CUST.NO) THEN
+                *              When Granting (selling) an Option, use Strike
+                IF CONTRACT.TYPE = "OPTION" AND R.OLD(DX.TRA.SEC.BUY.SELL) = "SELL" THEN
+                    INT.PRICE = R.OLD(DX.TRA.INT.STRIKE.PRICE)
+                END ELSE
+                    INT.PRICE = R.OLD(DX.TRA.SEC.INT.PRICE)
+                END
+                NO.OF.LOTS = R.OLD(DX.TRA.SEC.LOTS)
+                REF.NO = FIELD(R.OLD(DX.TRA.SEC.LIMIT.REF),".",1)
+                SER.NO = FIELD(R.OLD(DX.TRA.SEC.LIMIT.REF),".",2)
+            END ELSE
+                *              Primary side customer
+                LOCATE CUST.NO IN R.OLD(DX.TRA.PRI.CUST.NO)<1,1> SETTING POS THEN   ;*CI_10049009 -S
+                    NO.OF.LOTS = R.OLD(DX.TRA.PRI.LOTS)<1,POS>
+                    REF.NO = FIELD(R.OLD(DX.TRA.PRI.LIMIT.REF)<1,POS>,".",1)
+                    SER.NO = FIELD(R.OLD(DX.TRA.PRI.LIMIT.REF)<1,POS>,".",2)
+                END
+                *              When Granting (selling) an Option, use Strike
+                IF CONTRACT.TYPE = "OPTION" AND R.OLD(DX.TRA.PRI.BUY.SELL) = "SELL" THEN
+                    INT.PRICE = R.OLD(DX.TRA.INT.STRIKE.PRICE)
+                END ELSE
+                    INT.PRICE = R.OLD(DX.TRA.PRI.INT.PRICE)
+                END     ;*CI_10049009 -E
+            END
+
+            DEAL.DESK = R.OLD(DX.TRA.DEALER.DESK)
+            TXN.CCY = R.OLD(DX.TRA.TRADE.CCY)
+            TXN.DATE = R.OLD(DX.TRA.MATURITY.DATE)
+            IF MATURITY.TYPE = "MONTHLY" THEN
+                GOSUB GET.MONTH.END.DATE
+            END
+
+        CASE V$FUNCTION = "A"
+            *           Do not do anything when authorising input for Trade
+
+    END CASE
+
+    RETURN
+*
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= TRADE.REVERSED>
+***
+*
+TRADE.REVERSED:
+* Event type "CR"
+*
+    BEGIN CASE
+            *
+        CASE V$FUNCTION = 'I'
+            *        Amend an Authorised Trade (removing previous value)
+            CALL.ID = "DEL"
+            GOSUB GET.DATA.FROM.TRANS
+            *
+    END CASE
+
+    RETURN
+*
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= GET.DATA.FROM.TRANS>
+***
+*
+GET.DATA.FROM.TRANS:
+*   OK to use price and lots held on transaction [these come from new Trade record (R.NEW)]
+*
+    CONTRACT.ID = R$TRANSACTION(DX.TX.CONTRACT.CODE)
+    GOSUB GET.CONTRACT
+
+*     When Granting (selling) an Option, use Strike
+    IF CONTRACT.TYPE = "OPTION" AND R$TRANSACTION(DX.TX.BUY.SELL) = "SELL" THEN
+        INT.PRICE = R$TRANSACTION(DX.TX.INT.STRIKE)
+    END ELSE
+        INT.PRICE = R$TRANSACTION(DX.TX.INT.PRICE)
+    END
+    NO.OF.LOTS = R$TRANSACTION(DX.TX.LOTS)
+    REF.NO = FIELD(R$TRANSACTION(DX.TX.LIMIT.REFERENCE),".",1)
+    SER.NO = FIELD(R$TRANSACTION(DX.TX.LIMIT.REFERENCE),".",2)
+    TXN.CCY = R$TRANSACTION(DX.TX.TRADE.CCY)
+
+    DEAL.DESK = R$TRANSACTION(DX.TX.DEALER.DESK)
+
+    TXN.DATE = R$TRANSACTION(DX.TX.MATURITY.DATE)
+    IF MATURITY.TYPE = "MONTHLY" THEN
+        GOSUB GET.MONTH.END.DATE
+    END
+
+    RETURN
+*
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= GET.DATA.FROM.LAST.TRANS>
+***
+*
+GET.DATA.FROM.LAST.TRANS:
+*
+    CONTRACT.ID = R$LAST.TRANSACTION(DX.TX.CONTRACT.CODE)
+    GOSUB GET.CONTRACT
+* While reversing a closeout system has to pick the strike price that is used for closeout
+    IF CONTRACT.TYPE = "OPTION" AND R$LAST.TRANSACTION(DX.TX.BUY.SELL) = "SELL" THEN
+        INT.PRICE = R$LAST.TRANSACTION(DX.TX.INT.STRIKE)
+    END ELSE
+        INT.PRICE = R$LAST.TRANSACTION(DX.TX.INT.PRICE)
+    END
+    REF.NO = FIELD(R$LAST.TRANSACTION(DX.TX.LIMIT.REFERENCE),".",1)
+    SER.NO = FIELD(R$LAST.TRANSACTION(DX.TX.LIMIT.REFERENCE),".",2)
+    TXN.CCY = R$LAST.TRANSACTION(DX.TX.TRADE.CCY)
+
+    DEAL.DESK = R$LAST.TRANSACTION(DX.TX.DEALER.DESK)
+
+    TXN.DATE = R$LAST.TRANSACTION(DX.TX.MATURITY.DATE)
+    IF MATURITY.TYPE = "MONTHLY" THEN
+        GOSUB GET.MONTH.END.DATE
+    END
+
+    RETURN
+*
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= CALCULATE.AMOUNT>
+***
+*
+CALCULATE.AMOUNT:
+*    Default to value of trade when contingent figure unavailable. There is already a
+*    check in DX.TRADE overrides to make sure this is acceptable.
+*    Convert Contingent value if Contract ccy different from Trade ccy.
+*    Amounts are -ve.
+*
+    IF LIM.AMOUNT.TYPE = "CONTINGENT" THEN
+        IF CONTINGENT.VALUE THEN
+            IF CONTRACT.CCY # TXN.CCY THEN
+                GOSUB CONVERT.CONTINGENT.VALUE
+            END ELSE
+                TXN.AMT = 0 - (CONTINGENT.VALUE * NO.OF.LOTS)
+            END
+        END ELSE
+            *           Use value of Trade
+            TXN.AMT = 0 - (INT.PRICE * NO.OF.LOTS)
+        END
+    END ELSE
+        *        Use value of Trade
+        TXN.AMT = 0 - (INT.PRICE * NO.OF.LOTS)
+    END
+
+    RETURN
+*
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= PROCESS.LIMIT>
+***
+*
+PROCESS.LIMIT:
+
+    LIAB.NO = CUST.LIAB       ;* Customer Liability
+
+    IF RUNNING.UNDER.BATCH THEN
+        CALL.TIME = "U"       ;* Batch
+    END ELSE
+        CALL.TIME = ''        ;* On-line
+    END
+    LC.RETURN = ''  ;* Return code from LIMIT.CHECK
+
+*     Make Trans ref. unique for customer, in case customer grouping structure used with Limits.
+    TXN.REF = FIELD(C$TRANS.ID, '.', 1, 2)
+
+    CALL LIMIT.CHECK(LIAB.NO, CUST.NO, REF.NO, SER.NO, TXN.REF, TXN.DATE, TXN.CCY,
+    TXN.AMT, OTH.CCY.OR.COMMITM, DEAL.DESK, ACC.CO, ACC.NO, ACC.BAL, ACC.CCY,
+    OVR.NO, FIND.REC, CALL.TIME, CALL.ID, LC.RETURN)
+
+    IF LC.RETURN AND LC.RETURN NE "5" THEN        ;* 5 = No line allocated
+        RETURN.CODE = "-4"
+        E = ETEXT
+    END
+
+    RETURN
+*
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= GET.PARAMETER.SYSTEM>
+***
+*
+GET.PARAMETER.SYSTEM:
+* Find parameter setting to decide how to calculate amount to update limit
+*
+
+* Read the DX.PARAMETER record - BG_100012664 S
+
+    R.DX.PARAMETER = ''
+    YERR = ''
+    CALL EB.READ.PARAMETER(FN.DX.PARAMETER,'N','',R.DX.PARAMETER,'SYSTEM',F.DX.PARAMETER,YERR)
+
+    LIM.AMOUNT.TYPE = R.DX.PARAMETER<DX.PAR.LIM.AMT.VAL.CONT>
+
+    ETEXT = YERR    ;* BG_100012664 E
+
+    IF ETEXT THEN
+        RETURN.CODE = "-1"
+    END
+    RETURN
+*
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= GET.CONTRACT>
+***
+*
+GET.CONTRACT:
+* Pick up Contract's Type and Contingent value
+*
+    R.DX.CONTRACT = ''
+    ER = ''
+
+    CALL F.READ(FN.DX.CONTRACT.MASTER,CONTRACT.ID,R.DX.CONTRACT.MASTER,F.DX.CONTRACT.MASTER,ER)
+    IF ER THEN
+        RETURN.CODE = '-2'
+    END ELSE
+        CONTRACT.TYPE = R.DX.CONTRACT.MASTER<DX.CM.CONTRACT.TYPE>
+        CONTINGENT.VALUE = R.DX.CONTRACT.MASTER<DX.CM.CONTINGENT.VALUE>
+        MATURITY.TYPE = R.DX.CONTRACT.MASTER<DX.CM.MATURITY.TYPE>
+        CONTRACT.CCY = R.DX.CONTRACT.MASTER<DX.CM.CURRENCY>
+    END
+
+    RETURN
+*
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= GET.LIAB.CUSTOMER>
+***
+*
+GET.LIAB.CUSTOMER:
+* Lookup Liability Customer from the customer record
+*
+    CUST.LIAB = ''
+
+* BG_100012664 S
+
+    customerKey = CUST.NO
+    customerParent = ''
+    CALL CustomerService.getParent(customerKey, customerParent)
+
+    IF ETEXT THEN
+        RETURN.CODE = "-3"
+    END ELSE
+        CUST.LIAB = customerParent<Parent.customerLiability>
+    END
+
+* BG_100012664 E
+
+    RETURN
+*
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= GET.MONTH.END.DATE>
+***
+*
+GET.MONTH.END.DATE:
+*
+*     Contracts having monthly maturity, i.e yymm, need to have an expiry
+*     date of yymmdd for Limits. This is taken to be the last calendar
+*     date of the maturity month because this is always 'fixed' and won't change
+*     if HOLIDAY table is amended.
+
+    GOSUB GET.REGION
+*
+    IF REGION THEN
+        CALC.DATE = '' ; DC.ERR = ''
+        MAT.PERIOD = TXN.DATE
+        CALL DX.DATE.CALC(REGION, MAT.PERIOD, DATE.FORMAT, CALC.DATE, DC.ERR)
+        IF DC.ERR THEN
+            RETURN.CODE = "-5"
+        END ELSE
+            TXN.DATE = CALC.DATE
+        END
+    END
+
+    RETURN
+*
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= GET.REGION>
+***
+*
+GET.REGION:
+* Lookup Region from Exchange Master
+*
+    REGION = ''
+    EXCHANGE.CODE = R.DX.CONTRACT.MASTER<DX.CM.EXCHANGE>
+
+    R.DX.EXCHANGE.MASTER = '' ;* BG_100012664 S
+    YERR = ''
+    CALL F.READ('F.DX.EXCHANGE.MASTER',EXCHANGE.CODE,R.DX.EXCHANGE.MASTER,F.DX.EXCHANGE.MASTER,YERR)          ;* BG_100019614 S/E
+    REGION = R.DX.EXCHANGE.MASTER<DX.EM.REGION>
+    ETEXT = YERR    ;* BG_100012664 E
+
+    IF ETEXT THEN
+        RETURN.CODE = "-6"
+    END
+
+    RETURN
+*
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= CONVERT.CONTINGENT.VALUE>
+***
+*
+CONVERT.CONTINGENT.VALUE:
+*
+*   Contingent value must be converted to an amount in the Trade currency
+*
+    CCY.MKT = "1"
+    BUY.CCY = TXN.CCY
+    SELL.CCY = CONTRACT.CCY
+    BUY.AMT = ""
+    SELL.AMT = CONTINGENT.VALUE
+    BASE.CCY = ""
+    DIFFERENCE =""
+    LCY.AMT =""
+    EXCHANGE.RATE = ''
+    EXCHR.ERR =""
+
+    CALL EXCHRATE(CCY.MKT,BUY.CCY,BUY.AMT,SELL.CCY,SELL.AMT,BASE.CCY,EXCHANGE.RATE,DIFFERENCE,LCY.AMT,EXCHR.ERR)
+    IF EXCHR.ERR = 'ERR' OR ETEXT # '' OR E # '' THEN
+        RETURN.CODE = "-7"
+    END ELSE
+        TXN.AMT = 0 - (BUY.AMT * NO.OF.LOTS)
+    END
+
+    RETURN
+*
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= TRANSLATE.RETURN.CODE>
+***
+*
+TRANSLATE.RETURN.CODE:
+*
+    BEGIN CASE
+        CASE RETURN.CODE = '-1'
+            E ="DX-CANT.FIND.DX.PARAMETER.SYSTEM.REC"
+        CASE RETURN.CODE = '-2'
+            E = "DX-CANT.READ.CM":FM:CONTRACT.ID : VM : ER
+        CASE RETURN.CODE = '-3'
+            E ="DX-CANT.FIND.CU"
+        CASE RETURN.CODE = '-4'
+            * Error from LIMIT.CHECK
+        CASE RETURN.CODE = '-5'
+            E ="DX-CANT.CALCULATE.MONTHLY.MATURITY.DATE"
+        CASE RETURN.CODE = '-6'
+            E ="DX-CANT.FIND.EXCHANGE"
+        CASE RETURN.CODE = '-7'
+            E = "error converting contingent value: [ " : ETEXT : " ]"
+        CASE RETURN.CODE = '-8'
+            E ="DX-ORIGINAL.TRANSACTION.LOTS.ZERO"
+        CASE RETURN.CODE NE ''
+            IF E THEN
+                * Dont do anything this is passed from another subroutine.
+            END ELSE
+                E = "DX-UNKNOWN.ERROR":FM:RETURN.CODE
+            END
+            *
+            * No return code - no errors
+            *
+    END CASE
+
+    IF RETURN.CODE THEN
+        RETURN.CODE = "DX.CALL.LIMIT.CHECK - ":RETURN.CODE
+        E = "DX-INTERNAL.ERROR":FM:"DX.CALL.LIMIT.CHECK":VM:E
+        TEXT = "NO"
+    END
+
+    RETURN
+*
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= SXXX4.DEBUG.LIMIT.CALLS>
+***
+*
+SXXX4.DEBUG.LIMIT.CALLS:
+
+    TXT = ''
+    TXT := "EVNT=[":THIS.EVENT.TYPE:"] "
+    TXT := "FUNC=[":V$FUNCTION:"] "
+    TXT := "MESG=[":MESSAGE:"] "
+    TXT := "APPID=[":C$APP.ID:"] "
+    TXT := "TEXT=[":TEXT:"] "
+    TXT := "RETCODE=[":RETURN.CODE:"] "
+
+    IF CALL.ID THEN
+        TXT := "ACTLOTS=[":ACTION.LOTS:"] "
+        TXT := "SETTLOTS=[":REMAIN.LOTS:"] "
+        TXT := "CONTYPE=[":CONTRACT.TYPE:"] "
+        TXT := "VALTYPE=[":LIM.AMOUNT.TYPE:"] "
+        TXT := "CALLID=[":CALL.ID:"] "
+        TXT := "LIAB=[":LIAB.NO:"] "
+        TXT := "CUST=[":CUST.NO:"] "
+        TXT := "REFNO=[":REF.NO:"] "
+        TXT := "SERNO=[":SER.NO:"] "
+        TXT := "TXNREF=[":TXN.REF:"] "
+        TXT := "TXNDATE=[":TXN.DATE:"] "
+        TXT := "TXNCCY=[":TXN.CCY:"] "
+        TXT := "TXNAMT=[":TXN.AMT:"] "
+        TXT := "CALLTIME=[":CALL.TIME:"] "
+        TXT := "DEALDESK=[":DEAL.DESK:"] "
+        TXT := "ACCCO=[":ACC.CO:"] "
+        TXT := "ACCNO=[":ACC.NO:"] "
+        TXT := "ACCBAL=[":ACC.BAL:"] "
+        TXT := "ACCCCY=[":ACC.CCY:"] "
+        TXT := "FNDREC=[":FIND.REC:"] "
+        TXT := "OVR=[":OVR.NO:"] "
+    END
+
+    CALL MWT.DUMP.FILE(TXT, '', '', '', "DX.CALL.LIMIT.CHECK")
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= GET.LIVE.TRADE>
+GET.LIVE.TRADE:
+*** <desc>Get previous version of DX.TRADE </desc>
+
+    LIVE.TRADE = ''
+    READ.ERR = ''
+
+    IF UNAUTH.PROCESS THEN
+        TRADE.REF = FIELD(C$TRANS.ID, '.', 1, 1)
+        CALL F.READ(FN.DX.TRADE,TRADE.REF,LIVE.TRADE,F.DX.TRADE,READ.ERR)
+        IF READ.ERR THEN
+            UNAUTH.PROCESS = 0          ;* Previous versio not found.
+        END
+    END ELSE
+        MATBUILD LIVE.TRADE FROM R.OLD  ;* Online and R.OLD is previous version.
+    END
+
+    RETURN
+*** </region>
+*----------------------------------------------------------------------------
+CO.DEL.REV.LIMIT:
+*---------------------------------------------------------------------------
+* This para is used for calculating the total amount for which the limit has to
+* be rebuild ,on performing the Reversal or Deletion of any Closeout.
+
+    IF  C$APP.CO.DEL.REV EQ 'R' THEN
+        GOSUB REVERSE.LIMIT
+    END
+    IF  C$APP.CO.DEL.REV EQ 'D' THEN
+        TXN.AMT = NEG(REMAIN.LOTS * INT.PRICE)
+    END
+    RETURN
+*---------------------------------------------------------------------------------------
+REVERSE.LIMIT:
+*------------------------------------------------------------------
+* This para will get executed only while reversal of a closeout
+* In this para we will calculate the total amount for which we want to get limit.
+    IF TOT.SETT.LOTS EQ ORIG.LOTS THEN
+        OPEN.LOTS = TOT.SETT.LOTS + (ORIG.LOTS - TOT.SETT.LOTS)
+        TXN.AMT = NEG(OPEN.LOTS * INT.PRICE)
+    END ELSE
+        TXN.AMT = NEG(REMAIN.LOTS * INT.PRICE)
+    END
+    RETURN
+*-----------------------------------------------------------------------------------------
+
+    END
+

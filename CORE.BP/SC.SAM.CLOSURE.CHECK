@@ -1,0 +1,571 @@
+* Version 3 08/06/01  GLOBUS Release No. G12.0.00 29/06/01
+*-----------------------------------------------------------------------------
+* <Rating>-183</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE SC.SAM.CLOSURE.CHECK(OVERRIDE.NO,RETURN.CODE)
+
+************************************************************************
+* This routine is called from SEC.ACC.MASTER after the user had inputted
+* a valid value in the field SC.SAM.CLOSURE.DATE.This routine results in
+* fatal error if there the closing balance for portfolio is not zero.
+* It also checks the following cases and produces overrides accordingly
+*
+*  1. Periodic fees for the portfolio that have not been posted.
+*  2. Inward SECURITY.TRANSFER transactions in the system that
+*     have not yet settled.
+*  3. Trades involving the portfolio that have not yet settled.
+*  4. Corporate Actions involving the portfolio that have not yet settled.
+*  5. Outstanding Stock Exchange Orders for the portfolio.
+*
+* Arguments
+*----------
+* OVERRIDE.NO   Stores the position where the override needs to be placed
+*             in override field. Contains the value of the variable CURR.NO
+*
+* Returns
+*--------
+* RETURN.CODE Variable used to hold the status of the checks performed.
+*     Hold a value 1 if its a fatal error and an
+*     explanation in ETEXT variable.
+* ETEXT       Variable used to hold the appropriate error messages so
+*             that error can be raised from the SEC.ACC.MASTER.
+*
+*
+* 15/05/01 - GB0101327
+*           Produce overrides if there is any outstanding entries against
+*           the portfolio marked for closure.
+*
+*04/06/01 - GB0101644
+*           Bug fix for GB0101327
+*
+* 06/06/01 - GB0101675
+*            Bug fix for GB0101327 - same override called for different
+*            outstanding corporate actions.
+*
+* 24/09/02 - EN_10001219
+*            Conversion of error messages to error codes.
+*
+* 17/09/03 - CI_10012701
+*            Redundant overrides during portfolio closure
+*
+* 18/12/03 - CI_10015910
+*            Invalid override "UNSETTLED TRANSACTION" when portfolio
+*            is closed after full settlement.
+*
+* 11/06/04 - CI_10020557
+*            Changing the location of END statement related to
+*            above CD.
+*
+* 21/08/04 - CI_10022378
+*            Override raised for unauthorised transactions when closing an account
+*
+* 22/08/04 - CI_10022455
+*            OVERRIDE length problem
+*
+* 22/12/04 - EN_10002382
+*            SC Phase I Non stop Processing.
+*
+* 15/06/05 - CI_10031184
+*            Check for fee group.
+*
+* 19/04/06 - EN_10002901
+*            Replace override strings by key to OVERRIDE.
+*
+* 01/08/06 - CI_10043034
+*            DIARY.DATES Id has been changed as by appending ID.COMPANY in the Id
+*
+* 07/03/07 - GLOBUS_EN_10003200
+*            Removal of POS.CON.SCAC
+*
+* 20/04/07 - CI_10048551
+*            Deadlock on F.SC.SETTLE.TXNS
+*
+* 26/10/07 - CI_10052164
+*            The file SC.SETTLE.TXNS need to be marked as obsolete
+*
+* 12/02/08 - GLOBUS_CI_10053666
+*            Overrides not displayed correctly and an unassigned variable message raised
+*            while closing a portfolio.
+*
+* 25/02/08 - GLOBUS_BG_100017299
+*            Remove checking of "TEXT = 'NO'" after calls to STORE.OVERRIDE
+*            New override if fees have already been posted on closure of SAM
+*
+* 03/12/09 - DEFECT - 8937
+*            Invalid Override "Outstanding Corporate Action " thrown while Closing
+*            a portfolio ,which doesn't have Positions .
+*
+* 25/10/10 - DEFECT 100965 TASK - 102001
+*            SEC.ACC.MASTER - for closing of account,change the setup override 
+*
+************************************************************************
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.SEC.ACC.MASTER
+    $INSERT I_F.SC.ADVISORY.CHG
+    $INSERT I_F.SAFEKEEP.HOLDING
+    $INSERT I_F.SEC.OPEN.ORDER
+    $INSERT I_F.POSITION.TRANSFER
+    $INSERT I_F.SC.TRANS.TYPE
+    $INSERT I_F.SECURITY.TRANS
+    $INSERT I_F.SC.SETTLE.CUST
+    $INSERT I_F.SECURITY.TRANSFER
+    $INSERT I_F.SECURITY.POSITION
+    $INSERT I_DAS.COMMON
+    $INSERT I_DAS.SECURITY.POSITION
+    $INSERT I_F.SAFECUSTODY.VALUES ; *BG_100017299
+
+    GOSUB INITIALISE
+    GOSUB CHECK.CLOSING.BAL.AND.UNSETTLEMENT
+    GOSUB CHECK.ADVISORY.CHARGE
+    GOSUB CHECK.SAFEKEEPING.FEE
+    GOSUB CHECK.SAFEKEEP.CHRG.ACCT
+    GOSUB CHECK.ACCOUNT
+    GOSUB CHECK.FEE.GROUP
+
+    RETURN          ;* GB0101644
+
+*----------------------------------
+CHECK.CLOSING.BAL.AND.UNSETTLEMENT:
+*----------------------------------
+** Read the POS.CON.SCAC record keyed on the portfolio, extract
+** all the SC.SETTLE.TXNS record keyed on the security position
+** Check and issue overrides if the transactions are unsettled
+
+    POS.CON.SCAC.REC = ''
+    ERR3 = ''
+    K.SEC.POS = ''
+    FATAL.ERR = ''
+    CLOSING.BAL = 1
+
+    POS.CON.SCAC.REC = dasSecurityPositionSecurityAccount
+    THE.ARGS = ID.NEW
+    TABLE.SUFFIX = ''
+    CALL DAS('SECURITY.POSITION', POS.CON.SCAC.REC, THE.ARGS, TABLE.SUFFIX)
+
+    LOOP
+        K.SEC.POS = POS.CON.SCAC.REC<1>
+        ERR4 = ''
+        ** Loop around for every security position id found
+    WHILE K.SEC.POS
+
+        GOSUB CHECK.CLOSING.BALANCE
+
+        GOSUB CHECK.UNSETTLED.TXN
+
+        IF ETEXT THEN
+            RETURN
+        END
+
+        GOSUB CHECK.OUTSTANDING.CORP.ACTIONS
+
+        GOSUB CHECK.UNAUTH.TRANSACTIONS
+
+        DEL POS.CON.SCAC.REC<1>
+    REPEAT
+
+    GOSUB CHECK.OUTSTANDING.ORDERS      ;* CI_10012701
+
+    RETURN
+
+*--------------------------------------------------------------------------------------------
+CHECK.UNSETTLED.TXN:
+*-------------------
+
+    SEL.CMD = ''
+    SEL.CMD = 'SELECT ':FN.SC.SETTLE.CUST:' WITH SEC.POS.KEY EQ ':K.SEC.POS
+
+    SETTLE.CUST.LIST = '' ; NO.OF.REC = '' ; SEL.ERR = '' ; UNSETTLE.TXNS = ''
+
+    CALL EB.READLIST(SEL.CMD,SETTLE.CUST.LIST,'',NO.OF.REC,SEL.ERR)
+
+    LOOP
+        REMOVE SETTLE.CUST.ID FROM SETTLE.CUST.LIST SETTING MORE.IDS
+    WHILE SETTLE.CUST.ID:MORE.IDS
+
+        CALL F.READ(FN.SC.SETTLE.CUST,SETTLE.CUST.ID,SC.SETTLE.CUST.REC,F.SC.SETTLE.CUST,ERR4)
+
+        IF ERR4 THEN
+            RETURN
+        END
+
+        CHK.UNSETTLE.TXNS = ''
+        LOCATE K.SEC.POS IN SC.SETTLE.CUST.REC<SC.SET.CUS.SEC.POS.KEY,1> SETTING POS.FOUND ELSE
+            POS.FOUND = 0
+        END
+
+        IF POS.FOUND THEN
+            UNSETT.NOM.CR = SC.SETTLE.CUST.REC<SC.SET.CUS.UNSETT.NOM.CR,POS.FOUND>
+            UNSETT.AMT.CR = SC.SETTLE.CUST.REC<SC.SET.CUS.UNSETT.AMT.CR,POS.FOUND>
+            UNSETT.NOM.DR = SC.SETTLE.CUST.REC<SC.SET.CUS.UNSETT.NOM.DR,POS.FOUND>
+            UNSETT.AMT.DR = SC.SETTLE.CUST.REC<SC.SET.CUS.UNSETT.AMT.DR,POS.FOUND>
+            IF UNSETT.NOM.CR OR UNSETT.NOM.DR OR UNSETT.AMT.CR OR UNSETT.AMT.DR THEN
+
+                CHK.UNSETTLE.TXNS = SETTLE.CUST.ID
+                GOSUB CHECK.UNSETTLED.TRANSACTION
+
+            END     ;* CI_10020557 SE
+        END
+
+
+    REPEAT
+
+    IF UNSETTLE.TXNS THEN
+        TEXT = 'SC-UNSETTL.TXN':FM:UNSETTLE.TXNS
+        CALL STORE.OVERRIDE(CURR.NO)
+    END
+    RETURN
+*-----------------------------------------------------------------------
+CHECK.UNSETTLED.TRANSACTION:
+    BEGIN CASE
+        CASE LEFT(CHK.UNSETTLE.TXNS,6) = 'POSTSC'
+            ERR5 = ''
+            POS.TRANS.REC = ''
+            CALL F.READ('F.POSITION.TRANSFER',FIELD(CHK.UNSETTLE.TXNS,'.',1),POS.TRANS.REC,F.POSITION.TRANSFER,ERR5)
+            IF SC.SETTLE.CUST.REC<SC.SET.CUS.UNSETT.NOM.CR,POS.FOUND> AND SC.SETTLE.CUST.REC<SC.SET.CUS.UNSETT.NOM.CR,POS.FOUND> GT 0 THEN
+                UNSETTLE.TXNS = UNSETTLE.TXNS : " " : CHK.UNSETTLE.TXNS
+            END
+
+        CASE LEFT(CHK.UNSETTLE.TXNS,6) = 'SCTRSC' OR LEFT(CHK.UNSETTLE.TXNS,6) = 'DIARSC'
+            UNSETTLE.TXNS = UNSETTLE.TXNS : " " : CHK.UNSETTLE.TXNS
+
+            ** Issue an override when if the unsettled transaction is a 'transfer in' only
+        CASE LEFT(CHK.UNSETTLE.TXNS,6) = 'SECTSC'
+            SEC.TRANS.REC = ''
+            ERR6 = ''
+            CALL F.READ('F.SECURITY.TRANSFER',CHK.UNSETTLE.TXNS,SEC.TRANS.REC,F.SECURITY.TRANSFER,ERR6)
+            IF NOT(ERR6) THEN
+                TRANS.TYPE = SEC.TRANS.REC<SC.STR.TRANSACTION.TYPE>
+                TESTVAL = ''
+                GOSUB GET.SC.CR.CODES
+                LOCATE TRANS.TYPE IN SC.CR.CODE.LIST<1> SETTING YPOS THEN
+                    UNSETTLE.TXNS = UNSETTLE.TXNS : " " : CHK.UNSETTLE.TXNS
+                END
+            END
+    END CASE
+    RETURN
+*-----------------------------------------------------------------------
+CHECK.ADVISORY.CHARGE:
+*---------------------
+
+** Read the SC.ADVISORY.CHG file for the portfolio and issue
+** an override if there are any outstanding management fee
+
+    SC.ADVISORY.CHG.REC = ''
+    ERR1 = ''
+    CALL F.READ('F.SC.ADVISORY.CHG',ID.NEW,SC.ADVISORY.CHG.REC,F.SC.ADVISORY.CHG,ERR1)
+    BEGIN CASE ; * BG_100017299 S
+        CASE ERR1 NE ''
+            * NO FEE RECORD
+        CASE SC.ADVISORY.CHG.REC<SC.ADC.PROCESS.STAGE> = 'CALCULATED'
+            TEXT ='SC-MANAGEMENT.FEES.NOT.POSTED'
+            CALL STORE.OVERRIDE(CURR.NO)
+        CASE R.NEW(SC.SAM.CLOSURE.DATE) LT R.NEW(SC.SAM.ADV.LAST.RUN) AND IC.PERF.ACCRUAL = 'DAILY' AND SC.ADVISORY.CHG.REC<SC.ADC.PROCESS.STAGE> = 'POSTED'
+            TEXT ='SC-MANAGEMENT.FEES.NOT.REALISED'
+            CALL STORE.OVERRIDE(CURR.NO)
+    END CASE ; * BG_100017299 E
+
+    RETURN
+
+*-----------------------------------------------------------------------
+CHECK.SAFEKEEPING.FEE:
+*---------------------
+
+** Read the SAFEKEEP.HOLDING file for the portfolio number and issue
+** an override if there are any outstanding safekeeping fee
+
+    SAFEKEEP.HOLDING.REC = ''
+    ERR2 = ''
+    CALL F.READ('F.SAFEKEEP.HOLDING',ID.NEW,SAFEKEEP.HOLDING.REC,F.SAFEKEEP.HOLDING,ERR2)
+    BEGIN CASE ; * BG_100017299 S
+        CASE ERR2 NE ''
+            * NO FEES RECORD
+        CASE SAFEKEEP.HOLDING.REC<SC.SHD.PROCESS.STAGE> = 'CALCULATED'
+            TEXT ='SC-SAFECUSTODY.FEES.NOT.POSTED'
+            CALL STORE.OVERRIDE(CURR.NO)
+        CASE R.NEW(SC.SAM.CLOSURE.DATE) LT R.NEW(SC.SAM.SAFE.LAST.RUN) AND SC.PERF.ACCRUAL = 'DAILY' AND SAFEKEEP.HOLDING.REC<SC.SHD.PROCESS.STAGE> = 'POSTED'
+            TEXT ='SC-SAFECUSTODY.FEES.NOT.REALISED'
+            CALL STORE.OVERRIDE(CURR.NO)
+    END CASE ; * BG_100017299 E
+
+    RETURN
+
+*-----------------------------------------------------------------------
+CHECK.OUTSTANDING.CORP.ACTIONS:
+*------------------------------
+
+** Check to see if the portfolio holds any stock that is subject of a
+** Corporate Action that has not yet been completed
+
+    POS.CON.DIARY.DATE = FIELD(K.SEC.POS,'.',2):'*':ID.COMPANY
+    DIARY.DATES.REC = ''
+    ERR7 = ''
+    ERR8 = ''
+    CALL F.READ('F.DIARY.DATES', POS.CON.DIARY.DATE, DIARY.DATES.REC,F.DIARY.DATES, ERR7)
+    IF ERR7 THEN
+        RETURN
+    END
+    DIARY.ID = ''
+    DIARY.DATES.REC.COUNT = DCOUNT(DIARY.DATES.REC,FM)
+    FOR DIARY.CTR = 1 TO DIARY.DATES.REC.COUNT
+        DIARY.ID = DIARY.DATES.REC<DIARY.CTR,3>   ;*GB0101675
+        ERR8 = ''
+        ENTITLE.ID = DIARY.ID:'.':ID.NEW:'.':FIELD(K.SEC.POS,'.',3):'.':FIELD(K.SEC.POS,'.',4):'.':FIELD(K.SEC.POS,'.',7)
+        ENTITLE.REC = ''
+        CALL F.READ('F.ENTITLEMENT$NAU',ENTITLE.ID,ENTITLE.REC,F.ENTITLEMENT$NAU,ERR8)
+        IF ENTITLE.REC THEN
+            TEXT = 'SC-OUSTAND.DIARY':FM:DIARY.ID
+            CALL STORE.OVERRIDE(CURR.NO)
+        END
+    NEXT DIARY.CTR
+
+    RETURN
+
+*-----------------------------------------------------------------------
+CHECK.OUTSTANDING.ORDERS:
+*------------------------
+
+** Issue an override if there are any outstanding orders
+** against the portfolio
+
+    CUST.NO = FIELD(ID.NEW,'-',1)
+    ORD.CUST.REC = ''
+    ERR9 = ''
+    CALL F.READ('F.ORD.CUST.NO',CUST.NO,ORD.CUST.REC,F.ORD.CUST.NO$NAU,ERR9)
+
+    LOOP
+    WHILE ORD.CUST.REC<1>
+        SEC.OPEN.ORDER.REC = ''
+        ERR10 = ''
+        CALL F.READ('F.SEC.OPEN.ORDER',ORD.CUST.REC<1>, SEC.OPEN.ORDER.REC,F.SEC.OPEN.ORDER,ERR10)
+        LOCATE ID.NEW IN SEC.OPEN.ORDER.REC<SC.SOO.SECURITY.ACCNT,1> SETTING READ.POS THEN
+            TEXT = 'SC-OUSTAND.ORDER':FM:ORD.CUST.REC<1>
+            CALL STORE.OVERRIDE(CURR.NO)
+        END
+        DEL ORD.CUST.REC<1>
+    REPEAT
+
+    RETURN
+
+*-----------------------------------------------------------------------
+CHECK.UNAUTH.TRANSACTIONS:
+*-------------------------
+
+** Issue an override for all unauthorised transactions
+** belonging to the portfolio
+
+    TRN.CON.DATE.REC = ''
+    ERR11 = ''
+    CALL SC.READ.TRN.CON.DATE(K.SEC.POS,TRN.CON.DATE.REC,ERR11)
+    LOOP
+    WHILE TRN.CON.DATE.REC<1>
+        SEC.TRANS.ID = FIELD(TRN.CON.DATE.REC<1>,'.',11,12)
+        SEC.TRANS.REC = ''
+        CALL F.READ('F.SECURITY.TRANS',SEC.TRANS.ID,SEC.TRANS.REC,F.SECURITY.TRANS,ERR12)
+        IF NOT(SEC.TRANS.REC<SC.SCT.REVERSAL.DATE>) AND NOT(SEC.TRANS.REC<SC.SCT.DATE.UPDATED>) THEN          ;* CI_10022378 S/E
+            TEXT = 'SC-UNAUTH.TXN':FM:SEC.TRANS.ID
+            CALL STORE.OVERRIDE(CURR.NO)
+        END
+        DEL TRN.CON.DATE.REC<1>
+    REPEAT
+
+    RETURN
+
+*-----------------------------------------------------------------------
+GET.SC.CR.CODES:
+*---------------
+
+** Extract all the Security Credit codes into the SC.CR.CODE.LIST array
+
+    CALL GIT('F.SC.TRANS.TYPE',F.SC.TRANS.TYPE,SC.CODE.ARRAY)
+    R.SC.TRANS.TYPE = ''; ER = ''
+    LOOP
+    WHILE SC.CODE.ARRAY<1>
+        CALL CACHE.READ("F.SC.TRANS.TYPE", SC.CODE.ARRAY<1>, R.SC.TRANS.TYPE, ER)
+        CHECK.RESULT = R.SC.TRANS.TYPE<SC.TRN.SECURITY.CR.CODE>
+        IF CHECK.RESULT THEN
+            SC.CR.CODE.LIST<-1> = CHECK.RESULT
+        END
+        DEL SC.CODE.ARRAY<1>
+    REPEAT
+
+    RETURN
+
+*-----------------------------------------------------------------------
+CHECK.SAFEKEEP.CHRG.ACCT:
+*------------------------
+
+** Issue an override if Safekeeping or Management fees are to posted to
+** the Suspense account
+
+    IF NOT(R.NEW(SC.SAM.SAFEKEEP.CHRG.ACC)) AND NOT(R.NEW(SC.SAM.DEALER.BOOK)) AND R.NEW(SC.SAM.MEMO.ACCOUNT) NE 'Y' THEN
+        TEXT = 'SC-POST.FEES.SUSP'
+        CALL STORE.OVERRIDE(CURR.NO)
+    END
+
+    RETURN
+
+*-----------------------------------------------------------------------
+CHECK.ACCOUNT:
+*-------------
+
+** Issue an override if no account is been attached to the portfolio
+
+    IF NOT(R.NEW(SC.SAM.ACCOUNT.NOS)) AND NOT(R.NEW(SC.SAM.DEALER.BOOK)) AND R.NEW(SC.SAM.MEMO.ACCOUNT) NE 'Y' THEN
+        TEXT = 'SC-NO.ACC'
+        CALL STORE.OVERRIDE(CURR.NO)
+    END
+
+    RETURN
+
+*-----------------------------------------------------------------------
+CHECK.CLOSING.BALANCE:
+*---------------------
+
+** Now read the security position record for this key
+
+    R.SECURITY.POSITION = ''
+    ETEXT = ""
+    SEC.POS.KEY = K.SEC.POS
+    SP.ID = SEC.POS.KEY
+    LOCK.RECORD = 0
+    PROCESS.MAIN.SP = 0
+    GOSUB READ.SEC.POSITION
+    R.SECURITY.POSITION = SP.RECORD
+    ETEXT = READ.ERROR
+    IF ETEXT THEN   ;* Fatal error data corruption
+        TEXT = ETEXT
+        RETURN.CODE = 1
+        RETURN
+    END
+
+** Record was found successfully. Now check that the closing balance
+** is zero. If not zero then this portfolio cannot be closed therefore
+** error must be displayed
+
+    IF R.SECURITY.POSITION<SC.SCP.CLOSING.BAL.NO.NOM> AND CLOSING.BAL THEN
+        TEXT ='SC-CLOSURE.ENTERED.POSITIONS.EXIST'          
+        CALL STORE.OVERRIDE(CURR.NO)
+        CLOSING.BAL = ''
+    END
+
+    RETURN
+
+****************
+CHECK.FEE.GROUP:
+****************
+
+    SAFE.GROUP = R.NEW(SC.SAM.SAFE.GROUP.PORT)
+    ADV.GROUP = R.NEW(SC.SAM.ADV.GROUP.PORT)
+
+    IF SAFE.GROUP AND ADV.GROUP THEN
+        FEE.GROUPS = SAFE.GROUP:' and ':ADV.GROUP
+    END ELSE
+        IF SAFE.GROUP THEN
+            FEE.GROUPS = SAFE.GROUP
+        END
+        ELSE
+        FEE.GROUPS = ADV.GROUP
+    END
+    END
+
+    IF FEE.GROUPS THEN
+        TEXT = 'SC.SAM.PORT.FEE.GROUP':FM:FEE.GROUPS
+        CALL STORE.OVERRIDE(CURR.NO)
+    END
+
+    RETURN
+
+*-----------------------------------------------------------------------
+INITIALISE:
+*----------
+
+    SC.CODE.ARRAY = ''
+    SC.CR.CODE.LIST = ''
+    CURR.NO = OVERRIDE.NO
+
+    UNSETT.NOM.CR = ''
+    UNSETT.NOM.DR = ''
+    UNSETT.AMT.CR = ''
+    UNSETT.AMT.DR = ''
+
+    F.SC.ADVISORY.CHG = ''
+    CALL OPF('F.SC.ADVISORY.CHG',F.SC.ADVISORY.CHG)
+
+    F.SAFEKEEP.HOLDING = ''
+    CALL OPF('F.SAFEKEEP.HOLDING',F.SAFEKEEP.HOLDING)
+
+    F.POSITION.TRANSFER = ''
+    CALL OPF('F.POSITION.TRANSFER', F.POSITION.TRANSFER)
+
+    F.SECURITY.TRANSFER = ''
+    CALL OPF('F.SECURITY.TRANSFER', F.SECURITY.TRANSFER)
+
+    F.SC.TRANS.TYPE = ''
+    CALL OPF('F.SC.TRANS.TYPE', F.SC.TRANS.TYPE)
+
+    F.DIARY.DATES = ''
+    CALL OPF('F.DIARY.DATES', F.DIARY.DATES)
+
+    F.DIARY = ''
+    CALL OPF('F.DIARY', F.DIARY)
+
+    F.ENTITLEMENT$NAU = ''
+    CALL OPF('F.ENTITLEMENT$NAU', F.ENTITLEMENT$NAU)
+
+    F.ORD.CUST.NO = ''
+    CALL OPF('F.ORD.CUST.NO',F.ORD.CUST.NO)
+
+    F.TRN.CON.DATE = ''
+    CALL OPF('F.TRN.CON.DATE', F.TRN.CON.DATE)
+
+    F.SECURITY.TRANS = ''
+    CALL OPF('F.SECURITY.TRANS', F.SECURITY.TRANS)
+
+    F.DIARY$NAU = ''
+    CALL OPF('F.DIARY$NAU', F.DIARY$NAU)
+
+    F.SECURITY.POSITION = ''
+    CALL OPF('F.SECURITY.POSITION', F.SECURITY.POSITION)
+
+    FN.SC.SETTLE.CUST = 'F.SC.SETTLE.CUST'
+    F.SC.SETTLE.CUST = ''
+    CALL OPF(FN.SC.SETTLE.CUST,F.SC.SETTLE.CUST)
+
+    FN.SAFECUSTODY.VALUES = 'F.SAFECUSTODY.VALUES' ; *BG_100017299 S
+    F.SAFECUSTODY.VALUES = ''
+    CALL OPF(FN.SAFECUSTODY.VALUES,F.SAFECUSTODY.VALUES)
+
+    R.SCV = '' ; ER = ''
+    CALL EB.READ.PARAMETER('F.SAFECUSTODY.VALUES','N','',R.SCV,'',F.SAFECUSTODY.VALUES,ER)
+    CHARGE.TYPE = 'IC'
+    IC.PERF.ACCRUAL = ''
+    LOCATE CHARGE.TYPE IN R.SCV<SC.SCV.CHARGE.TYPE,1> SETTING CHARGE.POS THEN
+        IC.PERF.ACCRUAL = R.SCV<SC.SCV.PERFORM.ACCRUAL,CHARGE.POS>
+    END
+    CHARGE.TYPE = 'SC'
+    SC.PERF.ACCRUAL = ''
+    LOCATE CHARGE.TYPE IN R.SCV<SC.SCV.CHARGE.TYPE,1> SETTING CHARGE.POS THEN
+        SC.PERF.ACCRUAL = R.SCV<SC.SCV.PERFORM.ACCRUAL,CHARGE.POS>
+    END ; *BG_100017299 E
+
+
+    RETURN
+*-------------------------------------------------------------------------------------------------------------------
+********************
+READ.SEC.POSITION:
+********************
+
+    REV1 = ''
+    REV2 = ''
+    REV3 = ''
+    REV4 = ''
+    READ.ERROR = ''
+    SP.RECORD = ''
+    SP.RECORD.ORG = ''
+
+    CALL SC.READ.POSITION(SP.ID,LOCK.RECORD,PROCESS.MAIN.SP,REV1,REV2,SP.RECORD,SP.RECORD.ORG,READ.ERROR,REV3,REV4)
+
+    RETURN
+*----------------------------------------------------------------------------------------------------------------------
+    END

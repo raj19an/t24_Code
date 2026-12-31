@@ -1,0 +1,589 @@
+*
+*-----------------------------------------------------------------------------
+* <Rating>1833</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE ACCOUNT.LOCKED.UPDATE(TYPE, MAT LOCK.REC,REV.IND,UPD.FLAG,OVER.MSG)
+*
+*************************************************************************
+*                                                                       *
+*  Routine     :  ACCOUNT.LOCKED.UPDATE                                 *
+*                                                                       *
+*************************************************************************
+*                                                                       *
+*  Description : This routine will update the Account record when an    *
+*                entry is being authorised in AC.LOCKED.EVENTS          *
+*                                                                       *
+*                                                                       *
+*                                                                       *
+*************************************************************************
+*                                                                       *
+*  Modifications :                                                      *
+*                                                                       *
+* 17/10/02 - BG_100002327                                               *
+*            Introduce Cash Pool check while setting up locked events   *
+*
+* 23/08/04 - CI_10022449
+*            EOD crash in FILE.TIDY.UP in batch job SOD.LOCKED.DELETE,FATAL ERROR IN CDT.
+*            The EXIT condition is not in proper place.Hence changes made to rectify this.
+*
+* 23/05/06 - CI_10041312
+*            Date not present in the override raised while inputting AC.LOCKED.EVENTS
+*            Hence added the FROM.DATE to the override message.
+*
+* 20/06/06 - EN_10002965
+*            Modified to pass zero to AVAIL.LCOKED.CHECK as the overdraft
+*            amount to be used for overdraft checking.
+*
+* 10/07/09 - EN_10004199
+*            Locked amount checking using Limit
+*            If LOCKED.WITH.LIMIT is set either at Account.Parameter,Acct.Group.condition
+*            or Account level, then use limit for locked amount checking. *
+* 17/08/09 - BG_100024900
+*            For Locked amount checking to pass the shortfall from Working Balance
+*            onto the future cash flows and not the Actual Balance.
+* 26/08/09 - BG_100025004
+*            If lock amount checking is using Limit, then if Limit is expired use Limit available if > 0.
+*
+* 17/02/10 -  DEFECT 20258
+*           AC.LOCKED.EVENTS application maintain the Locked account record
+*           record until reach the JOURNAL.UPDATE.
+*
+* 11/02/10 - Task 21555 // SAR-2009-04-21-0009
+*            An option to set which movement that has not updated the Available Balance
+*            should be included in the Locked amount checking.
+*
+* 25/06/10 - Task 61674
+*            System allows to input AC.LOCKED.EVENTS for accounts which are
+*            closed in SOD (normal closure) without raising an override.
+*
+* 20/10/10 - DEFECT 96497/ CI_10071688
+*            The LOCKED.AMOUNT in ACCOUNT application is updated correctly
+*            when there is multiple AC.LOCKED.EVENTS.
+*
+* 18/11/10 - DEFECT 108168 / CI_10072010
+*            The future dated AC.LOCKED.EVENTS are deleted in COB. This
+*            is corrected.
+*
+* 25/11/10 - Task 84417 // DEFECT 82923
+*            Add LIMIT.ADM.EXTN.DATE as an argument to AC.GET.ONLINE.LIMIT routine.
+*
+* 23/05/11 - Enhancement - 182581 / Task- 191536
+*            Moving Balances to ECB from Account Balance Fields.
+*
+* 06/06/11 - ENHANCEMENT 182577 / TASK 191523
+*		     Moving Balances from ACCOUNT to ECB
+*    		 Moving Cashflow Management Fields to ECB
+*************************************************************************
+*
+******************
+*  Insert Files.
+******************
+*
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.AC.LOCKED.EVENTS
+    $INSERT I_F.ACCOUNT
+    $INSERT I_AVAIL.CASH.POOL.COMMON
+    $INSERT I_F.POSTING.RESTRICT
+    $INSERT I_AccountService_AvailableBalanceDetails
+    $INSERT I_AccountService_WorkingBalance
+*
+*************************************************************************
+*
+*************
+MAIN.PROCESS:
+*============
+*
+    GOSUB INITIALISATION
+*
+    GOSUB UPDATE.DATES
+
+    IF E THEN
+        GOSUB MAIN.PROCESS.EXIT
+        RETURN
+    END
+
+    BEGIN CASE
+
+        CASE TYPE = 'DEL'
+            IF REV.IND THEN
+                * If deleting a reversal, we want to see the effect of the record deleted
+                * then add the record again to see the overrides
+                GOSUB DELETE.LOCKED.AMOUNT
+                GOSUB ADD.LOCKED.AMOUNT
+            END ELSE
+                GOSUB DELETE.LOCKED.AMOUNT
+            END
+        CASE TYPE = 'REV'
+            GOSUB DELETE.LOCKED.AMOUNT
+
+        CASE TYPE = 'ADD'
+            GOSUB ADD.LOCKED.AMOUNT
+
+        CASE TYPE = 'CHG'
+
+            * If changing an authorised record, delete the authorised record
+            * the process the new input
+
+            * Save the R.NEW record as it is the incoming data
+            MAT SAVE.LOCK.REC = MAT LOCK.REC
+
+            * Retrieve the authorised record and process the deletion
+
+            CALL F.MATREAD(FN.AC.LOCKED.EVENTS,ID.NEW,MAT LOCK.REC,AC.LCK.AUDIT.DATE.TIME,F.AC.LOCKED.EVENTS,E)
+
+            IF E = "" THEN
+                GOSUB UPDATE.DATES
+                GOSUB DELETE.LOCKED.AMOUNT
+                DELETED.RECORD = "1"
+            END
+            * Now set the record to R.NEW and process with the new addition
+            MAT LOCK.REC = MAT SAVE.LOCK.REC
+            GOSUB UPDATE.DATES
+
+            GOSUB ADD.LOCKED.AMOUNT
+    END CASE
+
+* Only write the record to Account file if authorised record.. the UPD.FLAG is set
+
+    IF UPD.FLAG THEN
+        CALL F.MATWRITE(FN.ACCOUNT,ACC.ID,MAT R.ACCOUNT, AC.AUDIT.DATE.TIME)
+    END ELSE
+        GOSUB MAIN.PROCESS.EXIT
+    END
+    RETURN
+
+MAIN.PROCESS.EXIT:
+    CALL F.RELEASE('F.ACCOUNT',ACC.ID,F.ACCOUNT)
+*
+    RETURN
+*
+*************************************************************************
+INITIALISATION:
+*==============
+*
+*First open all files here*
+*-------------------------*
+*
+
+    F.ACCOUNT=""
+    FN.ACCOUNT = "F.ACCOUNT"
+    CALL OPF(FN.ACCOUNT,F.ACCOUNT)
+    F.ACCT.GROUP.CONDITION=""
+    FN.ACCT.GROUP.CONDITION="F.ACCT.GROUP.CONDITION"
+    CALL OPF(FN.ACCT.GROUP.CONDITION,F.ACCT.GROUP.CONDITION)
+
+
+    F.AC.LOCKED.EVENTS = ""
+    FN.AC.LOCKED.EVENTS = "F.AC.LOCKED.EVENTS"
+    CALL OPF(FN.AC.LOCKED.EVENTS,F.AC.LOCKED.EVENTS)
+
+
+* Initalise Variable
+    OVER.MSG = ""
+*
+*Initialise all variables here*
+*-----------------------------*
+*
+    DIM R.ACCOUNT(AC.AUDIT.DATE.TIME)
+    MAT R.ACCOUNT = ""
+
+    DIM SAVE.LOCK.REC(AC.LCK.AUDIT.DATE.TIME)
+    MAT SAVE.LOCK.REC = ""
+
+    POS = ""
+    DTE.POS = ""
+    DEL.POS = ""
+    END.POS = ""
+
+    LCK.FROM.DATE = ""
+    LCK.TO.DATE = ""
+    LCK.LOCKED.AMOUNT = ""
+    ACCT.FROM.DATE = ""
+    ACCT.TO.DATE = ""
+    ACCT.LOCKED.AMOUNT = ""
+    RETRY = ""
+    DELETED.RECORD = ""
+
+    ACCT.ARRAY = ""
+    ACCT.REC.ARRAY = ""
+    POOL.ARRAY = ""
+
+    RETURN
+
+*************************************************************************
+UPDATE.DATES:
+*============
+    ACC.ID= LOCK.REC(AC.LCK.ACCOUNT.NUMBER)
+    IF ACC.ID = "" THEN
+        RETURN
+    END
+
+    LCK.FROM.DATE = LOCK.REC(AC.LCK.FROM.DATE)
+    LCK.TO.DATE = ""
+    LCK.LOCKED.AMOUNT = LOCK.REC(AC.LCK.LOCKED.AMOUNT)
+
+    ACCT.FROM.DATE = ""
+    ACCT.TO.DATE = ""
+    ACCT.LOCKED.AMOUNT = ""
+
+    IF TYPE <> 'CHG' THEN
+        CALL F.MATREADU(FN.ACCOUNT,ACC.ID,MAT R.ACCOUNT,AC.AUDIT.DATE.TIME,F.ACCOUNT,E,RETRY)
+        IF E THEN
+            RETURN
+        END
+        * ACCOUNT SERVICE FOR CASH POOL
+        AC.AVAIL.BAL.DET=''
+        CALL AccountService.getAvailableBalanceDetails(ACC.ID,AC.AVAIL.BAL.DET,RESPONSE)
+
+    END ELSE
+        IF NOT(DELETED.RECORD) THEN
+            CALL F.MATREADU(FN.ACCOUNT,ACC.ID,MAT R.ACCOUNT,AC.AUDIT.DATE.TIME,F.ACCOUNT,E,RETRY)
+            IF E THEN
+                RETURN
+            END
+            * ACCOUNT SERVICE FOR CASH POOL
+            AC.AVAIL.BAL.DET=''
+            CALL AccountService.getAvailableBalanceDetails(ACC.ID,AC.AVAIL.BAL.DET,RESPONSE)
+        END
+    END
+
+
+    ACCT.FROM.DATE = R.ACCOUNT(AC.FROM.DATE)
+    ACCT.LOCKED.AMOUNT = R.ACCOUNT(AC.LOCKED.AMOUNT)
+
+    CNT.ACT = DCOUNT(ACCT.FROM.DATE,@VM)
+    IF LOCK.REC(AC.LCK.TO.DATE) = "" THEN
+        IF ACCT.FROM.DATE<1,CNT.ACT> THEN
+            LCK.TO.DATE = ACCT.FROM.DATE<1,CNT.ACT>
+        END ELSE
+            LCK.TO.DATE = LCK.FROM.DATE
+        END
+    END ELSE
+        LCK.TO.DATE = LOCK.REC(AC.LCK.TO.DATE)
+    END
+
+    RETURN
+
+*************************************************************************
+DELETE.LOCKED.AMOUNT:
+*====================
+* Update the corresponding amount with the deletion of the locked amount
+    LOCATE LCK.FROM.DATE IN ACCT.FROM.DATE<1,1> BY 'AL' SETTING POS THEN
+        IF ACCT.LOCKED.AMOUNT<1,POS> THEN
+            ACCT.LOCKED.AMOUNT<1,POS> -= LCK.LOCKED.AMOUNT
+            * If the amount at the from date is 0 then remove it
+            IF POS = 1 THEN
+                IF ACCT.LOCKED.AMOUNT<1,POS> = 0 THEN
+                    DEL ACCT.LOCKED.AMOUNT<1,POS>
+                    DEL ACCT.FROM.DATE<1,POS>
+                    POS = POS-1
+                END
+            END ELSE
+                IF ACCT.LOCKED.AMOUNT<1,POS> = 0  AND ACCT.LOCKED.AMOUNT<1,POS-1> = 0 THEN
+                    DEL ACCT.LOCKED.AMOUNT<1,POS>
+                    DEL ACCT.FROM.DATE<1,POS>
+                    POS = POS-1
+                END
+            END
+        END
+
+        * Now update the rest of the ladder until the maturity date
+        CNT.DTE = DCOUNT(ACCT.FROM.DATE,@VM)
+        IF CNT.DTE >= POS +1 THEN
+            FOR J = POS+1 TO CNT.DTE
+                IF ACCT.FROM.DATE<1,J> <= LCK.TO.DATE THEN
+                    IF ACCT.LOCKED.AMOUNT<1,J> THEN
+                        ACCT.LOCKED.AMOUNT<1,J> -= LCK.LOCKED.AMOUNT
+                    END
+                END
+            NEXT J
+        END
+
+        * Get the maturity date + 1 day
+        MAT.DATE = LCK.TO.DATE
+        CALL CDT('',MAT.DATE,'+':1:'C')
+
+        LOCATE MAT.DATE IN ACCT.FROM.DATE<1,1> BY 'AL' SETTING DEL.POS THEN
+            * If left with the maturity date then delete it
+            GOSUB DELETE.DATE.FROM.LADDER
+        END
+
+        LOCATE LCK.FROM.DATE IN ACCT.FROM.DATE<1,1> BY 'AL' SETTING DEL.POS THEN
+
+            GOSUB DELETE.DATE.FROM.LADDER
+        END
+
+        R.ACCOUNT(AC.FROM.DATE) = ""
+        R.ACCOUNT(AC.LOCKED.AMOUNT) = ""
+
+        R.ACCOUNT(AC.FROM.DATE) = ACCT.FROM.DATE
+        R.ACCOUNT(AC.LOCKED.AMOUNT) = ACCT.LOCKED.AMOUNT
+
+        RETURN
+*************************************************************************
+DELETE.DATE.FROM.LADDER:
+        *=======================
+        *Deletes the date in DEL.POS in account if it is ZERO or having two consecutive same locked amount
+
+        IF DEL.POS = 1 THEN
+            IF ACCT.LOCKED.AMOUNT<1,DEL.POS> = "" OR ACCT.LOCKED.AMOUNT<1,DEL.POS> = 0 THEN
+                DEL ACCT.LOCKED.AMOUNT<1,DEL.POS>
+                DEL ACCT.FROM.DATE<1,DEL.POS>
+            END
+        END ELSE
+
+            IF ACCT.LOCKED.AMOUNT<1,DEL.POS> = ACCT.LOCKED.AMOUNT<1,DEL.POS-1> THEN
+                DEL ACCT.LOCKED.AMOUNT<1,DEL.POS>
+                DEL ACCT.FROM.DATE<1,DEL.POS>
+            END
+            IF ACCT.LOCKED.AMOUNT<1,DEL.POS-1> = 0 OR ACCT.LOCKED.AMOUNT<1,DEL.POS-1> = "" THEN
+                IF ACCT.LOCKED.AMOUNT<1,DEL.POS> = 0 THEN
+                    DEL ACCT.LOCKED.AMOUNT<1,DEL.POS>
+                    DEL ACCT.FROM.DATE<1,DEL.POS>
+                END
+            END
+        END
+
+        RETURN
+
+
+**************************************************************************
+
+ADD.LOCKED.AMOUNT:
+        *=================
+        * Update the corresponding amount with the locked events
+
+        LOCATE LCK.FROM.DATE IN ACCT.FROM.DATE<1,1> BY 'AL' SETTING DTE.POS THEN
+            ACCT.LOCKED.AMOUNT<1,DTE.POS> += LCK.LOCKED.AMOUNT
+        END ELSE
+            AMT = ""
+            IF DTE.POS > 1 THEN
+                AMT = ACCT.LOCKED.AMOUNT<1,DTE.POS-1> + LCK.LOCKED.AMOUNT
+            END ELSE
+                AMT = LCK.LOCKED.AMOUNT
+            END
+            ACCT.FROM.DATE = INSERT(ACCT.FROM.DATE,0,DTE.POS,0,LCK.FROM.DATE)
+            ACCT.LOCKED.AMOUNT = INSERT(ACCT.LOCKED.AMOUNT,0,DTE.POS,0,AMT)
+        END
+
+        * Now update the ladder until the locked maturity date
+        CNT.DTE = DCOUNT(ACCT.FROM.DATE,@VM)
+        IF CNT.DTE >= (DTE.POS + 1) THEN
+            FOR I = DTE.POS+1 TO CNT.DTE
+                IF ACCT.FROM.DATE<1,I> <= LCK.TO.DATE THEN
+                    ACCT.LOCKED.AMOUNT<1,I> += LCK.LOCKED.AMOUNT
+                END
+            NEXT I
+        END
+
+        * Create the extra ladder only if there is a Locked maturity date
+        IF LOCK.REC(AC.LCK.TO.DATE) <> "" THEN
+            * Maturity date + 1 day
+            MAT.DATE = LCK.TO.DATE
+            CALL CDT('',MAT.DATE,'+':1:'C')
+
+            LOCATE MAT.DATE IN ACCT.FROM.DATE<1,1> BY 'AL' SETTING END.POS ELSE     ;* BG_100002327
+                AMOUNT = ACCT.LOCKED.AMOUNT<1,END.POS-1> - LCK.LOCKED.AMOUNT
+                ACCT.FROM.DATE = INSERT(ACCT.FROM.DATE,0,END.POS,0,MAT.DATE)        ;* BG_100002327
+                ACCT.LOCKED.AMOUNT = INSERT(ACCT.LOCKED.AMOUNT,0,END.POS,0,AMOUNT)
+
+            END
+        END
+
+        R.ACCOUNT(AC.FROM.DATE) = ""
+        R.ACCOUNT(AC.LOCKED.AMOUNT) = ""
+
+        R.ACCOUNT(AC.FROM.DATE) = ACCT.FROM.DATE
+        R.ACCOUNT(AC.LOCKED.AMOUNT) = ACCT.LOCKED.AMOUNT
+
+        * If unauthorised record the record display overrides
+        IF NOT(UPD.FLAG) THEN
+            GOSUB PROCESS.OVERRIDE
+            GOSUB ACCOUNT.CLOSURE.OVERRIDE
+
+            * Removed the test on credit check, so this section of code is
+            * always executed
+            IF R.ACCOUNT(AC.SB.GROUP.ID) THEN
+                * Save the record to a common variable
+                MATBUILD POOL.ACCOUNT FROM R.ACCOUNT
+
+                POOL.ACCOUNT = LOWER(POOL.ACCOUNT)
+                LOCATE ACC.ID IN ACCT.ARRAY<1> BY 'AL' SETTING POS THEN
+                    ACT.REC.ARRAY<POS> = POOL.ACCOUNT
+                END ELSE
+                    ACCT.ARRAY = INSERT(ACCT.ARRAY,POS,0,0,ACC.ID )
+                    ACCT.REC.ARRAY = INSERT(ACCT.REC.ARRAY,POS,0,0,POOL.ACCOUNT)
+                END
+
+                * Now build pool array
+                OVER.MSG = ""
+                STMT.POS.ARRAY=""
+                POOL.ARRAY<1,1>= R.ACCOUNT(AC.SB.GROUP.ID)
+                POOL.ARRAY<1,2>= ACC.ID
+                POOL.ARRAY<1,3>= LCK.FROM.DATE
+                POOL.ARRAY<1,4>= 0          ;* transaction amount
+                POOL.ARRAY<1,5>= 1
+
+                *Building an Pool array
+                CALL AVAIL.CASH.POOL.ACCUM(POOL.ARRAY, STMT.POS.ARRAY, OVER.MSG)
+
+            END
+        END
+
+        RETURN
+
+*************************************************************************
+PROCESS.OVERRIDE:
+        *================
+        YLOCKED.DETAILS = ''
+        ACCT.KEY=R.ACCOUNT(AC.CONDITION.GROUP):R.ACCOUNT(AC.CURRENCY)
+
+        ACCT.ER=""
+        CALL F.READ(FN.ACCT.GROUP.CONDITION,ACCT.KEY,R.ACCT.GRP.COND,F.ACCT.GROUP.CONDITION,ACCT.ER)
+
+        LOCKED.WITH.LIMIT = ""
+        AVAIL.CHECK = ""
+        R.ACCT.GROUP.CONDITION = ""
+        AVAIL.BAL.UPD = ""
+        LOCK.INC.MVMT = ""
+        CALL GET.CREDIT.CHECK(AVAIL.CHECK, LOCKED.WITH.LIMIT,MAT R.ACCOUNT, R.ACCT.GROUP.CONDITION,AVAIL.BAL.UPD,LOCK.INC.MVMT)
+
+        *get balance using service routine.
+        accountKey = ACC.ID
+        response.Details = ''
+        workingBal = ''
+        CALL AccountService.getWorkingBalance(accountKey, workingBal, response.Details)
+        *
+        YCOMP.BAL = workingBal<Balance.workingBal>
+
+        OVERDRAFT.CHECK = @FALSE
+        BEGIN CASE
+            CASE AVAIL.CHECK = "WORKING" OR AVAIL.CHECK = "AVAILWORK"
+                OVERDRAFT.CHECK = @TRUE
+            CASE AVAIL.CHECK = "FORWARD" OR AVAIL.CHECK = "AVAILFWD"
+                OVERDRAFT.CHECK = @TRUE
+                LOCATE TODAY IN AC.AVAIL.BAL.DET<AvailableBalanceDetails.availableDate> BY "AR" SETTING TODAY.POS THEN
+                    FORWARD.MVMTS = AC.AVAIL.BAL.DET<AvailableBalanceDetails.forwardMvmts, TODAY.POS>
+                    YCOMP.BAL += FORWARD.MVMTS
+                END
+        END CASE
+
+        IF OVERDRAFT.CHECK THEN
+            MAX.LOCKED = MAXIMUM(R.ACCOUNT(AC.LOCKED.AMOUNT))
+            IF MAX.LOCKED THEN
+
+                WORST.LOCKED.DATE = ""
+                LOCATE MAX.LOCKED IN R.ACCOUNT(AC.LOCKED.AMOUNT)<1,1> SETTING BAL.POS THEN
+                    WORST.LOCKED.DATE = R.ACCOUNT(AC.FROM.DATE)<1,BAL.POS>
+                END
+            END ELSE
+                RETURN
+            END
+            IF LOCKED.WITH.LIMIT THEN
+                LIMIT.AMT = ''
+                LIMIT.EXPIRY = ''
+                LIMIT.ADM.EXTN.DATE = ''
+                * Passing the WORST.LOCKED.DATE here will impact on the calculation of the Online limit if one of the
+                * Accounts under that Limit has CREDIT.CHECK beginning with 'AVAIL'. In that case, balance on the worst locked
+                * date will be picked instead of today's Available Balance to calculate the Online limit
+
+                CALL AC.GET.ONLINE.LIMIT(ACC.ID, MAT R.ACCOUNT, WORST.LOCKED.DATE,LIMIT.AMT,LIMIT.EXPIRY,LIMIT.ADM.EXTN.DATE)
+
+                IF  LIMIT.EXPIRY < TODAY THEN
+                    *This needs to be reviewed, if expired it should take the worst case scenario, i.e, take only a/cs with -ve balance and
+                    *ignoring the online.limit and a/cs with credit balance.
+                    * Here it is taking the limit available if -ve.
+                    IF LIMIT.AMT > 0 THEN
+                        LIMIT.AMT = 0
+                    END
+                END
+
+
+                YCOMP.BAL += LIMIT.AMT      ;* Limit Available
+            END
+
+            MSG = ""
+            IF YCOMP.BAL < MAX.LOCKED THEN
+                YLOCKED.DETAILS<1> = YCOMP.BAL - MAX.LOCKED
+                YLOCKED.DETAILS<2> =  WORST.LOCKED.DATE
+                IF LOCKED.WITH.LIMIT  THEN
+                    MSG = "ACCT.BAL.LT.LOCKED.LIMIT"  ;* This new override may be changed by the User, specific processing for Locked event input
+                END ELSE
+                    MSG = "ACCT.BAL.LT.LOCKED"
+                END
+                MSG<2> = ACC.ID
+                MSG<3> = R.ACCOUNT(AC.CURRENCY)
+                MSG<4> = YCOMP.BAL
+                MSG<5> = ABS(MAX.LOCKED)
+                MSG<6> = LCK.FROM.DATE
+                GOSUB FORMAT.MSG
+            END
+        END
+        * Now tests whether there is an available funds ladder.
+        AVAIL.MSG = ""
+        IF AC.AVAIL.BAL.DET<AvailableBalanceDetails.availableDate> THEN
+            AVAIL.BAL<1>=AC.AVAIL.BAL.DET<AvailableBalanceDetails.availableBal> ;* Avail.Bal
+            AVAIL.BAL<2>=AC.AVAIL.BAL.DET<AvailableBalanceDetails.openAvailableBal> ;* insert open balance as second value to pass
+            AVAIL.DATE=AC.AVAIL.BAL.DET<AvailableBalanceDetails.availableDate>
+            CALL AVAIL.LOCKED.CHECK(ACC.ID,LOCKED.WITH.LIMIT,LCK.FROM.DATE,AVAIL.DATE,AVAIL.BAL,ACCT.FROM.DATE,ACCT.LOCKED.AMOUNT,'',YLOCKED.DETAILS,MAT R.ACCOUNT, AVAIL.MSG)
+            IF AVAIL.MSG THEN
+                IF NOT(OVER.MSG) THEN
+                    OVER.MSG = AVAIL.MSG
+                END ELSE
+                    OVER.MSG = OVER.MSG:@FM:AVAIL.MSG
+                END
+            END
+        END
+
+        RETURN
+************************************************************************
+ACCOUNT.CLOSURE.OVERRIDE:
+        *========================
+        *If ACCOUNT marked for closure, raising an override "Automatic Closing"
+        *while committing AC.LOCKED.EVENTS record for that account
+
+        IF R.ACCOUNT(AC.POSTING.RESTRICT) THEN
+            POSTING.RESTRICT.ID = R.ACCOUNT(AC.POSTING.RESTRICT)
+            IF POSTING.RESTRICT.ID GE 90 AND POSTING.RESTRICT.ID LE 99 THEN         ;*For automatic closing
+                ER = '' ; R.POSTING.RESTRICT = ''
+                CALL CACHE.READ('F.POSTING.RESTRICT',POSTING.RESTRICT.ID,R.POSTING.RESTRICT,ER)
+                IF R.POSTING.RESTRICT THEN
+                    MSG = ''
+                    MSG = "POSTING.RESTRICT"
+                    MSG<2> = ACC.ID
+                    IF LNGG THEN
+                        MSG<2> := VM : R.POSTING.RESTRICT<AC.POS.DESCRIPTION,LNGG>
+                    END ELSE
+                        MSG<2> := VM : R.POSTING.RESTRICT<AC.POS.DESCRIPTION,1>
+                    END
+                    GOSUB FORMAT.MSG
+                END
+            END
+        END
+
+        RETURN
+*************************************************************************
+FORMAT.MSG:
+        *==========
+        MSG = LOWER(MSG)
+        IF NOT(OVER.MSG) THEN
+            OVER.MSG = MSG
+        END ELSE
+            OVER.MSG = OVER.MSG:@FM:MSG
+        END
+
+        RETURN
+*************************************************************************
+FATAL.ERROR:
+        *===========
+        *
+        TEXT = ETEXT
+        CALL FATAL.ERROR("PD.CALC.LIMIT.AMOUNT")
+        *
+        RETURN
+        *
+*************************************************************************
+        *
+    END
+

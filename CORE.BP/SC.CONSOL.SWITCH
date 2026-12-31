@@ -1,0 +1,475 @@
+* Version 18 22/05/01  GLOBUS Release No. 200512 09/12/05
+*-----------------------------------------------------------------------------
+* <Rating>1615</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE SC.CONSOL.SWITCH(YTRP.ID)
+*
+*-----------------------------------------------------------------
+*                       UPDATES
+* when    who       what
+*
+* PIF GB9300859; Added MATURITY.DATE to YREC.CON array (pete May 1993).
+* PIF GB9301137; Corrected bug whereby the conditional statement setting
+* YREM.FLG was testing for NOT(SC.TRP.DISCOUNT.ACCRUED).
+*
+* 19/08/97 - GB9700959
+*            If the consol key in the SC.TRADING.POSITION file is being
+*            blanked out write this consol key to the RE.OLD.CONSOL.KEY
+*            file before doing so.
+* 18/02/98 - GB*
+*            Change accrual category for BdC
+*
+* 24/09/02 - EN_10001237
+*            As part of multi threading process of the batch job
+*           'SC.CONSOL.SWITCH', this routine has been modified and
+*            rewritten. The arugument for this routine is the Record ID
+*            of the file 'SC.TRADING.POSITION.'
+* 22/11/02 - CI_10004844
+*          - Included the insert of STANDARD.SELECTION & DAO
+*
+*
+* 16/05/05 - EN_10002507
+*            SC Phase II non stop processing.
+*
+* 07/09/05 - EN_10002657
+*            Changes in SC to handle CCY position mismatch
+*
+* 14/10/05 - CI_10035655
+*            Double entries for accrual switch
+*
+* 28/10/05 - CI_10036027
+*            For Consol switch entries the AMOUNT.LCY is
+*            populated as 0
+*
+* 14/10/06 - EN_10003043
+*            1) Update STATIC.CHANGE.TODAY for generic static change.
+*            2) Remove sign change process as it is handled in Core.
+*
+* 15/06/07 - CI_10049799
+*            As per the discussion CD.PARAMETER is not core, That was developed
+*            for local development,Code with discription "Intermediary category
+*            for BdC" removed from SC.CONSOL.SWITCH .
+*
+* 11/10/07 - BG_100015414
+*            Code to remove SC.TRADING.POSITION from LINK file has been removed.
+*
+* 08/09/08 - CI_10057642 - dadkinson@temenos.com
+*            HD0822647 - VOJO - Vojvodanska Bank
+*            COB crash in batch SC.BATCH.APP in job SC.CONSOL.SWITCH
+*            (Assign V to Common variable TRAD.POS.V before Accounting call)
+*
+* 29/09/08 - CI_10057979
+*            Populating interest rate field in STATIC.CHANGE.TODAY
+*            record.
+*
+* 19/10/09 - 5872: Code RELEASE statements to address locking issues
+*            dadkinson@temenos.com
+*
+* 02/06/10 - Enhancement - 24470
+*            Fx Reval Processing
+*
+* 12/08/10 - DEFECT - 70146
+*            Interest Rate defined for corresponding accrual period is
+*            wrongly picked from Security.Master, which leads to
+*            incorrect updation of ECB file and CAL key .
+*
+* 29/04/11 - DEFECT 175163 TASK:200934
+*            Sold out Dealer book position still appearing in CRB report
+*
+* 22/11/11 - DEFECT-311316 TASK-312502
+*            When ACCRUAL.START.DATE does not exactly match with RATE.CHANGE.DATE in SECURITY.MASTER,
+*            the rate is picked from the first multi value set .
+*
+*-----------------------------------------------------------------
+*
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.SC.TRADING.POSITION
+    $INSERT I_F.SC.TRADE.POS.HISTORY
+    $INSERT I_F.USER
+    $INSERT I_F.DATES
+    $INSERT I_F.SECURITY.MASTER
+    $INSERT I_F.SEC.ACC.MASTER
+    $INSERT I_F.RE.OLD.CONSOL.KEY
+    $INSERT I_SC.CONSOL.SWITCH.COMMON
+    $INSERT I_F.STANDARD.SELECTION      ;* CI_10004844
+    $INSERT I_F.DEPT.ACCT.OFFICER       ;* CI_10004844
+    $INSERT I_F.STMT.ENTRY
+    $INSERT I_F.STATIC.CHANGE.TODAY
+    $INSERT I_F.EB.CONTRACT.BALANCES
+*
+*-------------------------------------------------------------------------
+
+    GOSUB INITIALISE
+    IF CONSOL.KEY THEN        ;* Process only if there is a ECB record (with CAL key).
+        GOSUB PROCESS
+    END
+
+    RETURN
+
+************
+INITIALISE:
+************
+
+    YREM.FLG = ''
+    OPENING.ACCRUAL = 0 ; OPENING.POSITION = 0
+    CLOSING.ACCRUAL = 0 ; CLOSING.POSITION = 0
+
+    DIM YR.SC.TRADING.POSITION(SC.TRP.FX.REVAL.LCY)
+
+    DIM YR.SECURITY.MASTER(SC.SCM.AUDIT.DATE.TIME)
+
+    DIM YR.SEC.ACC.MASTER(SC.SAM.AUDIT.DATE.TIME)
+
+    ONLINE.SESSION.DATE = ''
+    CALL SC.GET.SYSTEM.STATUS('','','',ONLINE.SESSION.DATE,'','')
+
+    PRODUCT.CAT = '22999'
+    VALUE.DATE = TODAY
+    R.ACCT.PASSED = ''   ;  R.STATIC = ''
+
+    R.CONTRACT.BALANCES = ''   ;  ERR = ''
+    CALL F.READ(FN.EB.CONTRACT.BALANCES,YTRP.ID,R.CONTRACT.BALANCES,F.EB.CONTRACT.BALANCES,ERR)
+    CONSOL.KEY = R.CONTRACT.BALANCES<ECB.CONSOL.KEY>
+
+    RETURN
+
+*********
+PROCESS:
+*********
+
+    STP.KEY = YTRP.ID
+    GOSUB SC.READ.STP ;* Reads and sets lock
+    SEC.CCY = YR.SC.TRADING.POSITION(SC.TRP.SECURITY.CCY)   ;*CI_10036027 S/E
+    IF READ.ERROR THEN
+        E = "FILE=F.SC.TRADING.POSITION ID=":YTRP.ID
+        GOTO FATAL.ERROR
+    END
+
+    IF STP.RECORD<SC.TRP.LAST.COB.TXNS.DATE> EQ ONLINE.SESSION.DATE AND STP.RECORD.ORG EQ '' THEN   ;* After COB position
+        GOSUB CLEAR.STP.LOCK ;* Clear lock on STP record
+        RETURN
+    END
+*
+    GOSUB READ.RECORDS
+*
+    GOSUB CHECK.SWITCH
+*
+*--- To trigger static changes update STATIC.CHANGE.INFO.
+    GOSUB WRITE.STATIC.CHANGE.TODAY
+
+    GOSUB CLEAR.STP.LOCK ;* Clear lock on STP record
+
+*  END OF JOB
+*
+    RETURN
+
+*-----------------------------------------------------------------------------
+*** <region name= CLEAR.STP.LOCK>
+CLEAR.STP.LOCK:
+*** <desc>Clear lock on STP record </desc>
+
+    STP.RECORD = ''
+    STP.RECORD.ORG = ''
+    MAT YR.SC.TRADING.POSITION = ''
+    GOSUB SC.WRITE.STP              ;* Clear locks
+
+    RETURN
+
+*** </region>
+
+*
+*=====================
+READ.RECORDS:
+*=====================
+*
+    SEC.CODE = FIELD(YTRP.ID,'.',2)
+    K.SEC.ACC.MASTER = FIELD(YTRP.ID,'.',1)
+    MATREAD YR.SECURITY.MASTER FROM F.SECURITY.MASTER, SEC.CODE ELSE
+    E = 'RECORD & MISSING FROM FILE &':FM:SEC.CODE:VM:'F.SECURITY.MASTER'
+    GOTO FATAL.ERROR
+    END
+    IF YR.SECURITY.MASTER(SC.SCM.MATURITY.DATE) THEN
+        MATURITY.DATE = YR.SECURITY.MASTER(SC.SCM.MATURITY.DATE)
+    END ELSE
+        MATURITY.DATE = '0'
+    END
+    INT.PAY.DATE = YR.SECURITY.MASTER(SC.SCM.INT.PAYMENT.DATE)
+    MATREAD YR.SEC.ACC.MASTER FROM F.SEC.ACC.MASTER,K.SEC.ACC.MASTER ELSE
+    E = 'RECORD & MISSING FROM FILE &':FM:K.SEC.ACC.MASTER:VM:'F.SEC.ACC.MASTER'
+    GOTO FATAL.ERROR
+    END
+
+*
+    RETURN
+*
+*===================
+CHECK.SWITCH:
+*===================
+*  READ TRADE.POS.HISTORY TO EXTRACT OPENING.POSITION
+*
+    K.SC.TRADE.POS.HISTORY = YTRP.ID:'.':R.DATES(EB.DAT.LAST.WORKING.DAY)[1,6]
+    READ R.SC.TRADE.POS.HISTORY FROM F.SC.TRADE.POS.HISTORY,K.SC.TRADE.POS.HISTORY ELSE
+        OPENING.POSITION = 0
+        OPENING.ACCRUAL = 0
+    END
+*
+    SEEK.DAY = R.DATES(EB.DAT.LAST.WORKING.DAY)[2]
+    FOUND = TRUE
+    LOCATE SEEK.DAY IN R.SC.TRADE.POS.HISTORY<SC.TPH.DAY,1> SETTING POSN ELSE
+        FOUND = FALSE
+    END
+*
+** CURRENT.ACCRUAL
+*
+    IF FOUND THEN
+        OPENING.ACCRUAL = R.SC.TRADE.POS.HISTORY<SC.TPH.CPN.ACCR.POSTED,POSN>
+    END ELSE
+        OPENING.ACCRUAL = 0
+    END
+    IF OPENING.ACCRUAL = '' THEN
+        OPENING.ACCRUAL = 0
+    END
+
+    IF OPENING.ACCRUAL GE 0 THEN
+        OPEN.CATEGORY = YR.SEC.ACC.MASTER(SC.SAM.INT.RECD.CAT)
+    END ELSE
+        OPEN.CATEGORY = YR.SEC.ACC.MASTER(SC.SAM.INT.PAID.CAT)
+    END
+*
+*   Code with discription "Intermediary category for BdC" has been removed in CI_10049799.
+
+** CLOSING CURRENT ACCRUAL
+*
+    S.MAT.DATE = MATURITY.DATE
+    IF INT.PAY.DATE THEN MATURITY.DATE = INT.PAY.DATE
+
+    CLOSING.ACCRUAL = YR.SC.TRADING.POSITION(SC.TRP.CPN.ACCR.POSTED)
+    IF CLOSING.ACCRUAL = '' THEN
+        CLOSING.ACCRUAL = 0
+    END
+
+    IF CLOSING.ACCRUAL GE 0 THEN
+        CLOSING.CATEGORY = YR.SEC.ACC.MASTER(SC.SAM.INT.RECD.CAT)
+    END ELSE
+        CLOSING.CATEGORY = YR.SEC.ACC.MASTER(SC.SAM.INT.PAID.CAT)
+    END
+*
+*   Code with discription "Intermediary category for BdC" has been removed in CI_10049799.
+
+    IF OPEN.CATEGORY # CLOSING.CATEGORY THEN
+        GOSUB PROCESS.SWITCH
+        OLD.ASSET.TYPE = OPEN.CATEGORY
+        NEW.ASSET.TYPE = CLOSING.CATEGORY
+    END
+    OPENING.ACCRUAL = 0 ; CLOSING.ACCRUAL = 0
+
+    RETURN
+*
+*==============
+PROCESS.SWITCH:
+*==============
+*
+*  PASS = 1 - REVERSE OPENING ACCRUAL
+*  PASS = 2 - UPDATE NEW CLOSING.ACCRUAL
+*
+    R.ACCT.PASSED = ''
+    POSITION = CLOSING.ACCRUAL
+
+    IF NOT(POSITION) THEN
+        RETURN
+    END
+*
+    FOR PASS = 1 TO 2
+        IF PASS = 1 THEN
+            IF POSITION > 0 THEN
+                MY.TRANS.CODE = 'CR'
+            END ELSE
+                MY.TRANS.CODE = 'DB'
+            END
+            *
+            CATEG = OPEN.CATEGORY
+        END ELSE
+            POSITION = POSITION * (-1)
+            IF MY.TRANS.CODE = 'CR' THEN
+                MY.TRANS.CODE = 'DB'
+            END ELSE
+                MY.TRANS.CODE = 'CR'
+            END
+            *
+            CATEG = CLOSING.CATEGORY
+        END
+        *
+        IF MY.TRANS.CODE = 'CR' THEN
+            CREDIT.AMT = POSITION
+            DEBIT.AMT = ''
+        END ELSE
+            CREDIT.AMT = ''
+            DEBIT.AMT = POSITION
+        END
+        *
+        IF YR.SC.TRADING.POSITION(SC.TRP.SECURITY.CCY) = LOCAL.CCY THEN
+            LOCAL.DEBIT.MOV = ''
+            LOCAL.CREDIT.MOV = ''
+            XCHANGE = ''
+        END ELSE
+            AMT.1 = POSITION
+            CCY1 = YR.SC.TRADING.POSITION(SC.TRP.SECURITY.CCY)
+            AMT.2 = ''
+            CCY2 = LOCAL.CCY
+            XCHANGE = ''
+            GOSUB CONVERT.AMTS
+            IF MY.TRANS.CODE = 'CR' THEN
+                LOCAL.CREDIT.MOV = AMT.2
+                LOCAL.DEBIT.MOV = ''
+            END ELSE
+                LOCAL.CREDIT.MOV = ''
+                LOCAL.DEBIT.MOV = AMT.2
+            END
+        END
+        *
+        *  Create Consol Record
+        *
+        IF CLOSING.ACCRUAL THEN TRANS.CODE = 'ACS' ELSE TRANS.CODE = 'ALS'
+        GOSUB BUILD.CONSOL.ENTRY
+        *
+    NEXT PASS
+*
+    V = TRAD.POS.V  ;* CI_10057642 S/E
+    CALL EB.ACCOUNTING('SC','SAO',R.ACCT.PASSED,'')
+    CLOSING.POSITION = 0 ; CLOSING.ACCRUAL = 0
+*
+    RETURN
+*
+*------------
+CONVERT.AMTS:
+*------------
+*
+    E="" ; ETEXT="" ; RET.CODE=""
+    Y3 = '' ; Y5 = '' ; Y6 = ''
+    IF AMT.2 = 0 THEN AMT.2 = ''
+    IF CCY1 # CCY2 AND AMT.1 THEN
+        CALL EXCHRATE(CCY.MKT,CCY1,AMT.1,CCY2,AMT.2,Y3,XCHANGE,Y5,Y6,RET.CODE)
+        IF ETEXT > "" THEN
+            E=ETEXT
+            GOTO FATAL.ERROR
+        END
+    END ELSE AMT.2 = AMT.1
+        RETURN
+        *
+*****************
+SC.READ.STP:
+*****************
+
+        REV1 = ''
+        REV2 = ''
+        REV3 = ''
+        REV4 = ''
+        READ.ERROR = ''
+        STP.RECORD.ORG = ''
+        STP.RECORD = ''
+        LOCK.RECORD = 1
+        NOT.READ.ALONE = 1
+
+        CALL SC.READ.STP(STP.KEY,LOCK.RECORD,NOT.READ.ALONE,REV1,REV2,STP.RECORD,STP.RECORD.ORG,READ.ERROR,REV3,REV4)
+
+        NS.PROCESS = 0
+        IF STP.RECORD.ORG NE '' THEN NS.PROCESS = 1
+
+        IF NS.PROCESS THEN
+            MATPARSE YR.SC.TRADING.POSITION FROM STP.RECORD.ORG
+        END
+        ELSE
+        MATPARSE YR.SC.TRADING.POSITION FROM STP.RECORD
+    END
+
+    RETURN
+
+*****************
+SC.WRITE.STP:
+*****************
+
+    REV2 = ''
+    REV3 = ''
+    REV4 = ''
+    REV5 = ''
+    LOCK.AND.READ = 1
+
+    IF NS.PROCESS THEN
+        MATBUILD STP.RECORD.ORG FROM YR.SC.TRADING.POSITION
+    END
+    ELSE
+    MATBUILD STP.RECORD FROM YR.SC.TRADING.POSITION
+    END
+
+    CALL SC.WRITE.STP(STP.KEY,STP.RECORD,STP.RECORD.ORG,LOCK.AND.READ,REV1,REV2,'',REV4,REV5)
+
+    RETURN
+
+***********************
+BUILD.CONSOL.ENTRY:
+***********************
+
+    R.ACCT = ""
+    R.ACCT<1,AC.STE.ACCOUNT.NUMBER> = ''
+    R.ACCT<1,AC.STE.COMPANY.CODE> = YR.SEC.ACC.MASTER(SC.SAM.CO.CODE) ;* 10002003
+    R.ACCT<1,AC.STE.CURRENCY> = SEC.CCY
+    IF SEC.CCY EQ LCCY THEN
+        IF CREDIT.AMT THEN YAMT = CREDIT.AMT ELSE YAMT = DEBIT.AMT    ;* BG_100000933 S & E
+        CALL SC.FORMAT.CCY.AMT(LCCY,YAMT)
+        R.ACCT<1,AC.STE.AMOUNT.LCY> = YAMT
+    END ELSE
+        IF LOCAL.CREDIT.MOV THEN YAMT1 = LOCAL.CREDIT.MOV ELSE YAMT1 = LOCAL.DEBIT.MOV
+        CALL SC.FORMAT.CCY.AMT(LCCY,YAMT1)
+        R.ACCT<1,AC.STE.AMOUNT.LCY> = YAMT1
+        IF CREDIT.AMT THEN YAMT2 = CREDIT.AMT ELSE YAMT2 = DEBIT.AMT
+        CALL SC.FORMAT.CCY.AMT(R.ACCT<12>,YAMT2)
+        R.ACCT<1,AC.STE.AMOUNT.FCY> = YAMT2
+        R.ACCT<1,AC.STE.EXCHANGE.RATE> = XCHANGE
+        R.ACCT<1,AC.STE.POSITION.TYPE> = "TR"
+    END
+    R.ACCT<1,AC.STE.PL.CATEGORY> = ''
+    R.ACCT<1,AC.STE.CUSTOMER.ID> = YR.SEC.ACC.MASTER(SC.SAM.CUSTOMER.NUMBER)
+    R.ACCT<1,AC.STE.PRODUCT.CATEGORY> = PRODUCT.CAT
+    R.ACCT<1,AC.STE.VALUE.DATE> = VALUE.DATE
+    R.ACCT<1,AC.STE.OUR.REFERENCE> = YTRP.ID:'*':YTRP.ID
+    R.ACCT<1,AC.STE.CURRENCY.MARKET> = "1"
+    R.ACCT<1,AC.STE.TRANS.REFERENCE> = YTRP.ID:'*':YTRP.ID
+    R.ACCT<1,AC.STE.SYSTEM.ID> = "SC"
+    R.ACCT<1,AC.STE.BOOKING.DATE> = R.DATES(EB.DAT.TODAY)
+    R.ACCT<1,AC.STE.SUPPRESS.POSITION> = 'Y'
+    R.ACCT<1,AC.STE.CRF.TYPE> = CATEG
+    R.ACCT<1,AC.STE.CRF.TXN.CODE> = TRANS.CODE
+    R.ACCT<1,AC.STE.CRF.CURRENCY> = ''
+    R.ACCT<1,AC.STE.CRF.MAT.DATE> = MATURITY.DATE
+    R.ACCT<1,AC.STE.CRF.PROD.CAT> = 22999
+
+    R.ACCT.PASSED<-1> = R.ACCT
+
+    RETURN
+
+*-------------------------
+WRITE.STATIC.CHANGE.TODAY:
+*-------------------------
+    ACCR.ST.DATE = YR.SECURITY.MASTER(SC.SCM.ACCRUAL.START.DATE)
+*
+    CALL SC.GET.RATE.CH.DATE(ACCR.ST.DATE,SEC.CODE,INTEREST.RATE)
+
+    R.STATIC<RE.SCT.SYSTEM.ID> = "SC"
+    R.STATIC<RE.SCT.OLD.CONSOL.KEY> = CONSOL.KEY
+    R.STATIC<RE.SCT.OLD.PRODCAT> = PRODUCT.CAT
+    R.STATIC<RE.SCT.INTEREST.RATE> = INTEREST.RATE
+    R.STATIC<RE.SCT.OLD.TYPE> = OLD.ASSET.TYPE
+    R.STATIC<RE.SCT.NEW.TYPE> = NEW.ASSET.TYPE
+    CALL F.WRITE(FN.STATIC.CHANGE.TODAY,YTRP.ID,R.STATIC)
+    RETURN
+*-----------
+FATAL.ERROR:
+*-----------
+*
+    TEXT = E
+    CALL FATAL.ERROR ("SC.CONSOL.SWITCH")
+*****
+
+    END
+

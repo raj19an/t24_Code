@@ -1,0 +1,774 @@
+*-----------------------------------------------------------------------------
+* <Rating>-2</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE AM.CASH.SWEEP.PROCESS(THIS.ID, THIS.PORTFOLIO.ID)
+*-----------------------------------------------------------------------------
+* Routine to handle processes relating to AM.SWEEP.REQUEST
+*-----------------------------------------------------------------------------
+*** <region name= MODIFICATIONS>
+*** <desc>Modifications</desc>
+*
+*
+* 16/03/09 - BG_100022664
+*            Recalculation and Ordering sections moved to AM.CASH.SWEEP.PROCESS.DETAIL
+*            This version patched from the R08DB version
+*
+* 19/03/09 - CI_10061440
+*            Allow counter account to go short
+*
+* 14/04/09 - CI_10062161
+*            Allow counter account to be short already
+*
+* 04/06/09 - BG_100024006
+*            Allow for change in parameter array to AM.CALCULATE.FWD.FLOWS
+*
+* 24/06/09 - CI_10063957
+*            When running the online valuation,the error "DX.RTN.NO.CONTRACT.CODE" is thrown
+*
+* 23/06/10 - RTC 51745(SI)
+*            Rounding functionality in cash management
+*
+* 24/05/11 - Enhancement - 182581 / Task- 191536
+*            Moving Balances to ECB from Account Balance Fields.
+*
+* 27/12/11 - DEFECT:323377 TASK:330646
+*            Uninitialised variables in R12 regression
+*** </region>
+*-----------------------------------------------------------------------------
+
+    GOSUB INITIALISE   ; * Initialise
+    GOSUB MAIN.PROCESS ; * Main process
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+*** <region name= INITIALISE>
+*** <desc>Initialise</desc>
+INITIALISE:
+
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.AM.SWEEP.REQUEST
+    $INSERT I_F.AM.SWEEP.DETAIL
+    $INSERT I_F.SEC.ACC.MASTER
+    $INSERT I_F.ACCOUNT
+    $INSERT I_F.CATEGORY
+    $INSERT I_F.AM.PARAMETER
+    $INSERT I_F.USER
+    $INSERT I_F.SC.VALUATION.EXTRACT
+    $INSERT I_F.DATES
+    $INSERT I_AM.CASH.MGMT.PROCESS.COMMON
+    $INSERT I_AccountService_OnlineActualBalance
+
+    FN.AM.SWEEP.DETAIL = 'F.AM.SWEEP.DETAIL'
+    F.AM.SWEEP.DETAIL  = ''
+    CALL OPF(FN.AM.SWEEP.DETAIL, F.AM.SWEEP.DETAIL)
+
+    FN.SEC.ACC.MASTER = 'F.SEC.ACC.MASTER'
+    F.SEC.ACC.MASTER  = ''
+    CALL OPF(FN.SEC.ACC.MASTER, F.SEC.ACC.MASTER)
+
+    FN.ACCOUNT = 'F.ACCOUNT'
+    F.ACCOUNT  = ''
+    CALL OPF(FN.ACCOUNT, F.ACCOUNT)
+
+    FN.CATEGORY = 'F.CATEGORY'
+    F.CATEGORY  = ''
+    CALL OPF(FN.CATEGORY, F.CATEGORY)
+
+    FN.SC.VALUATION.EXTRACT = 'F.SC.VALUATION.EXTRACT'
+    F.SC.VALUATION.EXTRACT  = ''
+    CALL OPF(FN.SC.VALUATION.EXTRACT, F.SC.VALUATION.EXTRACT)
+
+    FN.VAL.INTERFACE = 'F.VAL.INTERFACE'
+    F.VAL.INTERFACE  = ''
+    CALL OPF(FN.VAL.INTERFACE, F.VAL.INTERFACE)
+
+    FN.ASSET.BREAK = 'F.ASSET.BREAK'
+    F.ASSET.BREAK = ''
+    CALL OPF(FN.ASSET.BREAK,F.ASSET.BREAK)
+
+    RULE.ID = ''
+
+    LAST.WORKING.DAY = R.DATES(EB.DAT.LAST.WORKING.DAY)
+
+    IF R.AM.SWEEP.REQUEST<AM.SWP.RQ.ROUNDING.RULE> THEN
+        RULE.ID = R.AM.SWEEP.REQUEST<AM.SWP.RQ.ROUNDING.RULE>
+        ROUND.SIZE = R.AM.SWEEP.REQUEST<AM.SWP.RQ.ROUNDING.SIZE>
+    END
+
+    RETURN
+
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= MAIN.PROCESS>
+MAIN.PROCESS:
+*** <desc>Main process</desc>
+
+* Get the ASSET.TYPE and SUB.ASSET.TYPE for cash accounts
+    GOSUB GET.CASH.ASSET.TYPE.DETAILS
+
+* Revalue this portfolio if necessary
+    IF R.AM.SWEEP.REQUEST<AM.SWP.RQ.ONLINE.VALUATION>[1,1] EQ 'Y' THEN
+        * Revalue this Portfolio
+        GOSUB REVALUE.THIS.PORTFOLIO
+    END
+
+* Create the detail records
+    GOSUB BUILD.DETAIL.RECORDS
+
+    RETURN
+
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= BUILD.DETAIL.RECORDS>
+BUILD.DETAIL.RECORDS:
+*** <desc>Build detail records for this request</desc>
+
+* Set up variables for later use
+    TRADED.CCY      = R.AM.SWEEP.REQUEST<AM.SWP.RQ.TRADED.CCY>
+    COUNTER.CCY     = R.AM.SWEEP.REQUEST<AM.SWP.RQ.COUNTER.CCY>
+    OPERATION.TYPE  = R.AM.SWEEP.REQUEST<AM.SWP.RQ.OPERATION.TYPE>
+    MIN.CASH.AMT    = R.AM.SWEEP.REQUEST<AM.SWP.RQ.MIN.CASH.AMT> + 0 ; * In LCY
+    TXN.THRESHOLD   = R.AM.SWEEP.REQUEST<AM.SWP.RQ.TXN.THRESHOLD> + 0
+    FWD.FLOW.ACTIVE = R.AM.SWEEP.REQUEST<AM.SWP.RQ.FWD.FLOW.ACTIVE>
+    OPEN.ORDERS     = R.AM.SWEEP.REQUEST<AM.SWP.RQ.OPEN.ORDERS>
+    USE.CONVENTION  = R.AM.SWEEP.REQUEST<AM.SWP.RQ.USE.CONVENTION>
+
+* Select matching combinations of Primary and Counter currency accounts
+    GOSUB SWEEP.ACCOUNTS ; * Find matching accounts for the Cash Sweep
+
+    RETURN
+
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= SWEEP.ACCOUNTS>
+SWEEP.ACCOUNTS:
+*** <desc>Find matching accounts for the Cash Sweep</desc>
+
+* Get the portfolio record from SEC.ACC.MASTER
+    CALL F.READ(FN.SEC.ACC.MASTER, THIS.PORTFOLIO.ID, R.SEC.ACC.MASTER, F.SEC.ACC.MASTER, ETEXT)
+    THIS.CUSTOMER = R.SEC.ACC.MASTER<SC.SAM.CUSTOMER.NUMBER>
+    PORTFOLIO.ACCOUNTS = R.SEC.ACC.MASTER<SC.SAM.ACCOUNT.NOS>
+    PORTFOLIO.CURRENCIES = R.SEC.ACC.MASTER<SC.SAM.ACCOUNT.CCY>
+
+    GOSUB GET.FORWARD.FLOWS ; * Get forward flow forecast
+
+    NUMBER.OF.ACCOUNTS = DCOUNT(PORTFOLIO.ACCOUNTS, @VM)
+
+* Look for accounts in the traded currency
+    FOR TRADED.CCY.LOOP = 1 TO NUMBER.OF.ACCOUNTS
+
+        THIS.ACCOUNT.CCY = PORTFOLIO.CURRENCIES<1, TRADED.CCY.LOOP>
+        IF THIS.ACCOUNT.CCY EQ TRADED.CCY THEN
+            * This account is a Traded Ccy account
+            GOSUB PROCESS.PRIMARY.ACCOUNT
+        END
+
+    NEXT TRADED.CCY.LOOP
+
+    RETURN
+
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= PROCESS.PRIMARY.ACCOUNT>
+PROCESS.PRIMARY.ACCOUNT:
+*** <desc>Process a primary account</desc>
+
+* Setup the skeleton for all detail records
+    R.AM.SWEEP.DETAIL = ''
+    FOR COPY.FIELD = 1 TO (AM.SWP.RQ.RECORD.STATUS - 1)
+        R.AM.SWEEP.DETAIL<COPY.FIELD> = R.AM.SWEEP.REQUEST<COPY.FIELD>
+    NEXT COPY.FIELD
+    R.AM.SWEEP.DETAIL<AM.SWP.DT.SOURCE.ID> = THIS.ID
+
+    LCY.TRA.AMOUNT = 0
+    SWEEP.THIS.ACCOUNT = @FALSE
+    THIS.ACCOUNT.ID = PORTFOLIO.ACCOUNTS<1, TRADED.CCY.LOOP>
+    GOSUB GET.THIS.ACCOUNT ; * Get the account in LCCY
+
+* Check if the primary account should be swept
+    IF CASH.ACCOUNT THEN
+        THIS.CURRENCY = TRADED.CCY
+
+        * Forward flows
+        IF FWD.FLOW.ACTIVE[1,1] EQ 'Y' THEN
+            GOSUB GET.THIS.CCY.FORWARD.FLOW ; * Get LCCY forward flow forecast for THIS.CURRENCY
+            TRADED.ACCT.FCST = THIS.FORWARD.FLOW ; * LCCY
+        END ELSE
+            TRADED.ACCT.FCST = 0
+        END
+
+        * Open Order values
+        IF OPEN.ORDERS[1,1] EQ 'Y' THEN
+            GOSUB GET.THIS.CCY.OPEN.ORDER ; * Get LCCY open order values for THIS.CURRENCY
+        END
+
+        * Determine what to do based on the OPERATION.TYPE
+        IF OPERATION.TYPE[1,1] EQ 'B' THEN
+            * For a 'Buy' type check if total is below the threshold
+            IF THIS.ACCOUNT.TOTAL LT MIN.CASH.AMT THEN
+                LCY.TRA.AMOUNT = MIN.CASH.AMT - THIS.ACCOUNT.TOTAL ; * Required increase in LCCY
+                SWEEP.THIS.ACCOUNT = @TRUE
+            END
+        END ELSE
+            * For a 'Sell' type check if total is above the threshold both in LCY
+            IF THIS.ACCOUNT.TOTAL GT MIN.CASH.AMT THEN
+                LCY.TRA.AMOUNT = THIS.ACCOUNT.TOTAL - MIN.CASH.AMT ; * Required decrease in LCCY
+                SWEEP.THIS.ACCOUNT = @TRUE
+            END
+        END
+    END
+
+    IF SWEEP.THIS.ACCOUNT THEN
+        TRADED.ACCT.BAL   = THIS.ACCOUNT.BALANCE
+        TRADED.ACCT.TOTAL = THIS.ACCOUNT.TOTAL
+        THIS.TRADED.ACCT  = THIS.ACCOUNT.ID
+        PRIMARY.COMPLETE  = @FALSE
+        GOSUB FIND.SECONDARY.ACCOUNT ; * Locate suitable secondary account(s)
+    END
+
+    RETURN
+
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= FIND.SECONDARY.ACCOUNT>
+FIND.SECONDARY.ACCOUNT:
+*** <desc>Locate a suitable secondary account</desc>
+
+* Look for accounts in the counter currency
+    FOR COUNTER.CCY.LOOP = 1 TO NUMBER.OF.ACCOUNTS
+        IF PRIMARY.COMPLETE EQ @FALSE THEN
+            THIS.ACCOUNT.CCY = PORTFOLIO.CURRENCIES<1, COUNTER.CCY.LOOP>
+            IF THIS.ACCOUNT.CCY EQ COUNTER.CCY THEN
+                * We have matched a pair of Primary and Counter currency accounts
+                GOSUB PROCESS.SECONDARY.ACCOUNT
+            END
+        END
+    NEXT COUNTER.CCY.LOOP
+
+    RETURN
+
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= PROCESS.SECONDARY.ACCOUNT>
+PROCESS.SECONDARY.ACCOUNT:
+*** <desc>Process a secondary account</desc>
+
+    THIS.ACCOUNT.ID = PORTFOLIO.ACCOUNTS<1, COUNTER.CCY.LOOP>
+    GOSUB GET.THIS.ACCOUNT ; * Get the account in LCCY
+    THIS.COUNTER.ACCT = THIS.ACCOUNT.ID
+
+    IF CASH.ACCOUNT THEN
+        * Build a detail record for this account combination
+        PRIMARY.COMPLETE  = @TRUE ;   * Only sweep TO first MATCH
+        GOSUB CREATE.DETAIL.RECORD ; * Build detail record
+    END
+
+    RETURN
+
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= GET.THIS.ACCOUNT>
+GET.THIS.ACCOUNT:
+*** <desc>Get this account and value it in LCCY</desc>
+
+    ACCOUNT.TYPE = ''
+    ETEXT = ''
+    CASH.ACCOUNT = @FALSE
+    THIS.ACCOUNT.BALANCE = 0
+    THIS.ACCOUNT.TOTAL   = 0
+
+    CALL F.READ(FN.ACCOUNT, THIS.ACCOUNT.ID, R.ACCOUNT, F.ACCOUNT, ETEXT)
+    IF NOT(ETEXT) THEN
+        THIS.ACCOUNT.CATEGORY = R.ACCOUNT<AC.CATEGORY>
+
+        * Get account type from account category
+        CALL F.READ(FN.CATEGORY, THIS.ACCOUNT.CATEGORY, R.CATEGORY, F.CATEGORY, ETEXT)
+        IF NOT(ETEXT) THEN
+            ACCOUNT.TYPE = R.CATEGORY<EB.CAT.SYSTEM.IND>
+            * Is this a cash account type?
+            * IF ACCOUNT.TYPE EQ 'AC' THEN
+            CASH.ACCOUNT = @TRUE ; * Assume all accounts are cash accounts
+            * END
+        END
+
+        IF CASH.ACCOUNT THEN
+            * Get balance as defined in AM.PARAMETER field CM.ACCOUNT.BALANCE
+
+            BEGIN CASE
+
+                CASE R.AM.PARAMETER<AM.PAR.CM.ACCOUNT.BAL> = 'Online Actual'
+                    *get Online actual balance using service routine.
+                    accountKey = THIS.ACCOUNT.ID
+                    response.Details = '' ;onlineActualBal = ''
+                    CALL AccountService.getOnlineActualBalance(accountKey,onlineActualBal,response.Details)
+                    THIS.ACCOUNT.BALANCE = onlineActualBal<Balance.onlineActualBal>
+
+                CASE R.AM.PARAMETER<AM.PAR.CM.ACCOUNT.BAL> = 'Valuation'
+                    * Get balance from SC.VALUATION.EXTRACT data
+                    GOSUB GET.BALANCE.FROM.SC.VEX
+
+                CASE OTHERWISE
+                    *Get balance using EB.GET.ACCT.BALANCE subroutine
+                    BALANCE.TYPE = 'VALUE'
+                    BALANCE.DATE = TODAY
+                    SYSTEM.DATE  = TODAY
+                    THIS.BALANCE = ''
+                    CR.MVT = ''
+                    DB.MVT = ''
+                    ERR = ''
+                    CALL EB.GET.ACCT.BALANCE(THIS.ACCOUNT.ID, R.ACCOUNT, BALANCE.TYPE, BALANCE.DATE, SYSTEM.DATE, THIS.ACCOUNT.BALANCE, CR.MVT, DB.MVT, ERR)
+
+            END CASE
+
+            IF THIS.ACCOUNT.BALANCE THEN
+                IF THIS.ACCOUNT.CCY NE LCCY THEN
+                    * Convert this account balance into LCCY
+                    CCY.MKT       = 1
+                    BUY.CCY       = LCCY
+                    BUY.AMT       = ''
+                    SELL.CCY      = THIS.ACCOUNT.CCY
+                    SELL.AMT      = THIS.ACCOUNT.BALANCE
+                    BASE.CCY      = ''
+                    EXCHANGE.RATE = ''
+                    DIFFERENCE    = ''
+                    LCY.AMT       = ''
+                    RETURN.CODE   = ''
+
+                    CALL EXCHRATE(CCY.MKT, BUY.CCY, BUY.AMT, SELL.CCY, SELL.AMT, BASE.CCY, EXCHANGE.RATE, DIFFERENCE, LCY.AMT, RETURN.CODE)
+
+                    IF RETURN.CODE = 'ERR' OR ETEXT # '' OR E THEN
+                        * Don't use this account, there's a problem
+                        CASH.ACCOUNT = @FALSE
+                    END ELSE
+                        CALL EB.ROUND.AMOUNT(LCCY, LCY.AMT,"","")
+                        THIS.ACCOUNT.BALANCE = LCY.AMT
+                    END
+                END
+            END
+
+            * Set total so far to the account balance
+            THIS.ACCOUNT.TOTAL = THIS.ACCOUNT.BALANCE ; * LCCY
+
+        END
+    END
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= CALCULATE.TRADED.CCY.AMOUNT>
+CALCULATE.TRADED.CCY.AMOUNT:
+*** <desc>Convert variable THIS.AMOUNT amount from LCCY to TRADED.CCY</desc>
+
+    CCY.MKT       = 1
+    BUY.CCY       = TRADED.CCY
+    BUY.AMT       = ''
+    SELL.CCY      = LCCY
+    SELL.AMT      = THIS.AMOUNT ; * In LCCY
+    BASE.CCY      = ''
+    EXCHANGE.RATE = ''
+    DIFFERENCE    = ''
+    LCY.AMT       = ''
+    RETURN.CODE   = ''
+
+    CALL EXCHRATE(CCY.MKT, BUY.CCY, BUY.AMT, SELL.CCY, SELL.AMT, BASE.CCY, EXCHANGE.RATE, DIFFERENCE, LCY.AMT, RETURN.CODE)
+
+    THIS.AMOUNT = BUY.AMT ; * In Traded CCY
+
+    RETURN
+
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= GET.BUY.RATE>
+GET.BUY.RATE:
+*** <desc>Get the rate for the FOREX buy transaction</desc>
+
+    BUY.CCY  = TRADED.CCY
+    SELL.CCY = COUNTER.CCY
+    GOSUB GET.T24.SPOT.RATE ; * Get the rate from T24
+
+    RETURN
+
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= GET.SELL.RATE>
+GET.SELL.RATE:
+*** <desc>Get the rate for the FOREX sell transaction</desc>
+
+    BUY.CCY  = COUNTER.CCY
+    SELL.CCY = TRADED.CCY
+    GOSUB GET.T24.SPOT.RATE ; * Get the rate from T24
+
+    RETURN
+
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= GET.T24.SPOT.RATE>
+GET.T24.SPOT.RATE:
+*** <desc>Get the spot rate from T24</desc>
+
+    EXTERNAL.RATE = '' ; * Set to null will be changed later if appropriate
+
+* Note this subroutine is only used to get the rate, not the actual amount
+
+    CCY.MKT       = 1
+    BUY.AMT       = THIS.AMOUNT ; * Traded CCY
+    SELL.AMT      = ''
+    BASE.CCY      = ''
+    EXCHANGE.RATE = ''
+    DIFFERENCE    = ''
+    LCY.AMT       = ''
+    RETURN.CODE   = ''
+
+    CALL EXCHRATE(CCY.MKT, BUY.CCY, BUY.AMT, SELL.CCY, SELL.AMT, BASE.CCY, EXCHANGE.RATE, DIFFERENCE, LCY.AMT, RETURN.CODE)
+
+    PROP.TRA.RATE  = EXCHANGE.RATE
+
+    RETURN
+
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= GET.EXTERNAL.SPOT.RATE>
+GET.EXTERNAL.SPOT.RATE:
+*** <desc>Get the spot rate from an external routine</desc>
+
+    IF USE.CONVENTION[1,1] EQ 'Y' THEN
+        CON.RATE.RTN  = R.AM.PARAMETER<AM.PAR.CON.RATE.RTN>
+        IF CON.RATE.RTN THEN
+
+            EXT.BUY.SELL   = OPERATION.TYPE[1,1]
+            COUNTER.AMT    = ''
+            EXTERNAL.RATE  = ''
+            EX.BASE.RATE   = ''
+
+            MATPARSE R.NEW FROM R.AM.SWEEP.DETAIL ; * Set a common variable for the external routine
+            CALL @CON.RATE.RTN
+            MATBUILD R.AM.SWEEP.DETAIL FROM R.NEW ; * Restore values from the common variable
+
+            PROP.TRA.RATE = R.NEW(AM.SWP.DT.PROP.TRA.RATE) ; * Hold on to this rate for later
+
+        END
+    END
+
+    RETURN
+
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= GET.FORWARD.FLOWS>
+GET.FORWARD.FLOWS:
+*** <desc>Get forward flow forecast for a given portfolio</desc>
+
+    FLOW.CCY       = ''
+    FLOW.LCY.VALUE = ''
+    OPEN.ORDER.LCY = ''
+
+    START.DATE   = TODAY
+    END.DATES    = ''
+
+    END.DATES<1> = TODAY ; * Set default for all other types
+
+    FORWARD.DAYS = R.AM.SWEEP.REQUEST<AM.SWP.RQ.COUPON.DAYS>
+    GOSUB GET.END.DATE
+    END.DATES<2> = THIS.END.DATE
+
+    FORWARD.DAYS = R.AM.SWEEP.REQUEST<AM.SWP.RQ.DIVIDEND.DAYS>
+    GOSUB GET.END.DATE
+    END.DATES<3> = THIS.END.DATE
+
+    FORWARD.DAYS = R.AM.SWEEP.REQUEST<AM.SWP.RQ.INTEREST.DAYS>
+    GOSUB GET.END.DATE
+    END.DATES<4> = THIS.END.DATE
+
+    FORWARD.DAYS = R.AM.SWEEP.REQUEST<AM.SWP.RQ.REDEMPTION.DAYS>
+    GOSUB GET.END.DATE
+    END.DATES<5> = THIS.END.DATE
+
+    FORWARD.DAYS = R.AM.SWEEP.REQUEST<AM.SWP.RQ.MM.DAYS>
+    GOSUB GET.END.DATE
+    END.DATES<6> = THIS.END.DATE
+
+    FORWARD.DAYS = R.AM.SWEEP.REQUEST<AM.SWP.RQ.FX.DAYS>
+    GOSUB GET.END.DATE
+    END.DATES<7> = THIS.END.DATE
+
+    FLOW.CCY            = ''
+    FLOW.LCY.VALUE      = ''
+    OPEN.ORDER.LCY      = ''
+    REDEMPTION.SECURITY = ''
+    REDEMPTION.NOMINAL  = ''
+
+*... Asset and sub asset type filtering is not appicable here.
+    ASS.TYPES           = ''
+    SUB.ASS.TYPES       = ''
+
+    CALL AM.CALCULATE.FWD.FLOWS(START.DATE, END.DATES, THIS.CUSTOMER, THIS.PORTFOLIO.ID, ASS.TYPES, SUB.ASS.TYPES, FLOW.CCY, FLOW.LCY.VALUE, OPEN.ORDER.LCY, REDEMPTION.SECURITY, REDEMPTION.NOMINAL)
+
+
+    RETURN
+
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= GET.THIS.CCY.FORWARD.FLOW>
+GET.THIS.CCY.FORWARD.FLOW:
+*** <desc>Get LCCY forward flow forecast for THIS.CURRENCY</desc>
+
+    THIS.FORWARD.FLOW = 0
+
+    LOCATE THIS.CURRENCY IN FLOW.CCY SETTING POS THEN
+        THIS.FORWARD.FLOW   = FLOW.LCY.VALUE<POS>
+        THIS.ACCOUNT.TOTAL += THIS.FORWARD.FLOW
+        FLOW.LCY.VALUE<POS> = 0; * Prevent flow from being used again
+    END
+
+    RETURN
+
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= GET.THIS.CCY.OPEN.ORDER>
+GET.THIS.CCY.OPEN.ORDER:
+*** <desc>Get LCCY open order values for THIS.CURRENCY</desc>
+
+    LOCATE THIS.CURRENCY IN FLOW.CCY SETTING POS THEN
+        THIS.OPEN.ORDER.LCY   = OPEN.ORDER.LCY<POS>
+        THIS.ACCOUNT.BALANCE += THIS.OPEN.ORDER.LCY
+        THIS.ACCOUNT.TOTAL   += THIS.OPEN.ORDER.LCY
+        OPEN.ORDER.LCY<POS>   = 0; * Prevent open order value from being used again
+    END
+
+    RETURN
+
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= GET.END.DATE>
+***
+GET.END.DATE:
+
+    THIS.END.DATE = TODAY
+    FORWARD.MASK  = '+' : FORWARD.DAYS: 'W'
+    CALL CDT('', THIS.END.DATE, FORWARD.MASK)
+
+    RETURN
+
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= CREATE.DETAIL.RECORD>
+CREATE.DETAIL.RECORD:
+*** <desc>Build a particular detail record</desc>
+
+    NARRATIVE.WARNING = ''
+
+* Get the value of the counter account in LCY
+    THIS.CURRENCY = COUNTER.CCY
+
+* Forward flows
+    IF FWD.FLOW.ACTIVE[1,1] EQ 'Y' THEN
+        GOSUB GET.THIS.CCY.FORWARD.FLOW ; * Get LCCY forward flow forecast for THIS.CURRENCY
+    END
+
+* Open Order values
+    IF OPEN.ORDERS[1,1] EQ 'Y' THEN
+        GOSUB GET.THIS.CCY.OPEN.ORDER ; * Get LCCY open order values for THIS.CURRENCY
+    END
+
+* Determine what to do based on the OPERATION.TYPE
+    IF OPERATION.TYPE[1,1] EQ 'B' THEN
+        * For a BUY, take as much as possible from the secondary account
+        * and remove this from the LCY.TRA.AMOUNT variable
+        * IF LCY.TRA.AMOUNT LE THIS.ACCOUNT.TOTAL THEN
+        PROP.TRA.AMT        = LCY.TRA.AMOUNT
+        PRIMARY.COMPLETE    = @TRUE ; * Buy request completed
+        * END ELSE
+        *    PROP.TRA.AMT        = THIS.ACCOUNT.TOTAL
+        *    LCY.TRA.AMOUNT     -= THIS.ACCOUNT.TOTAL
+        *    NARRATIVE.WARNING   = ' * PARTIAL *'
+        *END
+    END ELSE
+        * For a SELL, the proposed trade amount will be the total amount
+        PROP.TRA.AMT = LCY.TRA.AMOUNT
+    END
+
+    THIS.AMOUNT = PROP.TRA.AMT ; * In LCCY
+    GOSUB CALCULATE.TRADED.CCY.AMOUNT; * Convert THIS.AMOUNT from LCCY to Traded CCY
+
+* Check that the transaction amount is not less than the threshold
+
+    IF RULE.ID AND ROUND.SIZE THEN
+        CAL = ''
+        CAL<3> = RULE.ID
+        CAL<4> = ROUND.SIZE
+        CALL EB.ROUND.AMOUNT(TRADED.CCY,THIS.AMOUNT,CAL,"")
+    END
+
+    IF THIS.AMOUNT GE TXN.THRESHOLD THEN
+
+        * Get the spot rate
+        IF OPERATION.TYPE[1,1] EQ 'B' THEN
+            GOSUB GET.BUY.RATE ; * Get the spot rate for this BUY
+        END ELSE
+            GOSUB GET.SELL.RATE ; * Get the spot rate for this SELL
+        END
+
+        R.AM.SWEEP.DETAIL<AM.SWP.DT.ACT.TRA.AMT>     = THIS.AMOUNT
+        R.AM.SWEEP.DETAIL<AM.SWP.DT.PROP.TRA.AMT>    = THIS.AMOUNT
+        R.AM.SWEEP.DETAIL<AM.SWP.DT.SWEEP.CUSTOMER>  = THIS.CUSTOMER
+        R.AM.SWEEP.DETAIL<AM.SWP.DT.SWEEP.PORTFOLIO> = THIS.PORTFOLIO.ID
+        R.AM.SWEEP.DETAIL<AM.SWP.DT.TRA.ACCT.ID>     = THIS.TRADED.ACCT
+        R.AM.SWEEP.DETAIL<AM.SWP.DT.TRA.ACCT.BAL>    = TRADED.ACCT.BAL
+        R.AM.SWEEP.DETAIL<AM.SWP.DT.TRA.ACCT.FCST>   = TRADED.ACCT.FCST
+        R.AM.SWEEP.DETAIL<AM.SWP.DT.TRA.ACCT.TOTAL>  = TRADED.ACCT.TOTAL
+        R.AM.SWEEP.DETAIL<AM.SWP.DT.COUNTER.ACCT>    = THIS.COUNTER.ACCT
+        R.AM.SWEEP.DETAIL<AM.SWP.DT.CNT.ACCT.TOTAL>  = THIS.ACCOUNT.TOTAL
+        R.AM.SWEEP.DETAIL<AM.SWP.DT.EXTERNAL.RATE>   = EXTERNAL.RATE
+        R.AM.SWEEP.DETAIL<AM.SWP.DT.ACT.MIN.AMT>     = MIN.CASH.AMT
+        R.AM.SWEEP.DETAIL<AM.SWP.DT.REQUIRE.RECALC>  = 'No'
+        R.AM.SWEEP.DETAIL<AM.SWP.DT.USER.AMENDED>    = 'No'
+        R.AM.SWEEP.DETAIL<AM.SWP.DT.ORDERED>         = 'No'
+
+        GOSUB GET.EXTERNAL.SPOT.RATE ; * Get the rate from an external subroutine if required
+        R.AM.SWEEP.DETAIL<AM.SWP.DT.PROP.TRA.RATE>   = PROP.TRA.RATE
+        R.AM.SWEEP.DETAIL<AM.SWP.DT.ACT.TRA.RATE>    = PROP.TRA.RATE ; * Set to proposed rate
+
+        NARRATIVE = OPERATION.TYPE: ' ': TRADED.CCY: ' ': THIS.AMOUNT
+        NARRATIVE := ' / ': COUNTER.CCY: ' @ ': PROP.TRA.RATE
+        NARRATIVE := NARRATIVE.WARNING
+        R.AM.SWEEP.DETAIL<AM.SWP.DT.NARRATIVE>       = NARRATIVE
+
+        GOSUB POPULATE.AUDIT.FIELDS
+
+        THIS.KEY = THIS.ID: '*': THIS.PORTFOLIO.ID: '*': THIS.TRADED.ACCT: '*': THIS.COUNTER.ACCT
+        CALL F.WRITE(FN.AM.SWEEP.DETAIL, THIS.KEY, R.AM.SWEEP.DETAIL)
+
+    END ELSE
+
+        PRIMARY.COMPLETE = @FALSE
+
+    END
+
+    RETURN
+
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= GET.BALANCE.FROM.SC.VEX>
+GET.BALANCE.FROM.SC.VEX:
+*** <desc>Get the account balance from the SC.VALUATION.EXTRACT file</desc>
+
+* Retrieve the account balance from SC.VALUATION.EXTRACT file of Today.
+* If file does not exist for Today then Retrieve for the last working day.
+
+    IF AC.ASSET.TYPE.CODE NE '' THEN
+
+        READ.ERR = ''
+        THIS.VEX.ID = THIS.PORTFOLIO.ID:".":THIS.ACCOUNT.ID:".":"":".":TODAY:".":AC.SUB.ASSET.TYPE.CODE:".":AC.ASSET.TYPE.CODE:".":"D"
+        R.SC.VALUATION.EXTRACT = ''
+
+        CALL F.READ(FN.SC.VALUATION.EXTRACT, THIS.VEX.ID, R.SC.VALUATION.EXTRACT, F.SC.VALUATION.EXTRACT,READ.ERR)
+
+        IF (READ.ERR) THEN
+            READ.ERR = ''
+            THIS.VEX.ID= THIS.PORTFOLIO.ID:".":THIS.ACCOUNT.ID:".":"":".":LAST.WORKING.DAY:".":AC.SUB.ASSET.TYPE.CODE:".":AC.ASSET.TYPE.CODE:".":"D"
+            CALL F.READ(FN.SC.VALUATION.EXTRACT, THIS.VEX.ID, R.SC.VALUATION.EXTRACT, F.SC.VALUATION.EXTRACT,READ.ERR)
+        END
+
+        IF NOT(READ.ERR) THEN
+            THIS.ACCOUNT.BALANCE = R.SC.VALUATION.EXTRACT<SC.VEX.ESTIMATION>
+        END
+
+    END
+
+    RETURN
+
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= GET.CASH.ASSET.TYPE.DETAILS>
+GET.CASH.ASSET.TYPE.DETAILS:
+*** <desc>Get the ASSET.TYPE for cash accounts </desc>
+
+    INTERFACE.ID = 'AC'
+    R.VAL.INTERFACE = ''
+    VAL.ERR = ''
+    CALL F.READ(FN.VAL.INTERFACE,INTERFACE.ID,R.VAL.INTERFACE,F.VAL.INTERFACE,VAL.ERR)
+    AC.ASSET.TYPE.CODE = R.VAL.INTERFACE<1>
+
+    R.ASSET.BREAK = ''
+    BREAK.ERR = ''
+    CALL F.READ(FN.ASSET.BREAK,AC.ASSET.TYPE.CODE,R.ASSET.BREAK,F.ASSET.BREAK,BREAK.ERR)
+    AC.SUB.ASSET.TYPE.CODE = R.ASSET.BREAK<1>
+
+    RETURN
+
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= POPULATE.AUDIT.FIELDS>
+POPULATE.AUDIT.FIELDS:
+*** <desc>Populates the audit fields</desc>
+
+    R.AM.SWEEP.DETAIL<AM.SWP.DT.RECORD.STATUS> = ''
+    R.AM.SWEEP.DETAIL<AM.SWP.DT.CURR.NO>       = 1
+    R.AM.SWEEP.DETAIL<AM.SWP.DT.INPUTTER>      = 'SY_':TNO:'_':OPERATOR
+    TIME.STAMP = TIMEDATE()
+    V$DATE = OCONV(ICONV(FIELD(TIME.STAMP,SPACE(1),2,3),'D'), 'D2/E')
+    DATE.TIME = V$DATE[7,2]:V$DATE[4,2]:V$DATE[1,2]:TIME.STAMP[1,2]:TIME.STAMP[4,2]
+    R.AM.SWEEP.DETAIL<AM.SWP.DT.DATE.TIME>     = DATE.TIME
+    R.AM.SWEEP.DETAIL<AM.SWP.DT.AUTHORISER>    = 'SY_':TNO:'_':OPERATOR
+    R.AM.SWEEP.DETAIL<AM.SWP.DT.CO.CODE>       = ID.COMPANY
+    R.AM.SWEEP.DETAIL<AM.SWP.DT.DEPT.CODE>     = R.USER<EB.USE.DEPARTMENT.CODE>
+
+    RETURN
+
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= REVALUE.THIS.PORTFOLIO>
+REVALUE.THIS.PORTFOLIO:
+*** <desc>to process the online valuation to the requested applications </desc>
+
+    VALUATION.RTN = R.AM.PARAMETER<AM.PAR.VALUATION.RTN>
+* Gets the Valuation Rtn from the AM.PARAMETER
+    NB.RTN = DCOUNT(VALUATION.RTN,@VM)
+    INITIAL.COMPANY = ID.COMPANY
+
+    GOSUB loadSamCompany ; *To load the Sam Company
+
+    FOR RTN = 1 TO NB.RTN
+        RTN.NAME = VALUATION.RTN<1,RTN>
+        CALL @RTN.NAME(THIS.PORTFOLIO.ID)
+        * Updates the Valuation of the specified Portfolio
+    NEXT RTN
+
+    E = ''              ;*CI_10063958 S
+    ETEXT = ''          ;*CI_10063958 E
+
+    GOSUB restoreInitialCompany ; *Restore initial company
+
+    RETURN
+
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= loadSamCompany>
+loadSamCompany:
+*** <desc>To load the Sam Company </desc>
+
+    CALL AM.GET.SAM.COMPANY(THIS.PORTFOLIO.ID, SAM.COMPANY)
+    IF SAM.COMPANY NE ID.COMPANY AND SAM.COMPANY NE '' THEN
+        CALL LOAD.COMPANY(SAM.COMPANY)
+    END
+
+    RETURN
+
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= restoreInitialCompany>
+restoreInitialCompany:
+*** <desc>Restore initial company </desc>
+
+    IF SAM.COMPANY NE ID.COMPANY AND SAM.COMPANY NE '' THEN
+        CALL LOAD.COMPANY(INITIAL.COMPANY)
+    END
+
+    RETURN
+
+*** </region>
+*-----------------------------------------------------------------------------
+
+    END
+

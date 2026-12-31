@@ -1,0 +1,922 @@
+* Version 3 02/06/00  GLOBUS Release No. G11.0.00 29/06/00
+*-----------------------------------------------------------------------------
+* <Rating>4588</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE PRODUCE.SCHEMA(TABLE.ID, F.DICTIONARY, schemaInfo)
+*-----------------------------------------------------------------------------
+* Produces an XML schema for a given T24 table for use in Oracle XML.
+*
+* This routine will:
+*    o Read the PGM.FILE for the passed T24 table to determine type.
+*    o Read the VOC for each file associated with the table ($HIS, $NAU) to get
+*      table names
+*    o Produce a schema document for all files associated with the table,
+*      referencing main schema where there is more than one file
+*    o Handles multicompany tables and refers all tables to the main schema
+*
+*-----------------------------------------------------------------------------
+* Modification History :
+*
+* 14/01/08 - EN_10003589
+*            Core T24 Table schema to include lookup fields
+*            Ref:SAR-2007-11-19-0001
+*
+* 14/2/08 -  BG_100017105
+*            Extended schema appears even when virtual fields are not defined in
+*            STANDARD.SELECTION.
+*            Ref:TTS0800478
+*
+* 14/05/10 - Tak-13219 (Defect-11637)
+*            Unable to Add V type fields in USR.FIELDS of Standard Selection
+*
+* 04/08/11 - Defect-241499/Task-256556
+*            Schema (.xsd file) Header and Footer format changed to R.SCHEMA.HEADER<-1> = ' <xsd:all>',
+*            R.SCHEMA.FOOTER<-1> = ' </xsd:all>'
+*
+*-----------------------------------------------------------------------------
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.SPF
+    $INSERT I_F.FILE.CONTROL
+    $INSERT I_F.PGM.FILE
+    $INSERT I_F.STANDARD.SELECTION
+*
+* Define equates for no input fields max length and default lengths
+*
+    EQUATE DEFAULT.MAX.FIELD.LENGTH TO 35
+    EQUATE NOINPUT.MAX.FIELD.LENGTH TO 60
+
+*
+* Define equates for different database types
+*
+    EQUATE DATABASE.JBASE TO 0, DATABASE.ORACLE TO 1, DATABASE.DB2 TO 2, DATABASE.MSSQL TO 3
+*-----------------------------------------------------------------------------
+
+    THIS.ERROR = ""
+
+    GOSUB INITIALISE
+    IF THIS.ERROR = '' THEN
+        GOSUB BUILD.BASE      ;* Static header and footer
+        GOSUB ADD.TAGS        ;* The useful part!
+        GOSUB WRITE.SCHEMA    ;* and write it all out
+    END
+    RETURN
+
+*
+*-----------------------------------------------------------------------------
+*
+WRITE.SCHEMA:
+
+* Read any previous schema
+
+    READ eldSchema FROM F.SCHEMA, SCHEMA.ID ELSE eldSchema = ""
+
+* Check if previous schema locked
+
+    IF NOT(INDEX(eldSchema,'<xsd:hasProperty name="locked" value="yes"',1)) THEN
+*
+* Write out the schema, map, xref, test record and select test information
+*
+        WRITE R.SCHEMA ON F.SCHEMA, SCHEMA.ID
+        WRITE XML.MAP ON F.DICTIONARY, MAP.ID
+        WRITE XML.MAP ON F.SCHEMA, MAP.ID
+        WRITE XML.XREF ON F.SCHEMA, XREF.ID
+
+        IF XML.TEST NE "" THEN
+            WRITE XML.TEST ON F.SCHEMA, TEST.ID
+        END
+
+        IF XML.SELECT NE "" THEN
+            WRITE XML.SELECT ON F.SCHEMA, SELECT.ID
+        END
+
+        IF R.EB.EXTENDED.SCHEMA THEN    ;* Schema with virtual fields
+            WRITE R.EB.EXTENDED.SCHEMA ON F.SCHEMA, EXT.SCHEMA.ID     ;* Write extended schema info in schema
+        END
+
+    END
+
+    RETURN
+*
+*-----------------------------------------------------------------------------
+*
+ADD.TAGS:
+*
+* Actually do the work and build the schema
+*
+    R.FIELDS = ''
+    R.END = ''
+    EXTENDED.SCHEMA = ""      ;* Intialise variable to hold extended schema
+
+    AMC = DCOUNT (schemaInfo,@AM)
+    AMC.TEMP = AMC  ;* Save the schemaInfo in variable
+* Process fields for Local references first
+
+    localRefFieldNo = 0
+
+    FOR I = 1 TO AMC
+        fieldInfo = CHANGE(schemaInfo<I>,@VM,@AM)
+        fieldInfoNext = CHANGE(schemaInfo<I+1>,@VM,@AM)
+        fieldType = fieldInfo<10>
+        fieldLocalRef = fieldInfo<11>
+        IF fieldInfo<10> = "D" THEN
+            GOSUB FORM.SCHEMA ;* Form schema
+        END
+    NEXT I
+
+    IF XML.LOCALS NE "" THEN XML.XREF<-1> = XML.LOCALS      ;* Append local references to xml reference
+
+*
+* Verify XML.XREF for valid tags against controlling fields
+*
+    IF generateXref THEN
+        AMC = DCOUNT(XML.XREF,@AM)
+        errorText = ""
+        FOR I = 1 TO AMC
+            controlAMFieldNo = XML.XREF<I,4>
+            controlMVFieldNo = XML.XREF<I,5>
+            IF controlAMFieldNo THEN
+                IF XML.XREF<controlAMFieldNo,3> EQ "" THEN
+                    errorText<-1> = "ERROR! Controlling AM Field ":controlAMFieldNo:" undefined for Field :":XML.XREF<I,2>:" - ":XML.XREF<I,1>
+                END
+            END
+            IF controlMVFieldNo THEN
+                IF XML.XREF<controlMVFieldNo,3> EQ "" THEN
+                    errorText<-1> = "ERROR! Controlling MV Field ":controlMVFieldNo:" undefined for Field :":XML.XREF<I,2>:" - ":XML.XREF<I,1>
+                END
+            END
+        NEXT I
+        IF errorText NE "" THEN
+            CRT "XSD Schema creation Errors detected"
+            CRT CHANGE(errorText,@AM,CHARX(10):CHARX(13))  ;* the CHARX function process that special characters otherthan the character in-between (CHAR 0-255) 
+            R.SCHEMA.HEADER = errorText : @AM : R.SCHEMA.HEADER       ;* Prepend errors to front of schema to invalidate
+        END
+    END
+
+*
+* And put it all together
+*
+    R.SCHEMA = R.SCHEMA.HEADER
+    R.SCHEMA<-1> = R.FIELDS
+
+    R.SCHEMA<-1> = R.SCHEMA.FOOTER
+    R.SCHEMA<-1> = '</xsd:schema>'
+
+    EXTENDED.SCHEMA = ""      ;* Include virtual fields in schema after building "D" type fields
+
+ * Form schema for virtual type fields
+    FOR I = 1 TO AMC.TEMP
+        fieldInfo = CHANGE(schemaInfo<I>,@VM,@AM) ;* Field Name
+        fieldInfoNext = CHANGE(schemaInfo<I+1>,@VM,@AM)     ;* Field Name for Next field
+        fieldType = fieldInfo<10>       ;* Field Type
+        fieldLocalRef = fieldInfo<11>   ;* Field Info of local ref field
+        IF fieldInfo<10> = "V" THEN     ;* If it is a "V" type field
+            EXTENDED.SCHEMA = 1         ;* Set the flag
+            GOSUB FORM.SCHEMA           ;* Form the schema with reference to extended schema flag
+        END
+    NEXT I
+
+    IF EXTENDED.SCHEMA THEN   ;* Write extended schema when flag is set
+        R.EB.EXTENDED.SCHEMA = R.SCHEMA.HEADER    ;* Include Schema header info
+        R.EB.EXTENDED.SCHEMA<-1> = R.FIELDS       ;* Include Fields info
+        R.EB.EXTENDED.SCHEMA<-1> = R.SCHEMA.FOOTER          ;* Include Schema Footer
+        R.EB.EXTENDED.SCHEMA<-1> = '</xsd:schema>'
+    END
+
+    RETURN
+*
+*-----------------------------------------------------------------------------
+BUILD.BASE:
+*
+* Builds the base of the xml schema : R.HEADER and R.FOOTER
+*
+    R.SCHEMA.HEADER = ''
+    R.SCHEMA.HEADER<-1> = '<?xml version="1.0"?>'
+    IF DATABASE EQ DATABASE.ORACLE THEN
+        R.SCHEMA.HEADER<-1> = '<xsd:schema xmlns:xdb="http://xmlns.oracle.com/xdb" xmlns:xsd="http://www.w3.org/2001/XMLSchema" xdb:storeVarrayAsTable="true">'
+
+    END ELSE
+        R.SCHEMA.HEADER<-1> = '<xsd:schema xmlns:xsd="http://www.w3.org/2001/XMLSchema">'
+    END
+    R.SCHEMA.HEADER<-1> = '<xsd:import namespace="http://www.w3.org/XML/1998/namespace" schemaLocation="http://www.w3.org/2001/xml.xsd"/>'
+    R.SCHEMA.HEADER<-1> = '<!-- This T24 XML Schema automatically produced -->'
+    R.SCHEMA.HEADER<-1> = '<!-- Copyright Temenos Holdings NV ':MY.TIME.STAMP[4]:'-->'
+    R.SCHEMA.HEADER<-1> = '<!-- T24 Application: ' :TABLE.ID:' -->'
+    R.SCHEMA.HEADER<-1> = '<!-- T24 Release: ' :T24.RELEASE:' -->'
+    R.SCHEMA.HEADER<-1> = '<!-- Production timestamp: ' :MY.TIME.STAMP:' -->'
+    R.SCHEMA.HEADER<-1> = '<xsd:element name="row" type="':XMLTABLE.ID:'Type">'
+    R.SCHEMA.HEADER<-1> = '<xsd:annotation>'
+    R.SCHEMA.HEADER<-1> = '<xsd:documentation>This is the top level element for the record data</xsd:documentation>'
+    R.SCHEMA.HEADER<-1> = '<xsd:appinfo>'
+    R.SCHEMA.HEADER<-1> = '<xsd:hasProperty name="locked" value="no"/>'
+    R.SCHEMA.HEADER<-1> = '<xsd:hasProperty name="useschema" value="no"/>'
+    R.SCHEMA.HEADER<-1> = '<xsd:hasProperty name="register" value="no"/>'
+    R.SCHEMA.HEADER<-1> = '</xsd:appinfo>'
+    R.SCHEMA.HEADER<-1> = '</xsd:annotation>'
+    R.SCHEMA.HEADER<-1> = '</xsd:element>'
+    IF DATABASE EQ DATABASE.ORACLE THEN
+        R.SCHEMA.HEADER<-1> = '<xsd:complexType name="':XMLTABLE.ID:'Type" xdb:maintainDOM="':maintainDom:'">'
+    END ELSE
+        R.SCHEMA.HEADER<-1> = '<xsd:complexType name="':XMLTABLE.ID:'Type">'
+    END
+    R.SCHEMA.HEADER<-1> = '  <xsd:annotation>'
+    R.SCHEMA.HEADER<-1> = '  <xsd:documentation>This complex type represents the T24 data for the ':TABLE.ID:' table</xsd:documentation>'
+    R.SCHEMA.HEADER<-1> = '  </xsd:annotation>'
+    R.SCHEMA.HEADER<-1> = ' <xsd:all>'  ;* the tag changed as all, ref defect - 241499
+
+    R.SCHEMA.FOOTER = ''
+    R.SCHEMA.FOOTER<-1> = ' </xsd:all>' ;* the tag changed as all, ref defect - 241499
+    R.SCHEMA.FOOTER<-1> = '  <xsd:attribute name="id">'
+    R.SCHEMA.FOOTER<-1> = '   <xsd:simpleType>'
+    R.SCHEMA.FOOTER<-1> = '    <xsd:restriction base="xsd:string">'
+    R.SCHEMA.FOOTER<-1> = '     <xsd:maxLength value="250"/>'
+    R.SCHEMA.FOOTER<-1> = '    </xsd:restriction>'
+    R.SCHEMA.FOOTER<-1> = '   </xsd:simpleType>'
+    R.SCHEMA.FOOTER<-1> = '  </xsd:attribute>'
+
+    R.SCHEMA.FOOTER<-1> = '<xsd:attribute ref="xml:space" default="preserve"/>'
+    R.SCHEMA.FOOTER<-1> = ' </xsd:complexType>'
+
+
+
+    RETURN
+*
+*-----------------------------------------------------------------------------
+*
+INITIALISE:
+
+* First attempt to open F.SCHEMA, if not available then skip everything
+
+    FN.SCHEMA = 'F.SCHEMA'
+    F.SCHEMA = ''
+    OPEN FN.SCHEMA TO F.SCHEMA ELSE
+        THIS.ERROR = 'Cannot open ' : FN.SCHEMA
+        RETURN
+    END
+
+    CAPITIALIZE = 1 ;* Capitialize XML tags
+    XML.MAP = ""
+    XML.XREF = ""
+    XML.LOCALS = ""
+    XML.TEST = ""
+    XML.SELECT = ""
+    XMLTABLE.ID = CHANGE(TABLE.ID,".","_")
+    SCHEMA.ID = XMLTABLE.ID : '.xsd'
+    MAP.ID = XMLTABLE.ID : '@XMLMAP'
+    XREF.ID = XMLTABLE.ID : '@XMLREF'
+    TEST.ID = XMLTABLE.ID : '@XMLTEST'
+    SELECT.ID = XMLTABLE.ID : '@XMLSELECT'
+    EXT.SCHEMA.ID = XMLTABLE.ID:'_':'EXTENDED':'.xsd'       ;* Key for extended schema
+
+    R.SCHEMA = ''   ;* To hold the schema as we go!
+    FN.VOC = 'VOC'
+    F.VOC = ''
+    OPEN FN.VOC TO F.VOC ELSE
+        THIS.ERROR = 'Cannot open ' : FN.VOC
+        CRT THIS.ERROR
+    END
+
+* Open the files...
+    FN.PGM.FILE = 'F.PGM.FILE'
+    F.PGM.FILE = ''
+    OPEN FN.PGM.FILE TO F.PGM.FILE ELSE
+        THIS.ERROR = 'Cannot open ' : FN.PGM.FILE
+        CRT THIS.ERROR
+    END
+
+    PGM.FILE.ID = TABLE.ID
+    R.PGM.FILE = ''
+    READ R.PGM.FILE FROM F.PGM.FILE, PGM.FILE.ID ELSE
+        THIS.ERROR = 'Could not read ':PGM.FILE.ID: ' from ': FN.PGM.FILE
+        CRT THIS.ERROR
+    END
+
+    FN.STANDARD.SELECTION = 'F.STANDARD.SELECTION'
+    F.STANDARD.SELECTION = ''
+    OPEN FN.STANDARD.SELECTION TO F.STANDARD.SELECTION ELSE
+        THIS.ERROR = 'Cannot open ' : FN.STANDARD.SELECTION
+        CRT THIS.ERROR
+    END
+
+    FN.SCHEMA = 'F.SCHEMA'
+    F.SCHEMA = ''
+    OPEN FN.SCHEMA TO F.SCHEMA ELSE
+        THIS.ERROR = 'Cannot open ' : FN.SCHEMA
+        CRT THIS.ERROR
+        RETURN
+    END
+
+    FN.FILE.CONTROL = 'F.FILE.CONTROL'
+    F.FILE.CONTROL = ''
+    OPEN FN.FILE.CONTROL TO F.FILE.CONTROL ELSE
+        THIS.ERROR = 'Cannot open ':FN.FILE.CONTROL
+        CRT THIS.ERROR
+    END
+    FN.SPF = 'F.SPF'
+    F.SPF = ''
+    OPEN FN.SPF TO F.SPF ELSE
+        THIS.ERROR = 'Cannot open ' : FN.SPF
+        CRT THIS.ERROR
+    END
+    SPF.ID = 'SYSTEM'
+    R.SPF = ''
+    READ R.SPF FROM F.SPF, SPF.ID ELSE
+        THIS.ERROR = 'Could not read ':SPF.ID: ' from ': FN.SPF
+        CRT THIS.ERROR
+    END
+*
+* Work out the database type from F.SPF type
+*
+    STATUS R.SPF.STATUS FROM F.SPF ELSE R.SPF.STATUS = ''
+    DB.DRIVER = R.SPF.STATUS<21>        ;* XMLORACLE, XMLDB2, XMLMSSQL, XDBORACLE, XDBDB2, XDBMSSQL
+    DB.STORAGE = DB.DRIVER[1,3]         ;* XML or XDB
+    BEGIN CASE
+    CASE DB.DRIVER[4,3] EQ "ORA"
+        DATABASE = DATABASE.ORACLE
+    CASE DB.DRIVER[4,5] EQ "MSSQL"
+        DATABASE = DATABASE.MSSQL
+    CASE DB.DRIVER[4,3] EQ "DB2"
+        DATABASE = DATABASE.DB2
+    CASE 1
+        DATABASE = DATABASE.JBASE
+    END CASE
+
+    T24.RELEASE = R.SPF<SPF.CURRENT.RELEASE>
+
+    MY.TIME.STAMP = TIMEDATE()
+
+    envValue = ""
+    IF GETENV("T24_XSD_NOXREF",envValue) ELSE envValue = ""
+    IF envValue NE "" THEN generateXref = 0 ELSE generateXref = 1
+
+    envValue = ""
+    IF GETENV("T24_XSD_NOMAP",envValue) ELSE envValue = ""
+    IF envValue NE "" THEN generateMap = 0 ELSE generateMap = 1
+
+    envValue = ""
+    IF GETENV("T24_XSD_TEST",envValue) ELSE envValue = ""
+    IF envValue NE "" THEN generateTest = 1 ELSE generateTest = 0
+
+    envValue = ""
+    IF GETENV("T24_XSD_MAX_NOINPUTLEN",envValue) ELSE envValue = ""
+    IF envValue NE "" AND NUM(envValue) THEN maxNoInputLen = envValue ELSE maxNoInputLen = NOINPUT.MAX.FIELD.LENGTH
+
+    modLenPerCent = 0
+    envValue = ""
+    IF GETENV("T24_XSD_MOD_LEN_PERCENT",envValue) ELSE envValue = ""
+    IF envValue NE "" AND NUM(envValue) THEN modLenPerCent = envValue
+    
+    envValue = ""
+    IF GETENV("T24_XSD_MAINTAIN_DOM",envValue) ELSE envValue = ""
+    IF envValue NE "" THEN maintainDom = envValue ELSE maintainDom = 'false'
+
+    MAX.FIELD.NO = 0
+    R.EB.EXTENDED.SCHEMA = '' ;* Initialise Extended schema variable
+
+    RETURN
+
+
+*-----------------------------------------------------------------------------
+GET.TAG.NAME:
+* Convert field name to tag name, MY.FIELD.NAME ->MyFieldName
+
+    tagName = DOWNCASE(tagName)         ;* The whole thing to lower case
+
+    IF CAPITIALIZE THEN
+        tagName[1,1] = UPCASE(tagName[1,1])       ;* First char upper case
+    END
+
+    dotCount = DCOUNT('.', tagName)     ;* Count number of dots
+
+    wordCount = 0
+    LOOP
+    WHILE wordCount LE dotCount DO
+        wordCount++
+
+        nextCapCharacter = INDEX(tagName, '.', wordCount) + 1
+
+        IF CAPITIALIZE THEN
+            tagName[nextCapCharacter,1] = UPCASE(tagName[nextCapCharacter,1])   ;* Upcase character after the dot
+        END
+
+    REPEAT
+
+    CONVERT '.' TO '' IN tagName        ;* Remove any dots
+
+    RETURN
+*-------------------------------------------------------------------------------------
+FORM.SCHEMA:
+*
+* Builds the XMLMAP,XMLREF,XML.SELECT,XML.TEST from the schemaInfo
+
+    fieldName = fieldInfo<1>  ;* Get "Pick" field name
+    fieldNo = fieldInfo<2>    ;* Get field number
+    fieldAMGroupName = fieldInfo<3>     ;* Controlling Attribute Group name
+    fieldMVGroupName = fieldInfo<4>     ;* Controlling Multivalue Group name
+    fieldColumnName = fieldInfo<5>      ;* SQL Column name
+    fieldDataType = fieldInfo<6>        ;* Field type numeric/string
+    fieldFmt = fieldInfo<7>   ;* Field storage type decimal/date
+    fieldLen = fieldInfo<8>   ;* Get alledged field max length
+    fieldJustification = fieldInfo<9>   ;* R/L justification
+    fieldType = fieldInfo<10>
+
+    IF fieldLen = 0 THEN fieldLen = DEFAULT.MAX.FIELD.LENGTH          ;* Set to max default if not specified
+    fieldInputLen = fieldLen
+
+    fieldInputType = fieldInfo<14>      ;* Pick out input type e.g. IN2SOMETHING&JUNK&SOMEMORE JUNK
+
+    IF INDEX(fieldInputType,"&NOINPUT",1) OR INDEX(fieldInputType,"&EXTERN",1) THEN
+        fieldLen = maxNoInputLen        ;* Override length if NOINPUT or EXTERN types
+        END ELSE
+		IF modLenPerCent NE "" AND NUM(modLenPerCent) THEN ;* Check if to modify field length by percentage
+			modLen =  INT( (fieldLen / 100 ) * modLenPerCent )
+			IF modLen ELSE modLen++		;* Bump zero modifier to 1
+			fieldLen = fieldLen + modLen	;* Adjust field size by percentage (default 10)
+		END
+    END
+
+    tagName = fieldName
+    GOSUB GET.TAG.NAME        ;* Convert field name to tag name, MY.FIELD.NAME ->MyFieldName
+
+    IF (fieldNo AND fieldLocalRef EQ "" ) OR EXTENDED.SCHEMA THEN     ;* Generate XML.MAP when fieldNo/Extended schema is set
+
+        IF generateMap THEN
+
+            XML.MAP<fieldNo> = tagName  ;* Place tag in map
+            XML.MAP<fieldNo> := " ":fieldInfo<12>
+
+            IF fieldInfo<12> NE "" THEN
+                IF fieldInfo<13> NE "" THEN
+                    XML.MAP<fieldNo> := "_":fieldInfo<13>
+                END
+            END
+
+        END
+
+        IF generateTest THEN
+
+* Construct test record for validation of full xml schema
+
+            BEGIN CASE
+            CASE fieldDataType = "string"         ;* Generate string of maxlen
+                IF fieldJustification = "R" THEN
+                    XML.TEST<fieldNo> = STR(CHARX(REM(fieldNo,9)+48), fieldLen)
+                END ELSE
+                    XML.TEST<fieldNo> = STR(CHARX(REM(fieldNo,26)+97), fieldLen)
+                END
+
+            CASE fieldDataType = "numeric"        ;* Construct date, decimal or numeric value
+                BEGIN CASE
+                CASE fieldFmt = "date"
+                    XML.TEST<fieldNo> = DATE() "DG"
+                CASE fieldFmt = "decimal"
+                    XML.TEST<fieldNo> = FMT(fieldNo,"MD2")[fieldLen]
+                CASE 1
+                    XML.TEST<fieldNo> = fieldNo
+                END CASE
+            CASE 1  ;* Unknown data type
+                XML.TEST<fieldNo> = "unknown"[1,fieldLen]
+            END CASE
+
+* Add multivalues and subvalue fields if specified by xml schema using previous data types
+
+            IF fieldInfo<12> NE "" THEN
+                XML.TEST<fieldNo,2> = ""
+                XML.TEST<fieldNo,3> = XML.TEST<fieldNo,1>
+                XML.TEST<fieldNo,4> = ""
+                IF fieldInfo<13> NE "" THEN
+                    XML.TEST<fieldNo,2,2> = XML.TEST<fieldNo,1>[1,1]
+                    XML.TEST<fieldNo,3,2> = ""
+                    XML.TEST<fieldNo,4,2> = ""
+                END
+            END
+
+* Construct values for use in generated test statements
+
+            IF fieldNo = 1 THEN fieldOneName = fieldName ; fieldOneValue = XML.TEST<1,1>
+
+            selectWithField = "SELECT FBNK.":XMLTABLE.ID:" WITH ":fieldName
+            andWithField = " AND WITH ":fieldOneName
+            orWithField = " OR WITH ":fieldOneName
+
+* Generate test statements
+            XML.SELECT<-1> = selectWithField: " LIKE ":DQUOTE(SQUOTE(XML.TEST<fieldNo,1>[1,1]):"..."):@VM:"1"
+            XML.SELECT<-1> = selectWithField: " UNLIKE ":DQUOTE(SQUOTE(XML.TEST<fieldNo,1>[1,1]):"..."):@VM:"0"
+            XML.SELECT<-1> = selectWithField: " LIKE ":DQUOTE("...":SQUOTE(XML.TEST<fieldNo,1>[1])):@VM:"1"
+            XML.SELECT<-1> = selectWithField: " UNLIKE ":DQUOTE("...":SQUOTE(XML.TEST<fieldNo,1>[1])):@VM:"0"
+            XML.SELECT<-1> = selectWithField: " LIKE ":DQUOTE("...":SQUOTE(XML.TEST<fieldNo,1>[2,1]):"..."):@VM:"1"
+            XML.SELECT<-1> = selectWithField: " UNLIKE ":DQUOTE("...":SQUOTE(XML.TEST<fieldNo,1>[2,1]):"..."):@VM:"0"
+            XML.SELECT<-1> = selectWithField: " EQ ":DQUOTE(SQUOTE(XML.TEST<fieldNo,1>)):@VM:"1"
+            XML.SELECT<-1> = selectWithField: " NE ":DQUOTE(SQUOTE(XML.TEST<fieldNo,1>)):@VM:"0"
+            XML.SELECT<-1> = selectWithField: " GE ":DQUOTE(SQUOTE(XML.TEST<fieldNo,1>)):@VM:"1"
+            XML.SELECT<-1> = selectWithField: " LE ":DQUOTE(SQUOTE(XML.TEST<fieldNo,1>)):@VM:"1"
+
+            IF fieldNo GT 1 THEN
+                XML.SELECT<-1> = selectWithField: " EQ ":DQUOTE(SQUOTE(XML.TEST<fieldNo,1>)):andWithField:" EQ ":DQUOTE(SQUOTE(fieldOneValue)):@VM:"1"
+                XML.SELECT<-1> = selectWithField: " NE ":DQUOTE(SQUOTE(XML.TEST<fieldNo,1>)):andWithField:" EQ ":DQUOTE(SQUOTE(fieldOneValue)):@VM:"0"
+                XML.SELECT<-1> = selectWithField: " GE ":DQUOTE(SQUOTE(XML.TEST<fieldNo,1>)):andWithField:" EQ ":DQUOTE(SQUOTE(fieldOneValue)):@VM:"1"
+                XML.SELECT<-1> = selectWithField: " LE ":DQUOTE(SQUOTE(XML.TEST<fieldNo,1>)):andWithField:" EQ ":DQUOTE(SQUOTE(fieldOneValue)):@VM:"1"
+                XML.SELECT<-1> = selectWithField: " EQ ":DQUOTE(SQUOTE(XML.TEST<fieldNo,1>)):orWithField:" NE ":DQUOTE(SQUOTE(fieldOneValue)):@VM:"1"
+                XML.SELECT<-1> = selectWithField: " NE ":DQUOTE(SQUOTE(XML.TEST<fieldNo,1>)):orWithField:" NE ":DQUOTE(SQUOTE(fieldOneValue)):@VM:"0"
+                XML.SELECT<-1> = selectWithField: " GE ":DQUOTE(SQUOTE(XML.TEST<fieldNo,1>)):orWithField:" NE ":DQUOTE(SQUOTE(fieldOneValue)):@VM:"1"
+                XML.SELECT<-1> = selectWithField: " LE ":DQUOTE(SQUOTE(XML.TEST<fieldNo,1>)):orWithField:" NE ":DQUOTE(SQUOTE(fieldOneValue)):@VM:"1"
+                XML.SELECT<-1> = selectWithField: " LIKE ":DQUOTE(SQUOTE(XML.TEST<fieldNo,1>[1,1]):"..."):andWithField:" EQ ":DQUOTE(SQUOTE(fieldOneValue)):@VM:"1"
+                XML.SELECT<-1> = selectWithField: " LIKE ":DQUOTE("...":SQUOTE(XML.TEST<fieldNo,1>[1])):andWithField:" EQ ":DQUOTE(SQUOTE(fieldOneValue)):@VM:"1"
+                XML.SELECT<-1> = selectWithField: " LIKE ":DQUOTE("...":SQUOTE(XML.TEST<fieldNo,1>[2,1]):"..."):andWithField:" EQ ":DQUOTE(SQUOTE(fieldOneValue)):@VM:"1"
+                XML.SELECT<-1> = selectWithField: " LIKE ":DQUOTE(SQUOTE(XML.TEST<fieldNo,1>[1,1]):"..."):orWithField:" NE ":DQUOTE(SQUOTE(fieldOneValue)):@VM:"1"
+                XML.SELECT<-1> = selectWithField: " LIKE ":DQUOTE("...":SQUOTE(XML.TEST<fieldNo,1>[1])):orWithField:" NE ":DQUOTE(SQUOTE(fieldOneValue)):@VM:"1"
+                XML.SELECT<-1> = selectWithField: " LIKE ":DQUOTE("...":SQUOTE(XML.TEST<fieldNo,1>[2,1]):"..."):orWithField:" NE ":DQUOTE(SQUOTE(fieldOneValue)):@VM:"1"
+                XML.SELECT<-1> = selectWithField: " UNLIKE ":DQUOTE(SQUOTE(XML.TEST<fieldNo,1>[1,1]):"..."):orWithField:" NE ":DQUOTE(SQUOTE(fieldOneValue)):@VM:"0"
+                XML.SELECT<-1> = selectWithField: " UNLIKE ":DQUOTE("...":SQUOTE(XML.TEST<fieldNo,1>[1])):orWithField:" NE ":DQUOTE(SQUOTE(fieldOneValue)):@VM:"0"
+                XML.SELECT<-1> = selectWithField: " UNLIKE ":DQUOTE("...":SQUOTE(XML.TEST<fieldNo,1>[2,1]):"..."):orWithField:" NE ":DQUOTE(SQUOTE(fieldOneValue)):@VM:"0"
+            END
+
+        END
+
+*
+* Determine if this field is:
+* a standlone multivalued attribute
+*  a controlling multivalued attribute
+* or the last multivalued attribute of a controlled group of attributes
+*
+        controlAM = fieldInfo<12>       ;* Pick up controlling attribute
+        controlAMNext = fieldInfoNext<12>         ;* Pick up controlling attribute for next field
+
+        controllingAM = 0; standaloneAM = 0       ;* Initialise multivalue control flags
+        endAM = 0 ; controlAMFieldNo = 0          ;* Assume no controlling attribute field number
+
+        BEGIN CASE
+        CASE ( controlAM = '' )
+            controlAM = 0
+
+        CASE ( controlAM = fieldNo ) AND ( controlAM = controlAMNext )
+            controllingAM = 1 ;* This is the controlling attribute with repeating multivalues
+            controlAMFieldNo = controlAM          ;* Set the controlling attribute field number
+
+        CASE ( controlAM = fieldNo )
+            standaloneAM = 1  ;* This is a standalone attribute with repeating multivalues
+            controlAMFieldNo = fieldNo  ;* This field is the controlling attribute
+
+        CASE ( controlAMNext NE controlAM )
+            endAM = 1         ;* This is last attribute in controlled group of repeating multivalues
+            controlAMFieldNo = controlAM          ;* Set the controlling attribue field number
+
+        CASE 1
+            controlAMFieldNo = controlAM          ;* The controlling field
+
+        END CASE
+
+*
+* Determine if this field is:
+* a standlone subvalued attribute
+*  a controlling subvalued attribute
+* or the last subvalued attribute of a controlled group of multivalues
+*
+        controlMV = fieldInfo<13>       ;* Pick up controlling multivalue
+        controlMVNext = fieldInfoNext<13>         ;* Pick up controlling multivalue for next field
+
+        controllingMV = 0 ; standaloneMV = 0      ;* Initialise subvalue control flags
+        endMV = 0 ;controlMVFieldNo = 0 ;* Assume no controlling multivalue field number
+
+        BEGIN CASE
+        CASE ( controlMV = '' )
+            controlMV = 0;
+
+        CASE ( controlMV = fieldNo ) AND ( controlMV = controlMVNext )
+            controllingMV = 1 ;* This is the controlling multivalue with repeating subvalues
+            controlMVFieldNo = controlMV          ;* Set the controlling multivalue field number
+
+        CASE ( controlMV = fieldNo )
+            standaloneMV = 1  ;* This is a standalone multivalue with repeating subvalues
+            controlMVFieldNo = fieldNo  ;* This field is the controlling multivalue
+
+        CASE ( controlMVNext NE controlMV )
+            endMV = 1         ;* This is last attribute in controlled group of repeating multivalues
+            controlMVFieldNo = controlMV          ;* Set the controlling multivalue field number
+
+        CASE 1
+            controlMVFieldNo = controlMV          ;* Set the controlling multivalue field number
+
+        END CASE
+
+        schemaLine = ""       ;* Initialise for next line of schema
+        schemaEndAM = ""      ;* Initialise for controlling attribute end
+        schemaEndMV = ""      ;* Initialise for controlling multivalue end
+        schemaEndSV = ""      ;* Initialise for controlling subvalue end
+
+        IF controllingAM OR standaloneAM THEN     ;* Start of controlling Multivalued Attribute or standalone Multivalued Attribute
+
+            schemaLine := '<xsd:element name="g':tagName:'" minOccurs="0">'
+
+            IF DATABASE EQ DATABASE.ORACLE THEN
+                sqlTypeName = "g":XMLTABLE.ID:tagName
+                IF LEN(sqlTypeName) < 31 THEN
+                    schemaLine := '<xsd:complexType xdb:SQLType="':UPCASE(sqlTypeName):'" xdb:maintainDOM="':maintainDom:'">'
+                END ELSE
+                    schemaLine := '<xsd:complexType xdb:maintainDOM="':maintainDom:'">'
+                END
+            END ELSE
+                schemaLine := '<xsd:complexType>'
+            END
+
+            schemaLine := '<xsd:sequence minOccurs="0">'
+
+            IF controllingAM OR controllingMV OR standaloneMV THEN
+                schemaLine := '<xsd:element name="m':tagName:'" minOccurs="0" maxOccurs="unbounded"'
+
+                IF DATABASE EQ DATABASE.ORACLE THEN
+                    IF LEN(XMLTABLE.ID:tagName) < 24 THEN
+                        schemaLine := ' xdb:SQLCollType="m':UPCASE(XMLTABLE.ID:tagName):'_COLL">'
+                    END ELSE
+                        schemaLine := ' >'        ;* Let oracle use a mangled name for col
+                    END
+                    sqlTypeName = "m":XMLTABLE.ID:tagName
+                    IF LEN(sqlTypeName) < 31 THEN
+                        schemaLine := '<xsd:complexType xdb:SQLType="':UPCASE(sqlTypeName):'" xdb:maintainDOM="':maintainDom:'">'
+                    END ELSE
+                        schemaLine := '<xsd:complexType xdb:maintainDOM="':maintainDom:'">'
+                    END
+                END ELSE
+                    schemaLine := '>'
+                    schemaLine :='<xsd:complexType>'
+                END
+
+                schemaLine := '<xsd:sequence minOccurs="0">'
+
+            END
+
+        END
+
+        IF controllingMV OR standaloneMV THEN     ;* Start of Subvalue group or Standalone Subvalue Group
+
+            schemaLine := '<xsd:element name="sg':tagName:'" minOccurs="0">'
+
+            IF DATABASE EQ DATABASE.ORACLE THEN
+                sqlTypeName = "sg":XMLTABLE.ID:tagName
+                IF LEN(sqlTypeName) < 31 THEN
+                    schemaLine := '<xsd:complexType xdb:SQLType="':UPCASE(sqlTypeName):'" xdb:maintainDOM="':maintainDom:'">'
+                END ELSE
+                    schemaLine := '<xsd:complexType xdb:maintainDOM="':maintainDom:'">'
+                END
+            END ELSE
+                schemaLine := '<xsd:complexType>'
+            END
+
+            schemaLine := '<xsd:sequence minOccurs="0">'
+
+            IF controllingMV THEN       ;* Head of the subvalue group. Note attribute s
+
+                schemaLine := '<xsd:element name="s':tagName:'" minOccurs="0" maxOccurs="unbounded"'
+
+                IF DATABASE EQ DATABASE.ORACLE THEN
+                    IF LEN(XMLTABLE.ID:tagName) < 24 THEN
+                        schemaLine := ' xdb:SQLCollType="s':UPCASE(XMLTABLE.ID:tagName):'_COLL">'
+                    END ELSE
+                        schemaLine := ' >'        ;* Let oracle use a mangled name for col
+                    END
+
+                    sqlTypeName = "s":XMLTABLE.ID:tagName
+                    IF LEN(sqlTypeName) < 31 THEN
+                        schemaLine := '<xsd:complexType xdb:SQLType="':UPCASE(sqlTypeName):'" xdb:maintainDOM="':maintainDom:'">'
+                    END ELSE
+                        schemaLine := '<xsd:complexType xdb:maintainDOM="':maintainDom:'">'
+                    END
+                END ELSE
+                    schemaLine := '>'
+                    schemaLine :='<xsd:complexType>'
+                END
+
+                schemaLine := '<xsd:sequence minOccurs="0">'
+
+            END
+
+        END
+
+*
+* Produce the element tags. These are now the same for both multi value and sub value fields
+* The difference is now held by the group level tags
+*
+        IF DATABASE EQ DATABASE.ORACLE THEN
+
+            IF standaloneAM OR standaloneMV THEN
+                schemaLine :='<xsd:element name="':tagName:'" minOccurs="0" maxOccurs="unbounded" xdb:SQLName="':UPCASE(fieldColumnName):'"'
+            END ELSE
+                schemaLine :='<xsd:element name="':tagName:'" minOccurs="0" xdb:SQLName="':UPCASE(fieldColumnName):'"'
+            END
+            columnTypeInfo = 'T24':XMLTABLE.ID:fieldLen
+            IF LEN(columnTypeInfo) < 25 THEN
+                schemaLine := ' xdb:SQLCollType="':UPCASE(columnTypeInfo):'_COLL">'
+            END ELSE
+                schemaLine := ' >'      ;* Let oracle use a mangled name for col
+            END
+
+        END ELSE
+*MS*
+            IF standaloneAM OR standaloneMV THEN
+                schemaLine := '<xsd:element name="':tagName:'" minOccurs="0" maxOccurs="unbounded">'
+            END ELSE
+                schemaLine := '<xsd:element name="':tagName:'" minOccurs="0">'
+            END
+
+        END
+
+        schemaLine := '<xsd:annotation>'
+        schemaLine := '<xsd:documentation>':fieldName:'</xsd:documentation>'
+        schemaLine := '<xsd:appinfo>'
+        schemaLine := '<xsd:hasProperty name="fieldtag" value="':tagName:'"/>'
+        schemaLine := '<xsd:hasProperty name="fieldnumber" value="':fieldNo:'"/>'
+        schemaLine := '<xsd:hasProperty name="fielddatatype" value="':fieldDataType:'"/>'
+        schemaLine := '<xsd:hasProperty name="fieldfmt" value="':fieldFmt:'"/>'
+        schemaLine := '<xsd:hasProperty name="fieldlen" value="':fieldLen:'"/>'
+        schemaLine := '<xsd:hasProperty name="fieldinputlen" value="':fieldInputLen:'"/>'
+        schemaLine := '<xsd:hasProperty name="fieldgroupnumber" value="':controlAM:'"/>'
+        schemaLine := '<xsd:hasProperty name="fieldmvgroupnumber" value="':controlMV:'"/>'
+        schemaLine := '<xsd:hasProperty name="fieldshortname" value="c':fieldNo:'"/>'
+        schemaLine := '<xsd:hasProperty name="fieldname" value="':fieldName:'"/>'
+        schemaLine := '<xsd:hasProperty name="fieldcolumnname" value="':fieldColumnName:'"/>'
+        schemaLine := '<xsd:hasProperty name="fieldgroupname" value="':fieldAMGroupName:'"/>'
+        schemaLine := '<xsd:hasProperty name="fieldmvgroupname" value="':fieldMVGroupName:'"/>'
+        schemaLine := '<xsd:hasProperty name="fieldjustification" value="':fieldJustification:'"/>'
+        schemaLine := '<xsd:hasProperty name="fieldtype" value="':fieldType:'"/>'
+        schemaLine := '</xsd:appinfo></xsd:annotation>'
+        schemaLine := '<xsd:simpleType>'
+        schemaLine := '<xsd:restriction base="xsd:string"><xsd:maxLength value="':fieldLen:'"/></xsd:restriction>'
+        schemaLine := '</xsd:simpleType>'
+        schemaLine := '</xsd:element>'
+
+        R.FIELDS<fieldNo> = schemaLine
+
+        IF generateXref THEN
+
+            IF fieldName = "LOCAL.REF" THEN localRefFieldNo = fieldNo
+
+            XML.XREF<fieldNo,1> = fieldName       ;* Pick field name
+            XML.XREF<fieldNo,2> = fieldNo         ;* Field number
+            XML.XREF<fieldNo,3> = tagName         ;* Controlling AM or 0
+            XML.XREF<fieldNo,4> = controlAMFieldNo          ;* Controlling AM or 0
+            XML.XREF<fieldNo,5> = controlMVFieldNo          ;* Controlling MV or 0
+            XML.XREF<fieldNo,6> = fieldJustification        ;* R or L justification
+
+            BEGIN CASE
+            CASE fieldDataType = "numeric"
+                BEGIN CASE
+                CASE fieldFmt = "date"
+                    xrefType = "D"      ;* Date
+                CASE 1
+                    xrefType = "N"      ;* Numeric
+                END CASE
+            CASE 1
+                xrefType = "S"          ;* String
+            END CASE
+
+            XML.XREF<fieldNo,7> = xrefType        ;* Type N,S,D
+            XML.XREF<fieldNo,8> = "c":fieldNo     ;* Short tag
+            XML.XREF<fieldNo,9> = fieldLen        ;* Length
+
+            xpathReference = ""
+            IF controlAMFieldNo THEN
+                xpathReference := "g":XML.XREF<controlAMFieldNo,3>
+                IF controlMVFieldNo OR controllingAM OR fieldNo NE controlAMFieldNo THEN
+                    xpathReference := "/m":XML.XREF<controlAMFieldNo,3>
+                    IF controlMVFieldNo THEN
+                        xpathReference := "/sg":XML.XREF<controlMVFieldNo,3>
+                        IF controllingMV OR fieldNo NE controlMVFieldNo THEN
+                            xpathReference := "/s":XML.XREF<controlMVFieldNo,3>
+                        END
+                    END
+                END
+            END
+            xpathShortReference = XML.XREF<fieldNo,8>       ;* Short reference
+
+            XML.XREF<fieldNo,10> = xpathReference ;* Long tag reference
+            XML.XREF<fieldNo,11> = xpathShortReference      ;* Short tag reference
+            XML.XREF<fieldNo,12> = (controllingAM OR controllingMV OR standaloneMV)
+            XML.XREF<fieldNo,13> = controllingMV
+            XML.XREF<fieldNo,14> = fieldColumnName          ;* SQl column name
+
+
+        END
+
+*
+* Close of the group tags as needed - sub first then multi.
+*
+        IF standaloneMV OR controllingMV THEN     ;* Head of the sv group. Note the additional attribute s
+
+            IF controllingMV THEN       ;* Controlling subvalue multivalue, close the additonal s element
+
+                schemaEndSV = '</xsd:sequence><xsd:attribute name="s" type="xsd:positiveInteger" use="optional"/>'
+                schemaEndSV := '</xsd:complexType></xsd:element>'
+            END
+
+            schemaEndSV := '</xsd:sequence><xsd:attribute name="sg" type="xsd:positiveInteger" use="optional"/>'
+            schemaEndSV :='</xsd:complexType></xsd:element>'
+            R.END<controlMVFieldNo> := schemaEndSV
+
+        END
+
+        IF standaloneAM OR controllingAM THEN     ;* Setup closing elements for controlling and standalone multivallued attribute
+
+            IF controllingAM OR controllingMV OR standaloneMV THEN    ;* Controlling multivalued attr, close the additonal m element
+
+                schemaEndMV = '</xsd:sequence><xsd:attribute name="m" type="xsd:positiveInteger" use="optional"/>'
+                schemaEndMV := '</xsd:complexType></xsd:element>'
+            END
+
+            schemaEndMV := '</xsd:sequence><xsd:attribute name="g" type="xsd:positiveInteger" use="optional"/>'
+            schemaEndMV := '</xsd:complexType></xsd:element>'
+
+            R.END<controlAMFieldNo> := schemaEndMV
+        END
+
+* If last sub value in controlled subvalue group then append subvalue closing elements
+
+        IF standaloneMV OR endMV THEN
+            R.FIELDS<fieldNo> := R.END<controlMVFieldNo>
+            R.END<controlMVFieldNo> = ""
+        END
+
+* If last multivalue in controlled attribute group then append mutlivalue closing elements
+
+        IF standaloneAM OR endAM THEN
+            R.FIELDS<fieldNo> := R.END<controlAMFieldNo>
+            R.END<controlAMFieldNo> = ""
+        END
+    END ELSE
+
+        localRef = CHANGE(CHANGE(OCONV(fieldLocalRef,"G1<1"),">","")," ","")    ;* Extract field references e.g. 1,2 from LOCAL.REF<1,2>
+
+        localRefAM = OCONV(localRef,"G0,1")       ;* Extract field reference
+        localRefMV = OCONV(localRef,"G1,1")       ;* Extract multivalue reference
+        localRefSV = OCONV(localRef,"G2,1")       ;* Extract subvalue reference
+
+        localRefAM = localRefFieldNo    ;* Override with the LOCAL.REF field number found earlier
+
+        IF localRefAM NE "" THEN valueRef = localRefAM ELSE valueRef = -1
+        IF localRefMV NE "" THEN valueRef := ".":localRefMV
+        IF localRefSV NE "" THEN valueRef := ".":localRefSV
+
+        IF generateXref AND localRefAM NE "0" AND NUM(localRefAM) THEN
+
+            controlAMFieldNo = XML.XREF<localRefAM,4>       ;* Pick up local ref AM control details
+            controlMVFieldNo = XML.XREF<localRefAM,5>       ;* Pick up local ref MV control details
+            controllingAM = XML.XREF<controlAMFieldNo,12>   ;* Pick if local ref is subvalued
+            controllingMV = XML.XREF<controlMVFieldNo,13>   ;* Pick if local ref is subvalued
+
+            XML.LOCAL = ""
+            XML.LOCAL<1,1> = fieldName  ;* Pick field name
+            XML.LOCAL<1,2> = valueRef   ;* Local ref target of form am.mv.sv
+            XML.LOCAL<1,3> = tagName
+            XML.LOCAL<1,4> = controlAMFieldNo
+            XML.LOCAL<1,5> = controlMVFieldNo
+            XML.LOCAL<1,6> = fieldJustification   ;* R or L justification
+
+            BEGIN CASE
+            CASE fieldDataType = "numeric"
+                BEGIN CASE
+                CASE fieldFmt = "date"
+                    xrefType = "D"      ;* Date
+                CASE 1
+                    xrefType = "N"      ;* Numeric
+                END CASE
+            CASE 1
+                xrefType = "S"          ;* String
+            END CASE
+
+            XML.LOCAL<1,7> = xrefType   ;* Type N,S,D
+            XML.LOCAL<1,8> = "c":localRefAM       ;* Short tag
+
+            localRefTagName = XML.XREF<localRefAM,3>
+            XML.LOCAL<1,9> = fieldLen   ;* Field length
+
+            xpathReference = ""
+            xpathShortReference = XML.LOCAL<1,8>  ;* Short tag
+
+            IF controlAMFieldNo THEN
+                xpathReference := "g":localRefTagName
+                IF localRefMV NE "0" AND NUM(localRefMV) THEN
+                    IF controllingAM THEN
+                        xpathReference := "/m":localRefTagName:"[":localRefMV:"]"
+                        xpathShortReference := "[":localRefMV:"]"
+                    END ELSE
+                        xpathReference := "/":localRefTagName:"[":localRefMV:"]"
+                        xpathShortReference := "[":localRefMV:"]"
+                    END
+                END ELSE
+                    xpathReference := localRefTagName
+                END
+            END
+
+            XML.LOCAL<1,10> = xpathReference      ;* full xpath reference
+            XML.LOCAL<1,11> = xpathShortReference ;* full short tag xpath reference
+            XML.LOCAL<1,12> = controllingAM
+            XML.LOCAL<1,13> = controllingMV
+            XML.LOCAL<1,14> = XML.XREF<localRefAM,14>       ;* SQL column name
+
+            XML.LOCALS<-1> = XML.LOCAL  ;* Collect local refs
+        END
+    END
+
+
+    RETURN
+END
+

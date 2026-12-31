@@ -1,0 +1,330 @@
+
+    SUBROUTINE IF.ENRICH.APPLICATION.EVENT(exitPointName, applicationName, currentTxnKey, currentTxnRec, flowDirectMetadata, flowServiceMetadata, eventDataStructure)
+*---------------------------------------------------------------------------------------------------------
+* This subroutine performs the event enrichment for exit points invoked from an APPLICATION/VERSION. This
+* enrichment is based on the flow metadata, both direct ones and the service based onse, using the current
+* transaction data. This subroutine builds the event data in a specified structure out of the enrichment
+* which can be directly used by the event XML builder to understand and build event XML from.
+*
+* Parameters:
+* ~~~~~~~~~~
+* exitPointName       -> Name of the exit point (IN)
+* applicationName     -> Name of the application which exited for event delivery (IN)
+* currentTxnKey       -> Current transaction record key (IN)
+* currentTxnRec       -> Current transaction record of the application (IN)
+* flowDirectMetadata  -> Flow metadata for the direct/linked application fields (IN)
+* flowServiceMetadata -> Flow metadata for the service operation to provide values (IN)
+* eventDataStructure  -> Event data built in a defined structure (OUT)
+*---------------------------------------------------------------------------------------------------------
+
+*** <region name= Inserts>
+*** <desc>Inserts region </desc>
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.STANDARD.SELECTION
+    $INSERT I_IF.FLOW.METADATA.STRUCTURE
+
+*** </region>
+
+*** <region name= Process>
+*** <desc>Process region </desc>
+
+    GOSUB initialise ; *Initialise section
+
+    GOSUB getDirectEventData ; *Gets the event data from the directly available metadata
+
+    GOSUB getServiceEventData ; *Gets the event data from service operations
+
+    GOSUB addCommonVariables ; *Adds a list of common variables values to the outgoing event
+
+    RETURN
+
+*** </region>
+
+*-----------------------------------------------------------------------------
+*** <region name= initialise>
+initialise:
+*** <desc>Initialise section </desc>
+
+    standardSelectionFile = "F.STANDARD.SELECTION"
+
+* STANDARD.SELECTION record
+    applicationSsRec = ""
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= getDirectEventData>
+getDirectEventData:
+*** <desc>Gets the event data from the directly available metadata </desc>
+
+    directFieldNames = RAISE(flowDirectMetadata<FlowMetadata.fieldName>)
+    directFieldTypes = RAISE(flowDirectMetadata<FlowMetadata.fieldType>)
+    directFieldDefns = RAISE(flowDirectMetadata<FlowMetadata.fieldDefinition>)
+    fieldsCnt = DCOUNT(directFieldNames, FM)
+
+    FOR fieldPos = 1 TO fieldsCnt
+        fieldName = directFieldNames<fieldPos>
+        dataType = directFieldTypes<fieldPos>
+        fieldDefn = directFieldDefns<fieldPos>
+        eventFieldData = ""
+        GOSUB enrichFieldData ; *Gets the enriched event field data
+
+        IF eventFieldData NE "" THEN
+            eventDataStructure<-1> = eventFieldData
+        END
+    NEXT
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= getEventFieldData>
+enrichFieldData:
+*** <desc>Gets the enriched event field data </desc>
+
+    BEGIN CASE
+
+        CASE fieldDefn[1,1] EQ '"' AND fieldDefn[1] EQ '"'
+            * Field definition represents a constant to be used
+            value = fieldDefn[2,(LEN(fieldDefn) - 1)]
+            eventFieldData = fieldName:VM:dataType:VM:"false":VM:value
+
+        CASE INDEX(fieldDefn, ">", 1)
+            * link enrichments like CUSTOMER.NO>CUSTOMER>ACCOUNT.OFFICER>DEPT.ACCT.OFFICER>NAME
+            jDescriptor = fieldDefn
+            GOSUB getJDescValue
+            CONVERT VM TO SM IN value
+            * All linked fields are treated as multi value fields hence collection attribute would be true in the flow schema
+            eventFieldData = fieldName:VM:dataType:VM:"true":VM:value
+
+        CASE OTHERWISE
+            * Field definition represents a direct field in SS
+
+            applicationSsKey = applicationName
+            GOSUB getApplicationSsRec
+
+            LOCATE fieldDefn IN applicationSsRec<SSL.SYS.FIELD.NAME,1> SETTING ssFieldPosTemp THEN
+                currentFieldPos = ssFieldPosTemp ;* Field position in SS record
+                ssFieldType = applicationSsRec<SSL.SYS.TYPE,currentFieldPos> ;* Type of field - D, I, or J
+                fieldNumber = applicationSsRec<SSL.SYS.FIELD.NO,currentFieldPos> ;* Field number
+                fieldValueType = applicationSsRec<SSL.SYS.SINGLE.MULT,currentFieldPos> ;* single(S) or multi(M) value field
+            END ELSE
+                LOCATE fieldDefn IN applicationSsRec<SSL.USR.FIELD.NAME,1> SETTING ssFieldPosTemp THEN
+                    currentFieldPos = ssFieldPosTemp ;* Field position in SS record
+                    ssFieldType = applicationSsRec<SSL.USR.TYPE,currentFieldPos> ;* Type of field - D, I, or J
+                    fieldNumber = applicationSsRec<SSL.USR.FIELD.NO,currentFieldPos> ;* Field number
+                    fieldValueType = applicationSsRec<SSL.USR.SINGLE.MULT,currentFieldPos> ;* single(S) or multi(M) value field
+                END ELSE
+                    CALL IF.TAF.LOGGER.WRAPPER("ERROR", "Event enrichment error. Invalid field definition: [Field=":fieldDefn:"] [Application=":applicationName:"]")
+                    RETURN
+                END
+            END
+
+            BEGIN CASE
+                CASE ssFieldType EQ "D"
+                    GOSUB getDirectValue ;* Gets the direct field value
+
+                CASE ssFieldType EQ "J"
+                    GOSUB getJtypeValue ; *Returns the Jdesc field value
+
+                CASE ssFieldType EQ "I"
+                    GOSUB getItypeValue ; *Returns the I Type field value
+
+                CASE OTHERWISE
+                    CALL IF.TAF.LOGGER.WRAPPER("ERROR", "Event enrichment error. Unknown field type: [Field type=":fieldDefn:"]")
+
+            END CASE
+
+    END CASE
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+*** <region name= getDirectValue>
+getDirectValue:
+
+*** <desc>Gets the  direct field value </desc>
+
+    BEGIN CASE
+
+        CASE fieldNumber EQ 0
+            * ID field. Value should be picked up from the current txn key
+            value = currentTxnKey
+            isMulti = "false"
+
+        CASE fieldValueType EQ 'M'
+            * A multi value field. All the values are to be marked with Value markers (@VM).
+            isMulti = "true"
+            value = currentTxnRec<fieldNumber>
+            CONVERT VM TO SM IN value ;* Sub-value markers used to delimit multiple values
+
+        CASE OTHERWISE
+            * A single value field.
+            isMulti = "false"
+            value = currentTxnRec<fieldNumber>
+
+    END CASE
+
+    eventFieldData = fieldName:VM:dataType:VM:isMulti:VM:value
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= getJtypeValue>
+getJtypeValue:
+*** <desc>Returns the JDesc fields value </desc>
+
+    value = ""
+    isMulti = ""
+    jDescriptor = fieldNumber ;* Field number field holds the JDescriptor definition
+
+	jDescError = ""
+    GOSUB getJDescValue ; *Returns the JDescriptor value
+    
+    IF jDescError THEN
+    	RETURN
+    END
+
+    IF fieldValueType EQ 'M' THEN
+        isMulti = "true"
+    END ELSE
+        isMulti = "false"
+    END
+
+    eventFieldData = fieldName:VM:dataType:VM:isMulti:VM:value
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= getJDescValue>
+getJDescValue:
+*** <desc>Returns the JDescriptor value </desc>
+
+    currentFieldName = FIELD(jDescriptor, '>', 1)
+    baseFieldPos = ""
+
+    LOCATE currentFieldName IN applicationSsRec<SSL.SYS.FIELD.NAME,1> SETTING baseFieldPos THEN
+        baseFieldNumber = applicationSsRec<SSL.SYS.FIELD.NO,baseFieldPos>
+    END ELSE
+        LOCATE currentFieldName IN applicationSsRec<SSL.USR.FIELD.NAME,1> SETTING baseFieldPos THEN
+            baseFieldNumber = applicationSsRec<SSL.USR.FIELD.NO,baseFieldPos>
+        END ELSE
+        	jDescError = 1
+            CALL IF.TAF.LOGGER.WRAPPER("ERROR", "Event enrichment error. Invalid field definition: [Field=":fieldDefn:"] [Application=":applicationName:"]")
+            RETURN
+        END
+    END
+
+    baseValue = currentTxnRec<baseFieldNumber>
+
+    linkCounts = DCOUNT(jDescriptor, '>')
+    IF linkCounts GT 0 THEN
+        remainingJdesc = FIELD(jDescriptor, '>', 2, linkCounts)
+        CALL EB.GET.JDESCRIPTOR.VALUES(baseValue,remainingJdesc)
+    END
+    value = baseValue
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= getItypeValue>
+getItypeValue:
+*** <desc>Returns the I Type field value </desc>
+
+    idesc = fieldDefn
+
+    fileNameTemp = 'F.':applicationName
+    recordTemp = currentTxnRec
+    txnIdTemp = currentTxnKey
+    idescValue = ""
+    CALL IDESC(fileNameTemp, txnIdTemp, recordTemp, idesc, idescValue)
+
+    IF fieldValueType EQ 'M' THEN
+        isMulti = "true"
+    END ELSE
+        isMulti = "false"
+    END
+
+    eventFieldData = fieldName:VM:dataType:VM:isMulti:VM:idescValue
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= getServiceEventData>
+getServiceEventData:
+*** <desc>Gets the event data from service operations </desc>
+
+    allServicesList = flowServiceMetadata<FlowMetadata.serviceName>
+
+    IF NOT(allServicesList) THEN
+        * No input is defined from the service operation for this event
+        RETURN
+    END
+
+    allOperationsList = flowServiceMetadata<FlowMetadata.operationName>
+    allOutputNames = flowServiceMetadata<FlowMetadata.outputName>
+    allOutputTypes = flowServiceMetadata<FlowMetadata.outputType>
+    allInputNames = flowServiceMetadata<FlowMetadata.inputName>
+    allInputTypes = flowServiceMetadata<FlowMetadata.inputType>
+    allInputDefns = flowServiceMetadata<FlowMetadata.inputDefinition>
+
+    serviceInputSize = DCOUNT(allServicesList, VM)
+    FOR serviceInputCnt = 1 TO serviceInputSize
+        serviceName = allServicesList<1,serviceInputCnt>
+        operationName = allOperationsList<1,serviceInputCnt>
+        outputNames = RAISE(allOutputNames<1,serviceInputCnt>)
+        outputTypes = RAISE(allOutputTypes<1,serviceInputCnt>)
+        inputNames = RAISE(allInputNames<1,serviceInputCnt>)
+        inputTypes = RAISE(allInputTypes<1,serviceInputCnt>)
+        inputDefns = RAISE(allInputDefns<1,serviceInputCnt>)
+
+        * TODO Invoke component service operation to obtain the value to provide input to the event.
+
+    NEXT
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= addCommonVariables>
+addCommonVariables:
+*** <desc>Adds a list of common variables values to the outgoing event </desc>
+
+    commonEventData = ""
+    CALL IF.GET.COMMON.EVENT.DATA(exitPointName, commonEventData)
+
+    eventDataStructure<-1> = commonEventData
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+*** <region name= getApplicationSsRec>
+getApplicationSsRec:
+*** <desc>Returns SS record of the application</desc>
+
+    IF applicationSsRec EQ "" THEN
+        * Read the SS record for once and keep it for re-use
+        ssReadErr = ""
+        CALL CACHE.READ(standardSelectionFile,applicationSsKey,applicationSsRec,ssReadErr)
+    END
+
+    RETURN
+*** </region>
+
+END
+

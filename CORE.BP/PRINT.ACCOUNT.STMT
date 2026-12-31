@@ -1,0 +1,2371 @@
+* Version 87 25/05/01  GLOBUS Release No. G13.0.00 05/07/02
+*-----------------------------------------------------------------------------
+* <Rating>7310</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE PRINT.ACCOUNT.STMT(STMT.KEY)
+*------------------------------------------------------------------------
+* This program is run daily within the ACCOUNTING application
+* end of day processing.
+* Its main functions are :
+*      a). To decide,based on the input to the ACCOUNT.STATEMENT file,
+*          whether statement(s) are to be produced or not for an account.
+*          NOTE: This is now done by the select routine (multi-thread).
+*
+*      b). To pass the relevant extracted details from the STMT.ENTRY
+*          file to the DELIVERY application for statement production.
+*
+*      c). To update the relevant fields (eg. DATE.LAST.STMT)  for the
+*          account on the ACCOUNT.STATEMENT file.
+*
+*
+* Input/Output Files.
+* -------------------
+* F.ACCOUNT.STATEMENT : Holds the statement due dates, frequencies and
+*                       last statement dates and balances for each
+*                       account.
+*                       Updated whenever a statement is produced.
+*
+* F.STATEMENT2.FQU : Holds the account numbers for which statements
+*                    are to be produced on the statement frequency 2
+*                     date.
+*                    Key   = Statement frequency 2 due date.
+*                    Data  = Account Number(s)
+*                    Updated to the next statement due date whenever
+*                    a statement is produced.
+*
+* F.SPECIAL.STATEMENT : As above for Special Statements
+*
+*
+* F.AC.STMT.PARAMETER : Holds statements parameters including no. of
+*                       months for statement frequency.
+*
+*
+* Output Files.
+* -------------
+*
+* F.ACCT.STMT.PRINT  : Holds the dates on which statements were produced
+*                      for each account number for frequency 1,
+*                      combined frequency and special statements.
+*                      Key   = Account Number
+*                      Data  = Statement Date '/' Opening balance
+*
+* F.ACCT.STMT2.PRINT : Holds the dates for each account for which
+*                      an independent frequency 2 statement was
+*                      produced.
+*                      Key   = Account Number
+*                      Data  = Fqu2 Statement Date '/' Opening balance
+*
+* F.STMT.PRINTED     : Holds the statement entry ids which have
+*                      appeared on a statement on each statement
+*                      date for each account for frequency 1,
+*                      combined and special statements.
+*                      Key   = Account Number and Statement Date
+*                      Data  = Statement Entry Ids.
+*
+* F.STMT2.PRINTED    : As above for independent frequency 2
+*                      statements.
+*                      Key   = Account Number and Statement Date
+*                      Data  = Statement Entry Ids.
+*
+* F.ACCT.STMT2.ENTRY  : Holds the Statement Entry ids for accounts
+*                       which have an independent statement frequency
+*                       2.
+*                       Key   = Account Number
+*                       Data  = Stmt.Entry ids.
+*                       Updated whenever a frequency 1 or frequency 2
+*                       statement is produced for an account with
+*                       independent statement frequencies.
+*
+* F.ACCOUNT.CLOSED  : Holds the ids of all accounts which are to be
+*                     closed after a statement has been produced.
+*                     Key  = TODAY
+*                     Data = Account Numbers
+*
+*------------------------------------------------------------------------
+*
+** Next Available handoff item for record 1 = 73 ****
+*
+*
+*************************************************************************
+*
+* EB8900191 - Bypassing delivery system
+* -------------------------------------
+* Statements can be produced outside of the delivery system. This is
+* done by including the statement message type 950 in the field PRINT.
+* BYPASS on DE.PARM. This routine will then write AC.STMT.HANDOFF
+* records instead of passing an array to delivery using APPLICATION
+* HANDOFF.
+*
+* If DE.PARM is set to bypass delivery then the routine AC.GET.CARRIER
+* is called and this determines whether or not delivery should still
+* be called. Delivery must be called if the statement is to go by a
+* carrier different to PRINT. If there is no PRINT carrier then
+* no AC.STMT.HANDOFF record is generated.
+*
+* A separate print routine to work from AC.STMT.HANDOFF and the STMT(2)
+* .PRINTED files must be wriiten to produce printed copies if delivery
+* is to be bypassed. In CDB's case this is called AC.CDB.STMT.PRINT
+*
+* 10/04/92 - GB9200193
+*            Don't do ny updates to the STATEMENT2 concat files. This is
+*            now done in a separate routine. Don't update ACCT.STMT.PRINT
+*            when no statement is produced. If a no movement statement is
+*            produced write a null STMT.PRINTED record so that archiving
+*            will work.
+*
+* 24/07/90 - GB9000184
+*            Bypass statement production if the account is a passbook
+*            account. If the account is closing then proceed with
+*            statement production (nothing should be printed as then
+*            balance is zero & all items should have gone on the
+*            passbook) as this process invokes the account closure
+*            section.
+*
+* 08/05/91 - GB9100105
+*            Enable passbook processing - with savings account release.
+*
+* 03/03/92 - HY9200669
+*            Replace READLIST with call to EB.READLIST
+*
+* 14/04/93 - GB9300562
+*            Pass the company id instaed of the DAO for internal accts
+*            as the customer
+*
+* 04/05/93 - GB9300751
+*            Use the account number and not the acct no - date to delete
+*            the ACCT.STMT2.PRINT record.
+*
+* 08/10/93 - GB9301395
+*            Remove prefix of '//' when writing THEIR.REF into
+*            HANDOFF (Field 11).
+*            '//' can be prefixed using CONVERSION of '//' in
+*             DE.FORMAT.SWIFT (since this is used in SWIFT only)
+*
+* 07/03/95 - GB9500376
+*            If the first stament has not been produced, use the opening
+*            date to force a no movement statment
+*
+* 12/12/95 - GB9501457
+*            Set TO.DATE to PERIOD.END for value dated accounting
+*            Only process up to period end for value dated set up
+*
+* 30/9/96 - GB9601169
+*           Produce swift messages MT940 (Customer statement) and MT941
+*           (balance report)
+*
+* 04/10/96 - GB9601368
+*            Bug fix to above
+*
+* 31/01/97 - GB9301447
+*            Add limit details to the stmt handoff record for accounts
+*
+* 27/02/98 - GB9800185
+*            This program needs to update the new fields
+*            PENDING.ID & TOTAL.PENDING from the ACCOUNT
+*            record to the AC.STMT.HANDOFF record.
+*
+* 01/07/98 - GB9800832 & GB9800971
+*            Add ERI information to handoff record for SWIFT
+*
+* 27/08/98 - GB9801087
+*            There is a new field in AC.STMT.PARAMETER to control the use
+*            of Other Account Officer in this print
+*
+* 13/01/99 - GB9900048
+*            Ensure ERI amounts have a decimal ',' even with no decimals
+*
+* 22/02/99 - GB9900154
+*         Generate the mapping key for 940 and 941 in the smae
+*            way as 950 based on the type of account and frequency
+*
+* 26/10/99 - GB9901535
+*            Remove the statement entry header and line processing. This
+*            replaced with a call to DE.PRODUCE.SWIFT.STMT. The trailer
+*            is still produced in this routine.
+*
+* 07/11/99 - GB9901763
+*            Clear the DE.MT942.SENT.ENTRIES file for the Account,
+*            when the statement is produced.
+*
+* 14/01/00 - GB0000043
+*            Redo a previous unassigned variable with R.TOTALS being
+*            undefined. Previous change somehow lost/overwritten
+*
+* 05/01/00 - GB0000380
+*            Rebuilt to process multi-threaded. Account & fqu code now passed
+*            as argument. The code is basically the same except the opens etc
+*            have moved to PRINT.ACCOUNT.STMT.LOAD and the bit that deleted
+*            the closed accounts has been moved to a separate job (that runs
+*            after this one) DELETE.CLOSED.ACCOUNTS.
+*
+* 03/05/00 - GB0001142
+*            Unassigned variable YENT1.DATE. & YSTMT.DATE
+*
+* 22/06/00 - GB0001555
+*            MT940 has produced a wrong balance sign for fwd balances
+*            This is because no account is taken of multi-values
+*
+* 14/08/00 - GLOBUS_EN_10000074
+*            Non Printing Of Internal Account Statements
+
+* 23/11/01 - CI_10000064
+*            Cycle - 2 Statement not produced when cycles are seperate
+*            and IF.NO.MOVEMENT is set to 'NO'.
+* 19/12/01 - CI_10000644
+*           Statements are on repair if the only movement that occur
+*           for that period are masked entries
+*
+* 15/01/02 - EN_10000302
+*           Forward entries in Account Statement
+*           If the system is on a value dated accounting system and the
+*           and the flag to indicate that forward value dated balances
+*           need to be shown in the statement is set in AC.STMT.PARAMETER
+*           and only for those customer requesting for this kind of state
+*           ments are modified to include the forward value dated balance
+*           es
+* 22/03/02 - BG_100000773
+*           Modification in the process for Forward entries in Account
+*           Statement
+*
+* 11/09/02 - CI_10003614
+*            Correction made to updated the ACCT.STMT.PRINT file only
+*           when there is YR.ENTRY.IDS. Otherwise it is creating a
+*           null record for every day.
+*
+* 08/10/02 - BG_100002317
+*                     bug fixed to allow formating of ACCOUNT.STATEMENT.
+*
+* 11/10/02 - CI_10004129
+*            Removal of the code for the pif CI_10003614
+*
+* 07/11/02 - EN_10001345
+*            Changes made for Additional stmt frequencies 1-9
+*
+* 19/12/02 - BG_100002917
+*          - Shortened few field names and code to delete workfile
+*            added.
+*
+* 18/02/03 - BG_100003504
+*          - To avoid locking while updating STATEMENT2.FQU, we form
+*          - the id as ACCT.NO'*'DATE, which is written to a work file -
+*          - STMT2.FQU.WRK. Which is processed in EOD.STMT2.FQU.UPD job
+*          - to update STMT2.FQU file with the next freq.date.
+*
+* 16/06/03 - EN_10001845
+*            Remove setting of SPF.OP.MODE
+*
+* 14/07/03 - GLOBUS_CI_10010784
+*            Previous freq. Balances are not updated in Account Statement
+*            record of the a/c when FWD.MVMT.REQD is set to Y
+* 09/12/03 - EN_10002092
+*            Changes made So as to enable consolidated passbook printing
+*
+* 05/01/04 - GLOBUS_BG_100005890
+*            Account Statement Processing - Changes done to Get rid of
+*            the statement concat file and the wrk file
+* 07/01/04 - BG_100005950
+*            Variable name change in dcount of GET.STMT2.ENTRY.COUNT
+*            Condition included to check for Local CCy and take appropriate
+*            Amount for Consolidated Passbook Entries
+*
+* 28/01/04 - GLOBUS_BG_100006082
+*            Moved code that process STMT and DELIVERY of Acct statements
+*            to a new subroutine
+*
+* 12/02/04 - BG_100006188
+*            Supporting 920 messages.
+*
+* 22/15/04 - CI_10022453
+*            Skip special statement if the normal frequency statement is
+*            printed on the same date as it creates incorrect ACCT.STMT.PRINT
+*            updates.
+*
+* 23/09/04 - CI_10018679
+*            Modification done to stop the generation of printed
+*            statement daily.
+*
+* 18/11/04 - CI_10024761
+*          - Modification done to print statement with multiple frequency.
+*
+* 13/04/05 - CI_10029162
+*          - When multiple SWIFT.STMT.TYPE are defined in ACCOUNT.STATEMENT,
+*          - statements are not produced. Modification done to correct this.
+*          - Raising SWIFT.STMT array from VM & SM - FM, to maintain uniformity
+*          - for normal statments and adhoc statements.
+*
+* 11/04/05 - EN_10002472
+*            Changes done for NS processing as per the new layout of
+*            ACCOUNT.CLOSED file.
+*
+* 17/05/05 - CI_10030253
+*          - Incorrect updation of ACCT.STMT record for the 1st account in the
+*          - list selected by PRINT.ACCOUNT.STMT.SELECT. This is bcoz
+*          - SEND.VIA.DELIVERY is not set for this account. Moved the LOCATE
+*          - for the above into GET.ACCOUNT.STATEMENTS.DETAILS para.
+*
+* 11/07/05 - EN_10002592
+*            Online Update of Statement concat files. Procesing is done with
+*            STMT(2).PRINTED instead of ACCT.STMT(2).ENTRY.
+*
+* 16/09/05 - EN_10002611
+*            The Accounts which are closed Online we have to get the
+*            account details from the history record through EB.READ.HISTORY.REC.
+*
+* 25/10/05 - BG_100009585
+*            Bug fixes for online concat update.
+*
+* 17/11/05 - GLOBUS_BG_100009702
+*            Changes done to update ACCT.STMT.PRINT correctly.
+*
+* 09/12/05 - EN_10002714
+*            Now checks to determine whether to process the record.
+*
+* 10/01/06 - CI_10038064
+*            Audit fields were not updated in AC.STMT.HANDOFF file. This has
+*            been updated now.
+*
+* 08/02/06 - BG_100010207
+*            Special statement doesn't get produced via delivery.
+*
+* 15/05/06 - EN_10002924
+*            Use core routine and set the flag ENT.TODAY.UPDATE in
+*            in ACCOUNT.PARAMETER to get OPEN.ACTUAL.BAL and OPEN.CLEARED.BAL
+*            to avoid the usage of OPEN balances fields in ACCOUNT application
+*            and hence allow removal of ACCT.ENT.TODAY .
+*
+* 07/08/06 - CI_10043196
+*            When the field FWD.MVMT.REQD in AC.STMT.PARAMETER is set to Y,
+*            PRINT.BYPASS is set to 950 in DE.PARM in a value dated system
+*            the system does not update the field FQU1.LAST.BALANCE in
+*            ACCOUNT.STATEMENT.
+*
+* 23/08/06 - BG_100011892
+*            Get balance as per the updation in EOD.ACCT.ACTIVITY
+*
+* 08/09/06 - CI_10043941
+*            When we setup consolidation of entries for Passbook entries, the
+*            consolidated entry has wrong Amount and this is due to the
+*            Dummy Entry IDs being generated by 2 different TSA session
+*            are the same. So the entry which was written first is getting
+*            overwritten with the later
+*
+* 22/05/07 - CI_10049216 / REF: HD0707395
+*            Account statement frequency 2 not generated since YNO.STMT not
+*            initialised for each statement.
+*
+* 01/06/07 - BG_100014033
+*            Changing DBRs to read.
+*
+* 15/11/07 - CI_10052476
+*            Remove code which updates ACCT.STMT.PRINT asit gets updated
+*            online.
+*
+* 01/02/08 - BG_100016937
+*            Performance changes. Looping on STMT entry for masking and
+*            FWD stmt printing removed.
+*
+* 27/02/08 - BG_100017327
+*            revert changes done thru CI_10052476
+*
+* 14/10/08 - EN_10003871
+*            The process of finding previous working day to form ID for STMT.PRINTED/ STMT2.PRINTED is
+*            removed and it is formed using the ACCOUNT.STATEMENT frequency irrespective of holiday/ working day.
+*
+*            PRINT.ACCOUNT.STMT logic is changed to select those accounts with frequency from
+*            today to next working day. Hence account statement is printed for accounts whose
+*            frequency falls on today and frequency less than next working day.
+*
+*            ACCT.STMT.PRINT/ACCT.STMT2.PRINT updated incorrectly for closure. Fix done to
+*            update ACCT.STMT.PRINT/ACCT.STMT2.PRINT and STMT.PRINTED/STMT2.PRINTED
+*            as of the closure date, instead of holding the date of Account statement frequency.
+*
+* 27/01/09 - CI_10060253
+*            Improper update of ACCT.STMT.PRINT record duing NS transactions.
+*
+* 06/03/09 - CI_10060019/REF:HD0907851
+*            Initialize the variable R.TOTALS before calling the routine
+*            AC.PROCESS.STMT
+*
+* 06/03/09 - CI_10061169
+*            ACCOUNT.STATEMENT frequency cycled incorrectly when account statement
+*            date is less than frequency date and the day after statement date is holiday
+*
+* 21/05/09 - CI_10063061
+*            Transactions inputted on a branch holiday are not reflected in the statement
+*            generated for the corresponding account.
+*
+* 17/09/09 - EN_10004354
+*            Remove the code that refers the forward value dated entries from ACCT.ENT.FWD,
+*            call the routine EB.ACCT.ENTRY.LIST with necessary parameters to return the forward
+*            value dated entries
+*
+* 05/10/09 - CI_10067304
+*            When Normal and closure statements are processed on same day,
+*            account statement is locked only for processing for closure statements.
+*
+* 12/01/10 - 12796-Task
+*            Irrespective of order of sequency of mesage types in ACCOUNT.STATEMENT,
+*            950 messages will be by-passed  if it is set to by-pass.
+*
+* 21/01/10 - Defect - 14369(HD1002490)
+*            Redundant Read for Account & Account Statement application.
+*            READ & READU for Account & Account Statement has to be changed as F.READ & F.READU.
+*
+* 05/02/10 - Defect - 16448 & Task - 18005
+*            Varaible included to avoid unnessary read for the Application
+*            ADHOC.STATEMENTS even though the required setup has not done.
+*            Cross Compilation.
+*
+* 17/06/10 - Defect 58823 / Task 59463
+*            Initialising the variable PRINT.DETS when PRINT.BYPASS value set in DE.PARM.
+*
+* 18/06/10 - Defect-29733/ Task-60021
+*            In VD system, if an account has BSNSS freq and also future value dated transactions
+*            exists, then there may be a chance to have multiple records in current stmt period
+*            itself. Hence code is changed to read those entries in current stmt period.
+*            ACCT.ENT.FWD will not hold future value dated entries. So for FWD.MVMT.REQD funtionality
+*            this is replaced
+*            Also back patched the changes done through the task 51936 (R10), Task 74260 (R10) and CI_10071533 (R08.006)
+*
+* 08/10/10 - Defect - 92839 / Task - 96285
+*            During NS transaction, the balance in ACCT.STMT.PRINT updated wrongly.
+*            when there is an entry in ACCT.STMT.PRINT for the next frequency, then the opening
+*            balance for that frequency should be updated with today's closing balance.
+*
+* 26/7/10  - DEFECT 99450 / task 102100
+*            AC.STMT.HANDOFF id updates wrong dates,when ACCOUNT STATEMENT with frequency as BSNSS,
+*            a transaction inputted for holiday (14 AUG 2010) creates a new frequency and update
+*            the ACCT.STMT.PRINT and STMT.PRINTED to the 14 Aug 2010 frequency. During COB, the
+*            merging of multiple freq within the statement period into one freq causes the 13 Aug 2010
+*            freq and 14 Aug 2010 freq to be consolidated into 14 Aug 2010 freq,for this variable MAX.DATE
+*            is used but the AC.STMT.HANDOFF which uses a variable YSTMT.DATE leads wrong dates updation.
+*
+* 09/11/10 - Defect 102157 / Task 106041
+*            MT940 message not generated for holiday date. Since account statement freq is cycled based on
+*            branch holiday. Now changed to batch holiday.
+*
+* 10/12/2010 - DEFECT 79468 / TASK 100074
+*              Enabled Consolidate transaction in passbook account.
+*
+* 25/02/11 - DEFECT 90433 / TASK 161368
+*			 In ACCOUNT.STATEMENT the field FQU1.LAST.DATE not populated for the accounts closed online
+*
+* 04/09/2011 - DEFECT 270795 / TASK 270903
+*              Populate the PROCESSING.DATE to the consolidated STMT.ENTRY
+*              to show the balance in the STMT.ENT.BOOK enquiry correctly.
+*
+* 24/10/2011 - Defect 294870 / Task 297145
+*              Audit fields are included for consolidated STMT.ENTRY records.
+*
+* 08/06/11 - Defect 221298 / Task 287120
+*            For AA Accounts, ACCT.STMT.PRINT and FQU1.LAST.BALANCE are not updated properly.
+*            ACCT.BALANCE.ACTIVITY file needs to be referred instead of the file ACCT.ACTIVITY.
+*            Hence a new routine AA.GET.ACCT.BALANCE introduced to fetch the correct
+*            balance for AA accounts which has to be called instead of EB.GET.ACCT.BALANCE
+*
+* 06/11/11 - E-99116/T-231080
+*			 Generation of delivery handoff for statements is done as a separate process. A work file
+*			 AC.STMT.SERVICE.DETAIL will be updated which will then be processed by online service AC.STMT.SERVICE
+*			 to generate delivery references for the statements.
+*
+* 7/12/11  - Defect - 318058 / Task - 320441
+*            Assigned correct timedate value in the varaible TIME.STAMP
+*
+* 26/12/11 - Defect 323305 /Task 330324
+*            Initializing uninitialized variables
+*
+* 12/01/12 - Defect 335086 / Task 338267
+*            Uninitialsed variable error correction.
+******************************************************************************************************
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_STCOM
+    $INSERT I_PRINT.ACCOUNT.STMT.COMMON
+    $INSERT I_F.AC.STMT.PARAMETER
+    $INSERT I_F.AC.STMT.HANDOFF
+    $INSERT I_F.ACCOUNT.STATEMENT
+    $INSERT I_F.ACCOUNT
+    $INSERT I_F.CUSTOMER
+    $INSERT I_F.STMT.ENTRY
+    $INSERT I_F.SPECIAL.STATEMENT
+    $INSERT I_F.COMPANY
+    $INSERT I_F.LANGUAGE
+    $INSERT I_F.USER
+    $INSERT I_F.TRANSACTION
+    $INSERT I_F.CATEGORY
+    $INSERT I_F.DATES
+    $INSERT I_F.ACCOUNT.DEBIT.INT
+    $INSERT I_F.ACCOUNT.CREDIT.INT
+    $INSERT I_F.ACCOUNT.DEBIT.LIMIT
+    $INSERT I_F.NOSTRO.ACCOUNT
+    $INSERT I_F.ACCT.INTERIM.CAP
+    $INSERT I_F.DEPT.ACCT.OFFICER
+    $INSERT I_F.STANDING.ORDER
+    $INSERT I_F.DE.PARM
+    $INSERT I_F.CARD.ISSUE
+    $INSERT I_F.CHEQUE.REGISTER
+    $INSERT I_F.FT.BC.PARAMETER
+    $INSERT I_F.FT.LOCAL.CLEARING
+    $INSERT I_F.ACCOUNT.PARAMETER
+    $INSERT I_AC.PROCESS.STMT.COMMON
+    $INSERT I_F.DE.STATEMENT.REQUEST
+    $INSERT I_F.ADHOC.STATEMENTS
+    $INSERT I_F.ADHOC.MESSAGES
+    $INSERT I_AccountService_OpenActualBalance
+    $INSERT I_F.AC.STMT.SERVICE.DETAIL
+    $INSERT I_AccountService_AvailableBalanceDetails
+    $INSERT I_AccountService_OnlineClearedBalance
+    $INSERT I_AccountService_OnlineActualBalance
+*------------------------------------------------------------------------
+* Other equates
+*
+    EQUATE R$NO.OF.DEBITS TO 1
+    EQUATE R$NO.OF.CREDITS TO 2
+    EQUATE R$TOTAL.DEBITS TO 3
+    EQUATE R$TOTAL.CREDITS TO 4
+    EQUATE R$NO.OF.ENTRIES TO 5
+*
+*------------------------------------------------------------------------
+MAIN.ROUTINE:
+*------------
+    CLOSE.FLAG = ''
+
+    GOSUB INITIALISE.ACCT.STMT          ;* Initialise ACCOUNT.STATEMENT record
+    GOSUB FILTER.PROCESS
+
+    BEGIN CASE
+        CASE STMT.PROCESS EQ 1
+            NULL
+        CASE C$ADHOC.STMT OR SPL.STMT OR YCLOSE.STMT  ;* Do Processing for Adhoc,Special or Closed statements
+            NULL
+        CASE OTHERWISE
+            RETURN
+    END CASE
+
+    GOSUB INITIALISE.OTHER
+
+    GOSUB GET.STMT.TO.PROCESS
+
+    LOOP REMOVE STMT FROM STMT.KEY.LIST SETTING ST WHILE STMT:ST
+
+        GOSUB GET.ACCOUNT.STATEMENT.DETAILS
+        GOSUB OUTPUT.STMTS
+        YNO.STMT = 0
+
+    REPEAT
+
+    RETURN
+*-------------------------------------------------------------------------
+INITIALISE.ACCT.STMT:
+*---------------------
+    YID.ACCT = FIELD(STMT.KEY,'-',1)    ;* Account to process
+*
+    ERR = ''
+    CALL F.READ("F.ACCOUNT.STATEMENT",YID.ACCT,YR.ACCT.STMT,F.ACCOUNT.STATEMENT,ERR)   ;* Read ACCOUNT.STATMENT
+    IF ERR THEN
+        TEXT ="MISSING FILE=F.ACCOUNT.STATEMENT ID= ":YID.ACCT
+        GOSUB FATAL.ERROR
+    END
+
+* Decide statement type
+    END.DATE = R.DATES(EB.DAT.PERIOD.END)
+    FQU2.DATE.CNT = 0
+    YCLOSE.STMT = 0 ;* closure stmt
+    SPL.STMT = 0    ;* special stmt
+    C$ADHOC.STMT = ''         ;* adhoc stmt
+    YFREQ.CODE = STMT.KEY["-",2,1]      ;* 1,2,3,1C or 2C
+    STMT.FQU = YFREQ.CODE[1,1]          ;* 1,2, or 3
+    STMT.PROCESS = ''
+    APPLN.HANDOFF = ''
+    STMT.SRV.FWD.PRINTED.ID = ''
+
+    IF YFREQ.CODE[2,1] = 'A' THEN
+        C$ADHOC.STMT = 1
+    END
+    IF YFREQ.CODE[2,1] = 'S' THEN
+        SPL.STMT = 1
+    END
+    IF YFREQ.CODE[2,1] = 'C' THEN
+        YCLOSE.STMT = 1
+    END
+
+    RETURN
+*---------------------------------------------------------------------------
+FILTER.PROCESS:
+*-------------
+    FQU2.DATE.CNT = DCOUNT(YR.ACCT.STMT<AC.STA.STMT.FQU.2>,VM)
+    IF YR.ACCT.STMT<AC.STA.STMT.FQU.1> NE "" THEN
+        GOSUB MIN.FQU1.DATE
+        IF MIN.STMT.DATE LT NEXT.STMT.DATE THEN
+            STMT.PROCESS = 1
+        END
+    END
+
+    FOR Y.CNT = 1 TO FQU2.DATE.CNT
+        IF YR.ACCT.STMT<AC.STA.STMT.FQU.2><1,Y.CNT> NE '' THEN
+            STMT.DATE.POS = Y.CNT
+            GOSUB MIN.FQU2.DATE
+            IF MIN.STMT2.DATE LT NEXT.STMT.DATE THEN
+                STMT.PROCESS = 1
+            END
+        END
+    NEXT Y.CNT
+
+    RETURN
+*-----------------------------------------------------------------------------
+INITIALISE.OTHER:
+*----------------
+    CALL F.READ("F.ACCOUNT", YID.ACCT, YR.ACCOUNT, F.ACCOUNT,ERR)     ;* Read ACCOUNT
+    IF ERR THEN
+        YR.ACCOUNT = ""
+        READ.FAILED = ""
+        HIS.REC = ""
+        HIS.ID = YID.ACCT
+        CALL EB.READ.HISTORY.REC(FV.ACCOUNT$HIS,HIS.ID,HIS.REC,READ.FAILED)
+        IF NOT(READ.FAILED) AND HIS.REC<AC.CLOSED.ONLINE> = 'Y' THEN
+            YR.ACCOUNT = HIS.REC
+        END ELSE
+            TEXT = "MISSING FILE=F.ACCOUNT ID= ":YID.ACCT
+            GOSUB FATAL.ERROR
+        END
+    END
+
+    ACC.ID = YID.ACCT
+    ERR = ''
+    FREQUENCY = '' ; SWIFT.STMT = ''
+    IF.NO.MVMT = '' ; LAST.STMT.NO = 0
+    ORIG.STMT.DATES = ''
+    YPOS = ''
+    PRINT.DETS = ''
+*----------------------------
+* passbook releated varibles
+*----------------------------
+    PB.CONS.PASSBOOK = ''
+    ID.NEW = ''
+    ACC.NO = ''
+    THRESHOLD.LIMIT = ''
+    THRESHOLD = ''
+    DR.TXN.CD = ''
+    CR.TXN.CD = ''
+    FREQ.CYCLE = ''
+
+*----------------------
+* Specific stmts flags
+*----------------------
+    C$R.ADHOC.MSG = ''
+    C$ID.DE.STMT.REQ = ''
+    C$R.DE.STMT.REQ = ''
+    C$ADDITIONAL.STMT = ''    ;* additional stmt
+    C$ADHOC.MSG.GENERATED = ''          ;* Will be set when the messages requested by MT920 are generated
+
+*----------------------
+* Forward Entry variable
+*----------------------
+    FSE.LIST = ""
+    FSE1.LIST = ""
+    FSE2.LIST = ""
+    SE.LIST = ""
+    ASE.DATE = ""
+    FSE.DATE = ""
+    STMT.DATE.FIELD = ""
+    ASE.LIST = ""
+    TOT.AMOUNT = ""
+    STMT.ENT.LIST = ""
+    SORT.FSE.LIST = ""
+    YSTMT2.CLOSE = ""
+    TOT.STMT.AMT = ""
+    YSTORE.PREV.BAL = ""
+    YR.ENTRY.IDS = ""
+    YNO.STMT = 0
+    SEND.VIA.SWIFT = 0
+    NUM.OF.DEBITS = 0
+    NUM.OF.CREDITS = 0
+    TOTAL.DEBITS = 0
+    TOTAL.CREDITS = 0
+    FWD.STMT.ENT.IDS = ''
+    STMT.PRINTED.ID = ''
+    YBALANCE = 0
+
+    IF (YR.ACCT.STMT<AC.STA.STMT.FQU.1>[1,8] EQ TODAY) OR (YR.ACCT.STMT<AC.STA.SPECIAL.STATEMENT> EQ TODAY) OR (C$ADHOC.STMT) THEN
+        C$R.ADHOC.MSG = '' ; ADHOC.ERR = ''
+        CALL F.READ(FN.ADHOC.MSG, YID.ACCT, C$R.ADHOC.MSG, F.ADHOC.MSG, ADHOC.ERR)
+        IF C$R.ADHOC.MSG THEN
+            C$ADDITIONAL.STMT = 1       ;* Set Additional adhoc msg flag
+        END
+    END
+
+    IF C$ADHOC.STMT THEN
+        C$ADDITIONAL.STMT = ''
+        SAVE.MSG.TYPE = C$R.ADHOC.MSG<AD.MSG.REQUEST.MSG, 1>          ;* Right now, consider the first multi-value alone.
+        C$ID.DE.STMT.REQ = C$R.ADHOC.MSG<AD.MSG.REQUEST.ID, 1>        ;* DSR id of 1st multi-value
+        CALL F.READ(FN.DE.STMT.REQ, C$ID.DE.STMT.REQ, C$R.DE.STMT.REQ, F.DE.STMT.REQ, DSR.ERR)
+        SWIFT.STMT = SAVE.MSG.TYPE
+    END
+    YSTMT.DATE = TODAY
+    YSTMT1.FQU = YR.ACCT.STMT<AC.STA.STMT.FQU.1>[5]
+
+    RETURN
+
+*------------------------------------------------------------------------------------------
+GET.STMT.TO.PROCESS:
+*-------------------
+* Get all the freq (freq1 , freq 2 if exits) for statements to be produced.
+
+    STMT.KEY.LIST = '' ; SFQU.PREV = 0
+    SFQU.DATE = '' ; SFQU.NO = ''
+
+    IF FIELD(STMT.KEY,'-',2) THEN
+        STMT.KEY.LIST = STMT.KEY
+        CALL F.READU('F.ACCOUNT.STATEMENT', YID.ACCT, YR.ACCT.STMT, F.ACCOUNT.STATEMENT, ACCT.ER, '')
+        IF YCLOSE.STMT THEN
+            YCLOSE.DATE = TODAY
+            GOSUB MOVE.STMT.PRINTED
+            GOSUB MOVE.STMT2.PRINTED
+        END
+    END ELSE
+        YR.ACCOUNT.CLOSED = ''
+        CALL F.READ("F.ACCOUNT.CLOSED",YID.ACCT,YR.ACCOUNT.CLOSED,F.ACCOUNT.CLOSED,ER)
+        IF NOT(ER) AND YR.ACCOUNT.CLOSED THEN
+            RETURN
+        END
+        CALL F.READU('F.ACCOUNT.STATEMENT', YID.ACCT, YR.ACCT.STMT, F.ACCOUNT.STATEMENT, ACCT.ER, '')
+        SFQU.DATE = YR.ACCT.STMT<AC.STA.STMT.FQU.1>
+        SFQU.NO = 1
+        GOSUB ADD.ACC.STMT
+        IF YR.ACCT.STMT<AC.STA.STMT.FQU.2> THEN   ;* stmt 2 exists
+            SFQU.DATE = YR.ACCT.STMT<AC.STA.STMT.FQU.2>
+            FQU2.CNT = DCOUNT(YR.ACCT.STMT<AC.STA.FREQ.NO>,VM)
+            FOR XX = 1 TO FQU2.CNT
+                SFQU.DATE = YR.ACCT.STMT<AC.STA.STMT.FQU.2,XX>
+                SFQU.NO = YR.ACCT.STMT<AC.STA.FREQ.NO,XX>
+                GOSUB ADD.ACC.STMT
+            NEXT XX
+        END
+    END
+
+    RETURN
+*
+*------------------------------------------------------------------------------------------
+MOVE.STMT.PRINTED:
+*----------------
+    GOSUB MIN.FQU1.DATE
+    Y.STMT.DATE = MIN.STMT.DATE
+
+    YSTMT.PRINTED.ID = YID.ACCT:'-':Y.STMT.DATE
+
+    YCLOSE.STMT.PRINTED.ID = YID.ACCT:'-':YCLOSE.DATE
+    R.STMT.PRINTED = ''
+    CALL F.READU("F.STMT.PRINTED", YSTMT.PRINTED.ID, R.STMT.PRINTED,F.STMT.PRINTED, "", "")
+
+    IF YSTMT.PRINTED.ID NE YCLOSE.STMT.PRINTED.ID THEN
+        CALL F.READ("F.STMT.PRINTED", YCLOSE.STMT.PRINTED.ID, ORIG.ENTRY.IDS, F.STMT.PRINTED, "")
+        IF ORIG.ENTRY.IDS THEN
+            R.STMT.PRINTED<-1> = ORIG.ENTRY.IDS
+        END
+    END
+    CALL F.DELETE("F.STMT.PRINTED",YSTMT.PRINTED.ID)
+
+    IF R.STMT.PRINTED THEN
+        CALL F.WRITE("F.STMT.PRINTED", YCLOSE.STMT.PRINTED.ID, R.STMT.PRINTED)
+        R.ACCT.STMT.PRINT = ''
+        CALL F.READU("F.ACCT.STMT.PRINT", YID.ACCT, R.ACCT.STMT.PRINT, F.ACCT.STMT.PRINT, "", "")
+
+        ORIG.STMT.DATE = FIELD(YSTMT.PRINTED.ID,'-',2)
+        STMT.DATES = FIELDS(R.ACCT.STMT.PRINT,"/",1,1)
+        STMT.BALS = FIELDS(R.ACCT.STMT.PRINT,"/",2,1)
+
+        LOCATE ORIG.STMT.DATE IN STMT.DATES<1> BY "AR" SETTING ORIG.DT.POS THEN
+            LAST.BAL = STMT.BALS<ORIG.DT.POS>
+            DEL STMT.DATES<ORIG.DT.POS>
+            DEL STMT.BALS<ORIG.DT.POS>
+        END
+
+        LOCATE YCLOSE.DATE IN STMT.DATES<1> BY "AR" SETTING DATE.POS THEN
+            CALL F.RELEASE("F.ACCT.STMT.PRINT",YID.ACCT,F.ACCT.STMT.PRINT)
+        END ELSE
+            INS YCLOSE.DATE BEFORE STMT.DATES<DATE.POS>
+            INS LAST.BAL BEFORE STMT.BALS<DATE.POS>
+
+            R.ACCT.STMT.PRINT = SPLICE(STMT.DATES, "/", STMT.BALS)
+            CALL F.WRITE("F.ACCT.STMT.PRINT", YID.ACCT, R.ACCT.STMT.PRINT)
+        END
+    END
+    CLOSE.FLAG = 1
+    RETURN
+*------------------------------------------------------------------------------------
+MOVE.STMT2.PRINTED:
+*-----------------
+    Y.CNT = ''
+    FOR Y.CNT = 1 TO FQU2.DATE.CNT
+        STMT.DATE.POS = Y.CNT
+        GOSUB MIN.FQU2.DATE
+
+        Y.STMT.DATE = MIN.STMT2.DATE
+
+        Y.FREQ.NO = YR.ACCT.STMT<AC.STA.FREQ.NO><1,Y.CNT>
+        IF Y.FREQ.NO EQ '2' THEN
+            ASP.ID = YID.ACCT
+        END ELSE
+            ASP.ID = YID.ACCT:'.':Y.FREQ.NO
+        END
+
+        YSTMT2.PRINTED.ID = ASP.ID:'-':Y.STMT.DATE
+
+        R.STMT2.PRINTED = ''
+        CALL F.READU("F.STMT2.PRINTED", YSTMT2.PRINTED.ID, R.STMT2.PRINTED,F.STMT2.PRINTED, "", "")
+
+        YCLOSE.STMT2.PRINTED.ID = ASP.ID:'-':YCLOSE.DATE
+
+        IF YSTMT2.PRINTED.ID NE YCLOSE.STMT2.PRINTED.ID THEN
+            ORIG.ENTRY.IDS = ''
+            CALL F.READ("F.STMT2.PRINTED", YCLOSE.STMT2.PRINTED.ID, ORIG.ENTRY.IDS, F.STMT2.PRINTED, "")
+            IF ORIG.ENTRY.IDS THEN
+                R.STMT2.PRINTED<-1> = ORIG.ENTRY.IDS
+            END
+        END
+        CALL F.DELETE("F.STMT2.PRINTED",YSTMT2.PRINTED.ID)
+
+        IF R.STMT2.PRINTED THEN
+            CALL F.WRITE("F.STMT2.PRINTED", YCLOSE.STMT2.PRINTED.ID, R.STMT2.PRINTED)
+            R.ACCT.STMT2.PRINT = ''
+            CALL F.READU("F.ACCT.STMT2.PRINT", ASP.ID, R.ACCT.STMT2.PRINT, F.ACCT.STMT2.PRINT, "", "")
+
+            ORIG.STMT.DATE = FIELD(YSTMT2.PRINTED.ID,'-',2)
+            STMT.DATES = FIELDS(R.ACCT.STMT2.PRINT,"/",1,1)
+            STMT.BALS = FIELDS(R.ACCT.STMT2.PRINT,"/",2,1)
+
+            LOCATE ORIG.STMT.DATE IN STMT.DATES<1> BY "AR" SETTING ORIG.DT.POS THEN
+                LAST.BAL = STMT.BALS<ORIG.DT.POS>
+                DEL STMT.DATES<ORIG.DT.POS>
+                DEL STMT.BALS<ORIG.DT.POS>
+            END
+
+            LOCATE YCLOSE.DATE IN STMT.DATES<1> BY "AR" SETTING DATE.POS THEN
+                CALL F.RELEASE("F.ACCT.STMT2.PRINT",ASP.ID,F.ACCT.STMT2.PRINT)
+            END ELSE
+                INS YCLOSE.DATE BEFORE STMT.DATES<DATE.POS>
+                INS LAST.BAL BEFORE STMT.BALS<DATE.POS>
+
+                R.ACCT.STMT2.PRINT = SPLICE(STMT.DATES, "/", STMT.BALS)
+                CALL F.WRITE("F.ACCT.STMT2.PRINT", ASP.ID, R.ACCT.STMT2.PRINT)
+            END
+        END
+        CLOSE.FLAG = 1
+    NEXT Y.CNT
+    RETURN
+*
+*---------------------------------------------------------------------------------
+*
+GET.FQU.DATES:
+*------------
+*--- Get stmt dates from from frequency 1/2 from ACCOUNT.STATEMENT record
+    YCNT = DCOUNT(R.ACCT.ST<1>,VM)
+    Y.FQU.DATES = ''
+    IDX = 0
+    LOOP
+
+    UNTIL IDX = YCNT
+        IDX += 1
+        IF Y.FQU.DATES THEN
+            Y.FQU.DATES := @FM:R.ACCT.ST<1,IDX>[1,8]
+        END ELSE
+            Y.FQU.DATES = R.ACCT.ST<1,IDX>[1,8]
+        END
+    REPEAT
+
+    RETURN
+
+*---------------------------------------------------------------------------------
+*
+ADD.ACC.STMT:
+*------------
+*
+    SDATE = '' ; SFQU = SFQU.NO
+    LOOP
+    REMOVE SDATE FROM SFQU.DATE SETTING DTE WHILE SDATE:DTE
+        IF SDATE AND SDATE[1,8] LT NEXT.STMT.DATE THEN
+            IF SFQU NE SFQU.PREV THEN   ;* Only if diff fqu.
+                STMT.FQU.KEY = STMT.KEY
+                STMT.FQU.KEY = STMT.FQU.KEY:'-':SFQU:'*':SDATE        ;* append with date
+                STMT.KEY.LIST<-1> = STMT.FQU.KEY
+            END
+            SFQU.PREV = SFQU
+        END
+    REPEAT
+    RETURN
+
+*------------------------------------------------------------------------------------------
+GET.ACCOUNT.STATEMENT.DETAILS:
+*-----------------------------
+* Determine what type of statement i'm producing
+*
+    SWIFT.STMT = ''
+    IF.NO.MVMT = ''
+    LAST.STMT.NO = ''
+    SPL.STMT.FLAG = 0
+    ST.ERR = ''
+    SORT.FIELD = ''
+*
+    FREQUENCY = FIELD(STMT,'*',2)
+    IF FREQUENCY THEN
+        STMT.KEY = FIELD(STMT,'*',1)
+    END ELSE
+        FREQUENCY = TODAY
+    END
+
+    YFREQ.CODE = STMT.KEY["-",2,1]      ;* 1,2,3
+    STMT.FQU = YFREQ.CODE[1,1]          ;* 1,2, or 3
+    YID.ACCT = ACC.ID
+    IF STMT.FQU = '1' THEN
+        IF C$ADHOC.STMT THEN
+            SWIFT.STMT = SAVE.MSG.TYPE
+        END ELSE
+            SWIFT.STMT = RAISE(YR.ACCT.STMT<AC.STA.SWIFT.STMT.TYPE>)  ;* BG_100006188 -s/e
+        END
+        IF.NO.MVMT = YR.ACCT.STMT<AC.STA.IF.NO.MOVEMENT>
+        LAST.STMT.NO = YR.ACCT.STMT<AC.STA.LAST.STATEMENT.NO>
+    END ELSE
+        LOCATE STMT.FQU IN YR.ACCT.STMT<AC.STA.FREQ.NO,1> SETTING FPOS THEN
+            * Find the Frequency for which the processing is carried out.
+            SWIFT.STMT = RAISE(YR.ACCT.STMT<AC.STA.SW.STMT2.TYP,FPOS>)
+            CONVERT VM TO FM IN SWIFT.STMT
+            IF.NO.MVMT = YR.ACCT.STMT<AC.STA.IF.NO.MVMT.FQU2,FPOS>
+            LAST.STMT.NO = YR.ACCT.STMT<AC.STA.LAST.STMT2.NO,FPOS>
+        END
+        * Frequency-2 statement files are appended with frequency number.
+        IF STMT.FQU = 2 THEN
+            STMT2.FILE.ID = YID.ACCT
+        END ELSE
+            STMT2.FILE.ID = YID.ACCT:'.':STMT.FQU
+        END
+    END
+*
+    SEND.VIA.DELIVERY = 0
+    LOCATE "950" IN YR.DE.PARM<DE.PAR.PRINT.BYPASS,1> SETTING DEV.POS ELSE
+        SEND.VIA.DELIVERY = 1
+    END
+*
+* If there are message types specified in SWIFT.STMT.TYPE and if there are no 950 message
+* set SEND.VIA.DELIVERY flag
+    IF SWIFT.STMT THEN
+        LOCATE '950' IN SWIFT.STMT<1> SETTING SWF.POS ELSE
+            SEND.VIA.DELIVERY = 1
+        END
+    END
+*
+    IF STMT.FQU = 1 THEN
+        YSTMT.AV = 1
+    END ELSE
+        LOCATE STMT.FQU IN YR.ACCT.STMT<AC.STA.FREQ.NO,1> SETTING STMT.AV ELSE
+            RETURN  ;* Return if the statement frequency is not found.Rare case.
+        END
+        YSTMT.AV = STMT.AV
+    END
+    LOCATE "941" IN SWIFT.STMT<1> SETTING MSG.POS THEN
+        SEND.VIA.SWIFT = 1
+    END ELSE
+        LOCATE "940" IN SWIFT.STMT<1> SETTING MSG.POS THEN
+            SEND.VIA.SWIFT = 1
+        END
+    END
+    RETURN
+*------------------------------------------------------------------------------------------
+OUTPUT.STMTS:
+*------------
+    GOSUB SET.LAST.DATE.BAL
+*Initialize the varible R.TOTALS before calling the routine AC.PROCESS.STMT
+    R.TOTALS = ''
+    BEGIN CASE
+        CASE YR.ACCOUNT<AC.PASSBOOK>[1,1] = "Y"       ;* Account changed to Passbook
+
+            PB.CONS.PASSBOOK = YR.ACCT.STMT<AC.STA.CONS.SB.PASSBOOK>
+            IF PB.CONS.PASSBOOK THEN
+                GOSUB GET.THRESHOLD.LIMIT
+            END
+
+            IF STMT.FQU = '2' THEN
+                THRESHOLD = ''
+                GOSUB GET.STMT2.ENTRY.COUNT
+            END
+
+            IF STMT.FQU <> '2' OR NOT(THRESHOLD) THEN ;* If Fqu.2 and threshold crossed do not skip
+                YR.ACCT.STMT<AC.STA.STMT.FQU.1> = ""
+                YR.ACCT.STMT<AC.STA.STMT.FQU.2> = ""
+                GOSUB WRITE.ACCT.STMT
+                GOTO NEXT.ACCT.STMT
+            END
+            *
+        CASE STMT.FQU = 1         ;* Normal Freq 1
+            IF NO.STMT AND YSTMT1.FQU = "BSNSS" AND YR.ACCT.STMT<AC.STA.STMT.FQU.2> THEN      ;* Statement Control present
+                READV XX FROM F.STMTS.TODAY, YID.ACCT, 0 ELSE   ;* No daily stmt flagged
+                YNO.STMT = 1
+                COMI = YR.ACCT.STMT<AC.STA.STMT.FQU.1>
+                CALL CFQ
+                YR.ACCT.STMT<AC.STA.STMT.FQU.1> = COMI
+                GOSUB WRITE.ACCT.STMT   ;* Just write away the cycled record
+                GOTO NEXT.ACCT.STMT     ;* And call it a day
+            END
+        END
+    END CASE
+
+* Populate Entry details
+    GOSUB POPULATE.ENTRY.DET
+
+* If statements are not be produced for internal account
+* just update account.statement
+
+    IF YR.ACCT.STMT<AC.STA.PRINT.STMT> = 'NO' THEN
+        GOTO UPDATE.ACCT.STMT
+    END
+*
+
+** Now establish whether we should produce a statement if there has been
+** no movement.
+*
+    NO.MVMT.STMT = ""
+*Check for no entries and if all statement entries are masked
+    IF YR.ENTRY.IDS = ""  THEN
+        GOSUB CHECK.NO.MVMT
+        YENT1.DATE = ""
+        IF NOT(NO.MVMT.STMT) THEN
+            YNO.STMT = 1
+            GOTO UPDATE.ACCT.STMT       ;* Cycle fwds
+        END
+    END
+*
+    GOSUB SET.MAPPING.KEY
+
+    APPLN.HANDOFF = 1
+    IF NOT(SEND.VIA.DELIVERY) THEN
+        PROD.DETS = ""
+        COMP.DEF.TAKEN = 0 ; DELETE.FLAG = ""
+        CALL AC.GET.CARRIER(YID.ACCT,YCUST,R.COMPANY(EB.COM.CUSTOMER.COMPANY),YMAPPING.KEY,PROD.DETS,APPLN.HANDOFF,COMP.DEF.TAKEN,DELETE.FLAG)
+    END
+
+    IF APPLN.HANDOFF THEN
+        GOSUB UPDATE.SERVICE.WORK.FILE  ;* update the required information in the work file to be used for service process
+    END ELSE
+        ALL.DELIV.REF = ''        ;* To store all the delivery references
+        CALL AC.PROCESS.STMT
+        CONVERT FM TO SM IN ALL.DELIV.REF   ;* As DELIVERY.REF is a sub-value field, convert the FMs to SMs in the array - BG_100006188
+    END
+
+    IF ALL.DELIV.REF THEN
+        LOCATE YSTMT.DATE IN YR.ACCT.STMT<AC.STA.STATEMENT.DATE,1> BY 'DR' SETTING DPOS THEN
+            INS ALL.DELIV.REF BEFORE YR.ACCT.STMT<AC.STA.DELIVERY.REF,DPOS,1>
+        END ELSE
+            INS YSTMT.DATE BEFORE YR.ACCT.STMT<AC.STA.STATEMENT.DATE,DPOS>
+            INS "" BEFORE YR.ACCT.STMT<AC.STA.DELIVERY.REF,DPOS>
+            INS ALL.DELIV.REF BEFORE YR.ACCT.STMT<AC.STA.DELIVERY.REF,DPOS,1>
+        END
+    END
+
+*
+* End of handoff procedure for delivery
+*
+    IF SEND.VIA.DELIVERY = 0 THEN
+        GOSUB SET.PRINT.HANDOFF
+    END
+*------------------------------------------------------------------------------------------
+UPDATE.ACCT.STMT:
+*----------------
+
+    IF YR.ACCT.STMT<AC.STA.PRINT.STMT> = 'NO' THEN
+        LOCATE YSTMT.DATE IN YR.ACCT.STMT<AC.STA.STATEMENT.DATE> SETTING Y.POS ELSE
+            Y.POS = ''
+        END
+        IF Y.POS THEN
+            YR.ACCT.STMT<AC.STA.STATEMENT.DATE,Y.POS> = ''
+            YR.ACCT.STMT<AC.STA.DELIVERY.REF,Y.POS> = ''
+        END
+    END
+
+    YSTORE.PREV.BAL = YR.ACCT.STMT<LAST.BAL.AF,YSTMT.AV>
+* Get balances
+    BALANCE.DATE = MAX.DATE
+    GOSUB GET.ACCOUNT.BALANCES
+    YOPEN.ACTUAL.BAL = YBALANCE
+*
+    IF NOT(YNO.STMT) THEN     ;* We have produced something
+        IF FREQ.CYCLE = "BSNSS" AND NOT(YCLOSE.STMT) THEN    ;* For BSNSS, update the period end in freq1.last.date
+            YR.ACCT.STMT<LAST.DATE.AF,YSTMT.AV> = END.DATE
+        END ELSE
+            YR.ACCT.STMT<LAST.DATE.AF,YSTMT.AV> = MAX.DATE
+        END
+
+        * Set Balance Last Statement to Actual Balance on the Account
+        * Forward movements are included if requested.
+
+        IF FWD.MVMT.REQD = 'Y' THEN
+            IF TOT.STMT.AMT THEN
+                YR.ACCT.STMT<LAST.BAL.AF,YSTMT.AV> = YSTORE.PREV.BAL + TOT.STMT.AMT
+            END ELSE
+                * Last.fqu.bal populated when delivery is bypassed in DE.PARM
+                YR.ACCT.STMT<LAST.BAL.AF,YSTMT.AV> =  YOPEN.ACTUAL.BAL + YVAL.DAT.BAL
+            END
+            IF YR.ACCT.STMT<LAST.BAL.AF,YSTMT.AV> EQ 0 THEN
+                YR.ACCT.STMT<LAST.BAL.AF,YSTMT.AV> = ""
+            END
+        END ELSE
+            YR.ACCT.STMT<LAST.BAL.AF,YSTMT.AV> = YOPEN.ACTUAL.BAL
+        END
+        YR.ACCT.STMT<LAST.STMT.AF,YSTMT.AV> = YR.ACCT.STMT<LAST.STMT.AF,YSTMT.AV> + 1
+    END
+
+* Update ACCOUNT.STATEMENT record with next statement date and other details.
+
+    BEGIN CASE
+        CASE YCLOSE.STMT
+            GOSUB WRITE.ACCT.STMT
+
+        CASE SPL.STMT   ;* Special stmt
+            IF STMT.FQU = 1 THEN
+                YR.ACCT.STMT<AC.STA.SPECIAL.STATEMENT> = ""
+            END ELSE
+                YR.ACCT.STMT<AC.STA.SPL.STMT.FQU2,YSTMT.AV> = ''
+            END
+            GOSUB WRITE.ACCT.STMT
+
+        CASE STMT.FQU = 1         ;* Freq 1
+            FRQU.FLD = AC.STA.STMT.FQU.1
+            YMULTI.FREQ = YR.ACCT.STMT<FRQU.FLD>
+            FRQ.CNT = DCOUNT(YMULTI.FREQ,VM)
+            GOSUB DO.FREQUENCY.CYCLE
+            YR.ACCT.STMT<AC.STA.STMT.FQU.1> = YMULTI.FREQ
+            *Check whether any Special stmt date falls in this period, but after our normal frequency 1 date
+            GOSUB CHECK.SPL.STMT.FQU1
+            GOSUB WRITE.ACCT.STMT
+
+        CASE STMT.FQU NE 1         ;* Freq 2 & others
+            FRQU.FLD = AC.STA.STMT.FQU.2
+            YMULTI.FREQ = RAISE(YR.ACCT.STMT<FRQU.FLD,YSTMT.AV>)
+            FRQ.CNT = DCOUNT(YMULTI.FREQ,VM)
+            GOSUB DO.FREQUENCY.CYCLE
+            IF YR.ACCOUNT<AC.PASSBOOK>[1,1] NE "Y" THEN
+                YR.ACCT.STMT<AC.STA.STMT.FQU.2,YSTMT.AV> = LOWER(YMULTI.FREQ)
+            END ELSE
+                YR.ACCT.STMT<AC.STA.STMT.FQU.2> = ''
+                YR.ACCT.STMT<AC.STA.FREQ.NO> = ''
+            END
+            *Check whether any Special stmt date falls in this period, but after our normal frequency 2 date
+            GOSUB CHECK.SPL.STMT.FQU2
+            GOSUB WRITE.ACCT.STMT
+
+    END CASE
+*
+    IF NOT(YNO.STMT) AND NOT(CLOSE.FLAG) THEN     ;* Store entries etc
+        GOSUB UPDATE.STMT.FILES
+    END
+
+    IF CLOSE.FLAG THEN
+        STMT.SRV.STMT.PRINTED.ID = ACC.KEY:'-':YSTMT.DATE
+    END
+
+    IF APPLN.HANDOFF THEN
+        GOSUB WRITE.STMT.SRV.DETAIL
+    END
+
+* Process Passbook Statment, only if PB Consolidation is SET
+    IF PB.CONS.PASSBOOK AND NOT(CLOSE.FLAG) THEN
+        GOSUB PROCESS.PASSBOOK.STMT
+    END
+*------------------------------------------------------------------------------------------
+NEXT.ACCT.STMT:
+*--------------
+* If the statement type is set to PRINT.BYPASS then write into
+* AC.STMT.HANDOFF file.
+*
+* Write to the AC.STMT.HANDOFF file if SEND.VIA.DELIVERY = 0
+    IF NOT(SEND.VIA.DELIVERY) AND YNO.STMT = 0 THEN
+        * Only write if a PRINT version exists
+        IF INDEX(PRINT.DETS<1>,"PRINT",1) GT 0 AND NOT(DELETE.FLAG) THEN
+            WRITE PRINT.DETS TO F.AC.STMT.HANDOFF, YPRINT.HANDOFF.ID
+        END
+    END
+    RETURN
+*-------------------------------------------------------------------------------------------------
+UPDATE.ACCT.STMT.PRINT.BAL:
+*--------------------------
+* Update the balance in acct.stmt.print till next working day so as to retrive
+* correct opening balance during enquiry
+*
+    LOOP
+    UNTIL (ORIG.STMT.DATES<YPOS> = '' OR ORIG.STMT.DATES<YPOS> GT R.DATES(EB.DAT.NEXT.WORKING.DAY))
+        BALANCE.DATE = ORIG.STMT.DATES<YPOS>
+        GOSUB GET.ACCOUNT.BALANCES
+        YPOS += 1
+        IF ORIG.STMT.DATES<YPOS> AND (ORIG.STMT.DATES<YPOS> LE R.DATES(EB.DAT.NEXT.WORKING.DAY) OR ORIG.STMT.DATES<YPOS> EQ CUR.FQU) THEN
+            ORIG.STMT.BALS<YPOS> = YBALANCE
+        END
+    REPEAT
+
+    RETURN
+*-------------------------------------------------------------------------------------
+CHECK.SPL.STMT.FQU1:
+*------------------
+*In .SELECT of this routine, Special statement processing is skipped for those accounts whose normal frequency date
+*falls before special statement date (special statement date also falls within the same stmt period). In this
+*scenario, special statement processing would be skipped. So to clear the special statement date, we check here
+*To check this special statement date is compared with minimum of fqu 1 date.
+*Similarly checked for special statement given in fqu 2 multivalue set
+
+    IF YR.ACCT.STMT<AC.STA.SPECIAL.STATEMENT> NE '' THEN
+        IF YR.ACCT.STMT<AC.STA.SPECIAL.STATEMENT> GE MIN.STMT.DATE AND YR.ACCT.STMT<AC.STA.SPECIAL.STATEMENT> LT NEXT.STMT.DATE THEN
+            YR.ACCT.STMT<AC.STA.SPECIAL.STATEMENT> = ''
+        END
+    END
+    RETURN
+
+*-------------------------------------------------------------------------------------
+CHECK.SPL.STMT.FQU2:
+*-------------------
+    IF YR.ACCT.STMT<AC.STA.SPL.STMT.FQU2,YSTMT.AV> NE '' THEN
+        IF YR.ACCT.STMT<AC.STA.SPL.STMT.FQU2,YSTMT.AV> GE MIN.STMT2.DATE AND YR.ACCT.STMT<AC.STA.SPL.STMT.FQU2,YSTMT.AV> LT NEXT.STMT.DATE THEN
+            YR.ACCT.STMT<AC.STA.SPL.STMT.FQU2,YSTMT.AV> = ''
+        END
+    END
+    RETURN
+
+*-------------------------------------------------------------------------------------
+GET.ACCOUNT.BALANCES:
+********************
+* Get the account's balance for an account for a requested period. For arrangement accounts, open.actual.bal
+* is used if ENT.TODAY.UPDATE is not switched off in ACCOUNT.PARAMETER else AA.GET.ACCT.BALANCE is called
+* to get the opening balance.
+* For normal accounts, EB.GET.ACCT.BALANCE is called with the account no and date to get the account balance
+
+    BEGIN CASE
+        CASE YR.ACCOUNT<AC.ARRANGEMENT.ID> NE ''      ;*Arrangement account
+            IF R.ACCOUNT.PARAMETER<AC.PAR.ENT.TODAY.UPDATE> NE 'NO' THEN
+                accountKey = YID.ACCT
+                response.Details = ''
+                openActualBal = ''
+                CALL AccountService.getOpenActualBalance(accountKey, openActualBal, response.Details)
+                YBALANCE = openActualBal<Balance.openActualBal>  ;*Opening balance is fetched from OPEN.ACTUAL.BAL of account if ENT.TODAY.UPDATE is not switched off
+            END ELSE
+                YBALANCE = "" ; CR.MVMT = "" ; DR.MVMT = "" ; ERR = ""
+                CALL AA.GET.ACCT.BALANCE(YID.ACCT, YR.ACCOUNT, "BOOKING", BALANCE.DATE, "", YBALANCE, CR.MVMT, DR.MVMT, ERR)
+            END
+        CASE 1          ;*Normal accounts
+            * Get OPEN.ACTUAL.BAL using the core routine
+            YBALANCE = ""
+            CR.MVMT = ""
+            DR.MVMT = ""
+            ERR = ""
+            CALL EB.GET.ACCT.BALANCE(YID.ACCT,YR.ACCOUNT,"BOOKING",BALANCE.DATE,"",YBALANCE,CR.MVMT,DR.MVMT,ERR)
+    END CASE
+
+    RETURN
+****************************************************************************************************
+SET.LAST.DATE.BAL:
+*-----------------
+* Set last date & balance field positions.
+    IF STMT.FQU = '1' THEN
+        LAST.DATE.AF = AC.STA.FQU1.LAST.DATE
+        LAST.BAL.AF = AC.STA.FQU1.LAST.BALANCE
+        LAST.STMT.AF = AC.STA.LAST.STATEMENT.NO
+        GOSUB MIN.FQU1.DATE
+        FREQ.CYCLE = YR.ACCT.STMT<AC.STA.STMT.FQU.1,1>[5]   ;* Check whether BSNSS freq
+        YSTMT.DATE = MIN.STMT.DATE
+    END ELSE
+        LAST.DATE.AF = AC.STA.FQU2.LAST.DATE
+        LAST.BAL.AF = AC.STA.FQU2.LAST.BAL
+        LAST.STMT.AF = AC.STA.LAST.STMT2.NO
+        STMT.DATE.POS = YSTMT.AV
+        GOSUB MIN.FQU2.DATE
+        FREQ.CYCLE = YR.ACCT.STMT<AC.STA.STMT.FQU.2><1,STMT.DATE.POS,1>[5]      ;* Check whether BSNSS freq
+        YSTMT.DATE = MIN.STMT2.DATE
+    END
+    IF YCLOSE.STMT THEN
+        YSTMT.DATE = YCLOSE.DATE
+    END
+*
+    RETURN
+*
+*---------------------------------------------------------------------------------
+MIN.FQU1.DATE:
+*-------------
+    R.ACCT.ST = YR.ACCT.STMT<AC.STA.STMT.FQU.1>
+    GOSUB GET.FQU.DATES
+    STMT.DATE = Y.FQU.DATES
+    CALL !MINIMUM(MIN.STMT.DATE,STMT.DATE)
+
+    IF YR.ACCT.STMT<AC.STA.SPECIAL.STATEMENT> THEN
+        IF YR.ACCT.STMT<AC.STA.SPECIAL.STATEMENT> LT MIN.STMT.DATE THEN
+            MIN.STMT.DATE = YR.ACCT.STMT<AC.STA.SPECIAL.STATEMENT>
+        END
+    END
+    RETURN
+*----------------------------------------------------------------------------------
+MIN.FQU2.DATE:
+*-------------
+
+    R.ACCT.ST = RAISE(YR.ACCT.STMT<AC.STA.STMT.FQU.2><1,STMT.DATE.POS>)
+    GOSUB GET.FQU.DATES
+    STMT.DATE = Y.FQU.DATES
+    CALL !MINIMUM(MIN.STMT2.DATE,STMT.DATE)
+
+    IF YR.ACCT.STMT<AC.STA.SPL.STMT.FQU2><1,STMT.DATE.POS> THEN
+        IF YR.ACCT.STMT<AC.STA.SPL.STMT.FQU2><1,STMT.DATE.POS> LT MIN.STMT2.DATE THEN
+            MIN.STMT2.DATE = YR.ACCT.STMT<AC.STA.SPL.STMT.FQU2><1,STMT.DATE.POS>
+        END
+    END
+    RETURN
+*--------------------------------------------------------------------------------------
+OPEN.FILES:
+*----------
+
+    IF STMT.FQU = 1 THEN
+        YACCT = "F.ACCT.STMT.PRINT"
+        F.ACCT = ''
+        CALL OPF(YACCT,F.ACCT)
+
+        YSTMT = "F.STMT.PRINTED"
+        F.STMT = ''
+        CALL OPF(YSTMT,F.STMT)
+
+        ACC.KEY = YID.ACCT
+    END ELSE
+        YACCT = "F.ACCT.STMT2.PRINT"
+        F.ACCT = ''
+        CALL OPF(YACCT,F.ACCT)
+
+        YSTMT = "F.STMT2.PRINTED"
+        F.STMT = ''
+        CALL OPF(YSTMT,F.STMT)
+
+        ACC.KEY = STMT2.FILE.ID
+    END
+
+    RETURN
+*----------------------------------------------------------------------------------
+PROCESS.FWD.MVMT.REQD:
+*---------------------
+    IF STMT.FQU = '1' THEN
+        STMT.DATE.FIELD = AC.STE.STMT1.DATE
+    END ELSE
+        STMT.DATE.FIELD = AC.STE.STMT2.DATE
+    END
+
+    GOSUB BUILD.STMT.ENTRY
+    IF YR.ENTRY.IDS # "" THEN
+        YR.ENTRY.IDS<-1> = SE.LIST
+    END ELSE
+        YR.ENTRY.IDS = SE.LIST
+    END
+
+    RETURN
+*----------------------------------------------------------------------------------
+POPULATE.ENTRY.DET:
+*------------------
+* For freq 1 , get entries from STMT.PRINTED , for others from STMT2.PRINTED
+
+    GOSUB OPEN.FILES
+
+    MAX.DATE = YSTMT.DATE
+
+    IF FWD.MVMT.REQD = 'Y' THEN
+        GOSUB PROCESS.FWD.MVMT.REQD
+    END ELSE
+        GOSUB PROCESS.NORMAL.FREQUENCY
+    END
+
+    RETURN
+*
+*------------------------------------------------------------------------------------------
+PROCESS.NORMAL.FREQUENCY:
+*------------------------
+*Flag is set, if there exists more than one STMT.PRINTED/STMT2.PRINTED record has to be processed for this period
+    PROCESS.MULTIPLE = 0
+
+    IF NOT(C$ADHOC.STMT OR SPL.STMT OR YCLOSE.STMT) THEN
+        GOSUB CHECK.FOR.MULTIPLE.STMT.PRINTED
+    END
+
+    IF PROCESS.MULTIPLE THEN
+        GOSUB PROCESS.MULTIPLE.STMT.PRINTED.DATES
+    END ELSE
+        CALL F.READ(YSTMT, ACC.KEY:'-':YSTMT.DATE, YR.ENTRY.IDS, F.STMT, ST.ERR)
+        IF ST.ERR THEN
+            YR.ENTRY.IDS = ""
+        END
+    END
+
+    RETURN
+*------------------------------------------------------------------------------------------
+CHECK.FOR.MULTIPLE.STMT.PRINTED:
+*-------------------------------
+* Checks whether multiple date exist in the statement period and
+* sets the PROCESS.MULTIPLE flag
+* Multiple date is set by locating the start date(today or 1st of month in split month end),
+* end date(period end) and subtracting the position.
+
+    CALL F.READU(YACCT, ACC.KEY, YR.ACCT.STMT.PRINT, F.ACCT, ST.ERR,'')
+    IF NOT(YR.ACCT.STMT.PRINT) THEN
+        RETURN      ;*Process only if there is any movement for the account
+    END
+
+    ORIG.STMT.DATES = FIELDS(YR.ACCT.STMT.PRINT,'/',1,1)
+    ORIG.STMT.BALS = FIELDS(YR.ACCT.STMT.PRINT,'/',2,1)
+
+* In case special stmt is already processed in the statement period then start from the
+* last frequecny date which would be the special stmt date
+    YSTART.DATE = START.DATE
+    IF YR.ACCT.STMT<LAST.DATE.AF,YSTMT.AV> GT YSTART.DATE THEN
+        YSTART.DATE = YR.ACCT.STMT<LAST.DATE.AF,YSTMT.AV>
+    END
+
+* Locate the start date and end date to determine whether multiple dates exist in stmt period
+    LOCATE YSTART.DATE IN ORIG.STMT.DATES BY "AR" SETTING START.YPOS THEN
+        NULL
+    END
+
+    END.DATE = R.DATES(EB.DAT.PERIOD.END)
+
+    LOCATE END.DATE IN ORIG.STMT.DATES BY "AR" SETTING END.YPOS THEN
+        END.YPOS += 1
+    END
+
+    MULTIPLE.POS = END.YPOS - START.YPOS
+
+    IF MULTIPLE.POS GT 1 THEN
+        PROCESS.MULTIPLE = 1
+    END ELSE
+        * Set PROCESS.MULTIPLE if ACCT.STMT.PRINT has only one date in the stmt period
+        * and the date is not equal to stmt date.
+
+        IF ORIG.STMT.DATES<START.YPOS> THEN
+            IF (ORIG.STMT.DATES<START.YPOS> NE YSTMT.DATE) AND (ORIG.STMT.DATES<START.YPOS> LE END.DATE) THEN
+                PROCESS.MULTIPLE = 1
+            END
+        END
+
+    END
+
+    RETURN
+*------------------------------------------------------------------------------------------
+PROCESS.MULTIPLE.STMT.PRINTED.DATES:
+*-----------------------------------
+* Merges the multiple dates within the statement period with the last date in statement period
+* Suppose stmt period is 1 Dec to 14 Dec and acct.stmt.print has 2Dec, 4Dec & 12 Dec then
+* merges 2Dec and 4Dec to 12 Dec.
+
+    DATE.LIST = ''
+    YR.ENTRY.IDS = ''
+    ORIG.DATES = ''
+    ORIG.BALS = ''
+
+    TOT.DATES = DCOUNT(ORIG.STMT.DATES,FM)
+
+    ORIG.DATES = ORIG.STMT.DATES
+    ORIG.BALS = ORIG.STMT.BALS
+
+    Y.DATE = ORIG.STMT.DATES<START.YPOS>
+
+* If special stmt is already processed in the stmt period then merge only from the next date
+    IF Y.DATE = YR.ACCT.STMT<LAST.DATE.AF,YSTMT.AV> THEN
+        START.YPOS += 1
+        Y.DATE = ORIG.STMT.DATES<START.YPOS>
+    END
+
+    IF NOT(Y.DATE) THEN
+        PROCESS.MULTIPLE = ''
+        RETURN
+    END
+*This loop forms DATE.LIST with those dates from ACCT.STMT.PRINT which are GE NEXT.WORKING DATE
+    LOOP
+    UNTIL (START.YPOS GT TOT.DATES OR Y.DATE GE NEXT.STMT.DATE)
+
+        YR.ENTRIES = ''
+
+        DATE.LIST<-1> = Y.DATE
+
+        ST.ERR = ''
+        CALL F.READ(YSTMT, ACC.KEY:'-':Y.DATE, YR.ENTRIES, F.STMT,ST.ERR)
+        IF NOT(ST.ERR) THEN
+            CALL F.DELETE(YSTMT, ACC.KEY:'-':Y.DATE)
+        END
+
+        IF YR.ENTRY.IDS THEN
+            YR.ENTRY.IDS<-1> = YR.ENTRIES
+        END ELSE
+            YR.ENTRY.IDS = YR.ENTRIES
+        END
+
+        LOCATE Y.DATE IN ORIG.DATES BY "AR" SETTING POS THEN          ;*To form new ACCT.STMT.PRINT
+            DEL ORIG.DATES<POS>
+            DEL ORIG.BALS<POS>
+        END
+
+        START.YPOS += 1
+        Y.DATE = ORIG.STMT.DATES<START.YPOS>
+    REPEAT
+
+    DATE.COUNT = DCOUNT(DATE.LIST,FM)
+
+* last date in the statement period
+    MAX.DATE = DATE.LIST<DATE.COUNT>
+
+* After merging,update the frequency last balance to MAX.DATE
+
+    Y.PREV.BAL = ''
+    LOCATE MAX.DATE IN ORIG.DATES<1> BY 'AR' SETTING MAX.POS ELSE
+        Y.PREV.BAL = YR.ACCT.STMT<LAST.BAL.AF,YSTMT.AV>
+        IF NOT(Y.PREV.BAL) THEN
+            Y.PREV.BAL = 0
+        END
+        INS MAX.DATE BEFORE ORIG.DATES<MAX.POS>
+        INS Y.PREV.BAL BEFORE ORIG.BALS<MAX.POS>
+    END
+
+* before merging the entires, sort the entries booking date wise
+    SORT.FIELD = AC.STE.BOOKING.DATE
+    FSE.LIST = YR.ENTRY.IDS
+    GOSUB SORT.FSE
+    YR.ENTRY.IDS = FSE.LIST
+    FSE.LIST = ''
+
+    ORIG.STMT.DATES = ORIG.DATES
+    ORIG.STMT.BALS = ORIG.BALS
+
+    RETURN
+*
+*------------------------------------------------------------------------------------------
+CHECK.NO.MVMT:
+*-------------
+*
+    BEGIN CASE
+
+        CASE IF.NO.MVMT[1,1] = 'Y'
+            NO.MVMT.STMT = 1
+
+        CASE SPL.STMT
+            NO.MVMT.STMT = 1
+            NORMAL.FQU.DATE = YR.ACCT.STMT<LAST.BAL.AF,YSTMT.AV>
+            IF YSTMT.DATE LE NORMAL.FQU.DATE THEN
+                NO.MVMT.STMT = 0
+            END
+
+        CASE YCLOSE.STMT
+            NO.MVMT.STMT = 1
+
+        CASE C$ADHOC.STMT
+            NO.MVMT.STMT = 1
+
+        CASE YR.ACCT.STMT<AC.STA.FQU1.LAST.DATE> = "" AND YR.ACCT.STMT<AC.STA.FQU2.LAST.DATE> = ""
+            IF AC.STMT.PARAMETER.REC<AC.STP.FIRST.STMT> = "Y" THEN
+                NO.MVMT.STMT = 1
+            END ELSE
+                NO.MVMT.STMT = 0
+            END
+
+        CASE 1
+            GOSUB CHECK.NUM.MONTHS.SINCE
+
+    END CASE
+
+    RETURN
+*
+*------------------------------------------------------------------------------------------
+PROCESS.ENTRY.MASK:
+*------------------
+*Check that all statement entries are masked then set a flag
+
+    MASKED.ALL.ENTRIES = ""
+    IF YR.ENTRY.IDS <> "" THEN
+        MASKED.ALL.ENTRIES = 1
+
+        LOOP
+            REMOVE ID.STMT FROM YR.ENTRY.IDS SETTING ID.DELIM
+            IF ID.STMT THEN
+                READ R.ENTRY FROM F.STMT.ENTRY, ID.STMT THEN
+                    IF R.ENTRY<AC.STE.MASK.PRINT> = "NO" OR R.ENTRY<AC.STE.MASK.PRINT>="" THEN
+                        MASKED.ALL.ENTRIES = ""
+                        EXIT
+                    END
+                END
+
+            END
+        WHILE (ID.DELIM AND MASKED.ALL.ENTRIES)
+        REPEAT
+
+    END
+
+    RETURN
+*
+*------------------------------------------------------------------------------------------
+WRITE.ACCT.STMT:
+*----------------
+*If the stmt for that Account has been sent, then clear the DE.MT942.SENT.ENTRIES table file
+
+    IF YR.ACCT.STMT<AC.STA.FQU1.LAST.DATE> >= TODAY THEN
+        CALL F.DELETE("F.DE.MT942.SENT.ENTRIES",YID.ACCT)
+    END
+*
+    CALL F.WRITE('F.ACCOUNT.STATEMENT',YID.ACCT,YR.ACCT.STMT)
+    RETURN
+*
+*------------------------------------------------------------------------------------------
+UPDATE.STMT.FILES:
+*-----------------
+*
+*Store the opening balance on ACCT.STMT.PRINT
+*
+    IF YSTORE.PREV.BAL = "" THEN
+        YSTORE.PREV.BAL = 0
+    END
+    GOSUB UPDATE.FILE.CONCAT
+
+* Update the files like FWD.STMT1.PRINTED,FWD.STMT2.PRINTED and STMT.ENTRY files
+*
+    IF STMT.FQU = 1 THEN
+        IF FWD.MVMT.REQD = "Y" THEN
+            IF FSE.LIST THEN
+                FSE1.LIST = FSE.LIST
+                LOOP
+                    REMOVE FWD.STMT.ID FROM FSE1.LIST SETTING FWD.POS1
+                WHILE FWD.STMT.ID:FWD.POS1
+                    CALL F.READ("F.STMT.ENTRY",FWD.STMT.ID,R.STMT.ENTRY,F.STMT.ENTRY,SE.ERR)
+                    R.STMT.ENTRY<AC.STE.STMT1.DATE> = TODAY
+                    WRITE R.STMT.ENTRY TO F.STMT.ENTRY,FWD.STMT.ID
+                REPEAT
+            END
+        END
+    END ELSE
+        IF FWD.MVMT.REQD = "Y" THEN
+            IF FSE.LIST THEN
+                FSE2.LIST = FSE.LIST
+                LOOP
+                    REMOVE FWD.STMT.ID FROM FSE2.LIST SETTING FWD.POS2
+                WHILE FWD.STMT.ID:FWD.POS2
+                    CALL F.READ("F.STMT.ENTRY",FWD.STMT.ID,R.STMT.ENTRY,F.STMT.ENTRY,SE.ERR)
+                    R.STMT.ENTRY<AC.STE.STMT2.DATE> = TODAY:';':STMT.FQU
+                    WRITE R.STMT.ENTRY TO F.STMT.ENTRY,FWD.STMT.ID
+                REPEAT
+            END
+        END
+    END
+    RETURN
+*
+*------------------------------------------------------------------------------------------
+UPDATE.FILE.CONCAT:
+*------------------
+*
+    IF NOT(PROCESS.MULTIPLE) THEN
+        IF C$ADHOC.STMT OR SPL.STMT THEN
+            CALL F.READU(YACCT, ACC.KEY, YR.ACCT.STMT.PRINT, F.ACCT, ST.ERR,'')
+        END
+
+        ORIG.STMT.DATES = FIELDS(YR.ACCT.STMT.PRINT,"/",1,1)
+        ORIG.STMT.BALS = FIELDS(YR.ACCT.STMT.PRINT,"/",2,1)
+        *
+        * If the file to be updated is ACCT.STMT.PRINT or ACCT.STMT2.PRINT
+        * don't do a locate, just append to the end of the record. EB8800603
+        *
+        LOCATE YSTMT.DATE IN ORIG.STMT.DATES<1> BY "AL" SETTING DATE.POS THEN
+            ORIG.STMT.BALS<DATE.POS> = YSTORE.PREV.BAL
+        END ELSE
+            INS YSTMT.DATE BEFORE ORIG.STMT.DATES<DATE.POS>
+            INS YSTORE.PREV.BAL BEFORE ORIG.STMT.BALS<DATE.POS>
+        END
+
+        YPOS = DATE.POS       ;* set to update the balance in update.acct.stmt.bal para
+
+        STMT.SRV.STMT.PRINTED.ID = ACC.KEY:'-':YSTMT.DATE   ;* Id to update the work file
+
+    END ELSE
+
+        STMTPRINTED.ID = ACC.KEY:'-':MAX.DATE
+        CALL F.WRITE(YSTMT,STMTPRINTED.ID,YR.ENTRY.IDS)
+        YPOS = MAX.POS        ;* set to update the balance in update.acct.stmt.bal para
+
+        STMT.SRV.STMT.PRINTED.ID = STMTPRINTED.ID   ;* Id to update the work file
+
+    END
+    GOSUB UPDATE.ACCT.STMT.PRINT.BAL
+
+    YR.ACCT.STMT.PRINT = SPLICE(ORIG.STMT.DATES, "/", ORIG.STMT.BALS)
+
+    CALL F.WRITE(YACCT, ACC.KEY, YR.ACCT.STMT.PRINT)
+
+    RETURN
+*------------------------------------------------------------------------
+CHECK.NUM.MONTHS.SINCE:
+*----------------------
+** This checks from AC.STMT.PARAMETER how many months for statements.
+** Null defaults as 6 months for upward compatibility, NONE allows
+** no statements or the user may of entered any particular no. of
+** months.
+*
+    IF STMT.FQU = 1 THEN      ;* EN_10001345 S/E
+        YLAST.DATE = YR.ACCT.STMT<AC.STA.FQU1.LAST.DATE>
+    END ELSE
+        YLAST.DATE = YR.ACCT.STMT<AC.STA.FQU2.LAST.DATE,YSTMT.AV>     ;* BG_100002917 S/E
+    END
+    IF YLAST.DATE = "" THEN
+        YLAST.DATE = YR.ACCOUNT<AC.OPENING.DATE>  ;* Use opening date
+    END
+** OK TO PROCEED WITH STMT (14.2)
+    OK = 1
+    IF AC.STMT.PARAMETER.REC<AC.STP.MIN.MONTHS.STMT> = "" THEN
+        MONTH.FREQ = 6
+    END ELSE
+        MONTH.FREQ = AC.STMT.PARAMETER.REC<AC.STP.MIN.MONTHS.STMT>
+    END
+    IF NOT(NUM(MONTH.FREQ)) AND  MONTH.FREQ = "NONE" THEN
+        ** STMT TO BE IGNORED (14.2)
+        OK = 0
+    END
+    IF YLAST.DATE <> "" AND OK THEN
+        YYEAR = YLAST.DATE[1,4]
+        YMONTH = YLAST.DATE[5,2]+MONTH.FREQ
+        YDAYS = YLAST.DATE[7,2]
+        ** Installed to cope with more then 12 months (14.2)
+        LOOP WHILE YMONTH > 12 DO
+            YMONTH = YMONTH-12
+            YYEAR = YYEAR+1
+        REPEAT
+        **
+        IF LEN(YMONTH) = 1 THEN
+            YMONTH = "0":YMONTH
+        END
+        YCOMP.DATE = YYEAR:YMONTH:YDAYS
+        *
+        * EB8800787. If stmts are produced at the end of the month they may
+        * not be produced after 6 months if the months are not 31 days in length
+        * so compare to the next working day instead of the statement date
+        *
+        IF YCOMP.DATE < R.DATES(EB.DAT.NEXT.WORKING.DAY) THEN
+            NO.MVMT.STMT = 1
+            RETURN
+        END
+    END
+    RETURN
+*
+*******************
+SET.PRINT.HANDOFF:
+********************
+*
+* This builds the new handoff for statements produced outside of delivery
+*
+* Information in the record passed :
+*
+* Key = Acct.no:'.':statement.date:'.':freq.code
+* Field 1 : m/v list of CARRIER:'.':Address no (from AC.GET.CARRIER)
+* Field 2 : m/v list of languages (from AC.GET.CARRIER)
+* Field 3 : m/v list of no of copies (from AC.GET.CARRIER)
+* Field 4 : Customer number of account
+* Field 5 : Sector code from customer record
+* Field 6 : Company code
+* Field 7 : Account officer (from account or customer rec)
+* Field 8 : Currency of account
+* Field 9 : Category of account
+* Field 10 : Limit referenec of account
+* Field 11 : Number of stmt to be printed
+* Field 12 : Opening date of statement
+* Field 13 : Opening balance of statement
+* Field 14 : Descriptive stmt marker
+* Field 15 : any errors (passed as null, set in print routine)
+* Field 16 : Statement frequency identifier
+* Field 17 : Account TITLE 2 from the account record
+* Field 18 ; Account condition group
+* Field 19 : account short title
+* Field 20 : Date statement period is up to
+* Field 21 : The ONLINE LIMIT AMOUNT for the account
+* Field 22 : The avalable limit amount for the account
+*
+    YPRINT.HANDOFF.ID = YID.ACCT:'.':MAX.DATE:'.':YFREQ.CODE
+*
+    PRINT.DETS = ""
+    PRINT.DETS<AC.STH.CARRIER.ADDR.NO> = PROD.DETS<1>
+*
+* EB8900382. If company default used the language = YLANG
+*
+    IF COMP.DEF.TAKEN THEN
+        NO.OF.PROD.DETS = DCOUNT(PROD.DETS<1>,VM)
+        FOR PRD.DT = 1 TO NO.OF.PROD.DETS
+            PRINT.DETS<AC.STH.LANGUAGE,PRD.DT> = T.LANGUAGE<YLANG>
+        NEXT PRD.DT
+    END ELSE
+        PRINT.DETS<AC.STH.LANGUAGE> = PROD.DETS<2>
+    END
+*
+    PRINT.DETS<AC.STH.COPIES> = PROD.DETS<3>
+    PRINT.DETS<AC.STH.CUSTOMER> = YCUST
+    PRINT.DETS<AC.STH.SECTOR.CODE> = YR.CUST<EB.CUS.SECTOR>
+    PRINT.DETS<AC.STH.COMPANY.CODE> = ID.COMPANY
+*
+** HY9200630 If there is an OTHER ACCT OFFICER, pass this as the acct
+** officer
+* GB9801087 - Take the AC.STMT.PARAMETER flag into account now
+*
+    IF YR.ACCOUNT<AC.OTHER.OFFICER> AND (AC.STMT.PARAMETER.REC<AC.STP.OTHER.OFFICER> NE "NO") THEN
+        PRINT.DETS<AC.STH.ACCOUNT.OFFICER> = YR.ACCOUNT<AC.OTHER.OFFICER,1>
+    END ELSE
+        PRINT.DETS<AC.STH.ACCOUNT.OFFICER> = YACCT.OFF
+    END
+    PRINT.DETS<AC.STH.CURRENCY> = YCCY
+    PRINT.DETS<AC.STH.ACCT.CATEGORY> = YR.ACCOUNT<AC.CATEGORY>
+    PRINT.DETS<AC.STH.ACCT.LIMIT.REF> = YR.ACCOUNT<AC.LIMIT.REF>
+    PRINT.DETS<AC.STH.STATEMENT.NO> = YSTMT.NO
+    PRINT.DETS<AC.STH.OPENING.DATE> = YOPEN.STMT.DATE
+    PRINT.DETS<AC.STH.OPENING.BALANCE> = YOPEN.STMT.BAL
+    PRINT.DETS<AC.STH.DESCRIPTIVE.STMT> = YR.ACCT.STMT<AC.STA.DESCRIPT.STATEMENT>
+    IF NUM(YFREQ.CODE) THEN   ;* EN_10001345 S
+        PRINT.DETS<AC.STH.STMT.FREQU> = FREQUENCY[5]
+    END ELSE
+        IF YCLOSE.STMT THEN
+            PRINT.DETS<AC.STH.STMT.FREQU> ="CLOSING"
+        END ELSE
+            PRINT.DETS<AC.STH.STMT.FREQU> ="SPECIAL"
+        END
+    END
+*
+    IF YR.ACCOUNT<AC.ACCOUNT.TITLE.2> NE "" THEN
+        PRINT.DETS<AC.STH.ACCT.TITLE.2> = YR.ACCOUNT<AC.ACCOUNT.TITLE.2>
+    END
+*
+    PRINT.DETS<AC.STH.CONDITION.GROUP> = YR.ACCOUNT<AC.CONDITION.GROUP>
+    PRINT.DETS<AC.STH.SHORT.TITLE> = YR.ACCOUNT<AC.SHORT.TITLE>
+    IF R.ACCOUNT.PARAMETER<AC.PAR.VALUE.DATED.ACCTNG>[1,1] NE "Y" THEN
+        PRINT.DETS<AC.STH.TO.DATE> = TODAY
+    END ELSE
+        PRINT.DETS<AC.STH.TO.DATE> = R.DATES(EB.DAT.PERIOD.END)
+    END
+*
+    GOSUB GET.LIMIT.AMOUNT
+    PRINT.DETS<AC.STH.LIMIT.AMOUNT> = ACCOUNT.LIMIT.AMOUNT
+    PRINT.DETS<AC.STH.LIMIT.AVAIL> = ACCOUNT.LIMIT.AVAIL
+    PRINT.DETS<AC.STH.PENDING.ID> = YR.ACCOUNT<AC.PENDING.ID>
+    PRINT.DETS<AC.STH.TOTAL.PENDING> = YR.ACCOUNT<AC.TOTAL.PENDING>
+    TIME.DATE.INFO = OCONV(DATE(),"D-")
+    TIME.STAMP = TIMEDATE()
+    TIME.DATE.INFO = TIME.DATE.INFO[9,2]:TIME.DATE.INFO[1,2]:TIME.DATE.INFO[4,2]:TIME.STAMP[1,2]:TIME.STAMP[4,2]
+    PRINT.DETS<AC.STH.CURR.NO> = 1
+    PRINT.DETS<AC.STH.INPUTTER> = TNO:"_":OPERATOR
+    PRINT.DETS<AC.STH.DATE.TIME> = TIME.DATE.INFO
+    PRINT.DETS<AC.STH.AUTHORISER> = "SY_PRINT.ACCOUNT.STMT"
+    PRINT.DETS<AC.STH.CO.CODE> = ID.COMPANY
+*
+    RETURN
+*
+*------------------------------------------------------------------------------------------
+GET.LIMIT.AMOUNT:
+*----------------
+** Get the ONLINE.LIMIT from the LIMIT record if the account is linked
+** to the LIIT. Check first for the CUSTOMER, then the liability
+*
+    ACCOUNT.LIMIT.AMOUNT = ""
+    ACCOUNT.LIMIT.AVAIL = ""  ;* Amount available
+    IF YR.ACCOUNT<AC.LIMIT.REF> MATCHES "1N0N'.'2N" THEN
+        LIAB.NO = YR.CUST<EB.CUS.CUSTOMER.LIABILITY>
+        CALL GET.ACCOUNT.LIMIT.AMTS(LIAB.NO,
+        YR.ACCOUNT<AC.CUSTOMER>,
+        YR.ACCOUNT<AC.LIMIT.REF>,
+        YR.ACCOUNT<AC.CURRENCY>,
+        ACCOUNT.LIMIT.AMOUNT,
+        ACCOUNT.LIMIT.AVAIL)
+    END
+*
+    RETURN
+*
+*------------------------------------------------------------------------------------------
+BUILD.STMT.ENTRY:
+*-----------------
+* Build the statement entry list (both forward and account statement entries
+*
+    FSE.LIST = ''
+    YVAL.DAT.BAL = 0 ; YVAL.DAT.AMT = 0
+    IF FWD.MVMT.REQD EQ 'Y' THEN
+        IF STMT.FQU = '1' THEN
+
+            YID.STMT.ID = YID.ACCT:'-':YSTMT.DATE
+            READ YR.STMT.ENTRIES FROM F.FWD.STMT1.PRINTED, YID.STMT.ID ELSE
+                YR.STMT.ENTRIES = ""
+            END
+
+        END ELSE
+
+            YID.STMT.ID = STMT2.FILE.ID:'-':YSTMT.DATE
+            READ YR.STMT.ENTRIES FROM F.FWD.STMT2.PRINTED, YID.STMT.ID ELSE
+                YR.STMT.ENTRIES = ""
+            END
+
+        END
+
+        * Fwd printed is taken as during merging stmt.printed records date will taken
+        * as MAX.DATE which is not the case of FWD.STMT.PRINTED
+        STMT.SRV.FWD.PRINTED.ID = YID.STMT.ID
+
+        GOSUB BUILD.FWD.STMT.ENT
+
+        IF FWD.STMT.ENT.IDS THEN
+            GOSUB CHECK.FWD.ENTRIES
+            SORT.FIELD = AC.STE.VALUE.DATE
+            GOSUB SORT.FSE
+        END
+    END
+    IF STMT.FQU = 1 THEN
+        STMT.PRINTED.ID = YID.ACCT:'-':YSTMT.DATE
+        READ STMT.PRINTED.IDS FROM F.STMT.PRINTED , STMT.PRINTED.ID ELSE
+            STMT.PRINTED.IDS = ''
+        END
+    END ELSE
+        STMT.PRINTED.ID = YID.ACCT:'.':STMT.FQU:'-':YSTMT.DATE
+        READ STMT.PRINTED.IDS FROM F.STMT2.PRINTED , STMT.PRINTED.ID ELSE
+            STMT.PRINTED.IDS = ''
+        END
+    END
+
+    IF STMT.PRINTED.IDS THEN  ;* Loop only if FWD mvmts are included.
+        LOOP
+            REMOVE STMT.ID FROM STMT.PRINTED.IDS SETTING ASE.POS
+        WHILE STMT.ID:ASE.POS
+            READ R.STMT.ENTRY FROM F.STMT.ENTRY, STMT.PRINTED.ID ELSE
+                R.STMT.ENTRY = ""
+            END
+            ASE.DATE = R.STMT.ENTRY<STMT.DATE.FIELD>
+            IF NOT(ASE.DATE) THEN
+                IF ASE.LIST THEN
+                    ASE.LIST<-1> = STMT.ID
+                END ELSE
+                    ASE.LIST = STMT.ID
+                END
+            END
+        REPEAT
+    END
+
+    IF ASE.LIST THEN
+        SE.LIST = ASE.LIST
+    END
+
+    IF FWD.MVMT.REQD = "Y" THEN
+        IF SE.LIST THEN
+            IF FSE.LIST THEN
+                SE.LIST<-1> = FSE.LIST
+            END
+        END ELSE
+            IF FSE.LIST THEN
+                SE.LIST = FSE.LIST
+            END
+        END
+    END
+    RETURN
+*
+
+CALC.VAL.DAT.BAL:
+******************
+    IF R.STMT.ENTRY<AC.STE.CURRENCY> EQ LCCY THEN
+        YVAL.DAT.AMT = R.STMT.ENTRY<AC.STE.AMOUNT.LCY>
+    END ELSE
+        YVAL.DAT.AMT = R.STMT.ENTRY<AC.STE.AMOUNT.FCY>
+    END
+    YVAL.DAT.BAL += YVAL.DAT.AMT
+    RETURN
+*
+*-----------------------------------------------------------------------------------------
+BUILD.FWD.STMT.ENT:
+*------------------
+    IF NOT(YR.STMT.ENTRIES) THEN
+        RETURN
+    END
+    IF FWD.STMT.ENT.IDS THEN
+        FWD.STMT.ENT.IDS<-1> = YR.STMT.ENTRIES
+    END ELSE
+        FWD.STMT.ENT.IDS = YR.STMT.ENTRIES
+    END
+
+    RETURN
+*
+*------------------------------------------------------------------------------------------
+CHECK.FWD.ENTRIES:
+*-----------------
+* Loop to find whether the entry is already printed. If not then form FSE.LIST
+
+    LOOP
+        REMOVE FWD.STMT.ENT.ID FROM FWD.STMT.ENT.IDS SETTING FSE.POS
+    WHILE FWD.STMT.ENT.ID FSE.POS
+        IF FWD.STMT.ENT.ID[1,1] NE "F" THEN
+            READ R.STMT.ENTRY FROM F.STMT.ENTRY,FWD.STMT.ENT.ID ELSE
+                R.STMT.ENTRY = ""
+            END
+            FSE.DATE = R.STMT.ENTRY<STMT.DATE.FIELD>
+            * Check to which frequency the entry is printed.
+            IF STMT.FQU > 1 THEN        ;* EN_10001345 S
+                PRINTED.FQU = FIELD(FSE.DATE,';',2)         ;* Strip off the frequency part.
+                IF PRINTED.FQU NE STMT.FQU THEN
+                    FSE.DATE = ''
+                END
+            END     ;* EN_10001345 E
+            IF NOT(FSE.DATE) THEN
+                IF FSE.LIST THEN
+                    FSE.LIST<-1> = FWD.STMT.ENT.ID
+                END ELSE
+                    FSE.LIST = FWD.STMT.ENT.ID
+                END
+                IF NOT(SEND.VIA.DELIVERY) THEN
+                    GOSUB CALC.VAL.DAT.BAL
+                END
+            END
+        END
+    REPEAT
+
+    RETURN
+*------------------------------------------------------------------------------------------
+SORT.FSE:
+*---------
+* Here the forward entry list is sorted by VALUE.DATE in stmt entry
+    LOOP
+        REMOVE FSE.ID FROM FSE.LIST SETTING SF.POS
+    WHILE FSE.ID:SF.POS DO
+        CALL F.READ('F.STMT.ENTRY',FSE.ID,R.STMT.ENTRY,F.STMT.ENTRY,STMT.ERR)
+        VAL.DATE = R.STMT.ENTRY<SORT.FIELD>
+        STMT.ENT.WITH.DATE = FSE.ID:"*":VAL.DATE
+        IF STMT.ENT.LIST THEN
+            STMT.ENT.LIST<-1> = STMT.ENT.WITH.DATE
+        END ELSE
+            STMT.ENT.LIST = STMT.ENT.WITH.DATE
+        END
+    REPEAT
+    IF STMT.ENT.LIST THEN
+        CNT =DCOUNT(STMT.ENT.LIST,FM)
+    END ELSE
+        CNT = 0
+    END
+    FOR I = 1 TO CNT
+        FOR J = I TO CNT
+            IF FIELD(STMT.ENT.LIST<I>,"*",2) GT FIELD(STMT.ENT.LIST<J>,"*",2) THEN
+                PRE.STMT.ENT = STMT.ENT.LIST<J>
+                STMT.ENT.LIST<J> = STMT.ENT.LIST<I>
+                STMT.ENT.LIST<I> = PRE.STMT.ENT
+            END
+        NEXT J
+    NEXT I
+    SORT.STMT.ENT.LIST = STMT.ENT.LIST
+    LOOP
+        REMOVE SSE.ID FROM SORT.STMT.ENT.LIST SETTING SPOS
+    WHILE SSE.ID:SPOS DO
+        IF SORT.FSE.LIST THEN
+            SORT.FSE.LIST<-1> = FIELD(SSE.ID,'*',1)
+        END ELSE
+            SORT.FSE.LIST = FIELD(SSE.ID,'*',1)
+        END
+    REPEAT
+    FSE.LIST = SORT.FSE.LIST
+
+    RETURN
+*
+*------------------------------------------------------------------------------------------
+DO.FREQUENCY.CYCLE:
+*------------------
+* Cycle all frequencies which are less than or equal to today's date
+* and update the Next frequency date as the nearest cycled date.
+* Do not cycle for Passbook Accounts
+
+    IF YR.ACCOUNT<AC.PASSBOOK>[1,1] # "Y" THEN
+
+        FDATE.LIST = '' ; CUR.FQU = YMULTI.FREQ<1>[1,8]
+
+        FOR I = 1 TO FRQ.CNT
+            COMI = YMULTI.FREQ<1,I>
+            IF YMULTI.FREQ<1,I>[1,8] LT NEXT.STMT.DATE THEN
+                GOSUB DETERMINE.NEW.COMI
+            END
+            FDATE.LIST<-1> = COMI[1,8]
+            YMULTI.FREQ<1,I> = COMI
+        NEXT I
+        CUR.FQU = MINIMUM(FDATE.LIST)
+    END
+
+    RETURN
+*------------------------------------------------------------------------------------------
+GET.THRESHOLD.LIMIT:
+*-------------------
+    THRESHOLD.LIMIT = AC.STMT.PARAMETER.REC<AC.STP.SP.PB.CONS.MAX>
+    DR.TXN.CD = AC.STMT.PARAMETER.REC<AC.STP.PB.CONS.DR.TRANS>
+    CR.TXN.CD = AC.STMT.PARAMETER.REC<AC.STP.PB.CONS.CR.TRANS>
+
+    RETURN
+*------------------------------------------------------------------------------------------
+PROCESS.PASSBOOK.STMT:
+*---------------------
+* Extract each Stmt.ID and In a Loop
+* Get the Dr/Cr Txn Val from The Array R.Totals/ OR Total it in a loop
+* Create a new dummy id And write the Consolidated Dr/Cr to Stmt.Entry
+* Also Update the  with the Dr/Cr statement No's
+
+    CR.TXN.VAL = ''
+    DR.TXN.VAL = ''
+    STMT.ID = ''
+    ACT.STMT2.POS = ''
+    STMT.ENTRY.REC =''
+    STMT.ENTRY.ERR = ''
+    TEMP.AMT = ''
+
+    IF R.TOTALS<3> OR R.TOTALS<4> THEN
+
+        DR.TXN.VAL = R.TOTALS<3>
+        CR.TXN.VAL = R.TOTALS<4>
+
+    END ELSE
+
+        LOOP
+            REMOVE STMT.ID FROM STMT2.PRINTED.REC SETTING ACT.STMT2.POS
+        WHILE STMT.ID:ACT.STMT2.POS
+            TEMP.AMT = ''
+            CALL F.READ('F.STMT.ENTRY',STMT.ID,STMT.ENTRY.REC,F.STMT.ENTRY,STMT.ENTRY.ERR)
+            IF STMT.ENTRY.REC THEN
+                IF YR.ACCOUNT<AC.CURRENCY> # LCCY THEN      ;* NOT LOCAL CCY
+                    TEMP.AMT = STMT.ENTRY.REC<AC.STE.AMOUNT.FCY>
+                END ELSE
+                    TEMP.AMT = STMT.ENTRY.REC<AC.STE.AMOUNT.LCY>
+                END
+
+                IF TEMP.AMT < 0 THEN
+                    DR.TXN.VAL += TEMP.AMT
+                END ELSE
+                    CR.TXN.VAL += TEMP.AMT
+                END
+            END
+        REPEAT
+    END   ;* END OF IF R.TOTALS<>
+
+
+*** PREPARING STMT.ENTRY RECORD
+    STMT.ENTRY.REC=''
+    STMT.ENTRY.REC<AC.STE.ACCOUNT.NUMBER> = ACC.NO
+    STMT.ENTRY.REC<AC.STE.OUR.REFERENCE> = ACC.NO
+
+*** ENTRIES FROM ACCOUNT TABLE
+
+    STMT.ENTRY.REC<AC.STE.COMPANY.CODE> = YR.ACCOUNT<AC.CO.CODE>
+    STMT.ENTRY.REC<AC.STE.CUSTOMER.ID> = YR.ACCOUNT<AC.CUSTOMER>
+    STMT.ENTRY.REC<AC.STE.ACCOUNT.OFFICER> = YR.ACCOUNT<AC.ACCOUNT.OFFICER>
+    STMT.ENTRY.REC<AC.STE.PRODUCT.CATEGORY> = YR.ACCOUNT<AC.CATEGORY>
+    STMT.ENTRY.REC<AC.STE.CURRENCY.MARKET> = YR.ACCOUNT<AC.CURRENCY.MARKET>
+    STMT.ENTRY.REC<AC.STE.DEPARTMENT.CODE> = YR.ACCOUNT<AC.DEPT.CODE>
+    STMT.ENTRY.REC<AC.STE.CURRENCY> = YR.ACCOUNT<AC.CURRENCY>
+
+*** DEFAULT ENTRIES
+
+    STMT.ENTRY.REC<AC.STE.BOOKING.DATE> = TODAY
+    STMT.ENTRY.REC<AC.STE.VALUE.DATE> = TODAY
+    STMT.ENTRY.REC<AC.STE.EXPOSURE.DATE> = TODAY
+    STMT.ENTRY.REC<AC.STE.PROCESSING.DATE> = TODAY
+    STMT.ENTRY.REC<AC.STE.SYSTEM.ID> = 'AC'
+
+    STMT.ENTRY.REC<AC.STE.CURR.NO> = 1
+    STMT.ENTRY.REC<AC.STE.INPUTTER> = TNO:"_":OPERATOR
+    STMT.ENTRY.REC<AC.STE.AUTHORISER> = TNO:"_":OPERATOR
+
+    TIME.DATE.INFO = OCONV(DATE(),"D-")
+    TIME.STAMP = TIMEDATE()
+    TIME.DATE.INFO = TIME.DATE.INFO[9,2]:TIME.DATE.INFO[1,2]:TIME.DATE.INFO[4,2]:TIME.STAMP[1,2]:TIME.STAMP[4,2]
+    STMT.ENTRY.REC<AC.STE.DATE.TIME> = TIME.DATE.INFO
+
+*** WRITING THE STMT.ENTRY RECORD
+
+    IF DR.TXN.VAL THEN
+
+        IF YR.ACCOUNT<AC.CURRENCY> # LCCY THEN    ;* NOT LOCAL CCY
+            STMT.ENTRY.REC<AC.STE.AMOUNT.FCY> = DR.TXN.VAL
+        END ELSE
+            STMT.ENTRY.REC<AC.STE.AMOUNT.LCY> = DR.TXN.VAL
+        END         ;* BG_100005950 E
+
+        STMT.ENTRY.REC<AC.STE.TRANSACTION.CODE> = DR.TXN.CD
+        ID.NEW = ''
+        GOSUB GET.STMT.ENTRY.ID
+        NEW.DR.ID = ID.NEW
+        CALL F.WRITE('F.STMT.ENTRY',NEW.DR.ID,STMT.ENTRY.REC)
+    END
+    IF CR.TXN.VAL THEN
+
+        IF YR.ACCOUNT<AC.CURRENCY> # LCCY THEN    ;* NOT LOCAL CCY
+            STMT.ENTRY.REC<AC.STE.AMOUNT.FCY> = CR.TXN.VAL
+        END ELSE
+            STMT.ENTRY.REC<AC.STE.AMOUNT.LCY> = CR.TXN.VAL
+        END
+
+        STMT.ENTRY.REC<AC.STE.TRANSACTION.CODE> = CR.TXN.CD
+        ID.NEW = ''
+        GOSUB GET.STMT.ENTRY.ID
+        NEW.CR.ID = ID.NEW
+        CALL F.WRITE('F.STMT.ENTRY',NEW.CR.ID,STMT.ENTRY.REC)
+    END
+
+*** UPDATING THE STMT.PRINTED
+
+    STMT.REC = ''
+    CALL F.READU('F.STMT.PRINTED',ACC.NO:'-PASSBOOK',STMT.REC,F.STMT.PRINTED,ACT.STMT.ENTRY.ERR,'')
+
+    IF DR.TXN.VAL THEN
+        STMT.REC<-1> = NEW.DR.ID
+    END
+    IF CR.TXN.VAL THEN
+        STMT.REC<-1> = NEW.CR.ID
+    END
+
+*** WRITING THE STMT.PRINTED, WITH THE CONS.DUMMY.IDS
+
+    CALL F.WRITE('F.STMT.PRINTED',ACC.NO:'-PASSBOOK',STMT.REC)
+
+    RETURN
+*------------------------------------------------------------------------------------------
+GET.STMT.ENTRY.ID:
+*-----------------
+* Process to get the next ID No based on Time.Stamp
+* ID IS CONS.DUMMY.YYYYMMDDHHMMSS.ss
+
+    ID.NEW = ''
+    CURRTIME.SEQ = ''
+    SEQ.NO = ''
+    D.TIME = DATE()
+    CALL ALLOCATE.UNIQUE.TIME(CURRTIME.SEQ)
+    ID.NEW = 'CONS.DUMMY.':D.TIME:CURRTIME.SEQ
+
+    RETURN
+*------------------------------------------------------------------------------------------
+GET.STMT2.ENTRY.COUNT:
+*---------------------
+**Process to get the count of Statement Entries for That Account Number
+
+    ACC.NO = YID.ACCT
+    STMT2.PRINTED.ID = ACC.NO:'-':YSTMT.DATE      ;* ac.no and date only
+    STMT2.PRINTED.REC = ''
+    STMT2.PRINTED.ERR = ''
+    THRESHOLD.CTR = ''
+    THRESHOLD = ''
+
+    CALL F.READ('F.STMT2.PRINTED',STMT2.PRINTED.ID ,STMT2.PRINTED.REC,F.STMT2.PRINTED,STMT2.PRINTED.ERR)
+    IF STMT2.PRINTED.REC THEN
+        THRESHOLD.CTR = DCOUNT(STMT2.PRINTED.REC,FM)
+    END
+    IF THRESHOLD.CTR GT THRESHOLD.LIMIT THEN
+        THRESHOLD = 'YES'
+    END
+
+    RETURN
+*------------------------------------------------------------------------------------------
+FATAL.ERROR:
+*-----------
+*
+    CALL FATAL.ERROR("PRINT.ACCOUNT.STMT")
+*
+    RETURN
+*------------------------------------------------------------------------------------------
+*
+DETERMINE.NEW.COMI:
+*------------------
+
+    IF COMI[9,99] EQ 'BSNSS' THEN
+        FREQ.DATE = COMI[1,8]
+        YREGION = R.COMPANY(EB.COM.BATCH.HOLIDAY)
+        CALL CDT(YREGION,FREQ.DATE,'+1W')
+        NEXT.DUE.DATE = FREQ.DATE
+        COMI = NEXT.DUE.DATE:'BSNSS'
+    END ELSE
+        LOOP
+            CALL CFQ
+        UNTIL COMI[1,8] GE R.DATES(EB.DAT.NEXT.WORKING.DAY)
+        REPEAT
+    END
+
+    RETURN
+*------------------------------------------------------------------------------------------
+*
+UPDATE.SERVICE.WORK.FILE:
+*------------------------
+
+    R.AC.STMT.SRV.DETAIL = ''
+
+    R.AC.STMT.SRV.DETAIL<AC.STM.SRV.STMT.DATE> = YSTMT.DATE
+    R.AC.STMT.SRV.DETAIL<AC.STM.SRV.STMT.FQU.TYPE> = STMT.FQU
+    R.AC.STMT.SRV.DETAIL<AC.STM.SRV.STMT.FQU.CYCLE> = FREQ.CYCLE
+    R.AC.STMT.SRV.DETAIL<AC.STM.SRV.LAST.STMT.NO> = LAST.STMT.NO
+    R.AC.STMT.SRV.DETAIL<AC.STM.SRV.STMT.AV> = YSTMT.AV
+    R.AC.STMT.SRV.DETAIL<AC.STM.SRV.OPEN.STMT.DATE> = YR.ACCT.STMT<LAST.DATE.AF,YSTMT.AV>
+    R.AC.STMT.SRV.DETAIL<AC.STM.SRV.LAST.BALANCE> = YR.ACCT.STMT<LAST.BAL.AF,YSTMT.AV>
+
+    accountKey =  YID.ACCT
+    response.Details = ''
+    availableBalance = ''
+    CALL AccountService.getAvailableBalanceDetails(accountKey,availableBalance,response.Details)
+
+    R.AC.STMT.SRV.DETAIL<AC.STM.SRV.OPEN.AVAIL.BAL> = availableBalance<AvailableBalanceDetails.openAvailableBal>
+    R.AC.STMT.SRV.DETAIL<AC.STM.SRV.OPEN.AVAIL.DATE> = availableBalance<AvailableBalanceDetails.availableDate>
+    R.AC.STMT.SRV.DETAIL<AC.STM.SRV.AUTH.DB.MVMT> = availableBalance<AvailableBalanceDetails.avAuthDbMvmt>
+    R.AC.STMT.SRV.DETAIL<AC.STM.SRV.NAU.DB.MVMT> = availableBalance<AvailableBalanceDetails.avNauDbMvmt>
+    R.AC.STMT.SRV.DETAIL<AC.STM.SRV.AUTH.CR.MVMT> = availableBalance<AvailableBalanceDetails.avAuthCrMvmt>
+    R.AC.STMT.SRV.DETAIL<AC.STM.SRV.NAU.CR.MVMT> = availableBalance<AvailableBalanceDetails.avNauCrMvmt>
+    R.AC.STMT.SRV.DETAIL<AC.STM.SRV.AVAILABLE.BAL> = availableBalance<AvailableBalanceDetails.availableBal>
+    R.AC.STMT.SRV.DETAIL<AC.STM.SRV.FWD.MVMT> = availableBalance<AvailableBalanceDetails.forwardMvmts>
+    R.AC.STMT.SRV.DETAIL<AC.STM.SRV.NEXT.AF.DATE> = availableBalance<AvailableBalanceDetails.nextAfDate>
+    R.AC.STMT.SRV.DETAIL<AC.STM.SRV.FIRST.AF.DATE> = availableBalance<AvailableBalanceDetails.firstAfDate>
+
+    R.AC.STMT.SRV.DETAIL<AC.STM.SRV.TOT.STM.AMT> = TOT.AMOUNT
+    R.AC.STMT.SRV.DETAIL<AC.STM.SRV.FWD.MVMT.REQD> = FWD.MVMT.REQD
+    R.AC.STMT.SRV.DETAIL<AC.STM.SRV.SWIFT.STMT> = SWIFT.STMT
+    R.AC.STMT.SRV.DETAIL<AC.STM.SRV.SPL.STMT> = SPL.STMT
+    R.AC.STMT.SRV.DETAIL<AC.STM.SRV.ADHOC.TODAY> = C$ADHOC.STMT
+    R.AC.STMT.SRV.DETAIL<AC.STM.SRV.CLOSURE.STMT> = YCLOSE.STMT
+    R.AC.STMT.SRV.DETAIL<AC.STM.SRV.SEND.VIA.DEL> = SEND.VIA.DELIVERY
+    R.AC.STMT.SRV.DETAIL<AC.STM.SRV.SEND.VIA.SWIFT> = SEND.VIA.SWIFT
+
+    response.Details = ''
+    onlineClearedBal = ''
+    CALL AccountService.getOnlineClearedBalance(accountKey, onlineClearedBal,response.Details)
+
+    response.Details = ''
+    onlineActualBal = ''
+    CALL AccountService.getOnlineActualBalance(accountKey,onlineActualBal,response.Details)
+
+    R.AC.STMT.SRV.DETAIL<AC.STM.SRV.AC.CLEARED.BAL> = onlineClearedBal<Balance.onlineClearedBal>
+    R.AC.STMT.SRV.DETAIL<AC.STM.SRV.AC.ACTUAL.BAL> = onlineActualBal<Balance.onlineActualBal>
+
+    R.AC.STMT.SRV.DETAIL<AC.STM.SRV.NO.MVMT.STMT> = NO.MVMT.STMT
+    R.AC.STMT.SRV.DETAIL<AC.STM.SRV.ADDITIONAL.STMT> = C$ADDITIONAL.STMT
+    R.AC.STMT.SRV.DETAIL<AC.STM.SRV.DE.STMT.REQ> = C$ID.DE.STMT.REQ
+
+    R.AC.STMT.SRV.DETAIL<AC.STM.SRV.AC.PERIOD.END> = R.DATES(EB.DAT.PERIOD.END)
+
+    R.AC.STMT.SRV.DETAIL<AC.STM.SRV.MAPPING.KEY> = YMAPPING.KEY
+
+    R.AC.STMT.SRV.DETAIL<AC.STM.SRV.FWD.STMT.PRINTED> = STMT.SRV.FWD.PRINTED.ID
+
+    RETURN
+
+*------------------------------------------------------------------------------------------
+*
+WRITE.STMT.SRV.DETAIL:
+*---------------------
+
+    R.AC.STMT.SRV.DETAIL<AC.STM.SRV.STMT.PRINTED.ID> = STMT.SRV.STMT.PRINTED.ID
+    STMT.SRV.KEY = STMT.SRV.STMT.PRINTED.ID:'.':YFREQ.CODE:'.':ID.COMPANY
+    CALL F.WRITE('F.AC.STMT.SERVICE.DETAIL', STMT.SRV.KEY, R.AC.STMT.SRV.DETAIL)
+
+    RETURN
+
+*------------------------------------------------------------------------------------------
+*
+SET.MAPPING.KEY:
+*---------------
+
+    YMAPPING.KEY = "950.":"AC"
+    IF YR.ACCOUNT<AC.LIMIT.REF> = "NOSTRO" THEN
+        YMAPPING.KEY := "N"
+    END ELSE
+        IF NUM(YID.ACCT) = NUMERIC THEN
+            YMAPPING.KEY := "C"
+        END ELSE
+            YMAPPING.KEY := "I"
+        END
+    END
+
+    YMAPPING.KEY := STMT.FQU
+    YMAPPING.KEY := ".1"
+
+    RETURN
+*----------------------------------------------------------------------------------------------
+    END
+

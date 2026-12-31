@@ -1,0 +1,771 @@
+* Version 39 31/05/01  GLOBUS Release No. G12.0.00 29/06/01
+*-----------------------------------------------------------------------------
+* <Rating>2163</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE SC.DIV.REQ.POSTING
+*
+*  Last updated by dev.run (dev) at 09:24:24 on 11/26/91
+*
+* PIF GB9200950; Extra argument of SECURITY NUMBER (SEC) added to call
+* of SC.DIV.CALC by pete (28/10/92).
+*
+*************************************************************************
+*
+* THIS PROGRAM CREATES A DIVIDENDS POSTING FILE FROM DIVIDEND REQUEST
+* RECORD (DIV.COUP.DET) AND THE SECURITY POSITION FILE
+* IF PROGRAM IS CALLED TO PRODUCE COUP.REQ THEN
+* DPC = "F.DIV.COUP.CUS,UNAU"
+*
+*************************************************************************
+*
+* CHANGE CONTROL
+* --------------
+*
+* 14/04/99 - GB9900587
+*            The MBS amount is being added in one time more
+*            than required. SC.DIV.REQ.POSTINGS needs a fix
+*
+* 04/05/00 - GB0001144
+*            Allow Own book only option for processing
+*
+* 16/03/01 - GB0100224
+*            Add the sub account to the DIV.COUP.CUS key.
+*            The number of elements in TRN.CON.DATE records is increased
+*            with the addition od SUB.ACCOUNT then the TRADE.DATE is
+*            held one place further on.
+*
+* 21/06/02 - CI_10002095
+*            EOD crashed in batch SC.BATCH.APP. Creating DIV.COUP.CUS
+*            during EOD fatalled out as the account of depository
+*            record is closed.
+*
+* 23/09/02 - EN_10001214
+*            Conversion of error messages to error codes.
+*
+* 01/12/03 - CI_10015378
+*            If the client account no is missing from the DIV.COUP.CUS
+*            records,then it is moved to IHLD while authorising the
+*            DIV.COUP.DET record.
+*
+* 22/12/04 - EN_10002382
+*            Securities Phase I non stop processing.
+*
+* 04/04/05 - GLOBUS_EN_10002471
+*            Remove pos.con.dp
+*
+* 12/05/05 - GLOBUS_BG_100008738
+*            Bug in EN_10002471
+*
+* 12/05/05 - GLOBUS_EN_10002479
+*            Remove pos.con.sec
+*
+* 26/04/06 - GLOBUS_EN_10002900
+*            SC Parameter records to be read using EB.READ.PARAMETER
+*
+* 22/02/07 - EN_10003206
+*            Securities DAS Phase II (Product: SC)
+*            Call(s) to SC.GET.SECURITY.POSITION.LIST
+*            replaced by DAS() calls in core routines
+*
+* 14/03/08 - CI_10054148
+*            DIV.COUP.DET FILE ERROR DURING COB FOR BOOK COMPANIES
+*
+* 20/07/10 - 68871: Amend SC routines to use the Customer Service API's
+*
+* 31/01/11 - Task 126521
+*            Change the call to service operation exists to checkExists.
+*
+*************************************************************************
+*
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.ACCOUNT
+    $INSERT I_F.COMPANY
+    $INSERT I_F.USER
+    $INSERT I_F.CURRENCY
+    $INSERT I_F.CUSTOMER.SECURITY
+    $INSERT I_F.ACCOUNT.CLASS
+    $INSERT I_F.DIV.COUP.CUS
+    $INSERT I_F.DIV.COUP.DET
+    $INSERT I_F.SECURITY.MASTER
+    $INSERT I_F.SEC.ACC.MASTER
+    $INSERT I_F.SC.TRANS.TYPE
+    $INSERT I_F.SECURITY.TRANS
+    $INSERT I_F.SECURITY.POSITION
+    $INSERT I_F.SUB.ASSET.TYPE
+    $INSERT I_F.COUPON.TAX.CODE
+    $INSERT I_F.SC.PARAMETER
+    $INSERT I_F.SC.STD.COUPON
+    $INSERT I_DAS.COMMON
+    $INSERT I_DAS.SECURITY.POSITION
+    $INSERT I_CustomerService_Exists
+*************************************************************************
+* OPEN SEC.POSITION FILE AND/POSTING FILE
+* SAVE INPUTTER AS LOCAL VARIABLE
+*************************************************************************
+    GOSUB INITIALISE
+    IF DEP NE '' THEN
+        GOSUB FILTER.BY.DEP
+    END
+    IF RETURNED.LIST = "" THEN          ;* EN_10002479 e
+        E ='SC.RTN.NO.DETAIL.RECORDS.HAVE.CREATED.1'
+        IF RUNNING.UNDER.BATCH THEN
+            GOSUB WRITE.EXCEPTION.LOG
+        END ELSE
+            YCURR.NO = DCOUNT(R.NEW(SC.DCR.OVERRIDE),VM)
+            YCURR.NO + = 1
+            TEXT = E
+            CALL STORE.OVERRIDE(YCURR.NO)
+        END
+        RETURN
+    END
+    LOCAL.CCY = R.COMPANY(EB.COM.LOCAL.CURRENCY)
+*
+    R.SM = '' ; ER = ''
+    CALL F.READ('F.SECURITY.MASTER',SEC,R.SM,SEC.MAS.FILE,ER)
+    IF ER THEN
+        E = 'SC.RTN.REC.NOT.FOUND.ON.FILE.F.SECURITY.MASTER.1':FM:SEC:VM:'F.SECURITY.MASTER'
+        GOSUB FATAL.ERR
+    END
+*
+    SEC.CCY = R.SM<SC.SCM.SECURITY.CURRENCY>
+    BOND.SHARE = R.SM<SC.SCM.BOND.OR.SHARE>
+    INTEREST.RATE = R.NEW(SC.DCR.RATE)
+    TRAD.UNIT = R.SM<SC.SCM.TRADING.UNITS>
+    IF NOT(TRAD.UNIT) THEN
+        TRAD.UNIT = 1
+    END
+    SECURITY.DOMICILE = R.SM<SC.SCM.SECURITY.DOMICILE>
+    K.SUB.ASSET.TYPE = R.SM<SC.SCM.SUB.ASSET.TYPE>
+    READV KO.FLAG FROM F.SUB.ASSET.TYPE,K.SUB.ASSET.TYPE,SC.CSG.KASSENOBLIGATIONEN ELSE
+        KO.FLAG = ''
+    END
+    IF KO.FLAG EQ 'YES' AND R.SM<SC.SCM.ACCRUAL.START.DATE> = "" THEN
+        KO.PROCESSING = TRUE
+    END ELSE
+        KO.PROCESSING = FALSE
+    END
+*
+    VIB.FLAG = '' ; R.SAT = '' ; YERR = ''
+    CALL F.READ('F.SUB.ASSET.TYPE',K.SUB.ASSET.TYPE,R.SAT,'',YERR)
+    VIB.FLAG = R.SAT<SC.CSG.VAR.INTEREST.BONDS>
+    IF VIB.FLAG EQ 'YES' & NOT(INTEREST.RATE) THEN
+        VIB.PROCESSING = TRUE ;* Variable Interest Bonds
+    END ELSE
+        VIB.PROCESSING = FALSE
+    END
+    WITH.TAX = '' ; R.COUPON.TAX.CODE = '' ; YERR1 = ''
+    CALL F.READ('F.COUPON.TAX.CODE',R.SM<SC.SCM.COUPON.TAX.CODE>,R.COUPON.TAX.CODE,'',YERR1)
+    WITH.TAX = R.COUPON.TAX.CODE<SC.CPN.TAX.TO.BE.PAID>
+    TAX.RECOVERABLE = ''
+    TAX.RECOVERABLE = R.COUPON.TAX.CODE<SC.CPN.TAX.RECOVERABLE>
+    LOOP  ;* EN_10002479 s
+        REMOVE ID.SECURITY.POSITION FROM RETURNED.LIST SETTING MORE.IDS
+    WHILE ID.SECURITY.POSITION:MORE.IDS ;* EN_10002479 e
+        GOSUB READ.SECURITY.POSITION
+        YDEP = FIELD(FIELD(ID.SECURITY.POSITION,'.',1),'-',2)
+        SUB.ACCOUNT = FIELD(ID.SECURITY.POSITION,'.',7)     ;*GB0100224
+        PROCESS.OK = TRUE
+        IF KO.PROCESSING OR VIB.PROCESSING THEN
+            MATURITY.DATE = FIELD(ID.SECURITY.POSITION,".",5)
+            IF MATURITY.DATE[4] NE EXT.DATE[4] AND BOND.SHARE = "B" AND INTEREST.RATE THEN
+                PROCESS.OK = FALSE
+            END
+            IF SECURITY.REC<SC.SCP.INTEREST.RATE> NE R.NEW(SC.DCR.RATE) THEN
+                PROCESS.OK = FALSE
+            END
+        END
+        IF PROCESS.OK THEN
+            GOSUB READ.TRANS.HIS
+            IF NOMINAL THEN
+                GOSUB SETUP.DPC.REC
+                IF PROCESS.POSITION THEN
+                    GOSUB WRITE.DIV.POST.CHECK
+                    GOSUB DEP.DETAIL.SETUP
+                END
+            END
+        END
+    REPEAT          ;* EN_10002479
+    IF R.NEW(SC.DCR.NO.CREATED) = '' THEN
+        E ='SC.RTN.NO.CU.RECORDS.HAVE.CREATED'
+        IF RUNNING.UNDER.BATCH THEN
+            GOSUB WRITE.EXCEPTION.LOG
+        END ELSE
+            YCURR.NO = COUNT(R.NEW(SC.DCR.OVERRIDE),VM) + (R.NEW(SC.DCR.OVERRIDE) NE '')
+            YCURR.NO + = 1
+            TEXT = E
+            CALL STORE.OVERRIDE(YCURR.NO)
+        END
+    END
+*
+    RETURN
+*
+*-----------------
+DEP.DETAIL.SETUP:
+*-----------------
+* SET UP DUMMY DEPOSITORY RECORD FOR USE AS PRIME RECORD FOR
+* ACCOUNTING POSTING OF DEPOSITORY HALF OF ENTRY
+*
+    DIV.ID = SEC:PT:DEPO:PT:DTYPE:PT:EXT.DATE:PT:DEPO:"-999."
+    DIV.ID := '.'   ;*GB0100224
+    DPC.REC = '' ; ER = '' ; RETRY = ''
+    CALL F.READU('F.DIV.COUP.CUS$NAU',DIV.ID,DPC.REC,F.DIV.POST.CHECK,ER,RETRY)
+    IF ER THEN
+        DPC.REC = ""
+        DPC.REC<SC.DPC.VALUE.DATE> = R.NEW(SC.DCR.VALUE.DATE)
+        DPC.REC<SC.DPC.DEPOSITORY> = DEPO
+        DPC.REC<SC.DPC.ACC.NO> = DEP.ACC
+        DPC.REC<SC.DPC.ACCOUNT.CURR> = DEP.CUR
+        DPC.REC<SC.DPC.DIV.CUR> = DIV.CUR
+        DPC.REC<SC.DPC.DIV.BASE.RATE> = DIV.BASE
+        DPC.REC<SC.DPC.VAL.DATE> = R.NEW(SC.DCR.VALUE.DATE)
+        DPC.REC<SC.DPC.AMT.DIV.CUR> = 0
+        DPC.REC<SC.DPC.AMT.DEP.CUR> = 0
+        DPC.REC<SC.DPC.AMT.LCCY> = 0
+        DPC.REC<SC.DPC.REFERENCE.CUR> = LOCAL.CCY
+        DPC.REC<SC.DPC.RECORD.STATUS> = "INAU" ; DPC.REC<SC.DPC.INPUTTER> = TEXT
+        TIME.STAMP = TIMEDATE()
+        DPC.REC<SC.DPC.CO.CODE> = ID.COMPANY
+        DPC.REC<SC.DPC.DATE.TIME> = DATE.TIME:TIME.STAMP[1,2]:TIME.STAMP[4,2]
+        DPC.REC<SC.DPC.AUTHORISER> = ""
+        DPC.REC<SC.DPC.CURR.NO> = "1"
+        DPC.REC<SC.DPC.REFERENCE.NO> = ""
+*********************************************
+* ADDED BUT TO BE DISCUSSED (LINE 112)
+*********************************************
+        DPC.REC<SC.DPC.REQUEST.DEPOSITORY> = DEP
+        DPC.REC<SC.DPC.STATEMENT.NOS> = ""
+        DPC.REC<SC.DPC.OVERRIDE> = ""
+    END
+    DPC.REC<SC.DPC.NOMINAL.BAL> = DPC.REC<SC.DPC.NOMINAL.BAL> + NOMINAL
+* GB9801068 (Starts populate the MBS amounts)
+    DPC.REC<SC.DPC.MBS.RED.DIV.AMT> += MBS.RED.DIV.AMT
+    DPC.REC<SC.DPC.MBS.RED.ACC.AMT> += MBS.RED.ACC.AMT
+    DPC.REC<SC.DPC.MBS.RED.LCY.AMT> += MBS.RED.LCY.AMT
+* GB9801068 (Ends populate the MBS amounts)
+    GOSUB WRITE.DEP.DETAIL
+    RETURN
+
+*-----------------
+FILTER.BY.DEP:
+*-----------------
+* IF DEPOSITORY CODE IS GIVEN THEN OBTAIN THE SECURITY.POSITION FILE
+* ID FROM THE RETURNED LIST
+*
+    NEW.RETURNED.LIST = ''    ;* EN_10002479
+    LOOP  ;* EN_10002471 s
+        REMOVE ID.SECURITY.POSITION FROM RETURNED.LIST SETTING MORE.FLDS
+    WHILE ID.SECURITY.POSITION:MORE.FLDS
+        IF DEP = FIELD(ID.SECURITY.POSITION,'.',3) THEN
+            NEW.RETURNED.LIST<-1> = ID.SECURITY.POSITION    ;* EN_10002479 e
+        END
+    REPEAT          ;* EN_10002471 e
+    RETURNED.LIST = NEW.RETURNED.LIST   ;* EN_10002479
+
+    RETURN
+*-----------------
+READ.SECURITY.POSITION:
+*-----------------
+    SP.ID = ID.SECURITY.POSITION
+    LOCK.RECORD = 0
+    PROCESS.MAIN.SP = 0
+    GOSUB READ.SEC.POSITION
+    SECURITY.REC = SP.RECORD
+    IF READ.ERROR NE '' THEN
+        SECURITY.REC = ""
+    END
+*
+    RETURN
+*************************************************************************
+* WRITE DIV.COUP.CUS RECORD USING DIV.ID
+*************************************************************************
+*-----------------
+WRITE.DIV.POST.CHECK:
+*-----------------
+    F.DIV.POST.CHECK = "" ; CALL OPF(DPC,F.DIV.POST.CHECK)
+    IF KO.FLAG EQ 'YES' AND R.SM<SC.SCM.ACCRUAL.START.DATE> = "" AND NOMINEE = "." AND KO.FLAG = "YES" THEN
+        NOMINEE := MATURITY.DATE
+    END
+    DIV.ID = SEC:PT:DEPO:PT:DTYPE:PT:EXT.DATE:PT:SEC.ACC:NOMINEE
+    DIV.ID := '.':SUB.ACCOUNT ;*GB0100224
+*-----------------
+WRITE.DEP.DETAIL:
+*-----------------
+    CALL F.WRITE('F.DIV.COUP.CUS$NAU',DIV.ID,DPC.REC)
+*************************************************************************
+* CALL TO UPDATE CONCAT FILE TO RELATE THE DETAIL RECORD BACK TO REQUEST
+*************************************************************************
+    YID = ID.NEW:"$NAU"
+    YFIELD = DIV.ID
+    CALL CONCAT.FILE.UPDATE('F.DET.CON.REQUEST',YID,YFIELD,"I","AR")
+    RETURN
+*************************************************************************
+* SET UP THE POSTING RECORD FOR POSTING TO DIV.COUP.CUS
+*************************************************************************
+*-----------------
+SETUP.DPC.REC:
+*-----------------
+    DPC.REC = ""
+    DIV.CUR = R.NEW(SC.DCR.DIV.CURR)
+    DPC.REC<SC.DPC.VALUE.DATE> = R.NEW(SC.DCR.VALUE.DATE)
+    SEC.ACC = SECURITY.REC<SC.SCP.SECURITY.ACCOUNT>
+    NOMINEE = PT:SECURITY.REC<SC.SCP.NOMINEE.CODE>
+    R.SAM = '' ; ER = ''
+    CALL F.READ('F.SEC.ACC.MASTER',SEC.ACC,R.SAM,F.SEC.ACC.MASTER,ER)
+    IF ER THEN
+        E = 'SC.RTN.REC.NOT.FOUND.ON.FILE.F.SEC.ACC.MASTER':FM:SEC.ACC:VM:'F.SEC.ACC.MASTER'
+        GOSUB FATAL.ERR
+    END
+*
+    PROCESS.POSITION = ""     ;* Set if to be processed
+    IF R.SC.STD.COUPON<SC.DCP.DEALER.BOOK> = 'Y' THEN
+        IF R.SAM<SC.SAM.DEALER.BOOK> THEN
+            PROCESS.POSITION = 1
+        END
+    END ELSE
+        PROCESS.POSITION = 1
+    END
+*
+    IF PROCESS.POSITION THEN
+        IF R.SAM<SC.SAM.DEALER.BOOK> OR R.SAM<SC.SAM.MEMO.ACCOUNT> = 'Y' THEN
+            IF R.SAM<SC.SAM.DEALER.BOOK> THEN
+                IF BOND.SHARE[1,1] = 'B' THEN
+                    ACC.NO = DIV.CUR:R.SAM<SC.SAM.CPN.RECEIVABLE.CAT>:FMT.USER.DEPT
+                END ELSE
+                    ACC.NO = R.SAM<SC.SAM.INT.RECD.CAT>
+                END
+            END ELSE
+                ACC.CLASS.CAT = '' ; R.ACCOUNT.CLASS = '' ; YERR2 = ''
+                CALL F.READ('F.ACCOUNT.CLASS','SUSPSCCR',R.ACCOUNT.CLASS,'',YERR2)
+                ACC.CLASS.CAT = R.ACCOUNT.CLASS<AC.CLS.CATEGORY>
+                ACC.NO = DIV.CUR:ACC.CLASS.CAT:FMT.USER.DEPT
+            END
+            CUR = DIV.CUR
+        END ELSE
+            IF BOND.SHARE = 'B' THEN
+                TRANS.CDE = R.SC.STD.COUPON<SC.DCP.SEC.DR.TR.CODE.CPN>
+            END ELSE
+                TRANS.CDE = R.SC.STD.COUPON<SC.DCP.SEC.DR.TR.CODE.DIV>
+            END
+            IF TRANS.CDE THEN
+                APPLN = 'SC-':TRANS.CDE
+            END ELSE
+                APPLN = 'SC'
+            END
+            ACC.NO = ''
+            CUST.NO = FIELD(SEC.ACC,'-',1)
+            PORTFOLIO.NO = FIELD(SEC.ACC,'-',2)
+            CALL GET.SETTLEMENT.DEFAULTS(CUST.NO,DIV.CUR,'1',APPLN,PORTFOLIO.NO,'P',ACC.NO,'','','')
+            CUR = '' ; R.ACCOUNT = '' ; YERR3 = ''
+            CALL F.READ('F.ACCOUNT',ACC.NO,R.ACCOUNT,'',YERR3)
+            CUR = R.ACCOUNT<AC.CURRENCY>
+        END
+        GOSUB CUST.NO
+        
+        customerKey = DEPO
+        exists = ''
+        CALL CustomerService.checkExists(customerKey, exists) 
+        IF NOT(exists<Exists.valid>) THEN
+           E = 'SC-MISS.DEPOSITORY'
+           GOSUB FATAL.ERR
+        END
+        
+        DPC.REC<SC.DPC.DEPOSITORY> = DEPO
+        DPC.REC<SC.DPC.CUSTOMER> = CUST
+        DPC.REC<SC.DPC.ACC.NO> = ACC.NO
+        XCHANGE = ''
+        DPC.REC<SC.DPC.ACC.BASE.RATE> = XCHANGE
+        DPC.REC<SC.DPC.ACCOUNT.CURR> = CUR
+        IF ETEXT THEN
+            E = ETEXT ; GOSUB FATAL.ERR
+        END
+        DPC.REC<SC.DPC.REFERENCE.CUR> = R.SAM<SC.SAM.REFERENCE.CURRENCY>
+        RET.CODE = '' ; XCHANGE = ''
+        CALL EXCHRATE(CCY.MKT,DPC.REC<SC.DPC.REFERENCE.CUR>,'',LOCAL.CCY,'','',XCHANGE,'','',RET.CODE)
+        IF RET.CODE<1> THEN
+            E = ETEXT ; GOSUB FATAL.ERR
+        END
+        DPC.REC<SC.DPC.PORT.BASE.RATE> = XCHANGE
+        RET.CODE = '' ; XCHANGE = ''
+        CALL EXCHRATE(CCY.MKT,DIV.CUR,'',LOCAL.CCY,'','',XCHANGE,'','',RET.CODE)
+        IF RET.CODE<1> THEN
+            E = ETEXT ; GOSUB FATAL.ERR
+        END
+        DPC.REC<SC.DPC.DIV.BASE.RATE> = XCHANGE
+        DIV.BASE = XCHANGE
+        DPC.REC<SC.DPC.NOMINAL.BAL> = NOMINAL
+        Z = 0
+        DPC.REC<SC.DPC.GROSS.AMT.DIV.CUR> = Z ; DPC.REC<SC.DPC.FOREIGN.CHGES.AMT> = Z ; DPC.REC<SC.DPC.SOURCE.TAX.AMT> = Z
+        DPC.REC<SC.DPC.LOCAL.TAX.AMT> = Z ; DPC.REC<SC.DPC.COMMISSION.AMT> = Z
+        DPC.REC<SC.DPC.NET.AMT.DIV.CUR> = Z ; DPC.REC<SC.DPC.NET.AMT.ACC.CUR> = Z
+        DPC.REC<SC.DPC.LOCAL.TAX.BCUR> = Z ; DPC.REC<SC.DPC.COMMISSION.BCUR> = Z ; DPC.REC<SC.DPC.NET.AMT.BCUR> = Z
+        DPC.REC<SC.DPC.DIV.CUR> = DIV.CUR
+        DPC.REC<SC.DPC.RECORD.STATUS> = "INAU" ; DPC.REC<SC.DPC.INPUTTER> = TEXT
+        TIME.STAMP = TIMEDATE()
+        DPC.REC<SC.DPC.CO.CODE> = ID.COMPANY
+        DPC.REC<SC.DPC.DATE.TIME> = DATE.TIME:TIME.STAMP[1,2]:TIME.STAMP[4,2]
+        DPC.REC<SC.DPC.AUTHORISER> = ""
+        DPC.REC<SC.DPC.CURR.NO> = "1"
+        DPC.REC<SC.DPC.SECURITY.ACC> = SEC.ACC
+* CI_10015378/S
+        IF NOT(DPC.REC<SC.DPC.ACC.NO>) THEN
+            DPC.REC<SC.DPC.RECORD.STATUS> = "IHLD"
+            DPC.REC<SC.DPC.CURR.NO> = ""
+        END
+* CI_10015378/E
+        DPC.REC<SC.DPC.REFERENCE.NO> = ""
+        DPC.REC<SC.DPC.STATEMENT.NOS> = ""
+        DPC.REC<SC.DPC.OVERRIDE> = ""
+        DPC.REC<SC.DPC.REQUEST.DEPOSITORY> = DEP
+        DEP.ACC = "" ; DEP.CUR = "" ; MDEP.ACC = ""
+        R.CUST.SECURITY = '' ; YERR5 = ''
+        CALL F.READ('F.CUSTOMER.SECURITY',DEPO,R.CUST.SECURITY,'',YERR5)
+        MDEP.ACC = R.CUST.SECURITY<SC.CSC.DEPOSITORY.ACC>
+        IF ETEXT THEN
+            E = ETEXT ; GOSUB FATAL.ERR
+        END
+        ACC.CCY = ""
+        IF MDEP.ACC THEN
+*
+            NO.OF.ACCTS = COUNT(MDEP.ACC,VM) + (MDEP.ACC NE '')
+            FOR P = 1 TO NO.OF.ACCTS
+                R.ACCOUNT = '' ; YERR3 = ''
+                CALL F.READ('F.ACCOUNT',MDEP.ACC<1,P>,R.ACCOUNT,'',YERR3)
+                ACC.CCY = R.ACCOUNT<AC.CURRENCY>
+* CI_10002095/S
+                IF ETEXT THEN
+                    DEP.ACC = ''
+                END
+* CI_10002095/E
+                IF ACC.CCY NE DPC.REC<SC.DPC.DIV.CUR> THEN
+                    DEP.ACC = ""
+                END ELSE
+                    DEP.ACC = MDEP.ACC<1,P> ; P = NO.OF.ACCTS
+                END
+            NEXT P
+        END
+*
+        IF DEP.ACC = '' THEN
+            ETEXT = ''
+            IN.CCY = R.NEW(SC.DCR.DIV.CURR) ; IN.ACCT = '' ; OUT.COMP = '' ; OUT.ACC.NO = '' ; RETURN.CODE = ''
+            K.CUST.CCY = DEPO:IN.CCY:'1'
+            YERR6 = '' ; R.CUST.CCY.ACCT = ''
+            CALL F.READ('F.CUSTOMER.CCY.ACCT',K.CUST.CCY,R.CUST.CCY.ACCT,'',YERR6)
+            OUT.ACC.NO = R.CUST.CCY.ACCT<1>
+            OUT.ACC.NO = OUT.ACC.NO<1>
+            IF NOT(ETEXT) THEN
+                DEP.ACC = OUT.ACC.NO
+            END ELSE
+                ETEXT = '' ; DEP.ACC = ''
+            END
+        END
+*
+        IF DEP.ACC = '' THEN
+            IN.CCY = R.NEW(SC.DCR.DIV.CURR) ; IN.ACCT = '' ; OUT.COMP = '' ; OUT.ACC.NO = '' ; RETURN.CODE = ''
+            CALL GET.NOSTRO(IN.CCY,'SC',IN.ACCT,'','',OUT.COMP,OUT.ACC.NO,'','',RETURN.CODE,'')
+            BEGIN CASE
+            CASE RETURN.CODE = 0
+                DEP.ACC = OUT.ACC.NO
+            CASE 1
+                IF RETURN.CODE = -1 THEN
+                    E ='SC.RTN.NO.DEFAULT.AC':FM:DEPO
+                END ELSE
+                    E = ETEXT
+                END
+*
+* Commented as per PIF GB9400366
+* If there is no NOSTRO.ACCOUNT record for the currency specified,
+* the RECORD.STATUS in DIV.COUP.CUS is set to 'IHLD'
+*
+                DPC.REC<SC.DPC.RECORD.STATUS> = "IHLD"
+            END CASE
+        END
+        R.ACCOUNT = '' ; YERR3 = ''
+        CALL F.READ('F.ACCOUNT',DEP.ACC,R.ACCOUNT,'',YERR3)
+        DEP.CUR = R.ACCOUNT<AC.CURRENCY>
+        IF YERR3 THEN
+            E = YERR3 ; GOSUB FATAL.ERR
+        END
+        CALL SC.DIV.CALC(DPC.REC,SEC)
+*-----G
+        IF R.NEW(SC.DCR.RECOVERABLE.TAX) THEN
+            IF R.NEW(SC.DCR.RECOVERABLE.TAX)[1,3] MATCHES "3A" THEN
+                US.TAX = R.NEW(SC.DCR.RECOVERABLE.TAX)[4,19]
+                US.CCY = R.NEW(SC.DCR.RECOVERABLE.TAX)[1,3]
+                NOM.UNITS = NOMINAL/TRAD.UNIT
+                US.TAX = NOM.UNITS * US.TAX
+                IF US.CCY NE DIV.CUR THEN
+                    XCHANGE = "" ; RET.CODE = "" ; AMT2 = ""
+                    CALL EXCHRATE('1',US.CCY,US.TAX,DIV.CUR,AMT2,'',XCHANGE,'','',RET.CODE)
+                    US.TAX = AMT2
+                END
+                WITH.AMT = US.TAX
+            END ELSE
+                WITH.AMT = (DPC.REC<SC.DPC.GROSS.AMT.DIV.CUR> * R.NEW(SC.DCR.RECOVERABLE.TAX)) / 100
+            END
+            IF DIV.CUR = 'CHF' THEN
+                CALL SC.CHF.ROUNDING(WITH.AMT)
+            END
+            CALL SC.FORMAT.CCY.AMT(DIV.CUR,WITH.AMT)
+            DPC.REC<SC.DPC.RECOVERABLE.TAX> = WITH.AMT
+        END
+*------G
+**
+** RESET SOURCE.TAX IF BELGIUM BONDS
+**
+        IF TAX.RECOVERABLE = 'Y' AND WITH.TAX = 'Y' AND R.SAM<SC.SAM.DEALER.BOOK> THEN
+            DPC.REC<SC.DPC.SOURCE.TAX.AMT> = ABS(EBV.SOURCE)
+        END
+*
+        YY = 1
+        IF YCOUNT = 0 THEN
+            YCOUNT = YCOUNT + 1 ; R.NEW(SC.DCR.NO.CREATED)<1,YCOUNT> = 1
+            R.NEW(SC.DCR.DEP.NO)<1,YCOUNT> = DEPO
+        END ELSE
+            LOOP UNTIL YY > YCOUNT
+                IF R.NEW(SC.DCR.DEP.NO)<1,YY> = DEPO THEN
+                    XX = YY ; YY = YCOUNT + 1
+                END ELSE
+                    YY = YY + 1 ; XX = YY
+                END
+            REPEAT
+            IF R.NEW(SC.DCR.DEP.NO)<1,XX> = "" THEN
+                R.NEW(SC.DCR.NO.CREATED)<1,XX> = 1
+                R.NEW(SC.DCR.DEP.NO)<1,XX> = DEPO
+                YCOUNT = YCOUNT + 1
+            END ELSE
+                R.NEW(SC.DCR.NO.CREATED)<1,XX> = R.NEW(SC.DCR.NO.CREATED)<1,XX> + 1
+            END
+        END
+* GB9801068 (Starts populate MBS.RED.DIV.AMT)
+        MBS.RED.DIV.AMT = DPC.REC<SC.DPC.MBS.RED.DIV.AMT>
+        MBS.RED.ACC.AMT = DPC.REC<SC.DPC.MBS.RED.ACC.AMT>
+        MBS.RED.LCY.AMT = DPC.REC<SC.DPC.MBS.RED.LCY.AMT>
+* GB9801068 (Ends populate MBS.RED.DIV.AMT)
+*
+    END
+    RETURN
+*************************************************************************
+* OBTAIN SECURITY.TRANS (HIST) ID FROM THE FOLLOWING CONCAT FILE
+* ID FOR CONCAT FILE WILL BE SAME ID AS FOR SECURITY.POSITION FILE
+*************************************************************************
+*-----------------
+READ.TRANS.HIS:
+*-----------------
+    F.CONCAT4 = "" ; CALL OPF(CFILE3,F.CONCAT4)
+
+    CONCAT.IDS = '' ; READ.ERROR = ''
+    CALL SC.READ.TRN.CON.DATE(ID.SECURITY.POSITION,CONCAT.IDS,READ.ERROR)
+
+    EBV.SOURCE = 0
+*************************************************************************
+* READ ALL TRANSACTIONS FROM HIST FILE AND OBTAIN THE NET
+* NOMINAL VALUE TOTAL FOR TRANSACTIONS PRIOR TO AND INCLUDING
+* TRADE DATE
+* AND ADD THIS FIGURE TO THE CLOSING NOMINAL BALANCE WHICH IS
+* OBTAINED FROM THE SECURITY.POSITION FILE
+*************************************************************************
+    ZZ = COUNT(CONCAT.IDS,FM)+1
+    NOMINAL = SECURITY.REC<SC.SCP.CLOSING.BAL.NO.NOM>
+    DEPO = SECURITY.REC<SC.SCP.DEPOSITORY>
+    IF CONCAT.IDS = "" THEN
+        RETURN
+    END
+    F.SECURITY.TRANS = ""
+    CALL OPF(HIST.TRANS,F.SECURITY.TRANS)
+    FOR Z = 1 TO ZZ
+        HIST.ID = CONCAT.IDS<Z>
+        IF BOND.SHARE = 'B' THEN
+            TRADE.DATE = FIELD(HIST.ID,'.',9)     ;*GB0100224
+        END ELSE
+            TRADE.DATE = FIELD(HIST.ID,'.',8)     ;*GB0100224
+        END
+        UPDATE.DATE = FIELD(HIST.ID,'.',10)       ;*GB0100224
+        IF TRADE.DATE GE EXT.DATE OR UPDATE.DATE = '' THEN
+*
+            DOT.POS = COUNT(HIST.ID,'.')
+            K.HIST = FIELD(HIST.ID,'.',DOT.POS,2)
+            READ TRANS.REC FROM F.SECURITY.TRANS,K.HIST ELSE
+                TRANS.REC = ""
+                E ="SC.RTN.TRANS.HIS.REC.MISS.1" ;
+                GOSUB FATAL.ERR
+            END
+            IF BOND.SHARE[1,1] = 'B' THEN
+                TRADE.DATE = TRANS.REC<SC.SCT.VALUE.DATE>
+            END ELSE
+                TRADE.DATE = FIELD(HIST.ID,'.',8) ;*GB0100224
+            END
+            IF TRADE.DATE GE EXT.DATE OR TRANS.REC<SC.SCT.DATE.UPDATED> = '' THEN
+                EX.DIV.DATE = R.SM<SC.SCM.EX.DIV.DATE>
+                IF TRADE.DATE = EX.DIV.DATE AND BOND.SHARE = 'B' THEN
+                    CONTINUE
+                END
+*********************************
+* IGNORE SECURITY TRANSACTIONS
+* WHICH HAVE BEEN REVERSED .
+*********************************
+                IF TRANS.REC<SC.SCT.REVERSAL.DATE> THEN
+                    CONTINUE
+                END
+*
+                DR.CODE = "" ; CR.CODE = "" ; TRANS.KEY = ""
+                R.TRA.CODE = '' ; YERR6 = ''
+                CALL F.READ('F.SC.TRA.CODE',TRANS.REC<SC.SCT.TRANS.TYPE>,R.TRA.CODE,'',YERR6)
+                TRANS.KEY = R.TRA.CODE<SC.TRN.SECURITY.DR.CODE>
+                R.TRANS.TYPE = '' ; YERR7 = ''
+                CALL F.READ('F.SC.TRANS.TYPE',TRANS.KEY,R.TRANS.TYPE,'',YERR7)
+                DR.CODE = R.TRANS.TYPE<SC.TRN.SECURITY.DR.CODE>
+                CR.CODE = R.TRANS.TYPE<SC.TRN.SECURITY.CR.CODE>
+                IF TRANS.REC<SC.SCT.TRANS.TYPE> = DR.CODE THEN
+                    NOMINAL = NOMINAL+TRANS.REC<SC.SCT.NO.NOMINAL.TOTAL>
+                END
+                IF TRANS.REC<SC.SCT.TRANS.TYPE> = CR.CODE THEN
+                    NOMINAL = NOMINAL-TRANS.REC<SC.SCT.NO.NOMINAL.TOTAL>
+                END
+
+            END
+*
+            IF TRADE.DATE LT EXT.DATE AND TRANS.REC<SC.SCT.DATE.UPDATED> NE '' AND TAX.RECOVERABLE = 'Y' AND WITH.TAX = 'Y' THEN
+                EBV.SOURCE + = TRANS.REC<SC.SCT.EBV.FEES>
+            END
+        END
+    NEXT Z
+    RETURN
+*************************************************************************
+* OBTAIN CUSTOMER NO FROM SAFEKEEPING ACCOUNT POSITION RECORD
+*************************************************************************
+*-----------------
+CUST.NO:
+*-----------------
+    R.SAM = '' ; YERR8 = ''
+    CALL F.READ('F.SEC.ACC.MASTER',SEC.ACC,R.SAM,'',YERR8)
+    CUST = R.SAM<SC.SAM.CUSTOMER.NUMBER>
+    IF YERR8 THEN
+        E = YERR8 ; GOSUB FATAL.ERR
+    END
+    
+    customerKey = CUST
+    exists = ''
+    CALL CustomerService.checkExists(customerKey, exists) 
+    IF NOT(exists<Exists.valid>) THEN
+       E = 'SC-INVALID.CU'
+       GOSUB FATAL.ERR
+    END
+            
+    RETURN
+*=======================================================================*
+* SUBROUTINE - WRITE.EXCEPTION.LOG - SETS UP 'STANDARD' EXCEPTION
+*                                    LOG FILE ARRAY AND WRITES RECORD
+*=======================================================================*
+*--------------------
+WRITE.EXCEPTION.LOG:
+*--------------------
+    TYPE = 'S'
+    APP = 'SC'
+    ROUTINE = ''
+    MODULE = 'SC.EOD.RERUN'
+    CODE = '120'
+    VALUE = ''
+    CURR.NUMBER = V-7
+    FNAME = 'F.DIV.COUP.DET'
+    FKEY = ID.NEW
+    DEPT = R.USER<EB.USE.DEPARTMENT.CODE>
+    MESS = E
+    CALL EXCEPTION.LOG(TYPE,APP,ROUTINE,MODULE,CODE,VALUE,FNAME,FKEY,CURR.NUMBER,MESS,DEPT)
+    RETURN
+*
+*-----------------
+********************
+READ.SEC.POSITION:
+********************
+
+    REV1 = ''
+    REV2 = ''
+    REV3 = ''
+    REV4 = ''
+    READ.ERROR = ''
+    SP.RECORD = ''
+    SP.RECORD.ORG = ''
+
+    CALL SC.READ.POSITION(SP.ID,LOCK.RECORD,PROCESS.MAIN.SP,REV1,REV2,SP.RECORD,SP.RECORD.ORG,READ.ERROR,REV3,REV4)
+
+    RETURN
+*-----------
+INITIALISE:
+*-----------
+    INPUTTER = TEXT
+    YFILE = "F.DET.CON.REQUEST"
+    EXT.DATE = "" ; YCOUNT = 0 ; XX = 0
+    ACC.NO = "" ; CUST = ""
+    CUR = "" ; RATE = ""
+    TRANS.REC = ""
+    USER.DEPT = FMT(R.USER<EB.USE.DEPARTMENT.CODE>,"4'0'R")
+    FMT.USER.DEPT = '0001'
+    PT = "."
+    DATE.TIME = OCONV(DATE(),"D-")
+    DATE.TIME = DATE.TIME[9,2]:DATE.TIME[1,2]:DATE.TIME[4,2]
+*
+    F.SUB.ASSET.TYPE = ''
+    CALL OPF("F.SUB.ASSET.TYPE",F.SUB.ASSET.TYPE)
+    YFILENAME = "F.DIV.COUP.CUS$NAU"
+    TRUE = 1 ; FALSE = ''
+    FN.SECURITY.POSITION = "F.SECURITY.POSITION"  ;* EN_10002479
+    F.SECURITY.POSITION = ""
+    CALL OPF(FN.SECURITY.POSITION,F.SECURITY.POSITION)      ;* EN_10002479
+    F.SEC.ACC.MASTER = ''
+    CALL OPF('F.SEC.ACC.MASTER',F.SEC.ACC.MASTER)
+    F.DIV.POST.CHECK = ""
+    DPC = "F.DIV.COUP.CUS$NAU"
+    CALL OPF(DPC,F.DIV.POST.CHECK)
+    SEC.MAS.FILE = ''
+    CALL OPF('F.SECURITY.MASTER',SEC.MAS.FILE)
+    F.SC.PARAMETER = 'F.SC.PARAMETER'
+    CALL OPF('F.SC.PARAMETER',F.SC.PARAMETER)
+    ER = ''
+    CALL EB.READ.PARAMETER('F.SC.PARAMETER','N','',R.SC.PARAMETER,'',F.SC.PARAMETER,ER)   ;* EN_10002471
+    IF ER NE '' THEN          ;* EN_10002471
+        E ='SC.RTN.MISS.F.SC.PARAMETER.3':@FM:ID.COMPANY
+        GOSUB FATAL.ERR
+    END
+
+    CCY.MKT = R.SC.PARAMETER<SC.PARAM.DEFAULT.CCY.MARKET>
+    F.SC.STD.COUPON = ''
+    CALL OPF('F.SC.STD.COUPON',F.SC.STD.COUPON)
+    R.SC.STD.COUPON = ''
+    CALL EB.READ.PARAMETER('F.SC.STD.COUPON','N','',R.SC.STD.COUPON,'',F.SC.STD.COUPON,ER)          ;* EN_10002471 ; * BG_100008738
+    IF ER THEN
+        E ='SC.RTN.STANDARD.SC.STD.COUPON.DEFAULTS.REC.MISS.1'
+        GOSUB FATAL.ERR
+    END
+
+    CFILE3 = "F.TRN.CON.DATE"
+    HIST.TRANS = "F.SECURITY.TRANS"
+    ID.REQ = ID.NEW
+    SEC = FIELD(ID.REQ,'.',1)
+    DEP = FIELD(ID.REQ,'.',2)
+    DTYPE = FIELD(ID.REQ,'.',3)
+    EXT.DATE = FIELD(ID.REQ,'.',4)
+
+    RETURNED.LIST    = dasSecurityPositionCustomerSecurity  ;* EN_10003206 S
+    THE.ARGS         = ID.COMPANY
+    THE.ARGS<2>      = SEC
+    DAS.TABLE.SUFFIX = ""
+
+    CALL DAS('SECURITY.POSITION', RETURNED.LIST, THE.ARGS, DAS.TABLE.SUFFIX)
+    IF E THEN
+        RETURNED.LIST = ""
+    END   ;* EN_10003206 E
+
+    RETURN
+*-----------------
+FATAL.ERR:
+*-----------------
+    TEXT = E
+    IF RUNNING.UNDER.BATCH THEN
+        BATCH.DETAILS<2> = 3
+        BATCH.DETAILS<3> = ETEXT
+    END
+    CALL FATAL.ERROR('SC.DIV.REQ.POSTING')
+****************************
+END
+

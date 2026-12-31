@@ -1,0 +1,396 @@
+*-----------------------------------------------------------------------------
+* <Rating>122</Rating>
+*-----------------------------------------------------------------------------
+* Version 5 18/05/01  GLOBUS Release No. G12.0.00 29/06/01
+*
+*************************************************************************
+*
+      SUBROUTINE RAISE.PENDING.ENTRIES(ACCOUNT.ID.LIST,
+         POST.NARR,
+         R.ACCOUNT,
+         PENDING.ID,
+         FWD.MULTI.STMT,
+         MULTI.STMT)
+*
+*************************************************************************
+*
+*
+* Arguments
+* ---------
+*
+* INPUTS
+* ------
+*
+* ACCOUNT.ID.LIST - This dynamic array will contain all the account nos.
+*                   and/or P&L category codes that will be used
+*                   in the accounting entries.
+*                   Each field will contain 4 multi-values which
+*                   will define some part of the entry that is to
+*                   be made by this program. These are discussed
+*                   below :
+*                   <1,1> - Account Id / P&L category / Suspense A/c
+*                   <1,2> - Flag to indicate the kind of entry that
+*                           needs to be generated. The values can be
+*                           'S' - STMT.ENTRY (NON TAX)
+*                           'T' - STMT.ENTRY (TAX)
+*                           'C' - CATEG.ENTRY
+*                   <1,3> - Sign of the posting to be made i.e.
+*                           'C' - Credit Entry
+*                           'D' - Debit Entry
+*                   <1,4> - This flag indicates whether the entry
+*                           is a forward entry or real entry. Values
+*                           'F' - Forward Entry
+*                           'R' - Read Entry
+*                   <1,5> - This value contains the txn code for the entry
+*                   <1,6> - This value contains the amount for the entry
+*                   <1,7> - This value contains the value date for the entry
+*
+*                   The number of accounts, categories suspense accounts will
+*                   be passed as sub-values in the multi-values defined above.
+*
+*
+* POST.NARR   - The narrative to be used on the posting
+*
+* R.ACCOUNT   - The account record read in the calling process
+*
+* Input-Output
+*-------------
+*
+* FWD.MULTI.STMT - The dynamic array that contains all the statement
+*                  and categ entries to be raised as forward entries.
+*
+* MULTI.STMT     - The dynamic array that contains all the statement
+*                  and categ entries
+*
+*************************************************************************
+*
+* CHANGE CONTROL
+* --------------
+*
+* 04/02/98 - GB9800097
+*            New program to be used to generate the accounting entries
+*            for any processing related to deferred interest and charge
+*            processing for accounts.
+*
+* 04/03/98 - GB9800192
+*            Add a new parameter PENDING.ID to update the OUR.REFERENCE
+*            field on the STMT.ENTRY record with.
+*
+* 13/03/98 - GB9800246
+*            The category entries were reversing the sign on the
+*            movement being raised.
+*
+* 03/23/01 - GB0100805
+*            Replace all MATCHES "3A9N" within any GLOBUS
+*            routine with a call to INT.ACC to test whether it is an
+*            internal account in multibook or non-multibook.
+*
+* 19/07/01 - GLOBUS_EN_10000008
+*            If no account number in field then ignore
+*
+* 21/01/08 - CI_10053385
+*             Forward entries should not be raised when pending amount is zero.
+*
+* 17/08/10 - defect 72821 / task 64655
+*            Liquidation set up givn in multivalue set INT.LIQ.ACCT has to be
+*            considered
+*            cross ccy amt moved to liq.acct wrongly when set the defer debit interest in ACCT.GROUP.CONDITION.
+*
+*************************************************************************
+*
+*
+$INSERT I_COMMON
+$INSERT I_EQUATE
+$INSERT I_F.STMT.ENTRY
+$INSERT I_F.CATEG.ENTRY
+$INSERT I_F.ACCOUNT
+$INSERT I_ACCOUNT.ID.LIST
+$INSERT I_F.ACCOUNT.PARAMETER
+*
+      GOSUB INITIALISATION
+*
+** Now look into the ACCOUNT.ID.LIST and process each set
+*
+      NO.OF.ENTS = DCOUNT(ACCOUNT.ID.LIST,FM)
+
+      FOR I = 1 TO NO.OF.ENTS
+         IF ACCOUNT.ID.LIST<I,ACC.POS> THEN  ;*GLOBUS_EN_10000008
+            GOSUB PROCESS.AN.ENTRY
+         END
+      NEXT I
+*
+      RETURN
+
+*
+*----------------------------------------------------------------------
+*
+INITIALISATION:
+*-------------
+*
+*
+* Determine the number of decimal places in the local currency.
+*
+      ND = "NO.OF.DECIMALS"
+      CALL UPD.CCY(LCCY,ND)
+      ND.MASK.LCCY = "17L":ND            ; * FMT Mask
+      ND = "NO.OF.DECIMALS"
+      CALL UPD.CCY(R.ACCOUNT<AC.CURRENCY>,ND)
+      ND.MASK = "17L":ND                 ; * FMT Mask
+
+*
+* Determine the market for this particular account. If no market has been
+* set up (See Initialisation) then FIND.CCY.MKT will use the marekt
+* defined on the account record.
+*
+      APP.ID = 'AC' ; CALL.TYPE = 1 ; CURRENCY.MARKET = ''
+      MVMT.ID = 'INTEREST' ; RETURN.CODE = '' ; ERROR.MESSAGE = ''
+      DEFAULT.MKT = R.ACCOUNT<AC.CURRENCY.MARKET>
+      CALL FIND.CCY.MKT(APP.ID,
+         CALL.TYPE,
+         MVMT.ID,
+         CURRENCY.MARKET,
+         DEFAULT.MKT,
+         RETURN.CODE,
+         ERROR.MESSAGE)
+
+      IF RETURN.CODE THEN
+         FATAL.INFO = ""
+         FATAL.INFO<4> = ERROR.MESSAGE
+         GOTO FATAL.END
+      END
+
+      F.ACCOUNT.PARAMETER = ""
+      CALL OPF("F.ACCOUNT.PARAMETER",F.ACCOUNT.PARAMETER)
+
+      ACCOUNT.PARAMETER.ID = "SYSTEM"
+      GOSUB READ.R.ACCOUNT.PARAMETER
+
+      RETURN
+*
+*-----------------------------------------------------------------------
+*
+PROCESS.AN.ENTRY:
+*---------------
+
+      Y.AMOUNT = ACCOUNT.ID.LIST<I,AMT.POS>
+      GOSUB DETERMINE.AMTS
+      IF ACCOUNT.ID.LIST<I,CR.DB.IND> = "D" THEN   ; * Debit Entry indicated
+         LCCY.AMT = (-1)*LCCY.AMT
+         Y.AMOUNT = (-1)*Y.AMOUNT         
+         FCCY.AMT = (-1)*FCCY.AMT
+      END
+      
+      IF UNASSIGNED(ACCOUNT.ID.LIST<I,LIQ.CCY>) THEN
+         ACCOUNT.ID.LIST<I,LIQ.CCY> = ''
+      END
+   
+      BEGIN CASE
+         CASE (ACCOUNT.ID.LIST<I,ENTRY.TYPE> = "P") AND LCCY.AMT ; * P&L entry
+            GOSUB CREATE.CATEG.ENTRY
+            CATEG.ENTRY = LOWER(CATEG.ENTRY)
+            IF ACCOUNT.ID.LIST<I,REAL.FORW.FLAG> = "R" THEN
+               IF MULTI.STMT THEN
+                  MULTI.STMT := FM:CATEG.ENTRY
+               END ELSE
+                  MULTI.STMT = CATEG.ENTRY
+               END
+            END ELSE
+               IF FWD.MULTI.STMT THEN
+                  FWD.MULTI.STMT := FM:CATEG.ENTRY
+               END ELSE
+                  FWD.MULTI.STMT = CATEG.ENTRY
+               END
+            END
+         CASE (ACCOUNT.ID.LIST<I,ENTRY.TYPE> = "S" OR ACCOUNT.ID.LIST<I,ENTRY.TYPE> = "T") AND LCCY.AMT   ; * Statement entry
+            GOSUB CREATE.STMT.ENTRY
+            STMT.ENTRY = LOWER(STMT.ENTRY)
+            IF ACCOUNT.ID.LIST<I,REAL.FORW.FLAG> = "R" THEN
+               IF MULTI.STMT THEN
+                  MULTI.STMT := FM:STMT.ENTRY
+               END ELSE
+                  MULTI.STMT = STMT.ENTRY
+               END
+            END ELSE
+* GB0100805 /S
+               YINT.ACC = ""
+               CALL INT.ACC(STMT.ENTRY<AC.STE.ACCOUNT.NUMBER>,YINT.ACC)
+*               IF NOT(STMT.ENTRY<AC.STE.ACCOUNT.NUMBER> MATCHES "3A9N") OR (STMT.ENTRY<AC.STE.ACCOUNT.NUMBER> MATCHES "3A9N" AND R.ACCOUNT.PARAMETER<AC.PAR.FWD.FOR.PEND.SUSP> = "YES") THEN
+               IF NOT(YINT.ACC) OR (YINT.ACC AND R.ACCOUNT.PARAMETER<AC.PAR.FWD.FOR.PEND.SUSP> = "YES") THEN
+* GB0100805 /E
+                  IF FWD.MULTI.STMT THEN
+                     FWD.MULTI.STMT := FM:STMT.ENTRY
+                  END ELSE
+                     FWD.MULTI.STMT = STMT.ENTRY
+                  END
+               END
+            END
+      END CASE
+
+      RETURN
+*
+*-----------------------------------------------------------------------
+*
+CREATE.STMT.ENTRY:
+*----------------
+      STMT.ENTRY = ""                    ; * Prepare Account stmt entry
+
+      LIQUIDITY.ACC = ACCOUNT.ID.LIST<I,ACC.POS>
+      LIQUIDITY.CCY = ACCOUNT.ID.LIST<I,LIQ.CCY>
+          
+      STMT.ENTRY<AC.STE.ACCOUNT.NUMBER> = ACCOUNT.ID.LIST<I,ACC.POS>
+      STMT.ENTRY<AC.STE.COMPANY.CODE> = ID.COMPANY
+      STMT.ENTRY<AC.STE.TRANSACTION.CODE> = ACCOUNT.ID.LIST<I,TXN.POS>
+      STMT.ENTRY<AC.STE.NARRATIVE> = POST.NARR
+      STMT.ENTRY<AC.STE.CUSTOMER.ID> = R.ACCOUNT<AC.CUSTOMER>
+      STMT.ENTRY<AC.STE.ACCOUNT.OFFICER> = R.ACCOUNT<AC.ACCOUNT.OFFICER>
+      STMT.ENTRY<AC.STE.PRODUCT.CATEGORY> = R.ACCOUNT<AC.CATEGORY>
+      STMT.ENTRY<AC.STE.VALUE.DATE> = ACCOUNT.ID.LIST<I,VAL.DATE.POS>
+      STMT.ENTRY<AC.STE.OUR.REFERENCE> = PENDING.ID
+      STMT.ENTRY<AC.STE.TRANS.REFERENCE> = PENDING.ID
+      STMT.ENTRY<AC.STE.CURRENCY.MARKET> = R.ACCOUNT<AC.CURRENCY.MARKET>
+      STMT.ENTRY<AC.STE.SYSTEM.ID> = "ICPE"
+      STMT.ENTRY<AC.STE.BOOKING.DATE> = TODAY
+      GOSUB UPDATE.AMOUNT
+      
+      RETURN
+*
+*-------------------------------------------------------------------
+*
+UPDATE.AMOUNT:
+*------------
+*If Liquidation account's currency is different from main account currency,
+*LCY amount and equivalent FCY amount with respect to Liquidation account
+*should be updated in STMT.ENTRY
+*This will be done by AC.LIQ.EXCHANGE
+*Otherwise no conversion is needed.
+
+    IF LIQUIDITY.CCY AND LIQUIDITY.CCY NE R.ACCOUNT<AC.CURRENCY> THEN
+        GOSUB LIQUIDITY.CONVERSION
+    END ELSE
+        STMT.ENTRY<AC.STE.AMOUNT.LCY> = TRIMB(FMT(LCCY.AMT,ND.MASK.LCCY))
+        IF FCCY.AMT THEN
+            STMT.ENTRY<AC.STE.AMOUNT.FCY> = TRIMB(FMT(FCCY.AMT,ND.MASK))
+            STMT.ENTRY<AC.STE.CURRENCY> = R.ACCOUNT<AC.CURRENCY>
+            STMT.ENTRY<AC.STE.EXCHANGE.RATE> = EXCH.RATE
+        END
+    END
+    RETURN
+*
+*-------------------------------------------------------------------
+*
+LIQUIDITY.CONVERSION:
+*-------------------
+
+    STMT.ENTRY = LOWER(STMT.ENTRY)
+    DIM YR.ACCOUNT(AC.AUDIT.DATE.TIME)
+    MATPARSE YR.ACCOUNT FROM R.ACCOUNT
+    GOSUB READ.ACCT.GROUP.CONDITION
+    CALL AC.LIQ.EXCHANGE(Y.AMOUNT,MAT YR.ACCOUNT,R.ACCT.GROUP.CONDITION,LIQUIDITY.CCY,LIQUIDITY.ACC,STMT.ENTRY,RETURN.DATA)
+    STMT.ENTRY = RAISE(STMT.ENTRY)
+
+    RETURN
+*
+*------------------------------------------------------------------
+*
+READ.ACCT.GROUP.CONDITION:
+*------------------------
+
+*Account group condition is read
+
+    READ.ERR = ""
+    R.ACCT.GROUP.CONDITION = ""
+    ACCT.GROUP.CONDITION.ID = R.ACCOUNT<AC.CONDITION.GROUP>:R.ACCOUNT<AC.CURRENCY>
+    CALL CACHE.READ('F.ACCT.GROUP.CONDITION',ACCT.GROUP.CONDITION.ID, R.ACCT.GROUP.CONDITION,READ.ERR)
+
+    RETURN
+*
+*------------------------------------------------------------------
+*
+CREATE.CATEG.ENTRY:
+*-----------------
+      CATEG.ENTRY = ""
+      CATEG.ENTRY<AC.CAT.COMPANY.CODE> = ID.COMPANY
+      CATEG.ENTRY<AC.CAT.AMOUNT.LCY> = TRIMB(FMT(LCCY.AMT,ND.MASK.LCCY))
+      IF FCCY.AMT THEN
+         CATEG.ENTRY<AC.CAT.AMOUNT.FCY> = TRIMB(FMT(FCCY.AMT,ND.MASK))
+         CATEG.ENTRY<AC.CAT.CURRENCY> = R.ACCOUNT<AC.CURRENCY>
+         CATEG.ENTRY<AC.CAT.EXCHANGE.RATE> = EXCH.RATE
+      END
+      CATEG.ENTRY<AC.CAT.TRANSACTION.CODE> = ACCOUNT.ID.LIST<I,TXN.POS>
+      CATEG.ENTRY<AC.CAT.NARRATIVE> = POST.NARR
+      CATEG.ENTRY<AC.CAT.PL.CATEGORY> = ACCOUNT.ID.LIST<I,ACC.POS>
+      CATEG.ENTRY<AC.CAT.CUSTOMER.ID> = R.ACCOUNT<AC.CUSTOMER>
+      CATEG.ENTRY<AC.CAT.ACCOUNT.OFFICER> = R.ACCOUNT<AC.ACCOUNT.OFFICER>
+      CATEG.ENTRY<AC.CAT.PRODUCT.CATEGORY> = R.ACCOUNT<AC.CATEGORY>
+      CATEG.ENTRY<AC.CAT.VALUE.DATE> = ACCOUNT.ID.LIST<I,VAL.DATE.POS>
+      CATEG.ENTRY<AC.CAT.OUR.REFERENCE> = PENDING.ID
+      CATEG.ENTRY<AC.CAT.TRANS.REFERENCE> = PENDING.ID
+      CATEG.ENTRY<AC.CAT.SYSTEM.ID> = "ICPE"
+      CATEG.ENTRY<AC.CAT.BOOKING.DATE> = TODAY
+      RETURN
+*
+*----------------------------------------------------------------------
+*
+DETERMINE.AMTS:
+*----------------
+*
+* This routine will determine the local currency euqivalent of the
+* amount in view if the currency of the account is a foreign
+* currency. Else if the currency of the account is the local
+* currency the routine will equate the foreign currency amount
+* to the local currency amount
+*
+      IF R.ACCOUNT<AC.CURRENCY> = LCCY THEN
+         LCCY.AMT = Y.AMOUNT      
+         FCCY.AMT = ""
+         EXCH.RATE = ""
+      END ELSE
+         FCCY.AMT = Y.AMOUNT      
+         LCCY.AMT = ""
+         EXCH.RATE = ""
+         CALL MIDDLE.RATE.CONV.CHECK(FCCY.AMT,
+            R.ACCOUNT<AC.CURRENCY>,
+            EXCH.RATE,
+            CURRENCY.MARKET,
+            LCCY.AMT,
+            "","")
+
+         IF ETEXT THEN
+            FATAL.INFO = ""
+            FATAL.INFO<3> = CURRENCY.MARKET
+            FATAL.INFO<4> = ETEXT
+            ERR.CODE = 1
+            GOTO FATAL.END
+         END
+
+      END
+
+      RETURN
+*
+*------------------------------------------------------------------
+*
+READ.R.ACCOUNT.PARAMETER:
+*-----------------------
+*
+      READ.ERR = ""
+      CALL F.READ('F.ACCOUNT.PARAMETER',
+         ACCOUNT.PARAMETER.ID,
+         R.ACCOUNT.PARAMETER,
+         F.ACCOUNT.PARAMETER,
+         READ.ERR)
+*
+      RETURN
+*
+*------------------------------------------------------------------------
+*
+FATAL.END:
+*--------
+*
+      FATAL.INFO<1> = 'RAISE.PENDING.ENTRIES'
+      FATAL.INFO<2> = 'IC'
+      FATAL.INFO<5> = 'NO'
+      FATAL.INFO<6> = '401'
+
+      CALL FATAL.ERROR(FATAL.INFO)
+   END
+

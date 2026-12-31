@@ -1,0 +1,369 @@
+*-----------------------------------------------------------------------------
+* <Rating>-147</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE AA.RR.CHECK
+*
+** Central routine called from AA.ACTIVITY.MANAGER to determine if
+** this AAA requires reverse and/or replay processing
+** It will load up the common aaRR control data to manage the process
+** This includes:
+** - build a list of activities to reverse
+** - build a list of activities to replay
+** - whether accrual adjustment is required
+** - the dates that processing should be rolled forward to
+*
+*-----------------------------------------------------------------------------
+
+*** <region name= Modification History>
+*** <desc>Changes done in the sub-routine</desc>
+* Modification History
+*
+* 23/01/09 - BG_100021747
+*            Ref : TTS0905356
+*            No need to set the masterAAA variable if the current activity is
+*            "SECONDARY" Activity.
+*
+* 26/01/09 - BG_10021786 AND 21793
+*            Store a list of secondary activities to be reversed and update the
+*            SIM common with replay ids
+*
+* 30/01/09 - BG_10021897
+*            Add the accrual to date to RR control not the accrual from date
+*            so we know what date we need to accrue back to
+*
+* 02/02/09 - BG_10021900
+*            Don't set accrual adjust if we are reversing a new contract
+*
+* 03/02/09 - BG_100021901
+*            Update the simulation commons with replay details
+*
+* 04/02/09 - BG_100021973
+*            Make sure that the replay id list is cleared when building a new
+*            record. Fixes issue with c-on-c where deleted records are attempted
+*            to be authorised after c-on-c
+*
+* 13/02/09 - BG_100022012
+*            Dont assume PROCESS mode if simulation variable is set. When Simulation
+*            is executed, ADD.REPLAY should take care of proceedings and not ADD.SIM.
+*
+* 12/03/09 - BG_100022602
+*            Activity initiation changed to include EOD and SOD
+*
+* 14/10/10 - CI_10071706
+*            REF : HD1032140
+*            New intition type PAY*SOD,PAY*EOD introduced to handle COB TXN activities
+*
+* 05/01/11 - Enhancement - 29284
+*            Task - 73530
+*            Allow RR functionality during COB.
+*
+* 23/03/11 - Task - 174485
+*            Defect - 156998
+*            Store the Replay activity request with the changed field definations in controlRec
+*
+* 18/05/11 - Task 211586
+*            Defect 196749
+*            Reset commons so that variables dont persist.
+*
+* 20/01/12 - Task : 342714
+*            Defect : 332036
+*            Changed the masterAA identification while deleting the INAU file.
+*
+*** </region>
+*-----------------------------------------------------------------------------
+
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.AA.ARRANGEMENT.ACTIVITY
+    $INSERT I_AA.RR.CONTROL
+    $INSERT I_AA.APP.COMMON
+    $INSERT I_AA.ACTION.CONTEXT
+    $INSERT I_AA.SIM.COMMON
+*
+    GOSUB INITIALISE
+    GOSUB CHECK.IF.MASTER.AAA
+    GOSUB LOAD.CONTROL.DATA
+*
+    RETURN
+*
+*-------------------------------------------------------------------------
+INITIALISE:
+*
+    F.AA.RR.CONTROL = ''
+    CALL OPF("F.AA.RR.CONTROL", F.AA.RR.CONTROL)
+
+    masterAAA = ''  ;* Set if the master AAA
+    IF aaRR_AAAMasterId = 0 THEN
+        aaRR_AAAMasterId = ''
+        aaRR_AAAMasterRec = ''
+        aaRR_reversedAAA = ''
+    END
+    controlRec = ''
+*
+    RETURN
+*
+*-------------------------------------------------------------------------
+CHECK.IF.MASTER.AAA:
+*
+** Decide if thisis the AAA that has initiated all processing. We can tell
+** this by:
+**  INPUT - if MASTER AAA is null or equal the AAA id
+**  REVERSE - if the id is not found in aaRR_reversedAAA record
+**  DELETE if MASTER AAA is equal to the AAA id
+**  AUTH INPUT - if MASTER AAA is e`qual to AAA id
+**  AUTH REVERSE - if REVERSE master = AAA id
+*
+    BEGIN CASE
+    CASE c_arrActivityStatus["-",1,1] = "UNAUTH" AND R.NEW(AA.ARR.ACT.INITIATION.TYPE)<1,1>['*',1,1] = "SCHEDULED" AND R.NEW(AA.ARR.ACT.EFFECTIVE.DATE) GE TODAY
+* Scheduled activities should not trigger correction
+    CASE c_arrActivityStatus["-",1,1] = "UNAUTH" AND R.NEW(AA.ARR.ACT.MASTER.AAA) = ""
+        masterAAA = 1
+    CASE c_arrActivityStatus["-",1,1] = "UNAUTH" AND R.NEW(AA.ARR.ACT.MASTER.AAA) = ID.NEW
+        masterAAA = 1
+    CASE c_arrActivityStatus = "DELETE-REV" AND R.NEW(AA.ARR.ACT.REV.MASTER.AAA) = ID.NEW
+        masterAAA = 1
+    CASE c_arrActivityStatus = "DELETE" AND R.NEW(AA.ARR.ACT.MASTER.AAA) = ID.NEW
+        masterAAA = 1
+    CASE c_arrActivityStatus["-",1,1] = "REVERSE" AND R.NEW(AA.ARR.ACT.REV.MASTER.AAA) = ID.NEW AND R.NEW(AA.ARR.ACT.INITIATION.TYPE) NE "SECONDARY"
+        masterAAA = 1
+    CASE c_arrActivityStatus["-",1,1] = "REVERSE"
+        LOCATE ID.NEW IN aaRR_reversedAAA<1,1> SETTING POS ELSE
+            masterAAA = 1
+        END
+
+    CASE c_arrActivityStatus["-",1,1] = "AUTH" AND c_arrZeroAuthoriseInput
+* Don't do anything for auth pass of zero auth
+    CASE c_arrActivityStatus = "AUTH-REV" AND R.NEW(AA.ARR.ACT.REV.MASTER.AAA) = ID.NEW
+        masterAAA = 1
+    CASE c_arrActivityStatus = "AUTH" AND R.NEW(AA.ARR.ACT.MASTER.AAA) = ID.NEW
+        masterAAA = 1
+    END CASE
+*
+    RETURN
+*
+*-------------------------------------------------------------------------
+LOAD.CONTROL.DATA:
+*
+** Load up common with controlling data for the master record
+*
+    IF masterAAA THEN
+*
+** Load the AA control data. This includes:
+** - the dates to replay from and to
+** - the AAA to reverse
+** - the AAA to replay
+** For a new input or reversal this needs to be calculated by looking at ACTIVITY.HISTORY
+** For an authorisation or deletion it should come from the stored control data
+** A new field should be added to the AAA record to indicate if any replay is linked to
+** the AAA transaction
+*
+
+        aaRR_AAAMasterId = '' ;* Reset these for masters. Otherwise, there is a risk of these carrying from previous sessions!
+        aaRR_AAAMasterRec = ''
+        aaRR_reversedAAA = ''
+
+        IF c_arrActivityStatus["-",1,1] MATCHES "UNAUTH":VM:"REVERSE" THEN
+            IF c_arrActivityStatus = "UNAUTH-CHG" THEN
+                GOSUB LOAD.RR.CONTROL.RECORD
+            END
+*
+** TODO in the case of chg on chg we can't get the reverse and replay ids from
+** the AA.CHECK.BACK.VALUE routine, because the AA.ACTIVITY.HISTORY record will
+** already have been updated with NAU input or reverse. We can take the ids from
+** the last reverse / replay list but in the case where the date has changed in the
+** initiating activity this may not be sufficient.
+** We may need to add logic to the CHECK.BACK.VALUE pgm to use the last list and
+** check for adjustments
+*
+            reversal = (c_arrActivityStatus["-",1,1] = "REVERSE")
+            processStage = "REPLAY"
+            replayList = ''
+            reverseList = controlRec<AA.RRC.LAST.REVERSE.ID>
+            reverseList<2> = controlRec<AA.RRC.LAST.REVERSE.SEC.AAA.ID>
+            replayDate = ''
+            errMsg = ''
+            CALL AA.CHECK.BACK.VALUE(processStage, reversal, reverseList, replayList, replayDate, errMsg)
+
+            IF replayDate AND replayDate NE R.NEW(AA.ARR.ACT.EFFECTIVE.DATE) OR reverseList THEN
+                GOSUB CHECK.ACCRUAL.ADJUSTMENT
+                GOSUB BUILD.RR.CONTROL.RECORD
+            END
+
+        END ELSE    ;* Read the record stored at the end of reversal or input
+            GOSUB LOAD.RR.CONTROL.RECORD
+        END
+        GOSUB BUILD.SEQUENCES
+    END
+*
+    RETURN
+*
+*---------------------------------------------------------------------------
+BUILD.SEQUENCES:
+*
+** Assemble the correct sequence of AAA to be processed. In the control record
+** we will have stored:
+**  Reversals to do - REVERSE.AAA.ID in order of latest first
+**  AAA to replay - REPLAY.ID and REPLAY.DATE in ascending date order and AAA sequence
+**  AAA replays   - REPLAY.NEW.IDS in ascending date order and AAA sequence
+**
+** In the case of change on change we must delete previous reversals and replays we need to add
+**  Delete Replay List - LAST.REPLAY.NEW.IDS in descending date order
+**  Delete Reverse List - LAST.REVERSE.IDS in ascending date order
+**
+** Store a list i master AAA activities in common (we could be processing multiple arrangements
+** in the same txn)
+*
+    IF controlRec THEN
+        LOCATE ID.NEW IN aaRR_AAAMasterId<1> SETTING mpos ELSE
+            aaRR_AAAMasterId<mpos> = ID.NEW
+        END
+*
+        controlRec<AA.RRC.PENDING.SECONDARY> = ID.NEW       ;* Add the master to the pending list so nothing is triggered until it is processed
+
+        tempListIn = controlRec<AA.RRC.LAST.REVERSE.ID>
+        GOSUB REVERSE.SEQUENCE
+        controlRec<AA.RRC.LAST.REVERSE.ID> = tempListOut
+*
+        tempListIn = controlRec<AA.RRC.LAST.REPLAY.ID>
+        GOSUB REVERSE.SEQUENCE
+        controlRec<AA.RRC.LAST.REPLAY.ID> = tempListOut
+*
+        aaRR_AAAMasterRec<mpos> = LOWER(controlRec)         ;* Store the control record
+*
+** Add the reversal items to common so that we can identify
+** auto reversal from real reversals
+*
+        reverseList = controlRec<AA.RRC.REVERSE.AAA.ID>:VM:controlRec<AA.RRC.REVERSE.SEC.AAA.ID>
+        revIdx = ''
+        LOOP
+            REMOVE revAAAId FROM reverseList SETTING yd
+        WHILE revAAAId:yd
+            IF revAAAId THEN
+                revIdx +=1
+                aaRR_reversedAAA<1,revIdx> = revAAAId
+                aaRR_reversedAAA<2,revIdx> = ID.NEW
+            END
+        REPEAT
+    END
+*
+    RETURN
+*
+*-------------------------------------------------------------------------
+REVERSE.SEQUENCE:
+*
+
+    tempListOut = ''
+
+    LOOP
+        REMOVE oldAaaId FROM tempListIn SETTING YD
+    WHILE oldAaaId
+        INS oldAaaId BEFORE tempListOut<1,1>
+    REPEAT
+*
+    RETURN
+*
+*-------------------------------------------------------------------------
+LOAD.RR.CONTROL.RECORD:
+*
+** Store the previous sequence of reversal and replay ids as we may need
+** to back these out before processing any new RRs
+*
+    CALL F.READ("F.AA.RR.CONTROL", ID.NEW, controlRec, F.AA.RR.CONTROL, "")
+    controlRec<AA.RRC.LAST.REVERSE.ID> = controlRec<AA.RRC.REVERSE.AAA.ID>
+    IF controlRec<AA.RRC.ACCRUAL.ADJUST> AND c_arrActivityStatus["-",1,1] NE "AUTH" THEN
+        controlRec<AA.RRC.LAST.REVERSE.ID,-1> = FIELDS(controlRec<AA.RRC.ACCRUAL.ADJUST>,"-",1,1)
+    END
+    controlRec<AA.RRC.LAST.REVERSE.SEC.AAA.ID> = controlRec<AA.RRC.REVERSE.SEC.AAA.ID>
+    controlRec<AA.RRC.LAST.REPLAY.ID> = controlRec<AA.RRC.REPLAY.NEW.IDS>
+    controlRec<AA.RRC.LAST.ACCRUAL.ADJUST> = controlRec<AA.RRC.ACCRUAL.ADJUST>
+    controlRec<AA.RRC.LAST.ACCRUAL.ADJUST.TO> = controlRec<AA.RRC.ACCRUAL.ADJUST.TO>
+    controlRec<AA.RRC.LAST.PROCESS.DATE> = ''
+    controlRec<AA.RRC.LAST.PROCESS.STAGE> = ''
+    controlRec<AA.RRC.LAST.ACTIVITY> = ""
+    controlRec<AA.RRC.REPLAY.DATES.LEFT> = ''
+    controlRec<AA.RRC.REPLAY.IDS.LEFT> = ''
+    controlRec<AA.RRC.NO.AUTH> = c_arrActivityNoAuth
+    controlRec<AA.RRC.LAST.ACTIVITY.STATUS> = c_arrActivityStatus
+*
+    RETURN
+*
+*-------------------------------------------------------------------------
+BUILD.RR.CONTROL.RECORD:
+*
+** Store details of reversal and replay as a result of this AAA record
+** We probably don't need to persist this record and could keep it in
+** common
+*
+    controlRec<AA.RRC.START.DATE> = R.NEW(AA.ARR.ACT.EFFECTIVE.DATE)
+    controlRec<AA.RRC.START.STAGE> = "REPLAY"
+    controlRec<AA.RRC.REPLAY.TO.DATE> = replayDate
+    controlRec<AA.RRC.REVERSE.AAA.ID> = reverseList<1>
+    controlRec<AA.RRC.REVERSE.SEC.AAA.ID> = reverseList<2>  ;* secondary activities that will be reversed
+    controlRec<AA.RRC.REPLAY.DATE> = replayList<1>          ;* Effective date of replay activities
+    controlRec<AA.RRC.REPLAY.ID> = replayList<2>  ;* Associated Replay Ids
+    controlRec<AA.RRC.REPLAY.STAGE> = replayList<5>
+    controlRec<AA.RRC.REPLAY.REC> = replayList<6> ;* AAA replay activity record with the changed field def.
+    controlRec<AA.RRC.REPLAY.DATES.LEFT> = replayList<1>
+    controlRec<AA.RRC.REPLAY.IDS.LEFT> = replayList<2>
+    controlRec<AA.RRC.REPLAY.STAGE.LEFT> = replayList<5>
+    controlRec<AA.RRC.REPLAY.NEW.IDS> = ''        ;* clear in case of c-on-c it wil contain old ids
+    controlRec<AA.RRC.NO.AUTH> = c_arrActivityNoAuth
+*
+** If we are running a simulation add the replay list to the SIM Common
+** details
+*
+    IF aaSR_AAAMasterId MATCHES "BUILD":VM:"PROCESS" THEN   ;* Only set during Simulation
+
+        aaSR_AAAMasterId = 'PROCESS'    ;* For simulation replay, take whatever is there on the list. Dont try anything silly!
+        IF aaSR_AAAMasterRec<AA.SIMC.PLAY.TO.DATE> < TODAY  THEN
+            aaSR_AAAMasterRec<AA.SIMC.PLAY.TO.DATE> = TODAY ;* If it is RR, you cannot just stop in the middle!
+        END
+
+        aaSR_AAAMasterRec<AA.SIMC.REPLAY.DATE> = replayList<1>
+        aaSR_AAAMasterRec<AA.SIMC.REPLAY.IDS> =  replayList<2>
+        aaSR_AAAMasterRec<AA.SIMC.ACTIVITY.IDS> = replayList<3>
+        aaSR_AAAMasterRec<AA.SIMC.ACTIVITY.RECS> = replayList<4>
+
+    END
+*
+    RETURN
+*-------------------------------------------------------------------------
+CHECK.ACCRUAL.ADJUSTMENT:
+*
+** See if we need to adjust the existing accruals if so add the accrual adjustment
+** activity to the queue before doing any reversal
+*
+    property = ''
+    adjustDate = ''
+    accrueToDate = ''
+    controlRec<AA.RRC.ACCRUAL.ADJUST> = ''
+    controlRec<AA.RRC.ACCRUAL.ADJUST.TO> = ''
+    CALL AA.CHECK.ACCRUAL.ADJUST(property, adjustDate, accrueToDate)
+*
+    IF property THEN
+        LOOP
+            REMOVE propertyName FROM property SETTING YD
+            REMOVE adjustToDate FROM adjustDate SETTING YD2
+            REMOVE reAccrueDate FROM accrueToDate SETTING YD
+        WHILE propertyName
+*
+** Activity will be generated as a new activity number rather than a fixed
+** id like accrual. A fixed id could be used by but if there are multiple
+** activities at one time for the same arrangement we may need multiple adjustments
+*
+***!           adjustActivityId = R.NEW(AA.ARR.ACT.ARRANGEMENT):"-":propertyName:"-ADJUST"
+            adjustActivityId = ''
+            CALL AA.GET.ARRANGEMENT.ACTIVITY.ID("TRANS", adjustActivityId)
+            controlRec<AA.RRC.ACCRUAL.ADJUST,-1> = adjustActivityId:"-":propertyName
+            IF reversal = "FULL" THEN   ;* Means full reversal of arrangement
+                controlRec<AA.RRC.ACCRUAL.ADJUST.TO,-1> = 0 ;* No reaccrual
+            END ELSE
+                controlRec<AA.RRC.ACCRUAL.ADJUST.TO,-1> = reAccrueDate
+            END
+        REPEAT
+    END
+*
+    RETURN
+*
+END
+

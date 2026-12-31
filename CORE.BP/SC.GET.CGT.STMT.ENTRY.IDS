@@ -1,0 +1,432 @@
+* Version 3 02/06/00  GLOBUS Release No. G11.0.00 29/06/00
+*-----------------------------------------------------------------------------
+* <Rating>18</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE SC.GET.CGT.STMT.ENTRY.IDS(YAPPL,YR.NEW,YCLIENT.NOS,YSTMT.NOS)
+*-----------------------------------------------------------------------------
+* This subroutine will be called by SEC.TRADE, SECURITY.TRANSFER &
+* ENTITLEMENT. The Statement.Nos will be read from the record passed to
+* this routine and will be used to read the STMT.ENTRY record - extracting the
+* entries which relate to CGT. These details will be returned to the calling program.
+* Now supports SC.SEC.TRADE.CUST.DETAIL application.
+* INCOMING:
+* YAPPL        -  Application Name
+* YR.NEW       -  Record passed to routine
+*
+* OUTGOING:
+* YCLIENT.NOS  -  Multi-valued array of SEC.ACC.MASTERS from the STMT.ENTRY records
+*                 relating to this transaction.
+* YSTMT.NOS    -  Sub-Valued list of Base Statement.Nos (STMT.ENTRY records)
+*                 which relate to CGT transactions. (Multi-valued by Client)
+*-----------------------------------------------------------------------------
+* Modification History :
+*
+* 07/03/02 - ML0200003 - Online Update of CGT on Corporate Events
+*            New Subroutine.
+*
+* 03/05/02 - ML0200008
+*            When getting details from ENTITLEMENT use OUR.REFERENCE
+*            to get customer
+*
+* 20/05/02 - ML0200010
+*            Capture OUR.REFERENCE as well. This is used by SC.CTB.UPDATE.STMT.NOS
+*            to update the correct transaction details.
+*            Re-organised code to allow for reversals where no new tax is posted
+*            and we still need to update the transaction base on authorisation.
+*            Capture INTERCO entries as well.
+*
+* 15/07/02 - GAP 11
+*            Multiple clients on a SEC.TRADE only updates stmt.nos for first client.
+*            Jbase problems with LOCATE(....).
+*
+* 24/07/02 - ML0200104
+*            Get the correct file variable from the INTERCO processing.
+*
+* 12/09/02 - GLOBUS_EN_10001090
+*            Integration with DEV
+*
+* 01/06/04 - BG_100006720
+*            Read STMT.ENTRY.DETAIL if there is no entry founds
+*
+* 13/04/05 - CI_10029216
+*            Fatal out if MIN.SEQ and MAX.SEQ are Null or Zero.
+*
+* 09/02/06 - GLOBUS_CI_10038816
+*            CGT amount is not reversed, when the SEC.TRADE is reversed
+*
+* 09/08/07 - GLOBUS_BG_100014831 dgearing@temenos.com
+*            add sc.sec.trade.cust.detail
+*
+* 24/10/08 - GLOBUS_BG_100020539 - dgearing@temenos.com
+*            Problem with interco entries when a multi-book company is
+*            involved, supplying the mnemonic to the opf will cause a fatal
+*            error as the book won't have it's own stmt.entry file but will
+*            be using the lead company one.
+*-----------------------------------------------------------------------------
+$INSERT I_COMMON
+$INSERT I_EQUATE
+$INSERT I_F.ENTITLEMENT
+$INSERT I_F.SEC.TRADE
+$INSERT I_F.SECURITY.TRANSFER
+$INSERT I_F.STMT.ENTRY
+* ML0200010 s
+$INSERT I_F.COMPANY
+* ML0200010 e
+$INSERT I_F.SC.SEC.TRADE.CUST.DETAIL          ;* BG_100014831
+*-----------------------------------------------------------------------------
+    GOSUB INITIALISE
+
+    IF STMT.ARRAY THEN
+        GOSUB MAIN.ROUTINE    ;* Only execute if STMT.ARRAY is populated.
+        * ML0200010 s
+        IF INTERCO.ID NE '' THEN
+            GOSUB GET.INTERCO.ENTRIES   ;* get STMT.ENTRY from main company
+        END
+        * ML0200010 e
+    END
+
+    RETURN
+*
+*-----------------------------------------------------------------------------
+MAIN.ROUTINE:
+
+* Do a loop - read each record beginning with the STMT.NO.BASE in STMT.ENTRY
+    FOR STMT.CNT = MIN.SEQ TO MAX.SEQ
+        STMT.ID = STMT.NO.BASE:STMT.CNT "R%4"
+        YERR = "" ; R.STMT.ENTRY = ""
+        CALL F.READ(FN.STMT.ENTRY,STMT.ID,R.STMT.ENTRY,F.STMT.ENTRY,YERR)
+        IF YERR THEN          ;* If entries are consolidated look in the detail file
+            YERR= ''
+            CALL F.READ("F.STMT.ENTRY.DETAIL", STMT.ID, R.STMT.ENTRY, F.STMT.ENTRY.DETAIL, YERR)
+        END
+        IF YERR = "" THEN
+            * ML0200010 s
+            * remove dependency on reversal marker as we may have txns that do not have tax re-posted
+            * as they are now a capital loss. Also capture INTERCO ENTRY tax.
+            NARRATIVE = R.STMT.ENTRY<AC.STE.NARRATIVE,1>
+            IF NARRATIVE = 'WITHHELD CAPITAL GAINS TAX' OR (NARRATIVE = "INTERCO ENTRY" AND INTERCO.ID NE "") THEN
+                GOSUB PROCESS.THE.STMT.ENTRY ; *Process the stmt.entry record
+            END
+        END ELSE
+            GOSUB FATAL.ERROR
+        END
+    NEXT STMT.CNT
+
+* ML0200010 s
+* We need to process the RECHECK.LIST because the opposite entry may have a later
+* stmt.entry key
+    LOOP
+        REMOVE STMT.ID FROM RECHECK.STMT.LIST SETTING MORE.STMTS
+    WHILE STMT.ID:MORE.STMTS DO
+        YERR = "" ; R.STMT.ENTRY = ""
+        STMT.CNT = STMT.ID[4] + 0       ;* the last 4 chars, + 0 will remove the preceding zeros
+        CALL F.READ(FN.STMT.ENTRY,STMT.ID,R.STMT.ENTRY,F.STMT.ENTRY,YERR)
+        OUR.REFERENCE = R.STMT.ENTRY<AC.STE.OUR.REFERENCE>
+        CUST.NO = ''
+        GOSUB FIND.OPPOSITE.ENTRY
+        IF CUST.NO THEN
+            GOSUB UPD.WORKING.ARRAYS    ;* Update YCLIENT.NOS & YSTMT.NOS with STMT.ENTRY details
+        END
+    REPEAT
+
+    GOSUB FORMAT.YSTMT.NOS    ;* Now build YSTMT.NOS into the format we want it in
+* ML0200010 e
+* ML0200010 s
+    GOSUB CHECK.REVERSED.TXNS
+* ML0200010 e
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+FIND.OPPOSITE.ENTRY:
+*
+    IF R.STMT.ENTRY<AC.STE.AMOUNT.LCY> > 0 THEN
+        REV.SIGN.AMT = -R.STMT.ENTRY<AC.STE.AMOUNT.LCY>
+    END ELSE
+        REV.SIGN.AMT = ABS(R.STMT.ENTRY<AC.STE.AMOUNT.LCY>)
+    END
+    FIND REV.SIGN.AMT IN LCY.AMT.ARRAY SETTING FLD.POS, VAL.POS THEN
+        CUST.NO = FIELD(YCLIENT.NOS<1,FLD.POS>,".",1)
+    END
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+INITIALISE:
+
+* Initialise variables
+    YCLIENT.NOS = ''
+    YSTMT.NOS = ''
+    CLT.POS = ''
+    STMT.ARRAY = ''
+    POS.ARRAY = ''
+    LCY.AMT.ARRAY = ''
+    SORTED.POS.ARRAY = ''
+* ML0200010 s
+    REVERSED.TXN.LIST = ''
+    RECHECK.STMT.LIST = ''
+    STMT.POS = 1
+* ML0200010 e
+
+* Find out which application is being passed & assign the Statement No field to STMT.ARRAY
+    BEGIN CASE
+        CASE YAPPL = 'ENTITLEMENT'
+            STMT.ARRAY = YR.NEW<SC.ENT.STMT.NOS>
+
+        CASE YAPPL = 'SEC.TRADE'
+            STMT.ARRAY = YR.NEW<SC.SBS.STATEMENT.NOS>
+
+        CASE YAPPL = 'SECURITY.TRANSFER'
+            STMT.ARRAY = YR.NEW<SC.STR.STATEMENT.NOS>
+
+        CASE YAPPL = 'SC.SEC.TRADE.CUST.DETAIL'   ;* BG_100014831
+            STMT.ARRAY = YR.NEW<SC.STD.STATEMENT.NOS>
+
+        CASE 1
+            STMT.ARRAY = ''
+    END CASE
+
+    IF STMT.ARRAY THEN
+        STMT.NO.BASE = STMT.ARRAY<1,1>
+        SEQ.NOS = STMT.ARRAY<1,2>
+        MIN.SEQ = FIELD(SEQ.NOS,'-',1)
+        MAX.SEQ = FIELD(SEQ.NOS,'-',2)
+        IF MAX.SEQ = "" THEN
+            MAX.SEQ = MIN.SEQ
+            IF MIN.SEQ = "" THEN
+                MIN.SEQ = 1
+            END
+        END
+        * ML0200010 s
+        BEGIN CASE
+            CASE LEN(STMT.ARRAY<1,3>) = 9
+                INTERCO.ID = STMT.ARRAY<1,3>
+                INTERCO.BASE.ID = STMT.ARRAY<1,4>
+                INTERCO.SEQ.NOS = STMT.ARRAY<1,5>
+
+            CASE LEN(STMT.ARRAY<1,4>) = 9
+                INTERCO.ID = STMT.ARRAY<1,4>
+                INTERCO.BASE.ID = STMT.ARRAY<1,5>
+                INTERCO.SEQ.NOS = STMT.ARRAY<1,6>
+
+            CASE 1
+                INTERCO.ID = ''
+
+        END CASE
+        * ML0200010 e
+    END
+
+    GOSUB OPEN.FIN.FILES ; * open fin level files ; * BG_100020539
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+OPEN.FIN.FILES:
+* open fin level files ; * BG_100020539
+
+    FN.STMT.ENTRY = 'F.STMT.ENTRY'
+    F.STMT.ENTRY = ''
+    CALL OPF(FN.STMT.ENTRY,F.STMT.ENTRY)
+*
+    F.STMT.ENTRY.DETAIL = ''
+    CALL OPF("F.STMT.ENTRY.DETAIL", F.STMT.ENTRY.DETAIL)
+
+    FN.SC.REF.ACCOUNT = "F.SC.REF.ACCOUNT"
+    F.SC.REF.ACCOUNT = ""
+    CALL OPF(FN.SC.REF.ACCOUNT,F.SC.REF.ACCOUNT)
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+FATAL.ERROR:
+
+    CALL FATAL.ERROR('SC.GET.CGT.STMT.ENTRY.IDS')
+
+    RETURN
+
+*================================================================================
+UPD.WORKING.ARRAYS:
+* Update YCLIENT.NOS & YSTMT.NOS with STMT.ENTRY details
+
+    IF R.STMT.ENTRY<AC.STE.REVERSAL.MARKER> = '' THEN
+        * ML0200010 s
+        CUST.NO = CUST.NO:".":OUR.REFERENCE
+        * ML0200010 e
+        LOCATE CUST.NO IN YCLIENT.NOS<1,1> SETTING CLT.POS ELSE       ;* GAP 11
+            IF YCLIENT.NOS THEN
+                NO.CUST.NOS = DCOUNT(YCLIENT.NOS,VM)
+                CLT.POS = NO.CUST.NOS + 1
+                YCLIENT.NOS<1,CLT.POS> = CUST.NO
+            END ELSE
+                YCLIENT.NOS<1,1> = CUST.NO
+            END
+        END
+        * ML0200010 s
+        LOCATE STMT.CNT IN POS.ARRAY<CLT.POS,1> BY "AR" SETTING YPOS ELSE
+            NULL
+        END
+        POS.ARRAY = INSERT(POS.ARRAY,CLT.POS,YPOS;STMT.CNT)
+
+        YSTMT.NOS<1,CLT.POS,STMT.POS> = STMT.NO.BASE
+        IF STMT.POS NE 1 THEN
+            YSTMT.NOS<1,CLT.POS,3> = INTERCO.ID
+        END
+        * ML0200010 e
+
+        LCY.AMT.ARRAY<CLT.POS,-1> = R.STMT.ENTRY<AC.STE.AMOUNT.LCY>
+        * If no CUST.NO on SC.REF.ACCOUNT record, locate the inverse of the AMOUNT.LCY
+        * in LCY.AMT.ARRAY.
+        * ML0200010 this should not be executed as done above so removed
+
+    END ELSE
+        REVERSED.TXN.LIST<-1> = CUST.NO:".":OUR.REFERENCE
+    END
+
+    RETURN
+
+*================================================================================
+CHECK.REVERSED.TXNS:
+* new subroutine ML0200010
+* if the transaction is in the REVERSED.TXN.LIST then it may not have had tax reposted
+* and we need to know this so that the STMT.NOS field in CG.TXN.BASE can be set to null
+* so if this is the case then we'll add then we add the details to the arrays but leave
+* stmt.nos blank this will then be used by SC.CTB.UPDATE.STMT.NOS
+
+    LOOP
+        REMOVE THIS.REV.TXN FROM REVERSED.TXN.LIST SETTING MORE.REVS
+    WHILE THIS.REV.TXN:MORE.REVS DO
+        LOCATE THIS.REV.TXN IN YCLIENT.NOS<1,1> SETTING YPOS ELSE
+            YCLIENT.NOS<1,-1> = THIS.REV.TXN
+            YSTMT.NOS<1,-1> = ''
+        END
+    REPEAT
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+FORMAT.YSTMT.NOS:
+* Now build YSTMT.NOS into the format we want it in
+
+    NO.CLTS = DCOUNT(YCLIENT.NOS<1>,VM)
+* GAP 11 s
+    FOR CLT.POS = 1 TO NO.CLTS
+        * GAP 11 e
+        OLD.STMT.NOS = POS.ARRAY<CLT.POS>
+        NO.STMT.IDS = DCOUNT(OLD.STMT.NOS,VM)
+        THIS.STMT = OLD.STMT.NOS<1,1>
+
+        FOR SEQ.CNT = 2 TO NO.STMT.IDS
+            STMT.CNT = OLD.STMT.NOS<1,SEQ.CNT>
+            NO.DOTS = COUNT(THIS.STMT,".")
+            IF NO.DOTS NE 0 THEN
+                FIRST.STMT = FIELD(THIS.STMT,".",1,NO.DOTS):"."
+                THIS.STMT = FIELD(THIS.STMT,".",NO.DOTS+1)
+            END ELSE
+                FIRST.STMT = ''
+            END
+            BEGIN CASE
+                CASE COUNT(THIS.STMT,"-") = 0
+                    IF STMT.CNT = THIS.STMT + 1 THEN
+                        NEW.STMT = THIS.STMT:"-":STMT.CNT
+                    END ELSE
+                        NEW.STMT = THIS.STMT:".":STMT.CNT
+                    END
+                CASE 1
+                    IF STMT.CNT = FIELD(THIS.STMT,"-",2) + 1 THEN
+                        NEW.STMT = FIELD(THIS.STMT,"-",1):"-":STMT.CNT
+                    END ELSE
+                        NEW.STMT = THIS.STMT:".":STMT.CNT
+                    END
+            END CASE
+            THIS.STMT = FIRST.STMT:NEW.STMT
+        NEXT SEQ.CNT
+        * ML0200010 s
+        YSTMT.NOS<1,CLT.POS,STMT.POS+1> = THIS.STMT
+        * ML0200010 e
+        * GAP 11 s
+    NEXT CLT.POS
+* GAP 11 e
+    RETURN
+
+*-----------------------------------------------------------------------------
+GET.INTERCO.ENTRIES:
+* get STMT.ENTRY from main company
+
+    SAVE.COMPANY = ID.COMPANY ; * BG_100020539 s
+    CALL LOAD.COMPANY(INTERCO.ID)
+
+    GOSUB OPEN.FIN.FILES ; * open fin level files ; * BG_100020539 e
+
+    POS.ARRAY = ''
+    REVERSED.TXN.LIST = ''
+    RECHECK.STMT.LIST = ''
+    STMT.POS = 4
+
+    STMT.NO.BASE = INTERCO.BASE.ID
+    MIN.SEQ = FIELD(INTERCO.SEQ.NOS,'-',1)
+    MAX.SEQ = FIELD(INTERCO.SEQ.NOS,'-',2)
+    IF MAX.SEQ = "" THEN
+        MAX.SEQ = MIN.SEQ
+    END
+
+    GOSUB MAIN.ROUTINE
+
+    CALL LOAD.COMPANY(SAVE.COMPANY) ; * BG_100020539
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+*** <region name= PROCESS.THE.STMT.ENTRY>
+PROCESS.THE.STMT.ENTRY:
+*** <desc>Process the stmt.entry record </desc>
+
+    ACCT.NO = R.STMT.ENTRY<AC.STE.ACCOUNT.NUMBER>
+    OUR.REFERENCE = R.STMT.ENTRY<AC.STE.OUR.REFERENCE>
+    YERR = '' ; R.SC.REF.ACCOUNT = '' ; CUST.NO = ''
+* ML0200008 s
+    IF OUR.REFERENCE[1,6] = "DIARSC" THEN
+        CUST.NO = FIELD(OUR.REFERENCE,".",2)
+        * ML0200010 e
+    END ELSE
+        BEGIN CASE          ;* CI_10038816 S
+            CASE YAPPL = 'SEC.TRADE'
+                LOCATE ACCT.NO IN R.NEW(SC.SBS.CUST.ACC.NO)<1,1> SETTING POS THEN
+                    CUST.NO = R.NEW(SC.SBS.CUST.SEC.ACC)<1,POS>
+                END
+            CASE YAPPL = 'SECURITY.TRANSFER'
+                IF R.STMT.ENTRY<AC.STE.CUSTOMER.ID> EQ R.NEW(SC.STR.CUSTOMER.NO) THEN
+                    CUST.NO = R.NEW(SC.STR.SECURITY.ACC)
+                END
+            CASE YAPPL = 'SC.SEC.TRADE.CUST.DETAIL' ; * BG_100014831
+                IF R.STMT.ENTRY<AC.STE.CUSTOMER.ID> = R.NEW(SC.STD.CUST.SEC.ACC) THEN
+                    CUST.NO = R.NEW(SC.STD.CUST.SEC.ACC)
+                END
+        END CASE  ;* CI_10038816 E
+        IF CUST.NO EQ '' THEN         ;* CI_10038816 S/E
+            CALL F.READ(FN.SC.REF.ACCOUNT,ACCT.NO,R.SC.REF.ACCOUNT,F.SC.REF.ACCOUNT,YERR)
+            IF YERR = '' THEN
+                CUST.NO = R.SC.REF.ACCOUNT<1,1>
+            END
+        END       ;* CI_10038816 S/E
+    END
+* ML0200010 s
+* if no CUST.NO then look for the opposite entry in those found already
+    IF CUST.NO = '' THEN
+        GOSUB FIND.OPPOSITE.ENTRY
+    END
+* ML0200010 e
+* ML0200008 e
+* Check to see if CUST.NO already exists in array YCLIENT.NOS - if not, assign
+* CUST.NO to YCLIENT.POS in the next position.
+* ML0200010 s
+* moved into subroutine
+    IF CUST.NO THEN
+        GOSUB UPD.WORKING.ARRAYS      ;* Update YCLIENT.NOS & YSTMT.NOS with STMT.ENTRY details
+    END ELSE
+        RECHECK.STMT.LIST<-1> = STMT.ID
+    END
+* ML0200010 e
+    RETURN
+*** </region>
+
+    END

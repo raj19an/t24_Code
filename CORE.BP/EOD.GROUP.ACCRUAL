@@ -1,0 +1,270 @@
+* Version 4 02/06/00  GLOBUS Release No. 200512 09/12/05
+*-----------------------------------------------------------------------------
+* <Rating>-13</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE EOD.GROUP.ACCRUAL(DETAIL.ID)
+*
+***********************************************************************
+*
+* This end of day process rebuilds the GROUP.ACCRUAL.DETAIL file for
+* accounts which have moved during the day and end of day processing
+*
+* - ACCT.MOVED.TODAY is selected to give the list of accounts that moved
+* - Each account is checked against GROUP.ACCRUAL.PARAM to see if it
+*   matches the correct product category and currency.
+*   - If so then:
+*        EOD.GROUP.ACCRUAL routine should be called
+*   - Else:
+*        GROUP.ACCRUAL.DETAIL record should be deleted (account may have
+*        changed category)
+*
+************************************************************************
+*
+* Modifications
+* =============
+*
+* 30/03/99 - GB9900523
+*            Initial Version
+*
+* 26/07/99 - GB9900846
+*            clear outdated fields in detail record.
+*
+* 28/07/99 - GB9901002
+*            delete the detail record if the cat code is bot relevant
+*
+* 20/01/03 - EN_10001587
+*            The batch Job "B.EOD.GROUP.ACCRUAL" is split up into
+*            following three jobs:
+*
+*             1. EOD.GROUP.ACCRUAL
+*             2. EOD.GROUP.POST.ACCRUAL.
+*             3. EOD.GROUP.ACCRUAL.POST.
+*
+*             This routine is modified to be the record routine
+*             of the multithreaded job EOD.GROUP.ACCRUAL.The incoming
+*             argument is the record of the file GROUP.ACCRUAL.DETAIL.
+*
+* 25/02/05 - CI_10027567
+*          - Included processing for accounts marked for closure. ACCR.AMT
+*          - of GROUP.ACCRUAL.BAL.WRK is set to 0 and resp. GAD is deleted.
+*
+* 16/03/05 - CI_10027960
+*          - Clearing of some more fields when no amounts to accrue.
+*
+* 25/07/05 - EN_10002526
+*            Group Accrual performance, sort out previous "fix"
+* 30/09/05 - CI_10035200
+*            detail.id not detail.no
+* 11/04/08 - CI_10054687
+*            if we have gone past the cap date then rebuild, there could have been no activity
+*            on the account.
+************************************************************************
+*
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.GROUP.ACCRUAL.DETAIL
+    $INSERT I_F.GROUP.ACCRUAL.BALANCES
+    $INSERT I_F.GROUP.ACCRUAL.PARAM
+    $INSERT I_F.DATES
+    $INSERT I_BATCH.FILES
+    $INSERT I_GROUP.ACCRUAL.COM
+*
+************************************************************************
+*
+    CACHE.OFF = ""
+    R.DETAIL = "" ; ERRFLAG = ""
+    CALL F.READ(FN.GROUP.ACCRUAL.DETAIL, DETAIL.ID, R.DETAIL, F.GROUP.ACCRUAL.DETAIL, ERRFLAG)
+    IF NOT(ERRFLAG) THEN
+        GOSUB BUILD.GA
+*
+    END
+    RETURN
+
+******************************************************************************
+BUILD.GA:
+*********
+
+    GOSUB CHECK.REBUILD
+
+    PERIOD.END = R.DATES(EB.DAT.PERIOD.END)
+    YPOST.REST = '' ; ACCT.CLOSURE = ''
+    YPOST.REST = R.DETAIL<GA.DET.POSTING.RESTRICT>
+    IF YPOST.REST >= 90 THEN
+        ACCT.CLOSURE = 1
+    END
+*
+    CATEG = R.DETAIL<GA.DET.CATEGORY>
+    R.GROUP.ACCRUAL.PARAM = R$GROUP.ACCRUAL.PARAM
+    LOCATE CATEG IN R.GROUP.ACCRUAL.PARAM<GA.PAR.PRODUCT.CATEG,1> SETTING POS ELSE
+        POS = ''
+    END
+
+    IF NOT(POS) THEN
+        GOSUB DELETE.GROUP.ACCRUAL      ;* GB9901002
+        RETURN      ;* Can't find cat code
+    END
+
+    UPDATE.BAL = ""
+    NO.TYPES = DCOUNT(R.GROUP.ACCRUAL.PARAM<GA.PAR.INT.TYPE,POS>,SM)
+    FOR I = 1 TO NO.TYPES
+        ACCRUE.TO.DATE = R$GROUP.ACCRUAL.PARAM<GA.PAR.ACCRUAL.FQU,POS,I>[1,8]
+        IF ACCRUE.TO.DATE LE PERIOD.END THEN
+            IF R.GROUP.ACCRUAL.PARAM<GA.PAR.INT.TYPE,POS,I> = "ALL" THEN
+                INTEREST.TYPE = "ALL"
+            END ELSE
+                INTEREST.TYPE = R.GROUP.ACCRUAL.PARAM<GA.PAR.INT.TYPE,POS,I>
+            END
+            ACCRUE.TO.DATE = PERIOD.END
+*
+            UPDATE.BAL = 1
+            CALL GROUP.CALC.ACCRUAL(DETAIL.ID, INTEREST.TYPE, ACCRUE.TO.DATE,R.DETAIL)
+        END
+    NEXT I
+*
+    IF UPDATE.BAL THEN
+        GOSUB UPDATE.GAB
+    END
+    RETURN          ;* No accrual calculation
+
+*****************************************************************************************
+UPDATE.GAB:
+***********
+* update balances file
+*
+* multi valued fields, currency, balance key, interest type, date last updated
+*
+    NO.BALS = DCOUNT(R.DETAIL<GA.DET.GROUP.ACCR.ID>,VM)
+*
+    DEPARTMENT = R.DETAIL<GA.DET.ACCOUNT.OFFICER>
+    CATEGORY = R.DETAIL<GA.DET.CATEGORY>
+    CO.CODE = R.DETAIL<GA.DET.CO.CODE>
+*
+    FOR DV = 1 TO NO.BALS
+        GOSUB UPDATE.BAL
+    NEXT DV
+
+    IF ACCT.CLOSURE THEN
+        GOSUB DELETE.GROUP.ACCRUAL
+    END
+*
+* Clear out any unused fields , i.e. changed from DR/CR or vice versa
+*
+    IF NOT(ACCT.CLOSURE) THEN
+        NO.INT.TYPES = DCOUNT(R.DETAIL<GA.DET.INT.TYPE>,VM)
+        FOR I = 1 TO NO.INT.TYPES
+            NO.CATEG = DCOUNT(R.DETAIL<GA.DET.ACCR.CATEG,I>,SM)
+            FOR CPOS = 1 TO NO.CATEG
+                BEGIN CASE
+                CASE R.DETAIL<GA.DET.DAILY.ACCR,I,CPOS>
+                CASE R.DETAIL<GA.DET.AMT.TO.DATE,I,CPOS>
+                CASE R.DETAIL<GA.DET.FULL.ACCR,I,CPOS>
+                CASE OTHERWISE
+*
+* no amounts accrued so remove fields
+*
+                    DEL R.DETAIL<GA.DET.PROJ.AMT,I,CPOS>
+                    DEL R.DETAIL<GA.DET.PROJ.DAYS,I,CPOS>
+                    DEL R.DETAIL<GA.DET.DAILY.ACCR,I,CPOS>
+                    DEL R.DETAIL<GA.DET.ACCR.CATEG,I,CPOS>
+                    DEL R.DETAIL<GA.DET.AMT.TO.DATE,I,CPOS>
+                    DEL R.DETAIL<GA.DET.FULL.ACCR,I,CPOS>
+                    CPOS -= 1
+                    NO.CATEG -= 1
+                END CASE
+            NEXT CPOS
+        NEXT I
+*
+* write detail file
+*
+        CALL F.WRITE(FN.GROUP.ACCRUAL.DETAIL, DETAIL.ID, R.DETAIL)
+    END
+
+    RETURN
+
+****************************************************************************************
+UPDATE.BAL:
+***********
+
+    CURRENCY = R.DETAIL<GA.DET.CURRENCY,DV>
+    BALANCE.ID = R.DETAIL<GA.DET.GROUP.ACCR.ID,DV>
+    CURRENCY.MARKET = FIELD(BALANCE.ID,"-",5)
+    BALANCE.ID := "-":CO.CODE
+    BALANCE.ID := ".":SESSION.NO
+    CALL F.READ(FN.GROUP.ACCRUAL.BAL.WRK, BALANCE.ID, R.BALANCE, F.GROUP.ACCRUAL.BAL.WRK, ERRFLAG)
+*
+    IF R.BALANCE = "" THEN
+        R.BALANCE<GA.BAL.SYSTEM.ID> = R.DETAIL<GA.DET.APPLICATION>
+        R.BALANCE<GA.BAL.CO.CODE> = R.DETAIL<GA.DET.CO.CODE>
+        R.BALANCE<GA.BAL.CURRENCY> = CURRENCY
+        R.BALANCE<GA.BAL.CATEGORY> = CATEGORY
+        R.BALANCE<GA.BAL.DEPARTMENT> = DEPARTMENT
+        R.BALANCE<GA.BAL.CURRENCY.MARKET> = CURRENCY.MARKET
+    END
+*
+    INT.TYPE = R.DETAIL<GA.DET.INT.TYPE,DV>
+    IF R.DETAIL<GA.DET.LAST.ACCR.DATE,DV> = PERIOD.END THEN
+*
+* this type has been updated today
+*
+* find type or add new one to balance record
+*
+        NBV = DCOUNT(R.BALANCE<GA.BAL.ACCR.TYPE>,VM) + 1
+        LOCATE INT.TYPE IN R.BALANCE<GA.BAL.ACCR.TYPE,1> SETTING BV ELSE
+            BV = NBV
+        END
+*
+        R.BALANCE<GA.BAL.ACCR.TYPE,BV> = INT.TYPE
+*
+* process category within type
+* find category or add new one
+*
+        NO.CATS = DCOUNT(R.DETAIL<GA.DET.ACCR.CATEG,DV>,SM)
+        FOR DSV = 1 TO NO.CATS
+*
+            NBSV = DCOUNT(R.BALANCE<GA.BAL.ACCR.CAT,BV>,SM) + 1
+*
+            CAT.CODE = R.DETAIL<GA.DET.ACCR.CATEG,DV,DSV>
+            LOCATE CAT.CODE IN R.BALANCE<GA.BAL.ACCR.CAT,BV,1> SETTING BSV ELSE
+                BSV = NBSV
+            END
+*
+            R.BALANCE<GA.BAL.ACCR.CAT,BV,BSV> = CAT.CODE
+*
+* update accrual data
+*
+            R.BALANCE<GA.BAL.ACCR.AMT,BV,BSV> += R.DETAIL<GA.DET.AMT.TO.DATE,DV,DSV> - R.DETAIL<GA.DET.FULL.ACCR,DV,DSV>
+*
+        NEXT DSV
+*
+* write the balances record
+*
+        CALL F.WRITE(FN.GROUP.ACCRUAL.BAL.WRK, BALANCE.ID, R.BALANCE)
+    END
+
+    RETURN
+
+****************************************************************************************
+CHECK.REBUILD:
+**************
+
+    NO.PRDS = DCOUNT(R.DETAIL<GA.DET.END.ACCR.PRD>,VM)
+    FOR YI = 1 TO NO.PRDS
+        IF R.DETAIL<GA.DET.END.ACCR.PRD,YI> LT TODAY THEN   ;* we need to rebuild as we have passed the cap date
+            CALL F.READ("F.ACCOUNT",DETAIL.ID,R.ACCOUNT,F.ACCOUNT,ER)
+            CALL AC.BUILD.GROUP.ACCRUAL(DETAIL.ID,R.ACCOUNT,"")
+            CALL F.READ("F.GROUP.ACCRUAL.DETAIL",DETAIL.ID,R.DETAIL,F.GROUP.ACCRUAL.DETAIL,"")
+            EXIT
+        END
+    NEXT YI
+
+
+    RETURN
+
+********************
+DELETE.GROUP.ACCRUAL:
+********************
+
+    CALL F.DELETE(FN.GROUP.ACCRUAL.DETAIL,DETAIL.ID)
+    RETURN
+
+END

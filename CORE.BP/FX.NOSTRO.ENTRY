@@ -1,0 +1,781 @@
+*-----------------------------------------------------------------------------
+* <Rating>-153</Rating>
+*-----------------------------------------------------------------------------
+* Version 41 15/05/01  GLOBUS Release No. G12.0.00 29/06/01
+* Version 9.49.2 released on 07/04/90
+    SUBROUTINE FX.NOSTRO.ENTRY(NEW.ENTRIES.ARRAY,RETURN.CODE)
+*
+*                          ROUTINE TO RAISE NOSTRO AND/OR
+*                          CUSTOMER ACCOUNTING ENTRIES
+*
+*                     AUTHOR   :-    C PIUMARTA
+*                     DATE     :-    SEPT 1985
+*                     VERSION  :-    1
+*                     SPEC REF :-    FX11343
+*                                    FX01543
+*
+*
+* 15/10/92 - GB9200941
+*            Allow split value dates for buy and sell. Buy and sell dates
+*            could be input in the contract but the program would always
+*            chose the earliest. With value dated accounting split dates
+*            are balanced through suspense consequently this feature can
+*            be opened up.
+*
+* 02/12/92 - GB9201085
+*            Remove AMOUNT.FCY/LCY.DR/CR variables - not used.
+*
+* 10/05/94 - GB9400623
+*            Ensure that the exchange rate and amount FCY is cleared for
+*            local items (BEF/LUF)
+*
+* 06/10/97 - GB9500180
+*            The local equivalent amount for the last leg in the delivery
+*            was taken as the final amount left.Since now it is possible
+*            to have an unused amount this can become too much. Therefore
+*            we need to subtract the outstanding amount lcy equiv from
+*            the final result in this case to get the true amount.
+*
+* 16/10/97 - GB9701178
+*            Accounting entries for multi rate options should reflect
+*            the amounts in the DEL. fields (DEL.DATE.BUY) to
+*            (DEL.AMOUNT.SELL)
+*
+* 24/12/97 - GB9701430
+*            The file POS.TRANSACTION has been changed to POS.TRANSACTION
+*            Since this program accesses this file changes are needed to
+*            access the new file.
+*
+* 26/11/98 - GB9801476
+*            Pass the dealer desk to accounting so that any euro
+*            positions are raised to the correct desk
+*
+* 25/03/99 - GB9900479
+*            Store the customer id taking it from Account record
+*            to populate in the Entry array
+* 15/10/99 - GB9901225
+*            Split Delivery amt of revaluation type 'RB' always use BUY
+*            amt to calculate split delivery equivalent both DR and CR
+*
+* 23/09/02 - GLOBUS_EN_10001203
+*          Conversion Of all Error Messages to Error Codes
+*
+* 26/10/04 - CI_10024191
+*            Mkt.Exchange Profit is wrongly generated.
+*
+* 02/12/04 - CI_10025208
+*            Incorrect postings into Internal a/c for Mkt.exchg.profit
+*
+* 14/02/06 - BG_100010255
+*            Internal Account for Mktg.Exch.Profit is not reversed on
+*            maturity.
+*
+* 26/03/07 - BG_100013003 / BG_100014000
+*            Rating Reduction.
+*            Use the common variable C$R.LCCY for getting the local currency record.
+*
+* 04/06/07 - BG_100014062
+*            Date is not getting updated in the fields Pay / Rec Acc Posted
+*            in FOREX contract during COB processing while maturing the contract.
+*
+* 24/08/07 - CI_10051030
+*            Real entries are generated instead of Forward entries for FX FW
+*            contracts via OFS.MESSAGE.SERVICE.
+*
+* 30/11/07 - BG_100016124
+*            Adjustment in final delivery lcy amount in SE leads to
+*            imbalance in CR/DR
+*
+* 22/05/08 - CI_10055596
+*            Real entries are generated instead of Forward entries
+*            for forward value dated deals inputted during the COB (NS).
+*
+* 26/05/09 - CI_10063137
+*            Balancing entry is raised for forex option contract with multiple deliveries.
+*
+* 10/06/09 - CI_10063546
+*            Balancing entry is raised for forex option contract with multiple deliveries.
+*
+* 02/09/10 - Task 76271
+*            Change the reads to Customer to use the Customer
+*            Service api calls
+*
+* 13/12/10 - Defect 99056 / Task 117922
+*            For a multi rate option contract with SOD.MAT set to yes, when a delivery matures
+*            its corresponding forward entries are not dropped.
+*
+* 29/04/11 - Defect 125820 / Task 200910
+*            FX Imbalance in TXN.JOURNAL for deals with Market exchange profit
+*            Clean of code related to Market Exchange Profit.
+*
+*------------------------------------------------------------------------
+*
+    $INSERT I_COMMON
+    $INSERT I_FX.COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.FOREX
+    $INSERT I_F.ACCOUNT
+    $INSERT I_F.USER
+    $INSERT I_F.COMPANY
+    $INSERT I_F.POS.TRANSACTION
+    $INSERT I_F.DATES
+    $INSERT I_F.CURRENCY
+    $INSERT I_F.STMT.ENTRY
+    $INSERT I_F.SPF
+    $INSERT I_CustomerService_AccountOfficer
+    $INSERT I_BATCH.FILES
+*
+
+    GOSUB INITIALISE
+    GOSUB GET.CCY.MKT
+    GOSUB GET.CCY.FORMATS
+    NO.OF.VM = COUNT(R.NEW(FX.OUR.ACCOUNT.PAY),VM) + (R.NEW(FX.OUR.ACCOUNT.PAY) # "")
+    IF NO.OF.VM = 0 THEN
+        RETURN
+    END
+    GOSUB CHK.NEW.RECORD
+    GOSUB MAIN.PROCESS
+
+    RETURN
+
+***************
+INITIALISE:
+***************
+*
+* Check for NS CONTRACT also which should behave as online process
+    NS.CONTRACT = 0
+    FX.ID = ID.NEW[1,12]
+    CALL NS.CONTRACT.CHECK(FX.ID,NS.CONTRACT)
+*
+    DIM ACC.REC(AC.AUDIT.DATE.TIME),POS.TRAN.REC(POS.TXN.DEALER.DESK)
+
+* Store Batch information in T.JOB.NAME , in order to determine whether it has been called from
+* FX.EOD.PROCESSING or FX.SOD.PROCESSING.
+
+    T.JOB.NAME = BATCH.INFO<3>
+    FORM.FORWARD.ENTRY = 0
+    EOD = 0
+
+    IF RETURN.CODE THEN
+        IF RETURN.CODE EQ 2 AND (T.JOB.NAME EQ "FX.SOD.PROCESSING" OR T.JOB.NAME EQ "FX.EOD.PROCESSING") THEN
+            RETURN.CODE = 0
+            FORM.FORWARD.ENTRY = 1
+        END ELSE
+            D = 1
+            EOD = 1
+            DEL.LIST = RETURN.CODE<2>
+            RETURN.CODE = 0
+        END
+    END ELSE
+        EOD = 0
+        DEL.LIST = ""
+    END
+    MINUS.1 = 0
+    MINUS.1 -= 1
+    COB.MODE = R.SPF.SYSTEM<SPF.OP.MODE> EQ "B"
+
+    LOCAL.CCY = R.COMPANY(EB.COM.LOCAL.CURRENCY)
+* Call added so that split month entries will be processed in
+* the correct month.
+*
+    N.W.D = ''
+    CALL FX.CHK.SPLIT.NXT.WRK.DAY(N.W.D)
+
+    ACC.FILE = ""
+    CALL OPF("F.ACCOUNT",ACC.FILE)
+    TIME.STAMP = TIMEDATE()
+
+    RETURN
+
+***************
+GET.CCY.MKT:
+***************
+*******FIND CCY.MKT FOR DEAL
+    CCY.MKT = R.NEW(FX.CURRENCY.MARKET)
+    APPLICATION.ID = "FX"
+    CALL.TYPE = 4
+    MVMT.ID = "DEAL"
+    CCY.MKT = ""
+    TXN.CCY.MKT = R.NEW(FX.CURRENCY.MARKET)
+    RETURN.CODE = 0
+    ERROR.MESSAGE = ""
+    CALL FIND.CCY.MKT(APPLICATION.ID,CALL.TYPE,MVMT.ID,CCY.MKT,TXN.CCY.MKT,RETURN.CODE,ERROR.MESSAGE)
+    IF RETURN.CODE > 0 THEN
+        TEXT = ERROR.MESSAGE:":ERR IN CALLING FIND.CCY.MKT WITH TYPE 4 & DEAL"
+        CALL FATAL.ERROR('FX.NOSTRO.ENTRY')
+    END
+    CURRENCY.MARKET = CCY.MKT
+
+    RETURN
+
+***************
+GET.CCY.FORMATS:
+***************
+
+    IF R.NEW(FX.CURRENCY.BOUGHT) # LOCAL.CCY THEN
+        B.FCY = 1
+    END ELSE
+        B.FCY = 0
+    END
+    IF R.NEW(FX.CURRENCY.SOLD) # LOCAL.CCY THEN
+        S.FCY = 1
+    END ELSE
+        S.FCY = 0
+    END
+*
+*     Format currency amounts passed to accounting
+    ETEXT=''
+    LOCAL.FORMAT='' ;
+    ERR = '' ; R.LOCAL.CCY = ''
+    R.LOCAL.CCY = C$R.LCCY
+    LOCAL.FORMAT = R.LOCAL.CCY<EB.CUR.NO.OF.DECIMALS>
+
+    IF LOCAL.FORMAT#'' THEN
+        LOCAL.FORMAT='MD':LOCAL.FORMAT
+    END ELSE
+        LOCAL.FORMAT='MD2'
+    END
+
+    IF R.NEW(FX.CURRENCY.BOUGHT)=LCCY THEN
+        BUY.FORMAT=LOCAL.FORMAT
+    END ELSE
+        BUY.FORMAT='' ;
+        ERR = '' ; R.BUY.CCY = ''
+        CALL F.READ('F.CURRENCY',R.NEW(FX.CURRENCY.BOUGHT),R.BUY.CCY,F.CURRENCY,ERR)
+        BUY.FORMAT = R.BUY.CCY<EB.CUR.NO.OF.DECIMALS>
+
+        IF BUY.FORMAT#'' THEN
+            BUY.FORMAT='MD':BUY.FORMAT
+        END ELSE
+            BUY.FORMAT='MD2'
+        END
+
+    END
+    IF R.NEW(FX.CURRENCY.SOLD)=LCCY THEN
+        SELL.FORMAT=LOCAL.FORMAT
+    END ELSE
+        SELL.FORMAT='' ;
+        ERR = '' ; R.SELL.CCY = ''
+        CALL F.READ('F.CURRENCY',R.NEW(FX.CURRENCY.SOLD),R.SELL.CCY,F.CURRENCY,ERR)
+        SELL.FORMAT = R.SELL.CCY<EB.CUR.NO.OF.DECIMALS>
+
+        IF SELL.FORMAT#'' THEN
+            SELL.FORMAT='MD':SELL.FORMAT
+        END ELSE
+            SELL.FORMAT='MD2'
+        END
+    END
+
+    RETURN
+
+***************
+CHK.NEW.RECORD:
+***************
+
+*
+*
+    COM.PORTION = R.NEW(FX.MKTG.EXCH.PROFIT) / NO.OF.VM
+
+    BEGIN CASE
+    CASE R.NEW.LAST(1)=''
+        NEW.RECORD=1
+    CASE R.NEW(FX.RECORD.STATUS)='IHLD' OR R.NEW(FX.RECORD.STATUS)='TNAU'
+        NEW.RECORD=1
+    CASE 1
+        NEW.RECORD=0
+    END CASE
+
+    RETURN
+
+***************
+MAIN.PROCESS:
+***************
+
+    BEGIN CASE
+    CASE EOD
+        FX.TRAN = ""
+        CALL OPF("F.POS.TRANSACTION",FX.TRAN)
+        GOSUB EOD.ENTRY
+    CASE V$FUNCTION = "I"
+        GOSUB NEW.ENTRY
+    CASE V$FUNCTION = "R" OR V$FUNCTION = "D"
+        IF R.NEW(FX.PAY.ACC.POSTED)#'' OR R.NEW(FX.REC.ACC.POSTED)#'' THEN
+            GOSUB REVERSE.ENTRY
+        END         ;* else only forward entries have been generated
+
+* Frame the forward entries for the remaining deliveries that are yet to mature.
+
+    CASE FORM.FORWARD.ENTRY
+        NO.OF.VM = COUNT(R.NEW(FX.OUR.ACCOUNT.PAY),VM) + (R.NEW(FX.OUR.ACCOUNT.PAY) # "")
+        FOR DEL.NO = 1 TO NO.OF.VM
+            IF (T.JOB.NAME EQ "FX.EOD.PROCESSING" AND R.NEW(FX.DEL.DATE.BUY)<1,DEL.NO> GT R.DATES(EB.DAT.PERIOD.END)) OR ( T.JOB.NAME EQ "FX.SOD.PROCESSING" AND R.NEW(FX.DEL.DATE.BUY)<1,DEL.NO> GT TODAY ) THEN
+                ACT.REC = R.NEW(FX.OUR.ACCOUNT.REC)<1,DEL.NO>
+                GOSUB DR.OUR.ACCOUNT.REC
+                GOSUB LOAD.ENTRY
+                NEW.ENTRIES.ARRAY<E.NO,AC.STE.NARRATIVE> = "FORWARD"
+
+                ACT.PAY = R.NEW(FX.OUR.ACCOUNT.PAY)<1,DEL.NO>
+                GOSUB CR.OUR.ACCOUNT.PAY
+                GOSUB LOAD.ENTRY
+                NEW.ENTRIES.ARRAY<E.NO,AC.STE.NARRATIVE> = "FORWARD"
+            END
+        NEXT DEL.NO
+    END CASE
+
+    RETURN
+
+***************
+EOD.ENTRY:
+***************
+
+    FOR DEL.NO = 1 TO NO.OF.VM
+
+        BEF.LUF.DEAL = 0 ; BEF.LUF.EQUIV.LCY = ""
+        MATREAD POS.TRAN.REC FROM FX.TRAN,ID.NEW:DEL.NO ELSE
+            MAT POS.TRAN.REC = ''
+            ETEXT ="FX.RTN.MISS.POS.TRANSACTION.REC":FM:ID.NEW:VM:DEL.NO
+        END
+        LOCATE DEL.NO IN DEL.LIST<1,1> SETTING FOUND ELSE
+            FOUND = 0
+        END
+
+        IF FOUND THEN
+            ACT.REC = R.NEW(FX.OUR.ACCOUNT.REC)<1,DEL.NO>
+            IF ACT.REC # "UNKNOWN" AND R.NEW(FX.REC.ACC.POSTED)<1,DEL.NO> = "" THEN
+
+                GOSUB SET.REC.ACC.EOD
+
+            END
+            ACT.PAY = R.NEW(FX.OUR.ACCOUNT.PAY)<1,DEL.NO>
+            IF ACT.PAY # "UNKNOWN" AND R.NEW(FX.PAY.ACC.POSTED)<1,DEL.NO> = "" THEN
+                GOSUB SET.PAY.ACC.EOD
+
+            END
+        END
+*
+* Call routine to update BEF.LUF position
+*
+        IF BEF.LUF.DEAL THEN
+            CALL FX.BEF.LUF.POSITION(DEL.NO,BEF.LUF.EQUIV.LCY,"")
+        END
+    NEXT DEL.NO
+
+    RETURN
+*
+***************
+NEW.ENTRY:
+***************
+
+    FOR DEL.NO = 1 TO NO.OF.VM
+        IF R.OLD(FX.REC.ACC.POSTED)<1,DEL.NO>='' THEN
+            ACT.REC = R.NEW(FX.OUR.ACCOUNT.REC)<1,DEL.NO>
+            IF ACT.REC # "UNKNOWN" THEN
+                GOSUB SET.REC.ACC.NEW
+
+            END
+        END
+        IF R.OLD(FX.PAY.ACC.POSTED)<1,DEL.NO>='' THEN
+            ACT.PAY = R.NEW(FX.OUR.ACCOUNT.PAY)<1,DEL.NO>
+            IF ACT.PAY # "UNKNOWN" THEN
+                GOSUB SET.PAY.ACC.NEW
+            END
+        END
+        
+    NEXT DEL.NO
+
+    RETURN
+*
+***************
+REVERSE.ENTRY:
+***************
+
+    D = 1
+    FOR DEL.NO = 1 TO NO.OF.VM
+*
+        GOSUB DR.OUR.ACCOUNT.REC
+        AMOUNT.LCY = AMOUNT.LCY * MINUS.1
+        IF B.FCY THEN
+            AMOUNT.FCY = AMOUNT.FCY * MINUS.1
+        END
+        IF R.NEW(FX.OUR.ACCOUNT.REC)<1,DEL.NO> # "UNKNOWN" THEN
+            GOSUB LOAD.ENTRY
+        END
+*
+        GOSUB CR.OUR.ACCOUNT.PAY
+        AMOUNT.LCY = AMOUNT.LCY * MINUS.1
+        IF S.FCY THEN
+            AMOUNT.FCY = AMOUNT.FCY * MINUS.1
+        END
+        IF R.NEW(FX.OUR.ACCOUNT.PAY)<1,DEL.NO> # "UNKNOWN" THEN
+            GOSUB LOAD.ENTRY
+        END
+*
+        NEXT DEL.NO
+*
+    RETURN
+*
+***************
+DR.OUR.ACCOUNT.REC:
+* Create entry for buy amount
+****************
+
+    ACCOUNT.NUMBER = R.NEW(FX.OUR.ACCOUNT.REC)<1,DEL.NO>
+    GOSUB READ.ACCOUNT.RECORD
+    AMOUNT.LCY=R.NEW(FX.BUY.LCY.EQUIV)  ;* local equivalent taken from contract...
+    IF R.NEW(FX.CURRENCY.BOUGHT)=LCCY THEN
+        XRATE=''
+    END ELSE        ;* ...and rate calculated from it...
+        AMT.1=R.NEW(FX.AMOUNT.BOUGHT) ; AMT.2=AMOUNT.LCY
+        CCY.1=R.NEW(FX.CURRENCY.BOUGHT) ; CCY.2=LCCY
+        XRATE='' ; GOSUB CALL.EXCHRATE
+    END
+    BEGIN CASE      ;* ...BUT slightly more complicated for options/split deliveries...
+    CASE R.NEW(FX.OPTION.TYPE) = "MULTI.RATE"
+        AMOUNT.LCY = R.NEW(FX.DEL.LCY.AMT)<1,DEL.NO>
+        IF R.NEW(FX.CURRENCY.BOUGHT)=LCCY THEN
+            XRATE=''
+        END ELSE    ;* ...and rate calculated from it...
+            AMT.1=R.NEW(FX.DEL.AMOUNT.BUY)<1,DEL.NO> ; AMT.2=AMOUNT.LCY
+            CCY.1=R.NEW(FX.CURRENCY.BOUGHT) ; CCY.2=LCCY
+            XRATE='' ; GOSUB CALL.EXCHRATE
+        END
+        AMOUNT.LCY = AMOUNT.LCY * (-1)
+    CASE NO.OF.VM=1
+    CASE R.NEW(FX.CURRENCY.BOUGHT)=LCCY
+        AMOUNT.LCY=R.NEW(FX.DEL.AMOUNT.BUY)<1,DEL.NO>*(-1)
+    CASE 1          ;* ...in which case contract equivalent must be apportioned (although the same overall rate applies)
+        CONTRACT.AMOUNT=R.NEW(FX.AMOUNT.BOUGHT)
+        DELIVERY.AMOUNTS=R.NEW(FX.DEL.AMOUNT.BUY)
+        GOSUB LCY.DELIVERY.EQUIVALENTS
+    END CASE
+    TRANSACTION.CODE = "307"
+    THEIR.REFERENCE = R.NEW(FX.SWIFT.COMMON.REF)
+    PL.CATEGORY = ""
+    CUSTOMER.ID = ""
+    VALUE.DATE = R.NEW(FX.DEL.DATE.BUY)<1,DEL.NO> ;* For entry
+*
+* Allow for LUF account with BEF deal.
+*
+    IF R.NEW(FX.CURRENCY.BOUGHT) = 'BEF' AND ACC.REC(AC.CURRENCY) = 'LUF' THEN
+        CURRENCY = 'LUF'
+        BEF.LUF.DEAL = 1
+        BEF.LUF.EQUIV.LCY = AMOUNT.LCY
+    END ELSE
+        CURRENCY = R.NEW(FX.CURRENCY.BOUGHT)
+    END
+    IF B.FCY THEN
+        AMOUNT.FCY = 0
+        AMOUNT.FCY -= R.NEW(FX.DEL.AMOUNT.BUY)<1,DEL.NO>
+    END ELSE
+        AMOUNT.FCY=''
+    END
+    EXCHANGE.RATE = XRATE
+* TO MOVE OVERRIDES TO STMT.ENTRY -------------*
+    OVERRIDE.MESSAGE = LOCAL5<1>
+
+
+    RETURN
+*
+***************
+CR.OUR.ACCOUNT.PAY:
+* Create entry for sell amount
+****************
+
+    ACCOUNT.NUMBER = R.NEW(FX.OUR.ACCOUNT.PAY)<1,DEL.NO>
+    GOSUB READ.ACCOUNT.RECORD
+    AMOUNT.LCY=R.NEW(FX.SEL.LCY.EQUIV)  ;* local equivalent taken from contract...
+    IF R.NEW(FX.CURRENCY.SOLD)=LCCY THEN
+        XRATE=''
+    END ELSE        ;* ...and rate calculated from it...
+        AMT.1=AMOUNT.LCY ; AMT.2=R.NEW(FX.AMOUNT.SOLD)
+        CCY.1=LCCY ; CCY.2=R.NEW(FX.CURRENCY.SOLD)
+        XRATE='' ; GOSUB CALL.EXCHRATE
+    END
+    BEGIN CASE      ;* ...BUT slightly more complicated for options/split deliveries...
+    CASE R.NEW(FX.OPTION.TYPE) = "MULTI.RATE"
+        AMOUNT.LCY = R.NEW(FX.DEL.LCY.AMT)<1,DEL.NO>
+        IF R.NEW(FX.CURRENCY.SOLD)=LCCY THEN
+            XRATE=''
+        END ELSE    ;* ...and rate calculated from it...
+            AMT.1=R.NEW(FX.DEL.AMOUNT.SELL)<1,DEL.NO> ; AMT.2=AMOUNT.LCY
+            CCY.1=R.NEW(FX.CURRENCY.SOLD) ; CCY.2=LCCY
+            XRATE='' ; GOSUB CALL.EXCHRATE
+        END
+    CASE NO.OF.VM=1
+    CASE R.NEW(FX.CURRENCY.SOLD)=LCCY
+        AMOUNT.LCY=R.NEW(FX.DEL.AMOUNT.SELL)<1,DEL.NO>
+    CASE 1          ;* ...in which case contract equivalent must be apportioned (although the same overall rate applies)
+        CONTRACT.AMOUNT=R.NEW(FX.AMOUNT.SOLD)
+        DELIVERY.AMOUNTS=R.NEW(FX.DEL.AMOUNT.SELL)
+
+        IF R.NEW(FX.REVALUATION.TYPE) EQ 'RB' THEN
+            CONTRACT.AMOUNT=R.NEW(FX.AMOUNT.BOUGHT)
+            DELIVERY.AMOUNTS=R.NEW(FX.DEL.AMOUNT.BUY)
+        END
+
+        GOSUB LCY.DELIVERY.EQUIVALENTS
+    END CASE
+    TRANSACTION.CODE = "306"
+    THEIR.REFERENCE = R.NEW(FX.SWIFT.COMMON.REF)
+    PL.CATEGORY = ""
+    CUSTOMER.ID = ""
+    VALUE.DATE = R.NEW(FX.DEL.DATE.SELL)<1,DEL.NO>
+*
+*  Allow for LUF account with BEF deal.
+*
+    IF R.NEW(FX.CURRENCY.SOLD) EQ 'BEF' AND ACC.REC(AC.CURRENCY) = 'LUF' THEN
+        CURRENCY = 'LUF'
+        BEF.LUF.DEAL = 1
+        BEF.LUF.EQUIV.LCY = AMOUNT.LCY
+    END ELSE
+        CURRENCY = R.NEW(FX.CURRENCY.SOLD)
+    END
+    IF S.FCY THEN
+        AMOUNT.FCY = R.NEW(FX.DEL.AMOUNT.SELL)<1,DEL.NO>
+    END ELSE
+        AMOUNT.FCY=''
+    END
+    EXCHANGE.RATE= XRATE
+    OVERRIDE.MESSAGE = LOCAL5<2>
+
+    RETURN
+*
+***************
+
+CALL.EXCHRATE:
+***************
+
+    B.CCY =""
+    DIFF =""
+    LCY.AMT = ""
+    EX.RC = ""
+    CALL EXCHRATE(CCY.MKT,CCY.1,AMT.1,
+    CCY.2,AMT.2,B.CCY,XRATE,DIFF,LCY.AMT,EX.RC)
+    XRATE=ABS(XRATE)
+    IF EX.RC<1> # "" THEN
+        RETURN.CODE = EX.RC<1>
+        E = ETEXT
+        GOTO PROGRAM.ABORT
+    END
+
+    RETURN
+*
+***************
+LOAD.ENTRY:
+***************
+*
+*                     LOAD GENERATED ENTRIES INTO ENTRIES ARRAY
+*
+* Determine if the entry should be forward or real based on the earliest
+* value date of the buy & sell.
+* DEL.NO = the current delivery number (buy/sell pair) being processed.
+*
+    BUY.DATE = R.NEW(FX.DEL.DATE.BUY)<1,DEL.NO>   ;* For entry
+    SELL.DATE = R.NEW(FX.DEL.DATE.SELL)<1,DEL.NO> ;* For entry
+    IF NOT(BUY.DATE) THEN
+        BUY.DATE = TODAY      ;* Default
+    END
+    IF NOT(SELL.DATE) THEN
+        SELL.DATE = TODAY     ;* Default
+    END
+*
+    IF BUY.DATE <= SELL.DATE THEN
+        EARLIEST.DATE = BUY.DATE
+    END
+    IF SELL.DATE <= BUY.DATE THEN
+        EARLIEST.DATE = SELL.DATE
+    END
+*
+    CUSTOMER.ID = ACC.REC(AC.CUSTOMER)
+    NO.E = COUNT(NEW.ENTRIES.ARRAY,FM) + (NEW.ENTRIES.ARRAY # "")
+    E.NO = NO.E + 1
+    NEW.ENTRIES.ARRAY<E.NO,AC.STE.ACCOUNT.NUMBER> = ACCOUNT.NUMBER
+    NEW.ENTRIES.ARRAY<E.NO,AC.STE.COMPANY.CODE> = ID.COMPANY
+    NEW.ENTRIES.ARRAY<E.NO,AC.STE.AMOUNT.LCY>=OCONV(ICONV(AMOUNT.LCY,LOCAL.FORMAT),LOCAL.FORMAT)
+    NEW.ENTRIES.ARRAY<E.NO,AC.STE.TRANSACTION.CODE> = TRANSACTION.CODE
+    NEW.ENTRIES.ARRAY<E.NO,AC.STE.THEIR.REFERENCE> = THEIR.REFERENCE
+    NEW.ENTRIES.ARRAY<E.NO,AC.STE.PL.CATEGORY> = PL.CATEGORY
+    NEW.ENTRIES.ARRAY<E.NO,AC.STE.CUSTOMER.ID> = CUSTOMER.ID
+    NEW.ENTRIES.ARRAY<E.NO,AC.STE.ACCOUNT.OFFICER>=ACCOUNT.OFFICER
+    NEW.ENTRIES.ARRAY<E.NO,AC.STE.PRODUCT.CATEGORY>=PRODUCT.CATEGORY
+    NEW.ENTRIES.ARRAY<E.NO,AC.STE.DEALER.DESK> = R.NEW(FX.DEALER.DESK)
+*
+    IF VALUE.DATE THEN
+        NEW.ENTRIES.ARRAY<E.NO,AC.STE.VALUE.DATE> = VALUE.DATE
+    END ELSE
+        NEW.ENTRIES.ARRAY<E.NO,AC.STE.VALUE.DATE> = TODAY
+    END
+*
+* If the earliest date of the pair is GE the next working day / split
+* month end then BOTH entries are forward. Flag the NARRATIVE as forward
+* so that FX.CALL.ACCOUNTING will raise forward entries and not stmt
+* entries.
+*
+    IF NOT(COB.MODE) OR NS.CONTRACT THEN          ;*CI_10024191 S
+        IF EARLIEST.DATE GT TODAY THEN  ;* BG_100010255 S_E
+            NEW.ENTRIES.ARRAY<E.NO,AC.STE.NARRATIVE> = "FORWARD"
+        END
+    END   ;* CI_10024191 E
+*
+    NEW.ENTRIES.ARRAY<E.NO,AC.STE.CURRENCY> = CURRENCY
+    IF CURRENCY NE LCCY THEN  ;* Only if foreign
+        IF CURRENCY=R.NEW(FX.CURRENCY.BOUGHT) OR (CURRENCY = "LUF" AND R.NEW(FX.CURRENCY.BOUGHT) = "BEF") THEN
+            NEW.ENTRIES.ARRAY<E.NO,AC.STE.AMOUNT.FCY>=OCONV(ICONV(AMOUNT.FCY,BUY.FORMAT),BUY.FORMAT)
+        END ELSE
+            NEW.ENTRIES.ARRAY<E.NO,AC.STE.AMOUNT.FCY>=OCONV(ICONV(AMOUNT.FCY,SELL.FORMAT),SELL.FORMAT)
+        END
+        IF EXCHANGE.RATE#'' THEN
+            EXCHANGE.RATE=EXCHANGE.RATE*1
+        END
+        NEW.ENTRIES.ARRAY<E.NO,AC.STE.EXCHANGE.RATE> = EXCHANGE.RATE
+    END
+    NEW.ENTRIES.ARRAY<E.NO,AC.STE.POSITION.TYPE> = ACC.REC(AC.POSITION.TYPE)
+    NEW.ENTRIES.ARRAY<E.NO,AC.STE.OUR.REFERENCE> =ID.NEW
+    NEW.ENTRIES.ARRAY<E.NO,AC.STE.CURRENCY.MARKET> = CURRENCY.MARKET
+    NEW.ENTRIES.ARRAY<E.NO,AC.STE.DEPARTMENT.CODE> = R.USER<EB.USE.DEPARTMENT.CODE>
+    NEW.ENTRIES.ARRAY<E.NO,AC.STE.TRANS.REFERENCE> = ID.NEW
+    NEW.ENTRIES.ARRAY<E.NO,AC.STE.SYSTEM.ID> = "FX"
+    NEW.ENTRIES.ARRAY<E.NO,AC.STE.BOOKING.DATE> = TODAY
+    CONVERT VM TO SM IN OVERRIDE.MESSAGE
+    NEW.ENTRIES.ARRAY<E.NO,AC.STE.OVERRIDE> = OVERRIDE.MESSAGE
+    NEW.ENTRIES.ARRAY<E.NO,AC.STE.SUPPRESS.POSITION> = "Y"  ;* FX does its own positions
+    NEW.ENTRIES.ARRAY<E.NO,AC.STE.COUNTERPARTY> = R.NEW(FX.COUNTERPARTY)
+*
+    RETURN
+*
+***************
+READ.ACCOUNT.RECORD:
+***************
+
+    MAT ACC.REC="" ; ETEXT=""
+    CALL F.MATREAD("F.ACCOUNT",ACCOUNT.NUMBER,MAT ACC.REC,AC.AUDIT.DATE.TIME,ACC.FILE,ETEXT)
+    IF ETEXT THEN
+        IF ACCOUNT.NUMBER MATCHES '0N' THEN       ;* 18/05/87
+            MAT ACC.REC = ""
+            RETURN.CODE = -1
+            ETEXT ="FX.RTN.AC.REC.MISS":FM:ACCOUNT.NUMBER
+        END ELSE
+* Next six lines inserted to temporary overcome problem
+* with new internal accounts and accounting call.
+            ACC.REC(AC.CO.CODE) = ID.COMPANY
+            ACC.REC(AC.CATEGORY) = ACCOUNT.NUMBER[4,5]
+            ACC.REC(AC.CURRENCY) = ACCOUNT.NUMBER[1,3]
+            ACC.REC(AC.POSITION.TYPE) = "TR"
+            ACC.REC(AC.CURRENCY.MARKET) = CURRENCY.MARKET
+        END
+    END
+    PRODUCT.CATEGORY=ACC.REC(AC.CATEGORY)
+    ACCOUNT.OFFICER=ACC.REC(AC.ACCOUNT.OFFICER)
+    BEGIN CASE
+    CASE ACCOUNT.OFFICER#''
+    CASE ACCOUNT.NUMBER MATCHES '0N'
+        ACCOUNT.CUSTOMER=''
+        CALL DBR('ACCOUNT':FM:AC.CUSTOMER:FM:'.A',ACCOUNT.NUMBER,ACCOUNT.CUSTOMER)
+        customerKey = ACCOUNT.CUSTOMER
+        customerAccountOfficer = ''
+        CALL CustomerService.getAccountOfficer(customerKey,customerAccountOfficer)
+        ACCOUNT.OFFICER = customerAccountOfficer<AccountOfficer.accountOfficer>
+    CASE 1
+        ACCOUNT.OFFICER=R.USER<EB.USE.DEPARTMENT.CODE>
+    END CASE
+
+    RETURN
+*
+**************************
+LCY.DELIVERY.EQUIVALENTS:
+**************************
+*
+* Removed the condition for adjusting final delivery lcy amount
+*
+*
+* If one of the currency involved in the contract is local currency then the
+* delivery amount is taken directly from the contract and the accounting entries are
+* raised.
+*
+
+    IF (R.NEW(FX.CURRENCY.BOUGHT) = LCCY OR R.NEW(FX.CURRENCY.SOLD) = LCCY) THEN
+        IF AMOUNT.LCY < 0 THEN          ;* to raise debit entries
+            IF R.NEW(FX.CURRENCY.BOUGHT) = LCCY THEN
+                AMOUNT.LCY = R.NEW(FX.DEL.AMOUNT.BUY)<1,DEL.NO>*(-1)
+            END ELSE
+                AMOUNT.LCY = R.NEW(FX.DEL.AMOUNT.SELL)<1,DEL.NO>*(-1)
+            END
+        END ELSE    ;* to raise credit entries.
+            IF R.NEW(FX.CURRENCY.BOUGHT) = LCCY THEN
+                AMOUNT.LCY = R.NEW(FX.DEL.AMOUNT.BUY)<1,DEL.NO>
+            END ELSE
+                AMOUNT.LCY = R.NEW(FX.DEL.AMOUNT.SELL)<1,DEL.NO>
+            END
+        END
+    END ELSE
+        DELIVERY.EQUIV=AMOUNT.LCY*DELIVERY.AMOUNTS<1,DEL.NO>/CONTRACT.AMOUNT    ;* correctly signed...
+        DELIVERY.EQUIV=OCONV(ICONV(DELIVERY.EQUIV,LOCAL.FORMAT),LOCAL.FORMAT)   ;* ...and rounded
+        AMOUNT.LCY=DELIVERY.EQUIV       ;* equivalent apportioned in direct ratio...
+    END
+*
+    RETURN
+*
+***************
+SET.REC.ACC.NEW:
+***************
+
+    GOSUB DR.OUR.ACCOUNT.REC
+    GOSUB LOAD.ENTRY          ;* And determine EARLIEST.DATE
+    IF EARLIEST.DATE LE TODAY THEN      ;* BG_100010255 S_E
+        R.NEW(FX.REC.ACC.POSTED)<1,DEL.NO>=TIME.STAMP
+        IF ID.COMPANY[1,2] = 'BE' OR ID.COMPANY[1,2] = 'LU' THEN
+            CALL F.WRITE('F.FX.SETL.TODAY',ID.NEW,'')
+        END
+    END ELSE
+        R.NEW(FX.REC.ACC.POSTED)<1,DEL.NO> = ""
+    END
+
+    RETURN
+
+***************
+SET.PAY.ACC.NEW:
+***************
+
+    GOSUB CR.OUR.ACCOUNT.PAY
+    GOSUB LOAD.ENTRY          ;* And determine EARLIEST.DATE
+    IF EARLIEST.DATE LE TODAY THEN      ;* BG_100010255 S_E
+        R.NEW(FX.PAY.ACC.POSTED)<1,DEL.NO>=TIME.STAMP
+    END ELSE
+        R.NEW(FX.PAY.ACC.POSTED)<1,DEL.NO> = ""
+    END
+
+    RETURN
+
+***************
+SET.PAY.ACC.EOD:
+***************
+
+    GOSUB CR.OUR.ACCOUNT.PAY
+    GOSUB LOAD.ENTRY
+    R.NEW(FX.PAY.ACC.POSTED)<1,DEL.NO> = TIME.STAMP
+
+    RETURN
+
+***************
+SET.REC.ACC.EOD:
+***************
+
+    GOSUB DR.OUR.ACCOUNT.REC
+    GOSUB LOAD.ENTRY
+    R.NEW(FX.REC.ACC.POSTED)<1,DEL.NO> = TIME.STAMP
+    IF ID.COMPANY[1,2] = 'BE' OR ID.COMPANY[1,2] = 'LU' THEN
+        CALL F.WRITE('F.FX.SETL.TODAY',ID.NEW,'')
+    END
+
+    RETURN
+
+***************
+PROGRAM.ABORT:
+***************
+
+    RETURN TO PROGRAM.ABORT
+*
+*------------------------------------------------------------------------
+END
+***************
+

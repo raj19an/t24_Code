@@ -1,0 +1,260 @@
+*-----------------------------------------------------------------------------
+* <Rating>-84</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE SC.SAFE.ADV.ACC.SELECT(FEE.TYPE,ACCOUNT.OFFICER,REQUIRED.SAM.LIST,SAM.POST.QUERY,ON.ERROR)
+*-----------------------------------------------------------------------------
+*** <region name= Program Description>
+*** <desc>Program Description </desc>
+* 28/04/04 - EN_10002247
+*
+* This routine is the common Select routine for both the on-line service jobs
+* SC.SAFE.FEES.CREATE/SC.ADV.FEES.CREATE and the COB posting jobs SC.SAFEKEEP.ACC/
+* SC.SAFE.FEES.ACC.
+*
+* Incoming: FEE.TYPE          SAFE or ADV
+*           ACCOUNT.OFFICER   Online service only. Key or 'ALL'
+*           REQUIRED.SAM.LIST Online service only. MV list of portfolio keys or ALL
+*                                                  (Not supplied where ACCOUNT.OFFICER is ALL)
+*
+* Outgoing: SAM.POST.QUERY    Select command built by DAS (avoids passing around tens of
+*                             thousands of portfolio keys in a dynamic array)
+*           ON.ERROR          Error text
+*
+*** </region>
+*----------------------------------------------------------------
+*** <region name= Modification History>
+*** <desc>Modification History </desc>
+* Modification Log
+
+* 07/07/04 - GLOBUS_BG_100006917
+*            Fees gets posted even when company post is set to NO.
+*
+* 02/12/04 - GLOBUS_CI_10025175
+*            Posting problem
+*
+* 08/03/05 - CI_10028032
+*            Variable POST.CHARGES is not carried over to
+*            SC.SAFEKEEEP.ACC during manual posting. Hence
+*            new insert file included.
+* 16/04/05 - CI_10029309
+*            SAFECUSTODY commisions are posted during EOM.
+* 29/07/05 - CI_10032872
+*            POST.CHARGES flag in SAFEKEEP.HOLDING to be handled differently.
+* 11/04/06 - CI_10040460
+*            AND missing in JQL statement.
+*
+* 01/06/06 - CI_10041548
+*            Problem in posting of fees when running multiple agents.
+*
+* 31/07/06 - BG_100011786
+*            SAFECUSTODY.VALUES file to be read with EB.READ.PARAMETER
+*
+* 02/10/06 - GLOBUS_BG_100012148
+*            Allow for systems with no fees setup. R.SCV now in common.
+*
+* 27/12/07 - GLOBUS_EN_10003565 - dgearing@temenos.com
+*            remove unused commons as they both have the same
+*            variable declared in them but are not required here.
+*
+* 01/05/09 - GLOBUS_CI_10062563 - dadkinson@temenos.com
+*            HD0915053 - DBCH
+*            Cache size exceeded when posting fees.
+*            Convert to use DAS and to cater for calls from online service.
+*
+* 29/10/09 - 6828 - dgearing@temenos.com
+*            The COB posting jobs now run in two batches.
+*            If daily accrual is set then posting should happen in
+*            sc.sys.end.of.day, if not then posting happens in
+*            sc.batch.start. 
+*
+* 23/11/09 - 8280: Code to be migrated to RTC (SC code) - dadkinson@temenos.com
+*            Included only for recompilation due to Common change
+*** </region>
+*------------------------------------------------------------------------------
+*** <region name= Inserts>
+*** <desc>Inserts </desc>
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.SAFECUSTODY.VALUES
+    $INSERT I_F.SC.ADV.FEES.POST
+    $INSERT I_SC.CHG.FEES.COMMON        ;* CI_10028032
+    $INSERT I_DAS.COMMON
+    $INSERT I_DAS.SAFEKEEP.HOLDING
+    $INSERT I_DAS.SC.ADVISORY.CHG
+    $INSERT I_BATCH.FILES
+*** </region>
+
+*----------------------------------------------------------------
+*** <region name= main process>
+*** <desc>main process </desc>
+
+    GOSUB CHECK.INPUT.PARAMETERS
+
+    IF NOT(ON.ERROR) THEN
+        GOSUB SELECT.FEE.TYPE
+        LOCATE SCV.FEE.TYPE IN R.SCV<SC.SCV.CHARGE.TYPE,1> SETTING POS THEN     ;* BG_100012148
+            GOSUB COMMON.PROCESS
+        END         ;* BG_100012148
+    END
+
+    RETURN
+*** </region>
+
+*----------------------------------------------------------------
+*** <region name= CHECK.INPUT.PARAMETERS>
+*** <desc>CHECK.INPUT.PARAMETERS </desc>
+CHECK.INPUT.PARAMETERS:
+
+    ON.ERROR = ''
+    IF FEE.TYPE NE 'SAFE' AND FEE.TYPE NE 'ADV' THEN
+        ON.ERROR = 'FEE.TYPE should be either SAFE or ADV'
+    END
+
+    RETURN
+
+*** </region>
+
+*----------------------------------------------------------------
+*** <region name= SELECT.FEE.TYPE>
+*** <desc>SELECT.FEE.TYPE </desc>
+SELECT.FEE.TYPE:
+
+    IF FEE.TYPE EQ 'SAFE' THEN
+        SCV.FEE.TYPE = 'SC'   ;* BG_100012148
+        DAS.TABLE.NAME = 'SAFEKEEP.HOLDING'
+    END ELSE
+        SCV.FEE.TYPE = 'IC'   ;* BG_100012148
+        DAS.TABLE.NAME = 'SC.ADVISORY.CHG'
+    END
+
+    RETURN
+
+*** </region>
+
+*----------------------------------------------------------------
+*** <region name= COMMON.PROCESS>
+*** <desc>COMMON.PROCESS </desc>
+COMMON.PROCESS:
+
+    DAILY.ACCRUAL = @FALSE ; * is daily accrual setup for this fee type?
+    LOCATE SCV.FEE.TYPE IN R.SCV<SC.SCV.CHARGE.TYPE,1> SETTING SC.POS THEN  ; * BG_100012148
+        DAILY.ACCRUAL = (R.SCV<SC.SCV.PERFORM.ACCRUAL,SC.POS> = "DAILY") ; * Determine if daily accrual run for this fee type
+        IF NOT(POST.CHARGES) THEN
+            POST.CHARGES = R.SCV<SC.SCV.POST.CHARGES,SC.POS>
+            COMPANY.POST = R.SCV<SC.SCV.COMPANY.POST,SC.POS>
+        END
+    END
+
+    dasMode = dasReturnQuery ;* We'll just build a Select statement to pass to BATCH.BUILD.LIST
+    BATCH.NAME = BATCH.INFO<1> ; * what batch are we running?
+    THE.JOB.NAME = BATCH.INFO<3> ; * what job are we running
+    THE.ARGS = ''
+    SAM.LIST = ''
+
+    BEGIN CASE
+        CASE THE.JOB.NAME = 'SC.SAFE.FEES.CREATE' OR THE.JOB.NAME = 'SC.ADV.FEES.CREATE' ;* Online service
+            GOSUB SETUP.FOR.ONLINE.SERVICE ;* Pre-processing for DAS for Online Services
+
+        CASE INDEX(BATCH.INFO<1>,'SC.SYS.END.OF.DAY',1) AND DAILY.ACCRUAL
+            * we're in the COB and it's sc.sys.end.of.day & daily accrual is set
+            * so we want to do the fee posting now
+            GOSUB SETUP.FOR.COB ; *Pre-processing for DAS for COB jobs
+
+        CASE INDEX(BATCH.INFO<1>,'SC.BATCH.START',1) AND NOT(DAILY.ACCRUAL)
+            * we're in the COB and it's sc.batch.start & daily accrual is NOT set
+            * so we want to do the fee posting now
+            GOSUB SETUP.FOR.COB ; *Pre-processing for DAS for COB jobs
+
+        CASE 1
+            * we're in the cob but we don't want to post now as this is the
+            * either sc.sys.end.of.day and daily accruals is not set
+            * or it's sc.batch.start and daily accruals is set
+
+    END CASE
+
+    IF SAM.LIST NE "" THEN ;
+* only if one of the above cases built a select statement should we do this
+	    DAS.TABLE.SUFFIX  = "" ;* Live charge records
+	    CALL DAS(DAS.TABLE.NAME, SAM.LIST, THE.ARGS, DAS.TABLE.SUFFIX)
+	    IF E THEN
+	        SAM.LIST = ""
+	    END
+    END
+
+    SAM.POST.QUERY = SAM.LIST ;* Returned argument. Will be passed to BATCH.BUILD.LIST.
+
+    RETURN
+
+*** </region>
+
+*-----------------------------------------------------------------------------
+*** <region name= SETUP.FOR.ONLINE.SERVICE>
+SETUP.FOR.ONLINE.SERVICE:
+*** <desc>Pre-processing for DAS for Online Service </desc>
+
+    IF ACCOUNT.OFFICER = 'ALL' THEN
+        * User cannot specify portfolio(s) where we're processing ALL Account Officers
+        IF FEE.TYPE = 'SAFE' THEN
+            SAM.LIST = dasSafekeepHoldingCalculatedAllOfficersAllPortfolios
+        END ELSE
+            SAM.LIST = dasScAdvisoryChgCalculatedAllOfficersAllPortfolios
+        END
+    END ELSE
+        * We're processing a single Account Officer
+        IF REQUIRED.SAM.LIST = 'ALL' OR REQUIRED.SAM.LIST = '' THEN
+            * User wants to process all Portfolios for this Account Officer
+            IF FEE.TYPE = 'SAFE' THEN
+                SAM.LIST = dasSafekeepHoldingCalculatedForOfficerAllPortfolios
+            END ELSE
+                SAM.LIST = dasScAdvisoryChgCalculatedForOfficerAllPortfolios
+            END
+            THE.ARGS = ACCOUNT.OFFICER
+        END ELSE
+            * User wants to process specific Portfolios for this Account Officer
+            IF FEE.TYPE = 'SAFE' THEN
+                SAM.LIST = dasSafekeepHoldingCalculatedForOfficerForPortfolios
+            END ELSE
+                SAM.LIST = dasScAdvisoryChgCalculatedForOfficerForPortfolios
+            END
+            THE.ARGS = ACCOUNT.OFFICER
+            THE.ARGS<2> = REQUIRED.SAM.LIST
+        END
+    END
+
+    POST.CHARGES = "Y"
+
+    RETURN
+
+*** </region>
+
+*-----------------------------------------------------------------------------
+*** <region name= SETUP.FOR.COB>
+SETUP.FOR.COB:
+*** <desc>Pre-processing for DAS for COB jobs </desc>
+
+    IF COMPANY.POST[1,1] = 'Y' THEN
+        * We need to post all calculated fee records, regardless of Account Officer
+        IF FEE.TYPE = 'SAFE' THEN
+            SAM.LIST = dasSafekeepHoldingCalculatedAllOfficersAllPortfolios
+        END ELSE
+            SAM.LIST = dasScAdvisoryChgCalculatedAllOfficersAllPortfolios
+        END
+    END ELSE
+        * We must only post all fee records which have been flagged for posting
+        * via the earlier running of the on-line service job SC.SAFE/ADV.FEES.CREATE
+        IF FEE.TYPE = 'SAFE' THEN
+            SAM.LIST = dasSafekeepHoldingCalculatedFlaggedForPosting
+        END ELSE
+            SAM.LIST = dasScAdvisoryChgCalculatedFlaggedForPosting
+        END
+
+        POST.CHARGES = "Y"
+
+    END
+
+    RETURN
+
+*** </region>
+
+    END
+

@@ -1,0 +1,355 @@
+* Version n dd/mm/yy  GLOBUS Release No. 200508 30/06/05
+*-----------------------------------------------------------------------------
+* <Rating>-50</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE EB.SUB.ACCOUNT.PROCESS(ENTRIES)
+*
+*******************************************************************************
+* 19/06/04 - BG_100007206
+*            Cache Read CATEGORY.
+*
+*******************************************************************************
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.STMT.ENTRY
+    $INSERT I_F.ACCOUNT
+    $INSERT I_F.CATEGORY
+    $INSERT I_F.COMPANY
+*
+** This processing could be incorporated into the EB.CONSOLIDATE.ENTRY
+** processing to handle at the entry level
+** High Volume Net Entries
+** ========================
+** Processing will determine if the account needs to have entries net
+** for high volume accounts. There will need to be a parameter for the
+** decision so that extra netting options can be added but for now
+** the new field NET.PARAM on STTMT.ENTRY will be set to Y if there
+** are sub accounts specified.
+** The accounting aut process will write out a consolidate stmt entry
+** and STMT.ENRTY.DETAIL records if the net flag is set
+** SUB Accounts
+** ============
+** The Account file will now have a list of sub-accounts that can be
+** used for high volume account processing. This routine will modify
+** the account entry to use the sub-account based on a random number
+** from the max number of accounts specified. This wil spread high volumes over multiple
+** accounts automatically
+** Other enhnancements linked to this process:
+** - Sub-account usage for multi-deposit savings
+** - auto creation of sub account
+*
+** ENTRIES - entries in is passed back modified
+
+*********************************************************************************
+* Modifications:
+* =============
+*
+* 18/11/04 - BG_100007632
+*            Override the currency market with the account currency market.
+* 18/11/04 - BG_100007592
+*            If sub account process fails then exit.
+* 21/01/05 - EN_100002405
+*            To consolidate STMT.ENTRIES by default for Nostro and Internal accounts.
+*            If CONSOLIDATE.ENT is not defined in the account record for Internal
+*            and Nostro accounts, the set the NET.PARAM in the stmt.entry passed
+*            to 'DEFAULT'.  This will read the released 'DEFAULT' record in
+*            AC.CONSOLIDATE.COND.
+* 28/02/05 - EN_10002428
+*            To consolidate RE.CONSOL.SPEC.ENTRY by default, set the NET.PARM in the
+*            entry rec passed to 'REDEFAULT'. This will read the released 'REDEFAULT'
+*            record in AC.CONSOLIDATE.COND.
+* 24/03/05 - EN_10002464
+*            To consolidate CATEG.ENTRY, set the NET.PARAM in CATEG.ENTRY to
+*            CONSOLIDATE.ENT from the CATEGORY. If this is null and the entry is
+*            from AC(IC), then set NET.PARAM to 'PLDEFAULT'.
+* 20/07/05 - EN_10002601
+*            Check for a local reference called DEFAULT.DESK if it is poulated then
+*            update the dealer.desk field on the entry if it is blank
+*            Also don't need to open account file, system will read correct record
+*            Add subdivision code if in a branch and an old style internal account
+*            number has been passed or a 16 char account with 0000 on the end
+*            DO this here as in EOD.ACCOUNTING EOD.ACCOUNT.VERIFY is called after
+*            the call to INTERCO.ACCOUNTING
+*
+* 19/09/06 - CI_10044137
+*            Variable which holds the SUB.DIVISION.CODE is unassigned in READ.ACCOUNT
+*            and hence for the internal account, ACCT.ID[4] holds "0000" as per the
+*            code in FT.COMMISSION.TYPE and hence when FT with this COMMISSION.TYPE
+*            is authorized,it fatals out.
+*
+* 08/10/07 - BG_100013747
+*            Cater for position accounts.
+*
+* 17/10/07 - CI_10051913
+*            Revaluation error during cob for the currency USD in the currency markets
+*            1 and 2 due to the TELLER inputted for the currency market 2.
+*
+* 14/02/08 - CI_10053708
+*            Store the original currency market supplied on the entry. To be used later
+*            in PD process. PD crf entry to use stored currency market and not the
+*            currency market of the account.
+*
+* 28/04/08 - BG_100017853
+*            If the currency field is null then populate currency as local currency
+*            in the entries. This is need for further AA processing to get the correct suspense
+*            account
+*
+* 01/06/09 - EN_100004114
+*            To consolidate STMT.ENTRIES by default for Customer accounts.
+*            If CONSOLIDATE.ENT is not defined in the account record for Customer
+*            accounts, the set the NET.PARAM in the stmt.entry passed to
+*            'CLDEFAULT'.  This will read the released 'CLDEFAULT' record in
+*            AC.CONSOLIDATE.COND.
+*
+* 08/07/10 - Defect 36609 / Task 65452
+*            NET.PARAM in entry should be taken form account or else defaulted,only
+*            when value for that field is not populated already in the entry.
+*
+* 20/10/2010 - DEFECT 97187 / TASK 99642
+*              Pass the entry to create sub account entries with account's currency market.
+*
+* 07/07/2011 - ENHANCEMENT 211020 / TASK 211051
+*              High Volume Account Layout changes and Merge service
+*
+* 15/12/2011 - DEFECT / TASK 324900
+*              AA processing is moved to a common routine AA.ACCOUNTING.DISTRIBUTE
+*
+* 07/01/2012 - DEFECT 335794 / TASK 335809
+*              Passed the argument correctly to AA.ACCOUNTING.DISTRIBUTE routine
+*
+******************************************************************************************
+
+*
+    GOSUB INITIALISE
+    GOSUB PROCESS.ENTRIES
+*
+*
+    RETURN
+*
+*-------------------------------------------------------------------
+INITIALISE:
+*==========
+*
+    ORIG.ENTRIES = ENTRIES
+    NEW.ENTRIES = ''
+    NO.ENTRIES = DCOUNT(ORIG.ENTRIES,FM)
+    ACCT.INDX = ""
+    ORIG.MNE = R.COMPANY(EB.COM.MNEMONIC)
+    CURR.COMP.MNE = ORIG.MNE
+    DEALER.DESK = ""
+    SUB.DIVISION.CODE = ""
+    ORIGINAL.COMPANY = ID.COMPANY
+    CURRENT.COMPANY = ID.COMPANY
+
+*
+    RETURN
+*
+*--------------------------------------------------------------------
+PROCESS.ENTRIES:
+*===============
+*
+    FOR CNT = 1 TO NO.ENTRIES
+        NET.ENTRY = ''
+        SUB.ENTRIES = ""      ;* List of additional entries from sub accounts
+        ENTRY.REC = RAISE(ORIG.ENTRIES<CNT>)
+        CALL EB.MODIFY.ENTRY(ENTRY.REC)
+
+        * If currency is null then assign local currency
+        IF ENTRY.REC<AC.STE.CURRENCY> = "" THEN
+            ENTRY.REC<AC.STE.CURRENCY> = LCCY
+        END
+
+        GOSUB DEALER.DESK
+        BEGIN CASE  ;* EN_10002428/S
+            CASE ENTRY.REC<AC.STE.ACCOUNT.NUMBER>
+                GOSUB READ.ACCOUNT
+                IF TEXT = "NO" THEN
+                    EXIT
+                END
+            CASE ENTRY.REC<AC.STE.PL.CATEGORY>
+                GOSUB READ.CATEGORY
+            CASE ENTRY.REC<AC.STE.CRF.TYPE>
+                NET.ENTRY = 'REDEFAULT'
+        END CASE
+        ENTRY.REC<AC.STE.NET.PARAM> = NET.ENTRY
+        IF SUB.ENTRIES THEN   ;* Replace the original entry
+            NEW.ENTRIES<-1> = SUB.ENTRIES
+        END ELSE
+            NEW.ENTRIES<-1> = LOWER(ENTRY.REC)
+        END
+
+
+    NEXT CNT
+*
+    ENTRIES = NEW.ENTRIES
+*
+    IF ORIGINAL.COMPANY NE CURRENT.COMPANY THEN
+        CALL LOAD.COMPANY(ORIGINAL.COMPANY)
+    END
+
+    RETURN
+*
+*-------------------------------------------------------------------
+READ.ACCOUNT:
+*============
+*
+    ACCT.ID = ENTRY.REC<AC.STE.ACCOUNT.NUMBER>
+
+    CHK.ACCT.ID = FIELD(ACCT.ID,'\',1)  ;* strip mnemonic for check
+    CALL INT.ACC(CHK.ACCT.ID,INTERNAL)  ;* check real account number
+
+    R.ACCT.REC = ""
+
+    IF CURRENT.COMPANY NE ENTRY.REC<AC.STE.COMPANY.CODE> THEN         ;* load the company of the entry
+        CURRENT.COMPANY = ENTRY.REC<AC.STE.COMPANY.CODE>
+        CALL LOAD.COMPANY(CURRENT.COMPANY)
+    END
+
+    COMP.MNE = FIELD(ACCT.ID,'\',2)
+    IF NOT(COMP.MNE) AND INTERNAL AND C$MULTI.BOOK THEN     ;* check the internal account format in MB
+        GOSUB CHECK.INT.MB
+    END
+
+    IF R.ACCT.REC = "" THEN   ;* could have been read above
+        CALL F.READ("F.ACCOUNT", ACCT.ID, R.ACCT.REC, F.ACCOUNT, ER)  ;* this will work out the correct account file to read
+    END
+
+    IF R.ACCT.REC THEN        ;* only if we find an account record
+        *
+        ** Look to see if there is a requirement for a sub account
+        ** this could be for high volumes or for a multi-deposit
+        ** instrument
+        ** The routine will return sub account numbers if required
+        ** and the distribution of the entry amounts across the sub account
+        *
+
+        SUB.ACCOUNT.IDS = ""  ;* Ids of sub accounts
+        SUB.ACCOUNT.RECS = "" ;* List of sub account records lowered
+
+        ENTRY.REC<AC.STE.ORIG.CCY.MARKET> = ENTRY.REC<AC.STE.CURRENCY.MARKET>   ;* Save the currency market.
+        ENTRY.REC<AC.STE.CURRENCY.MARKET> = R.ACCT.REC<AC.CURRENCY.MARKET>
+
+        BEGIN CASE
+            CASE R.ACCT.REC<AC.ALL.IN.ONE.PRODUCT>
+                * Only for AZ and AA , sub account is required
+                CALL AC.SUB.ACCOUNT.DISTRIBUTE(ACCT.ID, R.ACCT.REC, ENTRY.REC, SUB.ACCOUNT.IDS, SUB.ACCOUNT.RECS, SUB.ENTRIES,ACCT.INDX)
+
+            CASE R.ACCT.REC<AC.ARRANGEMENT.ID>
+
+                CALL AA.ACCOUNTING.DISTRIBUTE(ACCT.ID,R.ACCT.REC,ENTRY.REC,SUB.ENTRIES,RESERVED1,ERROR.CODE)
+
+            CASE 1
+
+        END CASE
+
+    END ELSE
+        ENTRY.REC<AC.STE.CURRENCY.MARKET> = '1'
+    END
+
+    NET.ENTRY = R.ACCT.REC<AC.CONSOLIDATE.ENT>
+
+* Check if NET.PARAM is already populated in entry.
+* May be populated from suspense processing in EB.PROCESS.SUSPENSE
+* May be populated from interco accounting process.
+
+    IF ENTRY.REC<AC.STE.NET.PARAM> THEN
+        NET.ENTRY = ENTRY.REC<AC.STE.NET.PARAM>
+    END
+
+* If the CONSOLIDATE.ENT is not defined for Nostro and Internal accounts
+* then set  'DEFAULT' in the net parameter in the STMT.ENTRY passed.
+
+    IF NET.ENTRY = '' THEN
+        IF R.ACCT.REC<AC.LIMIT.REF> EQ 'NOSTRO' OR NUM(ACCT.ID) = NOTNUMERIC THEN
+            NET.ENTRY = 'DEFAULT'
+        END ELSE
+            NET.ENTRY = 'CLDEFAULT'
+        END
+    END
+*
+    RETURN
+
+*-------------------------------------------------------------------
+CHECK.INT.MB:
+*************
+
+    SUB.DIVISION.CODE = R.COMPANY(EB.COM.SUB.DIVISION.CODE)
+    IF LEN(ACCT.ID) = 16 OR LEN(ACCT.ID) = 19 THEN
+        IF ACCT.ID[4] = "0000" THEN
+            ACCT.ID[4] = SUB.DIVISION.CODE
+        END
+    END ELSE        ;* has to be 12 char old format internal account
+        IF R.COMPANY(EB.COM.FINANCIAL.MNE) NE R.COMPANY(EB.COM.MNEMONIC) THEN   ;* we are in a branch
+            ACCT.ID := SUB.DIVISION.CODE
+        END ELSE    ;* lead comany
+            CALL F.READ("F.ACCOUNT", ACCT.ID, R.ACCT.REC, F.ACCOUNT, ER)
+            IF ER THEN        ;* R.ACCT.REC will also be ""
+                ACCT.ID := SUB.DIVISION.CODE      ;* could have been closed and a new format account opened
+            END
+        END
+    END
+    ENTRY.REC<AC.STE.ACCOUNT.NUMBER> = ACCT.ID
+
+    RETURN
+
+*--------------------------------------------------------------------
+READ.CATEGORY:
+*=============
+*
+    CATEG.REC = ""
+    CALL CACHE.READ("F.CATEGORY", ENTRY.REC<AC.STE.PL.CATEGORY>, CATEG.REC, "")
+
+    IF CATEG.REC<EB.CAT.CONSOLIDATE.ENT> NE "" THEN
+        NET.ENTRY = CATEG.REC<EB.CAT.CONSOLIDATE.ENT>
+    END ELSE
+        IF ENTRY.REC<AC.STE.SYSTEM.ID> = 'AC' OR ENTRY.REC<AC.STE.SYSTEM.ID> = 'IC' THEN
+            NET.ENTRY = 'PLDEFAULT'
+        END
+    END
+*
+    RETURN
+*
+
+*--------------------------------------------------------------------
+DEALER.DESK:
+*===========
+
+    IF ENTRY.REC<AC.STE.CURRENCY> NE LCCY AND ENTRY.REC<AC.STE.DEALER.DESK> = "" THEN     ;* could be postion update
+        IF DEALER.DESK AND DESK.FOUND THEN
+            ENTRY.REC<AC.STE.DEALER.DESK> = DEALER.DESK
+        END ELSE
+            GOSUB CHECK.LOCAL.REF
+        END
+    END
+
+    RETURN
+
+*----------------------------------------------------------------------
+CHECK.LOCAL.REF:
+****************
+
+    IF LOCAL.REF.FIELD THEN   ;* try and pick it up from local ref
+        NO.LR = DCOUNT(T.LOCREF,FM)
+        FOR LR = 1 TO NO.LR
+            IF T.LOCREF<LR,1> = "DEFAULT.DESK" THEN
+                DEALER.DESK = R.NEW(LOCAL.REF.FIELD)<1,LR>[1,2]       ;* 2 chars only
+                DESK.FOUND = 1
+                IF DEALER.DESK AND NUM(DEALER.DESK) AND DEALER.DESK LT 10 THEN
+                    DEALER.DESK = FMT(DEALER.DESK,"2'0'R")
+                END
+                EXIT
+            END
+        NEXT LR
+    END
+    IF DEALER.DESK THEN
+        ENTRY.REC<AC.STE.DEALER.DESK> = DEALER.DESK
+    END
+
+    RETURN
+
+*--------------------------------------------------------------------
+
+    END
+
+
+

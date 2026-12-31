@@ -1,0 +1,319 @@
+*-----------------------------------------------------------------------------
+* <Rating>1108</Rating>
+*-----------------------------------------------------------------------------
+* Version 9 12/06/01  GLOBUS Release No. 200512 09/12/05
+* Version 9.49.4 released on 25/04/90
+      SUBROUTINE SC.SE.CALC.LOCAL.BE(MAT VALU)
+      DIM VALU(55)
+      Z = 99                             ; * DEFAULT ATTRIBUTE
+      CCY.MKT = 1                        ; * HARD CODE MARKET CURRENCY TO 1
+      BANK = 1
+      CODE = ""
+*------------------------------------------------------------------------
+* THIS PROGRAM CALCULATES THE FOLLOWING FIELDS -
+*                 - Belgium Source Tax
+* 02/10/00 - GB0002213
+*            US WITHHOLDING TAX
+*            Remove DIV.COUP.TAX
+*            Call SC.DETERMINE.COUPON.TAX
+* 14/02/01 - GB0100224
+*            Add sub account field
+* 29/05/02 - GLOBUS_EN_10000705
+*            Add new argument for Reclaimable Tax when calling SC.DETERMINE.COUPON.TAX
+*
+* 24/09/02 - EN_10001219
+*            Conversion of error messages to error codes.
+*
+* 21/12/04 - EN_10002382
+*            SC Phase I Non stop Processing.
+*------------------------------------------------------------------------
+$INSERT I_COMMON
+$INSERT I_EQUATE
+$INSERT I_F.CURRENCY
+$INSERT I_F.SECURITY.MASTER
+$INSERT I_F.SC.TRANS.TYPE
+$INSERT I_F.COMPANY
+$INSERT I_F.SEC.TRADE
+*$INSERT I_F.DIV.COUP.TAX     ;*GB0002213
+*$INSERT I_F.SECURITY.TRANS
+$INSERT I_F.SECURITY.POSITION
+$INSERT I_F.SEC.ACC.MASTER
+$INSERT I_F.DATES
+$INSERT I_F.COUPON.TAX.CODE
+*------------------------------------------------------------------------
+* EQUATE VARIABLES
+*------------------------------------------------------------------------
+*
+* RECEIVED FIELDS
+*
+      EQUATE NOMINAL.NO TO VALU(1), VLUE.DATE TO VALU(2)
+      EQUATE TRADE.DATE TO VALU(3), MATURITY.DATE TO VALU(4)
+      EQUATE G.AMT.SEC.CCY TO VALU(5), G.AMT.TRADE.CCY TO VALU(6)
+      EQUATE SECURITY.NO TO VALU(7), CCY.OF.SECURITY TO VALU(8)
+      EQUATE CCY.OF.TRADE TO VALU(9), CUSTOMER.FLAG TO VALU(10)
+      EQUATE NEW.ISS.IND TO VALU(11), INTEREST.AMT TO VALU(12)
+      EQUATE N.AMT.CCY.TRADE TO VALU(13), TRADE.PRICE TO VALU(14)
+      EQUATE NET.TRADE TO VALU(15), TRANSACTION.TYPE TO VALU(16)
+      EQUATE EXCHANGE.RATE TO VALU(17), PRICE.CODE TO VALU(18)
+      EQUATE STK.EXC.COUNTRY TO VALU(19), CUSTOMER.NO TO VALU(20)
+*
+      EQUATE ST.TAX.CAT TO VALU(25)
+      EQUATE ST.TAX.DB.CODE TO VALU(26)
+      EQUATE ST.TAX.CR.CODE TO VALU(27)
+      EQUATE EBV.FEES.CAT TO VALU(30)
+      EQUATE EBV.FEES.DB.CODE TO VALU(31)
+      EQUATE EBV.FEES.CR.CODE TO VALU(32)
+      EQUATE STOCK.EXCH TO VALU(33)
+      EQUATE SWISS.STAMP.TAX TO VALU(51)
+      EQUATE EBV.FEES TO VALU(52)
+*
+      DR.CODE = "" ; CR.CODE = "" ; TRANS.KEY = ""
+      CALL DBR("SC.TRA.CODE":FM:SC.TRN.SECURITY.DR.CODE:FM:".A",TRANSACTION.TYPE,TRANS.KEY)
+      CALL DBR("SC.TRANS.TYPE":FM:SC.TRN.SECURITY.DR.CODE:FM:".A",TRANS.KEY,DR.CODE)
+      CALL DBR("SC.TRANS.TYPE":FM:SC.TRN.SECURITY.CR.CODE:FM:".A",TRANS.KEY,CR.CODE)
+*
+*------------------------------------------------------------------------
+* PRE-PROCESSING
+*------------------------------------------------------------------------
+*
+* READ SECURITY MASTER RECORD
+*
+      F.SECURITY.POSITION = ''
+      CALL OPF('F.SECURITY.POSITION',F.SECURITY.POSITION)
+      F.SECURITY.TRANS = ''
+      CALL OPF('F.SECURITY.TRANS',F.SECURITY.TRANS)
+      F.TRN.CON.DATE = ''
+      CALL OPF('F.TRN.CON.DATE',F.TRN.CON.DATE)
+*
+*     F.DIV.COUP.TAX = ''                           ;*GB0002213
+*     CALL OPF('F.DIV.COUP.TAX',F.DIV.COUP.TAX)     ;*GB0002213
+      F.SECURITY.MASTER = ''
+      CALL OPF('F.SECURITY.MASTER',F.SECURITY.MASTER)
+      F.CCY = ""
+      CALL OPF("F.CURRENCY",F.CCY)
+      K.SC.STD.SEC.TRADE = ID.COMPANY
+*      READ SM.REC FROM F.SECURITY.MASTER, SECURITY.NO ELSE
+      SM.REC = '' ; ETEXT = ''
+      CALL F.READ('SECURITY.MASTER',SECURITY.NO,SM.REC,F.SECURITY.MASTER,ETEXT)
+      IF ETEXT THEN
+         E = 'SC.RTN.REC.NOT.FOUND.ON.FILE.F.SECURITY.MASTER.4':FM:SECURITY.NO:VM:'F.SECURITY.MASTER'
+         GOTO FATAL.ERR
+      END
+** CHECK IF THERE IS A TAX DEDUCTION
+*
+      WITH.TAX = ''
+      CALL DBR('COUPON.TAX.CODE':FM:SC.CPN.TAX.TO.BE.PAID,SM.REC<SC.SCM.COUPON.TAX.CODE>,WITH.TAX)
+      TAX.RECOVERABLE = ''
+      CALL DBR('COUPON.TAX.CODE':FM:SC.CPN.TAX.RECOVERABLE,SM.REC<SC.SCM.COUPON.TAX.CODE>,TAX.RECOVERABLE)
+*GB0002213S
+*      SOURCE.TAX.CODE = ''
+*      CALL DBR('COUPON.TAX.CODE':FM:SC.CPN.SOURCE.TAX.CODE,SM.REC<SC.SCM.COUPON.TAX.CODE>,SOURCE.TAX.CODE)
+*GB0002213E
+      IF WITH.TAX = 'Y' AND TAX.RECOVERABLE = 'Y' THEN
+         NULL
+      END ELSE RETURN
+***
+***
+      SECURITY.DOMICILE = SM.REC<SC.SCM.SECURITY.DOMICILE>
+*      READ R.DIV.COUP.TAX FROM F.DIV.COUP.TAX,SECURITY.DOMICILE ELSE
+*GB0002213S
+*      R.DIV.COUP.TAX = ''; ETEXT = ''
+*      CALL F.READ('DIV.COUP.TAX',SECURITY.DOMICILE,R.DIV.COUP.TAX,F.DIV.COUP.TAX,ETEXT)
+*      IF ETEXT THEN
+*         NULL
+*      END
+*
+*     IF SOURCE.TAX.CODE = '' THEN SOURCE.TAX.CODE = R.DIV.COUP.TAX<SC.DTX.SOURCE.BONDS.TAX>
+
+      CALL SC.DETERMINE.COUPON.TAX(SM.REC,'','','',SOURCE.TAX.CODE,LOCAL.TAX.CODE,'',ER)   ; *EN10000705
+*GB0002213E
+      CUS.EBV.FEES = '' ; NOMINAL = ''
+      TR.EBV.FEES = ''
+      DEALER.BOOK = ''
+      IF CUSTOMER.FLAG = 'C' THEN
+         LOCATE CUSTOMER.NO IN R.NEW(SC.SBS.CUSTOMER.NO)<1,1> SETTING POS ELSE POS = 0
+         IF POS THEN
+            SEC.ACC = R.NEW(SC.SBS.CUST.SEC.ACC)<1,POS>
+         END
+         CALL DBR("SEC.ACC.MASTER":FM:SC.SAM.DEALER.BOOK,SEC.ACC,DEALER.BOOK)
+      END
+*
+      IF SM.REC<SC.SCM.SECURITY.DOMICILE> = 'BE' AND SM.REC<SC.SCM.BOND.OR.SHARE> = 'B' THEN
+*         IF R.DIV.COUP.TAX<SC.DTX.SOURCE.PER.BONDS> THEN
+         IF SOURCE.TAX.CODE NE '' THEN
+            R.DATA = SOURCE.TAX.CODE:".":TRADE.DATE
+            R.DATA<2> = "TAX"
+**            CURRENCY = G.AMT.TRADE.CCY
+            CURRENCY = CCY.OF.TRADE
+            CALL CALCULATE.CHARGE("", '1000000', CURRENCY, "1", "", "", "", R.DATA, "", "", "")
+            STAX.RATE = R.DATA<13>
+            IF TRANSACTION.TYPE = CR.CODE THEN
+               CAL.EBV.FEES = INTEREST.AMT * STAX.RATE * -1/100
+               CALL SC.FORMAT.CCY.AMT(CCY.OF.TRADE,CAL.EBV.FEES)
+               IF CUSTOMER.FLAG = 'B' THEN
+                  INTEREST.AMT = INTEREST.AMT - ABS(CAL.EBV.FEES)
+                  CALL SC.FORMAT.CCY.AMT(CCY.OF.TRADE,INTEREST.AMT)
+                  EBV.FEES = 0
+               END ELSE
+                  IF DEALER.BOOK THEN
+                     EBV.FEES += CAL.EBV.FEES
+                  END ELSE
+                     INTEREST.AMT = INTEREST.AMT - ABS(CAL.EBV.FEES)
+                     CALL SC.FORMAT.CCY.AMT(CCY.OF.TRADE,INTEREST.AMT)
+                     EBV.FEES = 0
+                  END
+               END
+            END ELSE
+               IF CUSTOMER.FLAG = 'B' THEN
+                  CAL.EBV.FEES = INTEREST.AMT * STAX.RATE /100
+                  CALL SC.FORMAT.CCY.AMT(CCY.OF.TRADE,CAL.EBV.FEES)
+                  EBV.FEES = 0
+                  INTEREST.AMT = INTEREST.AMT - ABS(CAL.EBV.FEES)
+                  CALL SC.FORMAT.CCY.AMT(CCY.OF.TRADE,INTEREST.AMT)
+               END ELSE
+                  IF DEALER.BOOK THEN
+                     CAL.EBV.FEES = INTEREST.AMT * STAX.RATE /100
+                     GOSUB CALC.POSN
+*                    IF TR.EBV.FEES THEN
+*                       CUS.EBV.FEES = TR.EBV.FEES * NOMINAL.NO/NOMINAL
+                     IF R.SECURITY.POSITION THEN
+                        IF R.SECURITY.POSITION<SC.SCP.CLOSING.BAL.NO.NOM> THEN
+                           CUS.EBV.FEES = R.SECURITY.POSITION<SC.SCP.BE.SOURCE.TAX> * NOMINAL.NO / R.SECURITY.POSITION<SC.SCP.CLOSING.BAL.NO.NOM>
+                           CALL SC.FORMAT.CCY.AMT(CCY.OF.TRADE,CUS.EBV.FEES)
+                           EBV.FEES += CUS.EBV.FEES
+                           CUS.STAMP.TAX = CAL.EBV.FEES - CUS.EBV.FEES
+                           CALL SC.FORMAT.CCY.AMT(CCY.OF.TRADE,CUS.STAMP.TAX)
+                           SWISS.STAMP.TAX += CUS.STAMP.TAX
+                        END ELSE
+                           CALL SC.FORMAT.CCY.AMT(CCY.OF.TRADE,CAL.EBV.FEES)
+                           SWISS.STAMP.TAX += CAL.EBV.FEES
+                        END
+                     END
+                  END ELSE
+                     CAL.EBV.FEES = INTEREST.AMT * STAX.RATE /100
+                     CALL SC.FORMAT.CCY.AMT(CCY.OF.TRADE,CAL.EBV.FEES)
+                     EBV.FEES = 0
+                     INTEREST.AMT = INTEREST.AMT - ABS(CAL.EBV.FEES)
+                     CALL SC.FORMAT.CCY.AMT(CCY.OF.TRADE,INTEREST.AMT)
+                  END
+               END
+            END
+*            IF CUSTOMER.FLAG = 'C' THEN
+*               EBV.FEES.CAT = R.DIV.COUP.TAX<SC.DTX.CL.SB.CATEGORY>
+*               EBV.FEES.CR.CODE = R.DIV.COUP.TAX<SC.DTX.CL.SB.CR.TR.CODE>
+*            END ELSE
+*               EBV.FEES.CAT = R.DIV.COUP.TAX<SC.DTX.DP.SB.CATEGORY>
+*               EBV.FEES.DB.CODE = R.DIV.COUP.TAX<SC.DTX.DP.SB.DR.TR.CODE>
+*            END
+         END
+      END
+*
+* RETURN TO CALLING PROGRAM
+*
+      RETURN
+*
+CALC.POSN:
+*
+      K.SECURITY.POSITION = ''
+      LOCATE CUSTOMER.NO IN R.NEW(SC.SBS.CUSTOMER.NO)<1,1> SETTING POS ELSE POS = 0
+      IF POS THEN
+         K.SECURITY.POSITION = SEC.ACC:'.':SECURITY.NO:'.':R.NEW(SC.SBS.DEPOSITORY):'.':R.NEW(SC.SBS.CUST.NOMINEE)<1,POS>:'..'
+      END
+      K.SECURITY.POSITION := '.':R.NEW(SC.SBS.SUB.ACCOUNT)<1,POS>      ; *GB0100224
+      R.SECURITY.POSITION = '' ; ETEXT = '' ; RETRY = ''
+*CALL F.READ('F.SECURITY.POSITION',K.SECURITY.POSITION,R.SECURITY.POSITION,F.SECURITY.POSITION,ETEXT)
+      SP.ID = K.SECURITY.POSITION
+      LOCK.RECORD = 0
+      PROCESS.MAIN.SP = 0
+      GOSUB READ.SEC.POSITION
+      R.SECURITY.POSITION = SP.RECORD
+      ETEXT = READ.ERROR
+      IF ETEXT THEN
+*         E = 'RECORD & NOT FOUND ON FILE & ':FM:K.SECURITY.POSITION:VM:'F.SECURITY.POSITION'
+*         GOTO FATAL.ERR
+         TR.EBV.FEES = 0
+         RETURN
+      END
+*
+*     CONCAT.IDS = ''; ETEXT = ''
+*     CALL F.READ('F.TRN.CON.DATE',K.SECURITY.POSITION,CONCAT.IDS,F.TRN.CON.DATE,ETEXT)
+*     IF ETEXT THEN
+*        CONCAT.IDS=""
+*     END
+*************************************************************************
+* READ ALL TRANSACTIONS FROM HIST FILE AND OBTAIN THE NET
+* NOMINAL VALUE TOTAL FOR TRANSACTIONS PRIOR TO AND INCLUDING
+* TRADE DATE
+* AND ADD THIS FIGURE TO THE CLOSING NOMINAL BALANCE WHICH IS
+* OBTAINED FROM THE SECURITY.POSITION FILE
+*************************************************************************
+*     ZZ=COUNT(CONCAT.IDS,FM)+ (CONCAT.IDS # '')
+*     FOR Z=1 TO ZZ
+*        HIST.ID=CONCAT.IDS<Z>
+*        DOT.POS = COUNT(HIST.ID,'.')
+*        K.HIST = FIELD(HIST.ID,'.',DOT.POS,2)
+*        TRANS.REC = ''; ETEXT = ''
+*        CALL F.READ('F.SECURITY.TRANS',K.HIST,TRANS.REC,F.SECURITY.TRANS,ETEXT)
+*        IF ETEXT THEN
+*           TRANS.REC=""
+*           E="TRANS.HIS RECORD MISSING";
+*           GOTO FATAL.ERR
+*        END
+*
+*        VALUE.DATE = TRANS.REC<SC.SCT.VALUE.DATE>
+*        IF TRANS.REC<SC.SCT.REVERSAL.DATE> OR NOT(TRANS.REC<SC.SCT.DATE.UPDATED>) THEN GOTO GET.NEXT.Z
+*        IF VLUE.DATE < SM.REC<SC.SCM.INT.PAYMENT.DATE> THEN
+*           IF VALUE.DATE > SM.REC<SC.SCM.INT.PAYMENT.DATE> OR VALUE.DATE < SM.REC<SC.SCM.ACCRUAL.START.DATE> THEN GOTO GET.NEXT.Z
+*        END ELSE
+*           IF VALUE.DATE < SM.REC<SC.SCM.INT.PAYMENT.DATE> THEN GOTO GET.NEXT.Z
+*           IF VALUE.DATE > VLUE.DATE  THEN GOTO GET.NEXT.Z
+*        END
+*
+*********************************
+* IGNORE SECURITY TRANSACTIONS
+* WHICH HAVE BEEN REVERSED .
+*********************************
+*
+*        DR.CODE =  ""; CR.CODE = ""; TRANS.KEY = ""
+*        CALL DBR("SC.TRA.CODE":FM:SC.TRN.SECURITY.DR.CODE:FM:".A",TRANS.REC<SC.SCT.TRANS.TYPE>,TRANS.KEY)
+*        CALL DBR("SC.TRANS.TYPE":FM:SC.TRN.SECURITY.DR.CODE:FM:".A",TRANS.KEY,DR.CODE)
+*        CALL DBR("SC.TRANS.TYPE":FM:SC.TRN.SECURITY.CR.CODE:FM:".A",TRANS.KEY,CR.CODE)
+*        IF TRANS.REC<SC.SCT.TRANS.TYPE>=CR.CODE THEN
+*           NOMINAL=NOMINAL+TRANS.REC<SC.SCT.NO.NOMINAL.TOTAL>
+*           TR.EBV.FEES += ABS(TRANS.REC<SC.SCT.EBV.FEES>)
+*        END
+*        IF TRANS.REC<SC.SCT.TRANS.TYPE>=DR.CODE THEN
+*           NOMINAL=NOMINAL-TRANS.REC<SC.SCT.NO.NOMINAL.TOTAL>
+*           TR.EBV.FEES -= ABS(TRANS.REC<SC.SCT.EBV.FEES>)
+*        END
+*
+*-------------
+*GET.NEXT.Z:
+*-------------
+*     NEXT Z
+*
+      RETURN
+*
+*-------------------------------------------------------------------------------------------------------------
+READ.SEC.POSITION:
+********************
+
+      REV1 = ''
+      REV2 = ''
+      REV3 = ''
+      REV4 = ''
+      READ.ERROR = ''
+      SP.RECORD = ''
+      SP.RECORD.ORG = ''
+
+      CALL SC.READ.POSITION(SP.ID,LOCK.RECORD,PROCESS.MAIN.SP,REV1,REV2,SP.RECORD,SP.RECORD.ORG,READ.ERROR,REV3,REV4)
+
+      RETURN
+*------------------------------------------------------------------------------------------------------
+*
+FATAL.ERR:
+*
+      TEXT = E
+      CALL FATAL.ERROR('SC.SE.CALC.LOCAL.BE')
+      RETURN
+   END

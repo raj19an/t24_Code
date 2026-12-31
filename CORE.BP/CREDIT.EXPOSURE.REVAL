@@ -1,0 +1,1726 @@
+*-----------------------------------------------------------------------------
+* <Rating>18170</Rating>
+*-----------------------------------------------------------------------------
+* Version 67 25/05/01  GLOBUS Release No. G12.1.01 11/12/01
+*
+    SUBROUTINE CREDIT.EXPOSURE.REVAL (TODAY.DATE, START.DATE,NEXT.RUN.DATE)
+*
+*   This program performs the overnight processing  required to
+*   revalue the foreign currency position and accrue revaluation
+*   adjustments in respect of the forward positions.
+*   the revaluation is performed using the Foreign currency positions
+*   file F.POSITION created by module CCY.POS
+*
+* 27/11/02 - EN_100001426
+*            New routine included in schroders area for FX exposure.
+*
+* 06/12/03 - EN_10002090
+*            Company level parameters in a MB environment.
+*            Used EB.READ.PARAMETER routine to read the REVALUATION.PARAMETER file
+*
+* 18/02/04 - BG_100006250
+*            Transaction Management and Performance Fixes
+*            Fix applied on the usage of EXECUTE Commands
+*
+* 15/10/04 - BG_100007499
+*            Bug Fixes for G15.0.03 - Variable undefined problem
+*
+* 07/03/07 - EN_10003249
+*            Replace all SELECT and EB.READLIST statements with DAS commands in FX
+*
+* 20/11/07 - BG_100015946
+*            Revaluation does not happen when FX.CURRENT.EXPOSURE is verified
+*
+* 24/01/08 - BG_100016781
+*            FX.CURRENT.EXPOSURE verification does not happen for both
+*            currencies when the deal has cross currencies
+*
+* 24/02/09 - EN_10004003
+*            REVAL.RATE in CURRENCY table to be used by RB method in FX/ND revaluation.
+*
+* 25/06/09 - BG_100024266
+*            Revaluation of POS.TRANSACTION online through CURRENT.EXPOSURE creates
+*            mismatch for EXCHPL.POSTED after the subsequent cob.
+*            This happens irrespective of the current exposure customer due absence
+*            of R.NEW values during processing.
+*
+* 11/01/10 - Defect 11823 / Task 12564
+*            Reference I_F.FX.REVAL.PARAMETERS is removed
+*
+* 15/07/10 - Defect 61812 / Task 67982
+*             ADD.ON.AMOUNT in POS.TRANSACTION is not updated correctly.
+*
+* 05/08/10 - Defect 72504 / Task 74024
+*            Percentage of the value defined in the field REG.PERCENT or INT.PERCENT
+*            is considered to calculate the field ADD.ON.AMOUNT in POS.TRANSACTION
+*
+* 13/05/11 - Defect 182737 / Task 208911
+*            The fields TOTAL.UTIL and ADD.ON.AMOUNT in POS.TRANSACTION is not rounding the values.
+*
+* 30/11/11 - Defect 184606 / Task 317130
+*            Revaluation is not happening in cob for contracts revalued during current exposure
+*            in online. Changes done not to update the LAST.REVAL.DATE during current exposure.
+*
+*-----------------------------------------------------------------------
+*
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.POSITION
+    $INSERT I_F.POS.TRANSACTION
+    $INSERT I_F.FOREX
+    $INSERT I_F.COMPANY
+    $INSERT I_F.DEALER.DESK
+    $INSERT I_F.REVAL.REPORT
+    $INSERT I_F.REVAL.REPORT.SAVED
+    $INSERT I_F.REVALUATION.PARAMETER
+    $INSERT I_F.DATES
+    $INSERT I_F.CURRENCY
+    $INSERT I_F.ACCOUNT.CLASS
+    $INSERT I_F.USER
+    $INSERT I_F.ACCOUNT
+    $INSERT I_F.EB.SYSTEM.ID
+    $INSERT I_F.PGM.FILE
+    $INSERT I_F.STMT.ENTRY
+    $INSERT I_F.FX.CURRENT.EXPOSURE
+    $INSERT I_DAS.COMMON
+    $INSERT I_DAS.POSITION
+*
+**********************************************************
+*   Set up EQUATE variables and constants                *
+**********************************************************
+*
+    UPDATE.ACTIVITY = TODAY.DATE<2>
+    TODAY.DATE = TODAY.DATE<1>
+    DIM REPORT(10)
+    EQUATE NUL TO "" , TRUE TO 1 ,FALSE TO 0
+    BATCH.DETAILS<1>=3
+    YFILE.MNEMONIC="F":R.COMPANY(EB.COM.MNEMONIC):"."
+    ETEXT=NUL ;
+    ERROR.CODE='920'
+    P.DATE1=NUL ; P.DATE2=NUL ;
+*
+
+    ADDON.AMOUNT=0
+    MASK="MD2"
+    MULTI.STMT='' ; STD.ENTRY=''
+*
+* ACCOUNTING DETAILS (APPLICATION LEVEL)
+*
+    STD.ENTRY<1,22>=R.USER<EB.USE.DEPARTMENT.CODE>
+    STD.ENTRY<1,25>=TODAY.DATE
+*
+    CCY.RANK=NUL ;
+    INTERNAL.REVAL.LIST=''
+    TXN.DELETE.LIST=''        ;* list of transactions for deletion
+    TXN.DELETE.COUNT=''
+    R.POS = ""
+    R.POS.TRAN = ""
+    V=11  ;* accounting calls
+    REPORT.ID='' ; MAT REPORT=''
+    DIM YR.ACCOUNT(80) ; MAT YR.ACCOUNT=NUL ;
+    INTPAY.TABLE=NUL ; INTREC.TABLE=NUL ;
+    DEPT.TABLE=NUL ; DEPT.TOTALS=NUL ; CODE.TABLE=NUL ;
+    DEPT.TOTALS.FCY=NUL
+    FCY.TOTAL=NUL ; LCY.TOTAL=NUL ; POSB.AMT2=NUL ; POSB.LCY=NUL ;
+    POS.ADJUST=NUL ;
+    ITEM.LIST=NUL
+    OLD.COMPANY="" ; RETURN.CODES="" ; LOCAL.CCY="" ; DEPT=""
+    BEF.LCY=NUL ; INTERPLATE=NUL ; ADJ.CAT=NUL
+    FOR.RANK=NUL ; AGAINST.RANK=NUL ;
+    MARKET.CURRENCY.LIST='' ; SPOT.RATE.LIST=''
+    CURRENCY.ID='' ; QUOTATION.CODE=''  ;* for quotation mode checks (revaluation reports)
+    REVAL.ERROR=FALSE
+    AMOUNT.2 = 0
+    NEW.LCY = 0 ; BEF.RVL.CCY = 0 ; NEW.RVL.CCY = 0
+    EXCHPL=0
+*
+*     Format currency amounts passed to accounting
+*
+    LOCAL.FORMAT=''
+    CALL DBR('CURRENCY':FM:EB.CUR.NO.OF.DECIMALS:FM:'.A',LCCY,LOCAL.FORMAT)
+    ETEXT=''
+    IF LOCAL.FORMAT#'' THEN
+        LOCAL.FORMAT='MD':LOCAL.FORMAT
+    END ELSE
+        LOCAL.FORMAT='MD2'
+    END
+*
+**********************************************************
+*  Open files and EXECUTE select list                    *
+**********************************************************
+*
+    F.CURRENCY = ''
+    CALL OPF('F.CURRENCY',F.CURRENCY)
+*
+    F.POSITION=""
+    F.POS.TRANSACTION=""
+    F.FOREIGN.EXCHANGE=""
+    F.DATES= ''
+    F.COMPANY=""
+    CALL OPF('F.POSITION',F.POSITION)
+    CALL OPF('F.POS.TRANSACTION',F.POS.TRANSACTION)
+    REVAL.REPORT.FILE='F.REVAL.REPORT' ; F.REVAL.REPORT=''
+    CALL OPF(REVAL.REPORT.FILE,F.REVAL.REPORT)
+    REVAL.REPORT.FILE.SAVED='F.REVAL.REPORT.SAVED' ; F.REVAL.REPORT.SAVED=''
+    CALL OPF(REVAL.REPORT.FILE.SAVED,F.REVAL.REPORT.SAVED)
+    CALL OPF('F.COMPANY',F.COMPANY)
+    F.FX.REVAL.PARAMETERS = ""
+    CALL OPF("F.FX.REVAL.PARAMETERS",F.FX.REVAL.PARAMETERS)
+    READ YR.FX.REVAL.PARAMS FROM F.FX.REVAL.PARAMETERS, "SYSTEM" ELSE
+        YR.FX.REVAL.PARAMS = ""
+    END
+*
+    F.REVALUATION.PARAMETER = ''
+    CALL OPF('F.REVALUATION.PARAMETER',F.REVALUATION.PARAMETER)
+    ETEXT = ''
+    R.REVALUATION.PARAMETER = ''
+    LAST.COMPANY.ID = ''
+*
+*   NOTE: POSITION file will be read using the item list maintained
+*         by program CCY.POS.
+*
+* dasAllIds - Query to select all Ids
+    KEY.LIST = '';POS =''
+    THE.LIST = dasAllIds ;THE.ARGS = '';TABLE.SUFFIX = ''
+    CALL DAS('REVAL.REPORT',THE.LIST,THE.ARGS,TABLE.SUFFIX)
+    KEY.LIST = THE.LIST
+    LOOP
+        REMOVE CONT.ID FROM KEY.LIST SETTING POS
+    WHILE CONT.ID:POS
+        DELETE F.REVAL.REPORT, CONT.ID
+    REPEAT
+*
+    KEY.LIST = '';POS ='' ; CONT.ID= ''
+    THE.LIST = dasAllIds ;THE.ARGS = '';TABLE.SUFFIX = ''
+    CALL DAS('REVAL.REPORT.SAVED',THE.LIST,THE.ARGS,TABLE.SUFFIX)
+    KEY.LIST = THE.LIST
+    LOOP
+        REMOVE CONT.ID FROM KEY.LIST SETTING POS
+    WHILE CONT.ID:POS
+        DELETE F.REVAL.REPORT.SAVED, CONT.ID
+    REPEAT
+*
+* dasPositionById - Query that sorts and selects Postion records
+    THE.LIST = dasPositionById ;THE.ARGS ='';TABLE.SUFFIX = ''
+    CONT.ID = '';POS ='';K.POSITION = '';POS.LIST = ''
+    CALL DAS('POSITION',THE.LIST,THE.ARGS,TABLE.SUFFIX)
+    POS.LIST = THE.LIST
+
+    LOOP
+        REMOVE K.POSITION FROM POS.LIST SETTING POS
+    WHILE K.POSITION:POS
+        ON.FILE=TRUE
+        READ R.POS FROM F.POSITION, K.POSITION ELSE
+            R.POS = ''
+            ON.FILE=FALSE
+        END
+        IF ON.FILE THEN
+            GOSUB 100
+            * Only do it deal level
+            IF REVPOST.DEAL ='YES' THEN
+                GOSUB 800     ;* Post Profit/Loss
+            END
+        END         ;* Call EOD accounting for
+        * this POSITION
+    REPEAT
+********************************************
+*   End of file processing
+********************************************
+*
+    COMPANY="NONE"
+    IF OLD.COMPANY <> "" THEN
+        GOSUB 800   ;* POST PROFTIT/LOSS
+        GOSUB 850
+    END
+*
+*      CALL EOD.REVAL.REP
+*
+** Call the realisation of P&L for Euro job
+*
+    LOCATE "EU" IN R.COMPANY(EB.COM.APPLICATIONS)<1,1> SETTING POS THEN
+        *         CALL EU.FX.REALISE.FIXED.PL
+    END
+*
+    BATCH.DETAILS<1>=2
+*
+    RETURN          ;* To BATCH.CONTROL
+*
+*---
+100:
+*---
+*
+    IF R.POS<CCY.POS.TXN.REF.NO>='' THEN
+        RETURN
+    END
+* Remove the DEPT.TABLE null
+    REVAL.ERROR=FALSE
+*
+*   Test for change of COMPANY
+*
+    COMPANY = ID.COMPANY
+    IF COMPANY NE OLD.COMPANY THEN
+        GOSUB GET.REVAL.PARAM.DETAILS
+
+        IF OLD.COMPANY NE NUL THEN
+            GOSUB 800         ;* POST PROFTIT/LOSS
+        END
+        INTERPLATE=1
+        *
+        SPOT.BOOKING = R.REVALUATION.PARAMETER<REVAL.P.SPOT.REVAL.BOOKING>
+        FWD.BOOKING = R.REVALUATION.PARAMETER<REVAL.P.FWD.REVAL.BOOKING>
+        *
+        IF ETEXT THEN
+            FNAME="REVALUATION.PARAMETER" ; V$KEY=ID.COMPANY ; GOSUB 910
+        END
+        CALL DBR("ACCOUNT.CLASS":FM:AC.CLS.CATEGORY:FM:".A",'EXCHADJ',ADJ.CAT)
+        IF ETEXT THEN
+            FNAME="ACCOUNT.CLASS" ; V$KEY='EXCHADJ' ; GOSUB 910
+        END
+        CALL OPF('F.FOREX',F.FOREIGN.EXCHANGE)
+        F.FOREX$HIS = ''
+        CALL OPF("F.FOREX$HIS", F.FOREX$HIS)
+        *
+        * dates now passed to program because of split monthend processing
+        *
+        YEAR=START.DATE[1,4] ; MONTH=START.DATE[5,2] ; DAY=START.DATE[7,2]
+        G.DATE=DAY:' ':MONTH:' ':YEAR
+        G.DATE=ICONV(DAY:' ':MONTH:' ':YEAR,'DE')
+        START.G.DATE='31 12 ':(YEAR-1)
+        START.G.DATE=ICONV('31 12 ':(YEAR-1),'DE')
+        DAYS.DIFF=G.DATE-START.G.DATE
+        JDATE=YEAR[3,2]:FMT(DAYS.DIFF,'3"0"R')
+        LOCAL.CCY=R.COMPANY(EB.COM.LOCAL.CURRENCY)
+        OLD.COMPANY=COMPANY
+    END
+*
+******************************************************
+*   Extract information from POSITION record key
+******************************************************
+*
+    CCY.MKT=K.POSITION[10,1]
+    POS.TYPE=K.POSITION[11,2]
+    FOR.CCY=K.POSITION[15,3]
+* GB9900134 (Starts)
+*
+*     Format currency amounts passed to accounting
+*
+    FOREIGN.FORMAT=''
+    CALL DBR('CURRENCY':FM:EB.CUR.NO.OF.DECIMALS:FM:'.A',FOR.CCY,FOREIGN.FORMAT)
+    ETEXT=''
+    IF FOREIGN.FORMAT#'' THEN
+        FOREIGN.FORMAT='MD':FOREIGN.FORMAT
+    END ELSE
+        FOREIGN.FORMAT='MD2'
+    END
+*
+    CALL DBR("CURRENCY":FM:EB.CUR.RANK:FM:".A",FOR.CCY,FOR.RANK)
+    IF ETEXT THEN
+        FNAME="CURRENCY" ; V$KEY=FOR.CCY ; GOSUB 910
+    END
+    AGAINST.CCY=K.POSITION[18,3]
+    CALL DBR("CURRENCY":FM:EB.CUR.RANK:FM:".A",AGAINST.CCY,AGAINST.RANK)
+    IF ETEXT THEN
+        FNAME="CURRENCY" ; V$KEY=AGAINST.CCY ; GOSUB 910
+    END
+    DEAL.DESK=K.POSITION[13,2]
+    VALUE.DATE=K.POSITION[21,8]
+    CALL DBR("DEALER.DESK":FM:FX.DD.DEPT:FM:".A",DEAL.DESK,DEPT)
+    IF ETEXT THEN
+        FNAME="DEALER.DESK" ; V$KEY=DEAL.DESK ; GOSUB 910
+    END
+    DEPT = FMT(DEPT,"4'0'R")
+    IF FOR.CCY#CURRENCY.ID THEN
+        CURRENCY.ID=FOR.CCY
+        QUOTATION.CODE='' ; CALL DBR('CURRENCY':FM:EB.CUR.QUOTATION.CODE:FM:'.A',CURRENCY.ID,QUOTATION.CODE) ; ETEXT=''
+    END
+    POS.MKT.DESK.RANK.CCY=POS.TYPE:CCY.MKT:DEAL.DESK:FMT(FOR.RANK,'3"0"R'):FOR.CCY        ;* new report id
+    BEGIN CASE
+        CASE REPORT.ID='' ; REPORT.ID=POS.MKT.DESK.RANK.CCY
+        CASE REPORT.ID#POS.MKT.DESK.RANK.CCY
+            GOSUB 850   ;* REPORT RECORD
+            REPORT.ID=POS.MKT.DESK.RANK.CCY
+    END CASE
+*
+***********************************************************
+*   Extract each element from the Positions record and
+*   process depending on Revaluation Type
+***********************************************************
+*
+    AMOUNT.2.STORE=0 ; NEW.LCY.STORE=0
+    AMOUNT.2 = 0 ; NEW.LCY = 0
+    TRANSACTION.REVERSAL=0
+    APPL.COUNT = DCOUNT(R.POS<CCY.POS.APPLIC.ID>,VM)
+    FOR APPL.INDEX = 1 TO APPL.COUNT
+        * Check for SW application and by pass if such
+        IF R.POS<CCY.POS.APPLIC.ID,APPL.INDEX> = 'SW' THEN
+            GOTO NEXT.APPLIC
+        END
+        VM.COUNT=DCOUNT(R.POS<CCY.POS.TXN.REF.NO,APPL.INDEX>,SM)
+        FOR VM.INDEX=1 TO VM.COUNT
+            K.TRAN = R.POS<CCY.POS.TXN.REF.NO,APPL.INDEX,VM.INDEX>
+
+            INTERNAL.DEAL=0 ; INTERNAL.TRANSACTION=0 ; INTERNAL.REVAL=0
+
+            ID=K.TRAN[1,12]
+            * Ignore FX deals with FX deals = 'Y'
+            AMORT.POSITION = ""
+            YR.FOREX = ''
+            IF K.TRAN[1,2] = "FX" THEN
+                READ YR.FOREX FROM F.FOREIGN.EXCHANGE, ID ELSE
+                    FX.HIS.ID = ID
+                    CALL EB.READ.HISTORY.REC(F.FOREX$HIS, FX.HIS.ID, YR.FOREX, "")
+                END
+                FX.CUSTOMER = YR.FOREX<FX.COUNTERPARTY>
+                IF R.NEW(FX.CURR.EXP.CUSTOMER.GROUP) THEN
+                    LOCATE FX.CUSTOMER IN R.NEW(FX.CURR.EXP.CUSTOMER.GROUP)<1,1> SETTING POS ELSE
+                        RETURN
+                    END
+                END
+                AMORT.POSITION = YR.FOREX<FX.AMORTISE.POSITION>
+            END
+            IF AMORT.POSITION NE "Y" THEN
+                DST=''
+                IF K.TRAN[1,2] = "FX" THEN
+                    DST = YR.FOREX<FX.DEAL.SUB.TYPE>
+                END
+                IF DST='IN' THEN
+                    GOSUB 500 ;* INTERNAL DEALS
+                END
+
+                READ R.POS.TRAN FROM F.POS.TRANSACTION,K.TRAN ELSE
+                    R.POS.TRAN = ''
+                    ON.FILE = 0
+                END
+                IF ON.FILE THEN
+                    *
+                    *              Process pos transaction record
+                    *
+                    IF (R.POS.TRAN<POS.TXN.OLD.AMOUNT.1> = '' OR R.POS.TRAN<POS.TXN.OLD.AMOUNT.2> = '') THEN
+                        *
+                        *                 Record hasnt ever been revalued
+                        *
+                        FOR X = POS.TXN.AMOUNT.1 TO POS.TXN.RVL.AMOUNT.2
+                            R.POS.TRAN<X+10> = R.POS.TRAN<X>
+                        NEXT X
+                    END
+                    *
+                    * If we are revaluing against a currency other
+                    * than the local currency a difference in P&L
+                    * may be introduced due to exchange calculations -
+                    * EOD Revaluation process must skip such updates
+                    *
+                    IF FOR.CCY = R.POS.TRAN<POS.TXN.CURRENCY.1> THEN
+                        *
+                        * If we are revaluing under FASB revaluation rules then we need to
+                        * revalue using bid and offer rates rather then the mid rate.
+                        * Set INTERPOLATION.MKR for call to FWDRATES
+                        * Use BID   rate for the BUY side of FX transaction and
+                        *                     OFFER rate for the SELL side
+                        *
+                        IF R.REVALUATION.PARAMETER<REVAL.P.FASB.REVALUATION> = 'YES' THEN
+                            INTERPLATE<1,2> = 'O' ;* OFFER rate
+                        END
+                        ORIG.AMT = R.POS.TRAN<POS.TXN.AMOUNT.1>
+                        *
+                        * Revalution against currency specified on REVALUATION.PARAMETER. If not
+                        * present revalue against local currency
+                        *
+                        IF REVCCY THEN
+                            BEF.RVL.CCY = R.POS.TRAN<POS.TXN.OLD.RVL.AMOUNT.1>
+                            ORIG.RVL.CCY = R.POS.TRAN<POS.TXN.RVL.AMOUNT.1>
+                        END
+                        BEF.LCY = R.POS.TRAN<POS.TXN.OLD.LCY.AMOUNT.1>
+                        ORIG.LCY = R.POS.TRAN<POS.TXN.LCY.AMOUNT.1>
+                    END ELSE
+                        IF R.REVALUATION.PARAMETER<REVAL.P.FASB.REVALUATION> = 'YES' THEN
+                            INTERPLATE<1,2> = 'B' ;* BID rate
+                        END
+                        ORIG.AMT = R.POS.TRAN<POS.TXN.AMOUNT.2>
+                        IF REVCCY THEN
+                            BEF.RVL.CCY = R.POS.TRAN<POS.TXN.OLD.RVL.AMOUNT.2>
+                            ORIG.RVL.CCY = R.POS.TRAN<POS.TXN.RVL.AMOUNT.2>
+                        END
+                        BEF.LCY = R.POS.TRAN<POS.TXN.OLD.LCY.AMOUNT.2>
+                        ORIG.LCY = R.POS.TRAN<POS.TXN.LCY.AMOUNT.2>
+                    END
+                    *
+                    ** Determine the application id now
+                    *
+                    APPLICID = R.POS.TRAN<POS.TXN.REVAL.SYS.ID>[1,2]
+
+                    IF R.POS.TRAN<POS.TXN.REVAL.TYPE>#'NE' THEN
+                        IF VALUE.DATE LT NEXT.RUN.DATE THEN
+                            *
+                            *                  A S S E T   &   L I A B I L I T Y     P O S.
+                            *
+                            BEGIN CASE
+                                CASE NOT(INTERNAL.TRANSACTION)  ;* normal procedure for reversal of unrealised P/L
+                                    FOR.LCY=ORIG.LCY*(-1)
+                                    NEW.LCY=BEF.LCY*(-1)
+                                    IF REVCCY THEN
+                                        FOR.RVL.CCY = ORIG.RVL.CCY * (-1)
+                                        NEW.RVL.CCY = BEF.RVL.CCY * (-1)
+                                    END
+                                CASE NOT(INTERNAL.REVAL)        ;* reversal of internal deal which has not already been revalued (INTERNAL.TRANSACTION=TRUE)
+                                    FOR.LCY=ORIG.LCY*(-1)
+                                    NEW.LCY=BEF.LCY*(-1)
+                                    IF REVCCY THEN
+                                        FOR.RVL.CCY = ORIG.RVL.CCY * (-1)
+                                        NEW.RVL.CCY = BEF.RVL.CCY * (-1)
+                                    END
+                            END CASE
+                            * CATEGORY
+                            *
+                            ** Determine the revaluation parameters
+                            *
+                            REVAL.TYPE = R.POS.TRAN<POS.TXN.REVAL.TYPE>
+                            GOSUB DETERMINE.REVAL.PARAMS
+                            *
+                            GOSUB 700   ;* PROFIT/LOSS TOTALS
+                            *
+                            *              Include profit/loss reversal at maturity in today's entry
+                            *              column on report.
+                            *
+                            IF INTERNAL.REVAL THEN
+                                IF NOT(INTERNAL.TRANSACTION) THEN
+                                    EXCHPL=EXCHPL*(-1)
+                                END
+                            END ELSE
+                                IF INTERNAL.TRANSACTION THEN
+                                    EXCHPL=EXCHPL*(-1)
+                                END
+                            END
+                            REPORT.STATUS='M'     ;* (maturity)
+                        END ELSE
+                            *
+                            ** If P&L is already realised don't revalue
+                            *
+                            IF R.POS.TRAN<POS.TXN.PL.REALISE.DATE> = '' OR R.POS.TRAN<POS.TXN.AMOUNT.1> = 0 THEN        ;* Also reversal
+                                *
+                                AFT.LCY = BEF.LCY
+                                FOR.AMOUNT = ORIG.AMT
+                                FOR.LCY = BEF.LCY
+                                IF REVCCY THEN
+                                    AFT.RVL.CCY = BEF.RVL.CCY
+                                    FOR.RVL.CCY = BEF.RVL.CCY
+                                END
+                                *
+                                *         Perform revaluation - depending on reval type
+                                *
+                                *
+                                ** Determine the revaluation parameters
+                                *
+                                REVAL.TYPE = R.POS.TRAN<POS.TXN.REVAL.TYPE>
+                                GOSUB DETERMINE.REVAL.PARAMS
+
+                                IF R.POS.TRAN<POS.TXN.REVAL.TYPE>#'RB' THEN
+                                    GOSUB 200
+                                END ELSE
+                                    GOSUB 300
+                                END
+                                *
+                                * If there is a error in FWRATES then amount.2 will not be set, therefore
+                                * test this condition.
+                                *
+                                * When revaluation performed against a specified currency EXCHPL will
+                                * be amounts in the specified currency and not local currency amounts.
+                                *
+                                IF AMOUNT.2 THEN
+                                    IF R.POS.TRAN<POS.TXN.CURRENCY.1> = FOR.CCY THEN
+                                        R.POS.TRAN<POS.TXN.OLD.AMOUNT.2> = AMOUNT.2 * (-1)
+                                        R.POS.TRAN<POS.TXN.OLD.LCY.AMOUNT.1> = NEW.LCY
+                                        IF REVCCY THEN
+                                            R.POS.TRAN<POS.TXN.OLD.RVL.AMOUNT.1> = NEW.RVL.CCY
+                                        END
+                                    END ELSE
+                                        R.POS.TRAN<POS.TXN.OLD.AMOUNT.1> = AMOUNT.2 * (-1)
+                                        R.POS.TRAN<POS.TXN.OLD.LCY.AMOUNT.2> = NEW.LCY
+                                        IF REVCCY THEN
+                                            R.POS.TRAN<POS.TXN.OLD.RVL.AMOUNT.2> = NEW.RVL.CCY
+                                        END
+                                    END
+                                    IF REVCCY THEN
+                                        PROF = ORIG.RVL.CCY - NEW.RVL.CCY
+                                    END ELSE
+                                        PROF = ORIG.LCY - NEW.LCY
+                                    END
+                                END ELSE
+                                    PROF = 0
+                                END
+
+                                IF INTERNAL.REVAL THEN
+                                    EXCHPL=EXCHPL*(-1)
+                                END
+                                REPORT.STATUS=''  ;* (normal deal)
+                                IF NOT(INTERNAL.DEAL) OR INTERNAL.REVAL THEN
+                                    * This change is done for schroders.
+                                    IF FOR.CCY EQ LCCY THEN
+                                        R.POS.TRAN<POS.TXN.CE.LOCAL.CCY> = R.POS.TRAN<POS.TXN.EXCHPL.POSTED.1> + R.POS.TRAN<POS.TXN.EXCHPL.POSTED.2>
+                                    END ELSE
+                                        TMP.AMT = ''
+                                        TMP.AMT1 = R.POS.TRAN<POS.TXN.EXCHPL.POSTED.1> + R.POS.TRAN<POS.TXN.EXCHPL.POSTED.2>
+                                        CALL EXCHRATE('1',FOR.CCY,TMP.AMT1,LCCY,TMP.AMT,'','','','','')
+                                        R.POS.TRAN<POS.TXN.CE.LOCAL.CCY> = TMP.AMT
+                                    END
+                                    IF K.TRAN[1,2] EQ 'FX' THEN
+                                        IF YR.FOREX<FX.BASE.CCY> EQ FOR.CCY THEN
+                                            GOSUB CALCULATE.BASE.CURR.AMOUNT.IN.LCY
+                                            APPL = APPLICID[1,2]
+                                            CODE = FOR.CCY
+                                            METHOD.TYPE = "RM"
+                                            START.DATE = START.DATE
+                                            MAT.DATE = YR.FOREX<FX.VALUE.DATE.BUY>
+                                            R.FX.CURRENT.EXPO = '' ; ERR = '' ; F.FX.CURRENT.EXPOSURE = ''
+                                            CALL F.READ('F.FX.CURRENT.EXPOSURE',ID.NEW,R.FX.CURRENT.EXPO,F.FX.CURRENT.EXPOSURE,ERR)
+                                            REG.PERCENT = 0 ; INT.PERCENT = 0 ; ADDON.ID = '' ; ERR.CODE = ''
+                                            CALL GET.REVAL.ADDON(APPL,CODE,METHOD.TYPE,START.DATE,MAT.DATE,REG.PERCENT,INT.PERCENT,ADDON.ID,ERR.CODE)
+                                            IF NOT(ERR.CODE) THEN
+                                                TOTAL.ADDON.DETS = DCOUNT(ADDON.ID, VM)
+                                                IF NOT(TOTAL.ADDON.DETS) THEN
+                                                    TOTAL.ADDON.DETS = 1
+                                                END
+                                                TOTAL.UTIL = 0
+                                                FOR CTR = 1 TO TOTAL.ADDON.DETS
+                                                    IF R.FX.CURRENT.EXPO<FX.CURR.EXP.REPORT.METHOD> EQ "INTERNAL" THEN
+                                                        ADDON.AMOUNT = ABS(BASE.CURR.AMOUNT) * (INT.PERCENT * 0.01)
+                                                    END ELSE
+                                                        ADDON.AMOUNT = ABS(BASE.CURR.AMOUNT) * (REG.PERCENT * 0.01)
+                                                    END
+                                                    ADDON.AMOUNT=OCONV(ICONV(ADDON.AMOUNT,MASK),MASK)
+                                                    R.POS.TRAN<POS.TXN.ADD.ON.AMOUNT,CTR> = ADDON.AMOUNT
+                                                    R.POS.TRAN<POS.TXN.ADD.ON.NAME,CTR> = ADDON.ID
+                                                    TOTAL.UTIL = R.POS.TRAN<POS.TXN.CE.LOCAL.CCY> + R.POS.TRAN<POS.TXN.ADD.ON.AMOUNT,CTR>
+                                                    TOTAL.UTIL.MAX = TOTAL.UTIL:VM:0
+                                                    R.POS.TRAN<POS.TXN.TOTAL.UTIL,CTR> = MAXIMUM(TOTAL.UTIL.MAX)
+                                                NEXT CTR
+                                            END
+                                            WRITE R.POS.TRAN ON F.POS.TRANSACTION,K.TRAN
+                                        END
+                                    END
+                                END
+                                *
+                            END
+                            *
+                        END
+                        IF R.POS.TRAN<POS.TXN.AMOUNT.1>=0 THEN
+                            GOSUB 600   ;* DELETE REVERSED TRANSACTIONS
+                            REPORT.STATUS='R'     ;* (reversal)
+                        END
+                    END ELSE  ;* negotiated deal
+                        R.POS.TRAN<POS.TXN.LAST.REVAL.DATE>=''
+                        * This change is done for schroders.
+                        IF FOR.CCY EQ LCCY THEN
+                            R.POS.TRAN<POS.TXN.CE.LOCAL.CCY> = R.POS.TRAN<POS.TXN.EXCHPL.POSTED.1> + R.POS.TRAN<POS.TXN.EXCHPL.POSTED.2>
+                        END ELSE
+                            TMP.AMT = ''
+                            TMP.AMT1 = R.POS.TRAN<POS.TXN.EXCHPL.POSTED.1> + R.POS.TRAN<POS.TXN.EXCHPL.POSTED.2>
+                            CALL EXCHRATE('1',FOR.CCY,TMP.AMT1,LCCY,TMP.AMT,'','','','','')
+                            R.POS.TRAN<POS.TXN.CE.LOCAL.CCY> = TMP.AMT
+                        END
+                        IF K.TRAN[1,2] EQ 'FX' THEN
+                            IF YR.FOREX<FX.BASE.CCY> EQ FOR.CCY THEN
+                                GOSUB CALCULATE.BASE.CURR.AMOUNT.IN.LCY
+                                APPL = APPLICID[1,2]
+                                CODE = FOR.CCY
+                                METHOD.TYPE = "RM"
+                                START.DATE = START.DATE
+                                MAT.DATE = YR.FOREX<FX.VALUE.DATE.BUY>
+                                R.FX.CURRENT.EXPO = '' ; ERR = '' ; F.FX.CURRENT.EXPOSURE = ''
+                                CALL F.READ('F.FX.CURRENT.EXPOSURE',ID.NEW,R.FX.CURRENT.EXPO,F.FX.CURRENT.EXPOSURE,ERR)
+                                REG.PERCENT = 0 ; INT.PERCENT = 0 ; ADDON.ID = '' ; ERR.CODE = ''
+                                CALL GET.REVAL.ADDON(APPL,CODE,METHOD.TYPE,START.DATE,MAT.DATE,REG.PERCENT,INT.PERCENT,ADDON.ID,ERR.CODE)
+                                IF NOT(ERR.CODE) THEN
+                                    TOTAL.ADDON.DETS = DCOUNT(ADDON.ID, VM)
+                                    IF NOT(TOTAL.ADDON.DETS) THEN
+                                        TOTAL.ADDON.DETS = 1
+                                    END
+                                    TOTAL.UTIL = 0
+                                    FOR CTR = 1 TO TOTAL.ADDON.DETS
+                                        IF R.FX.CURRENT.EXPO<FX.CURR.EXP.REPORT.METHOD> EQ "INTERNAL" THEN
+                                            R.POS.TRAN<POS.TXN.ADD.ON.AMOUNT,CTR> = ABS(BASE.CURR.AMOUNT) * (INT.PERCENT * 0.01)
+                                        END ELSE
+                                            R.POS.TRAN<POS.TXN.ADD.ON.AMOUNT,CTR> = ABS(BASE.CURR.AMOUNT) * (REG.PERCENT * 0.01)
+                                        END
+                                        R.POS.TRAN<POS.TXN.ADD.ON.NAME,CTR> = ADDON.ID
+                                        TOTAL.UTIL = R.POS.TRAN<POS.TXN.CE.LOCAL.CCY> + R.POS.TRAN<POS.TXN.ADD.ON.AMOUNT,CTR>
+                                        TOTAL.UTIL.MAX = TOTAL.UTIL:VM:0
+                                        R.POS.TRAN<POS.TXN.TOTAL.UTIL,CTR> = MAXIMUM(TOTAL.UTIL.MAX)
+                                    NEXT CTR
+                                END
+                                WRITE R.POS.TRAN ON F.POS.TRANSACTION,K.TRAN
+                            END
+                        END
+                        REPORT.STATUS='N'
+                    END
+                    IF R.POS.TRAN<POS.TXN.PL.REALISE.DATE> = '' THEN
+                        GOSUB 85        ;* REVALUATION REPORT
+                    END
+                END ELSE
+                    *
+                    *         Error condition transaction record dosnt exist
+                    *
+                    GOSUB 920
+                END
+            END
+        NEXT VM.INDEX
+
+NEXT.APPLIC:
+    NEXT APPL.INDEX
+    IF TRANSACTION.REVERSAL THEN
+        GOSUB 650   ;* DELETE REVERSED POSITIONS
+    END
+*
+    RETURN
+*
+*------------------------ GET REVALUATION.PARAMETER DETAILS --------------------------------*
+
+GET.REVAL.PARAM.DETAILS:
+    Y.COMPANY.ID = K.POSITION[1,9]
+    Y.REVAL.PARAM.ID = Y.COMPANY.ID
+    IF LAST.COMPANY.ID NE Y.COMPANY.ID THEN
+        LAST.COMPANY.ID = Y.COMPANY.ID
+        CALL EB.READ.PARAMETER('F.REVALUATION.PARAMETER','N','',R.REVALUATION.PARAMETER,Y.REVAL.PARAM.ID,F.REVALUATION.PARAMETER,ETEXT)     ;* BG_100007499 S/E
+        REVCCY = R.REVALUATION.PARAMETER<REVAL.P.REVAL.CCY>
+        IF REVCCY THEN
+            RVL.FORMAT=''
+            CALL DBR('CURRENCY':FM:EB.CUR.NO.OF.DECIMALS:FM:'.A',REVCCY,RVL.FORMAT)
+            ETEXT=''
+            IF RVL.FORMAT#'' THEN
+                RVL.FORMAT='MD':RVL.FORMAT
+            END ELSE
+                RVL.FORMAT='MD2'
+            END
+        END
+        REVPOST.DEAL = R.REVALUATION.PARAMETER<REVAL.P.REVAL.DEAL.POST>
+    END
+    RETURN
+
+*-----REVALUATION REPORT-------------------------------------------------
+*
+85:
+    BEGIN CASE
+        CASE R.POS.TRAN<POS.TXN.REVAL.TYPE>='SF'
+            TYPE.DATE.TXN='G':VALUE.DATE:K.TRAN[1,12]
+            *
+        CASE R.POS.TRAN<POS.TXN.REVAL.TYPE>='NE'
+            TYPE.DATE.TXN='F':VALUE.DATE:K.TRAN[1,12]
+        CASE R.POS.TRAN<POS.TXN.REVAL.TYPE>='RB'
+            TYPE.DATE.TXN='E':VALUE.DATE:K.TRAN[1,12]
+        CASE R.POS.TRAN<POS.TXN.REVAL.TYPE>='IH'
+            TYPE.DATE.TXN='D':VALUE.DATE:K.TRAN[1,12]
+        CASE R.POS.TRAN<POS.TXN.REVAL.TYPE>='IN'
+            TYPE.DATE.TXN='C':VALUE.DATE:K.TRAN[1,12]
+        CASE R.POS.TRAN<POS.TXN.REVAL.TYPE>='SL'
+            TYPE.DATE.TXN='B':VALUE.DATE:K.TRAN[1,12]
+        CASE 1
+            TYPE.DATE.TXN='A':VALUE.DATE:K.TRAN[1,12]
+    END CASE
+*
+    LOCATE TYPE.DATE.TXN IN REPORT(1)<1,1> BY 'AL' SETTING VMC ELSE
+        FOR I=1 TO 10
+            REPORT(I)=INSERT(REPORT(I),1,VMC,0,'')
+        NEXT I
+    END
+*
+    IF REVCCY THEN
+        ORIG.CCY.AMOUNT = ORIG.RVL.CCY
+        NEW.CCY.AMOUNT = NEW.RVL.CCY
+    END ELSE
+        ORIG.CCY.AMOUNT = ORIG.LCY
+        NEW.CCY.AMOUNT = NEW.LCY
+    END
+*
+    BEGIN CASE
+        CASE REPORT.STATUS=''
+            REPORT(1)<1,VMC>=TYPE.DATE.TXN
+            REPORT(2)<1,VMC>=R.POS.TRAN<POS.TXN.REVAL.TYPE>
+            REPORT(3)<1,VMC>=REVAL.RATE
+            BEGIN CASE
+                CASE R.POS.TRAN<POS.TXN.REVAL.TYPE>#'RB'
+                CASE DAYS.SINCE.SPOT LE 0
+                CASE 1 ; REPORT(4)<1,VMC>=DAYS.SINCE.SPOT
+            END CASE
+            IF NOT(INTERNAL.TRANSACTION) THEN
+                REPORT(5)<1,VMC>=ORIG.AMT
+                REPORT(6)<1,VMC>=ORIG.CCY.AMOUNT
+                REPORT(7)<1,VMC>=NEW.CCY.AMOUNT
+                REPORT(8)<1,VMC>=PROF
+                REPORT(9)<1,VMC>=EXCHPL-OLDEXCHPL
+            END ELSE
+                REPORT(5)<1,VMC>=ORIG.AMT*(-1)
+                REPORT(6)<1,VMC>=ORIG.CCY.AMOUNT*(-1)
+                REPORT(7)<1,VMC>=NEW.CCY.AMOUNT*(-1)
+                REPORT(8)<1,VMC>=PROF*(-1)
+                REPORT(9)<1,VMC>=EXCHPL*(-1)
+            END
+        CASE REPORT.STATUS='M'
+            REPORT(1)<1,VMC>=TYPE.DATE.TXN
+            REPORT(9)<1,VMC>=EXCHPL-OLDEXCHPL
+            REPORT(10)<1,VMC>='MAT'
+        CASE REPORT.STATUS='R'
+            REPORT(1)<1,VMC>=TYPE.DATE.TXN
+            IF NOT(INTERNAL.TRANSACTION) THEN
+                REPORT(9)<1,VMC>=EXCHPL
+            END ELSE
+                REPORT(9)<1,VMC>=EXCHPL*(-1)
+            END
+            REPORT(10)<1,VMC>='REV'
+        CASE 1          ;* REPORT.STATUS='N'
+            REPORT(1)<1,VMC>=TYPE.DATE.TXN
+            REPORT(5)<1,VMC>=ORIG.AMT
+            REPORT(6)<1,VMC>=ORIG.CCY.AMOUNT
+            REPORT(7)<1,VMC>=ORIG.CCY.AMOUNT
+            REPORT(10)<1,VMC>='NEG'
+    END CASE
+*
+    RETURN
+*
+*------------------------------------------------------------------------
+200:
+************** S P O T    R E V A L U A T I O N *******************
+*
+*   Call EXCHRATE to calculate new LCY Equiv and
+*   calculate Exchange Profit/Loss
+*
+*********************************************************************
+*
+    AMOUNT.2="" ; NEW.LCY="" ; RATE1="" ; DIFFERENCE="" ; EXCHPL="" ; BAZE.CCY=NUL ;
+*
+*
+    R.CURRENCY = ''
+    POS = ''
+    ERR.MSG = ''
+*
+    CALL F.READ('F.CURRENCY',FOR.CCY,R.CURRENCY,F.CURRENCY,ERR.MSG)
+    LOCATE CCY.MKT IN R.CURRENCY<EB.CUR.CURRENCY.MARKET,1> SETTING POS THEN
+        RATE1 = R.CURRENCY<EB.CUR.REVAL.RATE,POS>
+    END
+*
+*
+* if both FOR.CCY & AGAINST.CCY are foreign and REVAL.RATE is known
+* Don't use REVAL.RATE to work out NEW.LCY
+*
+    SAVE.RATE1 = ''
+    IF RATE1 NE '' AND FOR.CCY NE LCCY AND AGAINST.CCY NE LCCY THEN
+        SAVE.RATE1 = RATE1
+        RATE1 = ''  ;* REVAL.RATE only applicable to LCCY
+    END
+*
+
+    CALL EXCHRATE(CCY.MKT,
+    FOR.CCY,
+    FOR.AMOUNT,
+    AGAINST.CCY,
+    AMOUNT.2,
+    BAZE.CCY,
+    RATE1,
+    DIFFERENCE,
+    NEW.LCY,
+    RETURN.CODES)
+*
+* Force EXCHRATE to use REVAL.RATE to overwrite NEW.LCY
+    IF SAVE.RATE1 NE '' AND FOR.CCY NE LCCY AND AGAINST.CCY NE LCCY THEN
+        RATE1 = SAVE.RATE1
+        DUMMY.AMOUNT.2 = ''
+        NEW.LCY = ''
+        CALL EXCHRATE(CCY.MKT,
+        FOR.CCY,
+        FOR.AMOUNT,
+        LCCY,       ;* REVAL.RATE only applicable to LCCY
+        DUMMY.AMOUNT.2,
+        '',
+        RATE1,
+        DIFFERENCE,
+        NEW.LCY,    ;* derived from REVAL.RATE of FOR.CCY
+        RETURN.CODES)
+    END
+*
+    GOSUB 400       ;* SPOT REVALUATION RATE
+*
+    IF RETURN.CODES<1> NE "" THEN
+        GOSUB 900
+    END ELSE
+        GOSUB 700
+    END
+*
+    RETURN
+*
+300:
+************** F O R W A R D  (REBATE)   R E V A L U A T I O N **********
+*
+*   Call FWDRATES to obtain current Forward rate
+*
+************************************************************************
+*
+    REST.TEXT=NUL ; INTERP=NUL ; FRATE=NUL ; FOR.LCY.RATE=NUL ;
+    AGAINST.LCY.RATE=NUL ; DAYS.SINCE.SPOT=NUL ; RETURN.CODES=NUL
+*
+    IF ALLOW.REVAL.RATE THEN
+        INTERPLATE<1,3> = '1' ;* REVAL.RATE in CURRENCY table to be used by RB method in FX/ND revaluation.
+    END
+*
+    CALL FWDRATES(CCY.MKT,FOR.CCY,AGAINST.CCY,INTERPLATE,VALUE.DATE,REST.TEXT,INTERP,FRATE,FOR.LCY.RATE,
+    AGAINST.LCY.RATE,DAYS.SINCE.SPOT,RETURN.CODES)
+*
+* INITIALISE REVAL.RATE TO NULL
+*
+    REVAL.RATE = ''
+*
+    IF RETURN.CODES NE 0 THEN
+        GOSUB 905
+    END ELSE
+        AMOUNT.2=NUL ; DIFFERENCE=NUL ; LCY.AMT=NUL ; EXCHPL=NUL ; NEW.LCY=FOR.LCY ; RETURN.CODES=NUL ; BAZE.CCY=NUL ;
+        IF FOR.CCY NE LOCAL.CCY THEN
+            CALL EXCHRATE (CCY.MKT,
+            FOR.CCY,
+            FOR.AMOUNT,
+            LOCAL.CCY,
+            AMOUNT.2,
+            BAZE.CCY,
+            FOR.LCY.RATE,
+            DIFFERENCE,
+            NEW.LCY,
+            RETURN.CODES)
+        END
+        REVAL.RATE=FOR.LCY.RATE
+        REVAL.RATE=OCONV(ICONV(REVAL.RATE,'MD4'),'MD4')[1,6]
+        IF RETURN.CODES<1> NE NUL THEN
+            GOSUB 900
+        END ELSE
+            RATE=FRATE ; AMOUNT.2=NUL ; BAZE.CCY=AGAINST.CCY ;
+            CALL EXCHRATE (CCY.MKT,
+            FOR.CCY,
+            FOR.AMOUNT,
+            AGAINST.CCY,
+            AMOUNT.2,
+            BAZE.CCY,
+            RATE,
+            DIFFERENCE,
+            LCY.AMT,
+            RETURN.CODES)
+            *
+            IF REVCCY THEN
+                GOSUB REVAL.REBATE
+            END
+            *
+            IF RETURN.CODES<1> NE NUL THEN
+                GOSUB 900
+            END ELSE
+                GOSUB 700
+            END
+        END
+    END
+*
+    RETURN
+*
+*-----------
+REVAL.REBATE:
+*-----------
+*
+    REST.TEXT=NUL ; INTERP=NUL ; FOR.FRATE=NUL ; FOR.LCY.RATE=NUL
+    AGAINST.LCY.RATE=NUL ; DAYS.SINCE.SPOT=NUL ; RETURN.CODES=NUL
+    IF FOR.CCY NE REVCCY THEN
+        CALL FWDRATES(CCY.MKT,
+        FOR.CCY,
+        REVCCY,
+        INTERPLATE,
+        VALUE.DATE,
+        REST.TEXT,
+        INTERP,
+        FOR.FRATE,
+        FOR.LCY.RATE,
+        AGAINST.LCY.RATE,
+        DAYS.SINCE.SPOT,
+        RETURN.CODES)
+    END ELSE
+        FOR.FRATE = 1
+    END
+*
+    REST.TEXT=NUL ; INTERP=NUL ; AGAINST.FRATE=NUL ; FOR.LCY.RATE=NUL
+    AGAINST.LCY.RATE=NUL ; DAYS.SINCE.SPOT=NUL ; RETURN.CODES=NUL
+    IF AGAINST.CCY NE REVCCY THEN
+        CALL FWDRATES(CCY.MKT,
+        AGAINST.CCY,
+        REVCCY,
+        INTERPLATE,
+        VALUE.DATE,
+        REST.TEXT,
+        INTERP,
+        AGAINST.FRATE,
+        FOR.LCY.RATE,
+        AGAINST.LCY.RATE,
+        DAYS.SINCE.SPOT,
+        RETURN.CODES)
+    END ELSE
+        AGAINST.FRATE = 1
+    END
+*
+* INITIALISE REVAL.RATE TO NULL
+*
+    REVAL.RATE = ''
+*
+    IF RETURN.CODES THEN
+        GOSUB 905
+    END ELSE
+        NEW.RVL.CCY = '' ; RETURN.CODES = NUL ; BAZE.CCY = NUL
+        IF FOR.CCY NE REVCCY THEN
+            DIFFERENCE = NUL ; RVL.CCY.AMT = NUL
+            CALL EXCHRATE(CCY.MKT,FOR.CCY,FOR.AMOUNT,REVCCY,NEW.RVL.CCY,'',FOR.FRATE,DIFFERENCE,'',RETURN.CODES)
+        END ELSE
+            NEW.RVL.CCY = FOR.RVL.CCY
+        END
+    END
+    REVAL.RATE = FOR.FRATE
+    REVAL.RATE = OCONV(ICONV(REVAL.RATE,'MD4'),'MD4')[1,6]
+*
+    RETURN
+*
+*-----SPOT REVALUATION RATE----------------------------------------------
+*
+    400: MARKET.CURRENCY=CCY.MKT:FOR.CCY
+    LOCATE MARKET.CURRENCY IN MARKET.CURRENCY.LIST<1> SETTING AMC ELSE
+        AMC=0
+    END
+    BEGIN CASE
+        CASE AMC
+            REVAL.RATE=SPOT.RATE.LIST<AMC>
+        CASE 1
+            CM=CCY.MKT ; FC=FOR.CCY ; FA=(-1) ; AC=LCCY ; AA='' ; BC=LCCY ; DF='' ; NL='' ; RC=''
+            REVAL.RATE=''
+            *
+            *
+            R.CURRENCY = ''
+            POS = ''
+            ERR.MSG = ''
+            *
+            CALL F.READ('F.CURRENCY',FC,R.CURRENCY,F.CURRENCY,ERR.MSG)
+            LOCATE CM IN R.CURRENCY<EB.CUR.CURRENCY.MARKET,1> SETTING POS THEN
+                REVAL.RATE = R.CURRENCY<EB.CUR.REVAL.RATE,POS>
+            END
+            *
+            *
+            IF REVAL.RATE EQ '' THEN
+                CALL EXCHRATE(CM,FC,FA,AC,AA,BC,REVAL.RATE,DF,NL,RC)
+                IF QUOTATION.CODE#'' THEN
+                    REVAL.RATE=(1/REVAL.RATE)*10**QUOTATION.CODE
+                END
+            END
+            REVAL.RATE=OCONV(ICONV(REVAL.RATE,'MD4'),'MD4')[1,6]
+            MARKET.CURRENCY.LIST<-1>=MARKET.CURRENCY
+            SPOT.RATE.LIST<-1>=REVAL.RATE
+    END CASE
+*
+    RETURN
+*
+*-----INTERNAL DEALS----------------------------------------------------
+*
+500:
+*------------------------------------------------------------------*
+* Set following flags reqd. while processing internal deals
+*  a) Internal.transaction  - Set if counterparty of fx.deal being
+*                             revalued is same as dealer desk of
+*                             position record being revalued
+*  b) Internal.reval        - Set if this internal deal has
+*                             been revalued earlier during this
+*                             run --- by checking in array
+*                                     INTERNAL.REVAL.LIST
+*                             Contains occurrence no. of this
+*                             deal in INTERNAL.REVAL.LIST
+*------------------------------------------------------------------*
+    INTERNAL.DEAL=1
+    IN.CP=''
+    CALL DBR('FOREX':FM:FX.COUNTERPARTY:FM:'.A',ID,IN.CP)
+    IF ETEXT#'' THEN
+        CALL DBR('FOREX$HIS':FM:FX.COUNTERPARTY:FM:'.A',ID,IN.CP)     ;* in case of matured internal deal having been written immediately to history
+    END
+    IF IN.CP=DEAL.DESK THEN
+        INTERNAL.TRANSACTION=1
+    END
+    INTERNAL.REVAL.ID=FOR.CCY:K.TRAN
+    LOCATE INTERNAL.REVAL.ID IN INTERNAL.REVAL.LIST<1,1> SETTING INTERNAL.REVAL ELSE
+        INTERNAL.REVAL=0
+    END
+*
+    RETURN
+*
+*-----DELETE REVERSED TRANSACTIONS---------------------------------------
+*
+600:
+    LOCATE K.TRAN IN TXN.DELETE.LIST<1> SETTING AMC ELSE
+        AMC=0
+    END
+    BEGIN CASE
+        CASE AMC=0      ;* insert ID on first pass
+            TXN.DELETE.LIST<-1>=K.TRAN
+            TXN.DELETE.COUNT<-1>=1
+        CASE NOT(INTERNAL.DEAL) OR TXN.DELETE.COUNT<AMC>=3      ;* delete on second pass (fourth for internal deal)
+            TXN.DELETE.LIST=DELETE(TXN.DELETE.LIST,AMC,0,0)
+            TXN.DELETE.COUNT=DELETE(TXN.DELETE.COUNT,AMC,0,0)
+        CASE 1          ;* increment counter (internal deals only)
+            TXN.DELETE.COUNT<AMC>=TXN.DELETE.COUNT<AMC>+1
+    END CASE
+* Correct the deleting of data
+    R.POS = DELETE(R.POS,CCY.POS.TXN.REF.NO,APPL.INDEX,VM.INDEX)
+    IF R.POS<CCY.POS.TXN.REF.NO,APPL.INDEX> = '' THEN
+        R.POS = DELETE(R.POS,CCY.POS.APPLIC.ID,APPL.INDEX)
+        R.POS = DELETE(R.POS,CCY.POS.TXN.REF.NO,APPL.INDEX)
+    END
+*
+    VM.INDEX-=1 ; VM.COUNT-=1
+    TRANSACTION.REVERSAL=1
+*
+    RETURN
+*
+*-----DELETE REVERSED POSITIONS------------------------------------------
+*
+    650: POSITION.REVERSAL=0
+    BEGIN CASE
+        CASE R.POS<CCY.POS.AMOUNT.1>#0
+        CASE R.POS<CCY.POS.AMOUNT.2>#0
+        CASE R.POS<CCY.POS.LCY.AMOUNT>#0
+        CASE R.POS<CCY.POS.TXN.REF.NO>#''
+        CASE 1 ; POSITION.REVERSAL=1
+    END CASE
+*
+    RETURN
+*
+*-----PROFIT/LOSS TOTALS-------------------------------------------------
+*
+    700: IF INTERNAL.REVAL THEN
+    EXCHPL=INTERNAL.REVAL.LIST<2,INTERNAL.REVAL>*(-1)
+    INTERNAL.REVAL.LIST=DELETE(INTERNAL.REVAL.LIST,1,INTERNAL.REVAL,0)
+    INTERNAL.REVAL.LIST=DELETE(INTERNAL.REVAL.LIST,2,INTERNAL.REVAL,0)
+    END ELSE
+*
+** If the posting style has not yet been determined then it is becase
+** of a case of 'ADJ' style that has different category codes and the
+** style needs to be determined based on the original, old & new amounts
+*
+    IF POSTING.STYLE = "" THEN
+        IF (BEF.LCY > ORIG.LCY AND NEW.LCY > ORIG.LCY) OR (BEF.LCY < ORIG.LCY AND NEW.LCY < ORIG.LCY) THEN
+            POSTING.STYLE = "ADJ"   ;* No change in signs therefore stays as adjustment style
+        END ELSE
+            POSTING.STYLE = "I.O"   ;* Change in sign means Inout & Output Style is to be used.
+        END
+    END
+    EXCHPL = 0
+    OLDEXCHPL = 0
+    BEGIN CASE
+        CASE POSTING.STYLE = "ADJ"
+            IF REVCCY THEN
+                EXCHPL = FOR.RVL.CCY - NEW.RVL.CCY
+            END ELSE
+                EXCHPL = FOR.LCY - NEW.LCY
+            END
+        CASE POSTING.STYLE = "I.O"
+            IF REVCCY THEN
+                IF VALUE.DATE LT NEXT.RUN.DATE THEN
+                    EXCHPL = 0
+                    OLDEXCHPL = ORIG.RVL.CCY - BEF.RVL.CCY
+                END ELSE
+                    EXCHPL = ORIG.RVL.CCY - NEW.RVL.CCY
+                    OLDEXCHPL = ORIG.RVL.CCY - BEF.RVL.CCY
+                END
+            END ELSE
+                IF VALUE.DATE LT NEXT.RUN.DATE THEN
+                    EXCHPL = 0
+                    OLDEXCHPL = ORIG.LCY - BEF.LCY
+                END ELSE
+                    EXCHPL = ORIG.LCY - NEW.LCY
+                    OLDEXCHPL = ORIG.LCY - BEF.LCY
+                END
+            END
+    END CASE
+    IF INTERNAL.DEAL THEN
+        INTERNAL.REVAL.LIST=INSERT(INTERNAL.REVAL.LIST,1,-1,0,INTERNAL.REVAL.ID)
+        INTERNAL.REVAL.LIST=INSERT(INTERNAL.REVAL.LIST,2,-1,0,EXCHPL)
+    END
+    END
+
+    IF VALUE.DATE LT NEXT.RUN.DATE THEN
+        BEGIN CASE
+            CASE POSTING.STYLE = "ADJ"
+                IF FOR.CCY = R.POS.TRAN<POS.TXN.CURRENCY.1> THEN
+                    EXCHPL.FCY = -R.POS.TRAN<POS.TXN.EXCHPL.POSTED.1>
+                    R.POS.TRAN<POS.TXN.EXCHPL.POSTED.1> = ""
+                END ELSE
+                    EXCHPL.FCY = -R.POS.TRAN<POS.TXN.EXCHPL.POSTED.2>
+                    R.POS.TRAN<POS.TXN.EXCHPL.POSTED.2> = ""
+                END
+                OLDEXCHPL.FCY = 0
+            CASE POSTING.STYLE = "I.O"
+                IF FOR.CCY = R.POS.TRAN<POS.TXN.CURRENCY.1> THEN
+                    OLDEXCHPL.FCY = R.POS.TRAN<POS.TXN.EXCHPL.POSTED.1>
+                    R.POS.TRAN<POS.TXN.EXCHPL.POSTED.1> = ""
+                END ELSE
+                    OLDEXCHPL.FCY = R.POS.TRAN<POS.TXN.EXCHPL.POSTED.2>
+                    R.POS.TRAN<POS.TXN.EXCHPL.POSTED.2> = ""
+                END
+                EXCHPL.FCY = 0
+        END CASE
+    END ELSE
+        IF EXCHPL THEN
+            EXCHPL.LCY = EXCHPL
+            RATE.FCY = ""
+            EXCHPL.FCY = ""
+            *
+            R.CURRENCY = ''
+            POS = ''
+            ERR.MSG = ''
+            *
+            CALL F.READ('F.CURRENCY',FOR.CCY,R.CURRENCY,F.CURRENCY,ERR.MSG)
+            LOCATE CCY.MKT IN R.CURRENCY<EB.CUR.CURRENCY.MARKET,1> SETTING POS THEN
+                RATE.FCY = R.CURRENCY<EB.CUR.REVAL.RATE,POS>
+            END
+            *
+            CALL EXCHRATE(CCY.MKT,
+            FOR.CCY,
+            EXCHPL.FCY,
+            LCCY,
+            EXCHPL.LCY,
+            "",
+            RATE.FCY,
+            "",
+            "",
+            "")
+        END ELSE
+            EXCHPL.FCY = 0
+        END
+        OLDEXCHPL.FCY = 0
+        BEGIN CASE
+
+            CASE POSTING.STYLE = "ADJ"
+                IF FOR.CCY = R.POS.TRAN<POS.TXN.CURRENCY.1> THEN
+                    R.POS.TRAN<POS.TXN.EXCHPL.POSTED.1> += EXCHPL.FCY
+                END ELSE
+                    R.POS.TRAN<POS.TXN.EXCHPL.POSTED.2> += EXCHPL.FCY
+                END
+            CASE POSTING.STYLE = "I.O"
+                IF FOR.CCY = R.POS.TRAN<POS.TXN.CURRENCY.1> THEN
+                    OLDEXCHPL.FCY = R.POS.TRAN<POS.TXN.EXCHPL.POSTED.1>
+                    R.POS.TRAN<POS.TXN.EXCHPL.POSTED.1> = EXCHPL.FCY
+                END ELSE
+                    OLDEXCHPL.FCY = R.POS.TRAN<POS.TXN.EXCHPL.POSTED.2>
+                    R.POS.TRAN<POS.TXN.EXCHPL.POSTED.2> = EXCHPL.FCY
+                END
+
+        END CASE
+    END
+
+    IF NOT(VALUE.DATE LT NEXT.RUN.DATE) THEN
+        IF (EXCHPL = OLDEXCHPL) OR (BOOK.PROFITS # "YES" AND EXCHPL > 0) THEN
+            RETURN
+        END
+    END
+*
+    IF BOOKING THEN
+        *
+        * CATEGORY ENTRY
+        *
+        *
+        ** Firstly decide the category depending on the
+        ** parameters obtained from REVALUATION.PARAMETER
+        *
+        GOSUB DETERMINE.CURRENT.PARAMS
+
+        *
+        * Revaluation Postings by contract or dealer desk
+        *
+
+        NO.OF.LOOPS = DCOUNT(CATEG.LIST,FM)
+        FOR I = 1 TO NO.OF.LOOPS
+            CATEGORY = CATEG.LIST<I>
+            ADJ.CAT = INT.CATEG.LIST<I>
+            * Move the setting of Sys.id for each entry.
+            *
+            * Category entry
+            *
+            IF REVPOST.DEAL[1,1] = 'Y' THEN
+                POSTBY = APPLICID:CATEGORY:DEPT:FOR.CCY:K.TRAN[1,12]
+            END ELSE
+                POSTBY = APPLICID:CATEGORY:DEPT:FOR.CCY
+            END
+            *
+            IF I = 1 AND EXCHPL THEN
+                POSTBY = "I" : POSTBY
+                LOCATE POSTBY IN DEPT.TABLE<1> SETTING DEPT.INDEX ELSE
+                    DEPT.INDEX=0
+                END
+                IF DEPT.INDEX THEN
+                    DEPT.TOTALS<DEPT.INDEX>=DEPT.TOTALS<DEPT.INDEX>+EXCHPL
+                    DEPT.TOTALS.FCY<DEPT.INDEX> += EXCHPL.FCY
+                END ELSE
+                    DEPT.TOTALS<-1>=EXCHPL
+                    DEPT.TOTALS.FCY<-1>=EXCHPL.FCY
+                    DEPT.TABLE<-1> = POSTBY
+                END
+            END
+            IF I = 2 AND OLDEXCHPL THEN
+                POSTBY = "O" : POSTBY
+                LOCATE POSTBY IN DEPT.TABLE<1> SETTING DEPT.INDEX ELSE
+                    DEPT.INDEX = 0
+                END
+                IF DEPT.INDEX THEN
+                    DEPT.TOTALS<DEPT.INDEX>=DEPT.TOTALS<DEPT.INDEX>-OLDEXCHPL
+                    DEPT.TOTALS.FCY<DEPT.INDEX> -= OLDEXCHPL.FCY
+                END ELSE
+                    DEPT.TOTALS<-1>=-OLDEXCHPL
+                    DEPT.TOTALS.FCY<-1> = -OLDEXCHPL.FCY
+                    DEPT.TABLE<-1>=POSTBY
+                END
+            END
+            *
+            * STMT.ENTRY posting
+            *
+            IF REVPOST.DEAL[1,1] = 'Y' THEN
+                POSTBY = APPLICID:ADJ.CAT:DEPT:FOR.CCY:K.TRAN[1,12]
+            END ELSE
+                POSTBY = APPLICID:ADJ.CAT:DEPT:FOR.CCY
+            END
+            *
+            IF I = 1 AND EXCHPL THEN
+                POSTBY = "I" : POSTBY
+                LOCATE POSTBY IN DEPT.TABLE<1> SETTING DEPT.INDEX ELSE
+                    DEPT.INDEX=0
+                END
+                IF DEPT.INDEX THEN
+                    DEPT.TOTALS<DEPT.INDEX>=DEPT.TOTALS<DEPT.INDEX>-EXCHPL
+                END ELSE
+                    DEPT.TOTALS<-1>=EXCHPL*(-1)
+                    DEPT.TOTALS.FCY<-1>=0
+                    DEPT.TABLE<-1> = POSTBY
+                END
+            END
+            IF I = 2 AND OLDEXCHPL THEN
+                POSTBY = "O" : POSTBY
+                LOCATE POSTBY IN DEPT.TABLE<1> SETTING DEPT.INDEX ELSE
+                    DEPT.INDEX=0
+                END
+                IF DEPT.INDEX THEN
+                    DEPT.TOTALS<DEPT.INDEX>=DEPT.TOTALS<DEPT.INDEX>+OLDEXCHPL
+                END ELSE
+                    DEPT.TOTALS<-1>=-OLDEXCHPL*(-1)
+                    DEPT.TOTALS.FCY<-1>=0
+                    DEPT.TABLE<-1> = POSTBY
+                END
+            END
+        NEXT I
+    END
+*
+    RETURN
+*
+*-----POST PROFIT/LOSS---------------------------------------------------
+*
+    800: IF DEPT.TABLE='' THEN RETURN
+****** ACCOUNTING DETAILS (COMPANY LEVEL)
+    AMC=COUNT(DEPT.TABLE,FM)+1
+    DEPT.TABLE.DET = ''
+    FOR I=1 TO AMC
+        DEPT.TABLE.DET = DEPT.TABLE<I>[2,999]
+****** ACCOUNTING ENTRIES (ENTRY LEVEL)
+        YSTD.ENTRY = STD.ENTRY
+        YSTD.ENTRY<1,2>=OLD.COMPANY
+        YSTD.ENTRY<1,12>=LOCAL.CCY
+        IF DEPT.TOTALS<I>#0 THEN
+            APPLICID = DEPT.TABLE.DET[1,2]
+            * Move the setting of Sys.id for each entry.
+            YSTD.ENTRY<1,24>=APPLICID
+            * Set REVAL.TYPE correctly
+            REVAL.TYPE = FIELD(DEPT.TABLE.DET,".",2)[1,2]
+            * Do offset check first
+
+            IF REVAL.TYPE THEN
+                OFFSET.VALUE = 3
+            END ELSE
+                OFFSET.VALUE = 0
+            END
+
+            GOSUB DETERMINE.REVAL.PARAMS
+            * Set reference as Applic id Julian date etc.
+            REFERENCE=APPLICID:JDATE:'00000'
+
+            CATEGORY.DEPT=DEPT.TABLE.DET[3+OFFSET.VALUE,9]
+            CURRENCY=DEPT.TABLE.DET[12+OFFSET.VALUE,3]
+            CATEGORY=CATEGORY.DEPT[1,5]
+            *
+            ** Determine the profit & loss type here
+            *
+            BEGIN CASE
+                CASE CATEGORY MATCHES PRFT.CATEG:VM:FIX.PRFT.CATEG
+                    PRFT.OR.LOSS = "PC"
+                CASE CATEGORY MATCHES LOSS.CATEG:VM:FIX.LOSS.CATEG
+                    PRFT.OR.LOSS = "LC"
+                CASE CATEGORY MATCHES PRFT.INT.CATEG:VM:FIX.PRFT.INT.CATEG
+                    PRFT.OR.LOSS = "PI"
+                CASE CATEGORY MATCHES LOSS.INT.CATEG:VM:FIX.LOSS.INT.CATEG
+                    PRFT.OR.LOSS = "LI"
+            END CASE
+            DEPT=CATEGORY.DEPT[6,4]
+            IF REVPOST.DEAL ='YES' THEN
+                YSTD.ENTRY<1,17> = DEPT.TABLE.DET[15+OFFSET.VALUE,12]
+                YSTD.ENTRY<1,23> = DEPT.TABLE.DET[15+OFFSET.VALUE,12]
+                IF NOT(INTERNAL.DEAL) THEN
+                    ID = DEPT.TABLE.DET[18,29]
+                    READ YR.FOREX FROM F.FOREIGN.EXCHANGE, ID ELSE
+                        ID = ''
+                    END
+                    YSTD.ENTRY<1,AC.STE.CUSTOMER.ID> = YR.FOREX<FX.COUNTERPARTY>          ;* Store the customer number
+                END
+            END ELSE
+                * Correct the references.
+                YSTD.ENTRY<1,17>= REFERENCE
+                YSTD.ENTRY<1,23>= REFERENCE
+            END
+            IF PRFT.OR.LOSS[2,1] = "I" THEN       ;* Internal
+                ACCOUNT.NUMBER=LOCAL.CCY:CATEGORY.DEPT
+                ACCOUNT.OFFICER='' ; CALL DBR('ACCOUNT':FM:AC.ACCOUNT.OFFICER:FM:'.A',ACCOUNT.NUMBER,ACCOUNT.OFFICER) ; ETEXT=''
+                PL.CATEGORY=''
+                ENTRY.VALUE.DATE=TODAY.DATE
+            END ELSE
+                ACCOUNT.NUMBER=''
+                ACCOUNT.OFFICER=''
+                PL.CATEGORY=CATEGORY
+                ENTRY.VALUE.DATE=''
+            END
+            FOREIGN.AMOUNT=DEPT.TOTALS.FCY<I>
+            LOCAL.AMOUNT=DEPT.TOTALS<I>
+            IF LOCAL.AMOUNT < 0 THEN
+                IF PRFT.OR.LOSS[1,1] = "P" THEN
+                    TRANSACTION.CODE = PRFT.DB.TXN.CD
+                END ELSE
+                    TRANSACTION.CODE = LOSS.DB.TXN.CD
+                END
+            END ELSE
+                IF PRFT.OR.LOSS[1,1] = "P" THEN
+                    TRANSACTION.CODE = PRFT.CR.TXN.CD
+                END ELSE
+                    TRANSACTION.CODE = LOSS.CR.TXN.CD
+                END
+            END
+            IF ACCOUNT.OFFICER='' THEN
+                ACCOUNT.OFFICER=DEPT
+                LOOP WHILE ACCOUNT.OFFICER[1,1]='0' DO ACCOUNT.OFFICER=ACCOUNT.OFFICER[2,4] REPEAT
+            END
+            * Null Product category for Account
+            IF ACCOUNT.NUMBER THEN
+                PRODUCT.CATEGORY = ""
+            END ELSE
+                IF PRFT.OR.LOSS[1,1] = "P" THEN
+                    PRODUCT.CATEGORY = PRFT.PROD.CATEG
+                END ELSE
+                    PRODUCT.CATEGORY = LOSS.PROD.CATEG
+                END
+            END
+            BEGIN CASE
+                CASE CATEGORY = ""
+                    NARRATIVE=APPLICID' REVAL - UNREALISED P/L'
+                CASE REVAL.TYPE = "SP"
+                    NARRATIVE=APPLICID:' - SPOT REVAL - ':CURRENCY
+                CASE REVAL.TYPE = "RB"
+                    NARRATIVE=APPLICID:' - REBATE REVAL - ':CURRENCY
+            END CASE
+            YSTD.ENTRY<1,1>=ACCOUNT.NUMBER
+            YSTD.ENTRY<1,4>=TRANSACTION.CODE
+            YSTD.ENTRY<1,7>=PL.CATEGORY
+            YSTD.ENTRY<1,9>=ACCOUNT.OFFICER
+            YSTD.ENTRY<1,11>=ENTRY.VALUE.DATE
+            IF REVCCY THEN
+                RATE=NUL ; REAL.LOCAL.AMT=NUL ; BAZE.CCY=NUL ;
+                REVAL.AMT = LOCAL.AMOUNT ; DIFF=NUL ; LCYAMT=NUL ;
+                CALL EXCHRATE (CCY.MKT,
+                REVCCY,
+                REVAL.AMT,
+                LCCY,
+                REAL.LOCAL.AMT,
+                BAZE.CCY,
+                RATE,
+                DIFFERENCE,
+                LCYAMT,
+                RETURN.CODES)
+                NARRATIVE := SM
+                NARRATIVE := APPLICID:' REVAL - AGAINST ':REVCCY:' AMT '
+                NARRATIVE := OCONV(ICONV(REVAL.AMT,RVL.FORMAT),RVL.FORMAT)
+                IF CATEGORY = ADJ.CAT THEN
+                    * Local amount
+                    YSTD.ENTRY<1,3> = OCONV(ICONV(REAL.LOCAL.AMT,LOCAL.FORMAT),LOCAL.FORMAT)
+                END ELSE
+                    * P&L
+                    YSTD.ENTRY<1,3>=OCONV(ICONV(REAL.LOCAL.AMT,LOCAL.FORMAT),LOCAL.FORMAT)
+                    YSTD.ENTRY<1,12>=REVCCY
+                    YSTD.ENTRY<1,13>=OCONV(ICONV(REVAL.AMT,RVL.FORMAT),RVL.FORMAT)
+                END
+            END ELSE
+                YSTD.ENTRY<1,3> = OCONV(ICONV(LOCAL.AMOUNT,LOCAL.FORMAT),LOCAL.FORMAT)
+                IF FOREIGN.AMOUNT THEN
+                    YSTD.ENTRY<1,12> = CURRENCY
+                    YSTD.ENTRY<1,13> = OCONV(ICONV(FOREIGN.AMOUNT,FOREIGN.FORMAT),FOREIGN.FORMAT)
+                    RATE = "" ; LCY.AMT = LOCAL.AMOUNT
+                    FCY.AMT = FOREIGN.AMOUNT ; FOR.CCY = CURRENCY
+                    CALL EXCHRATE (CCY.MKT,
+                    FOR.CCY,
+                    FCY.AMT,
+                    LCCY,
+                    LCY.AMT,
+                    "",
+                    RATE,
+                    "",
+                    "",
+                    RETURN.CODES)
+                    YSTD.ENTRY<1,14> = RATE
+                END
+            END
+            YSTD.ENTRY<1,6>=NARRATIVE
+            YSTD.ENTRY<1,10>=PRODUCT.CATEGORY
+            MULTI.STMT<-1>=YSTD.ENTRY
+        END
+    NEXT I
+****** CALL ACCOUNTING
+******
+*
+    DEPT.TABLE='' ; DEPT.TOTALS=''
+    DEPT.TOTALS.FCY = ''
+    MULTI.STMT=''
+    RETURN
+*
+*-----REPORT RECORD------------------------------------------------------
+*
+850:
+    SOMETHING.THERE = 0
+    FOR REP.CNT = 1 TO 10
+        IF REPORT(REP.CNT) THEN
+            SOMETHING.THERE = 1
+            EXIT
+        END
+    NEXT REP.CNT
+    MAT REPORT=''
+*
+    RETURN
+*
+*------------------------------------------------------------------------
+*
+DETERMINE.REVAL.PARAMS:
+*---------------------
+
+    IF REVAL.TYPE THEN
+        IF REVAL.TYPE#'RB' THEN
+            IF APPLICID = "FX" THEN
+                APPLICID = "FX.SP"
+            END
+        END ELSE
+            IF APPLICID = "FX" THEN
+                APPLICID = "FX.RB"
+            END
+        END
+    END
+
+    LOCATE APPLICID IN R.REVALUATION.PARAMETER<REVAL.P.APPLIC.ID,1> SETTING REVAL.PARAM.POS ELSE
+        REVAL.PARAM.POS = ""
+    END
+
+    PRFT.CATEG = R.REVALUATION.PARAMETER<REVAL.P.PRFT.CATEG,REVAL.PARAM.POS>
+    FIX.PRFT.CATEG = R.REVALUATION.PARAMETER<REVAL.P.PRFT.FIX.CAT,REVAL.PARAM.POS>
+    LOSS.CATEG = R.REVALUATION.PARAMETER<REVAL.P.LOSS.CATEG,REVAL.PARAM.POS>
+    FIX.LOSS.CATEG = R.REVALUATION.PARAMETER<REVAL.P.LOSS.FIX.CAT,REVAL.PARAM.POS>
+    PRFT.INT.CATEG = R.REVALUATION.PARAMETER<REVAL.P.PRFT.INT.CATEG,REVAL.PARAM.POS>
+    FIX.PRFT.INT.CATEG = R.REVALUATION.PARAMETER<REVAL.P.PRFT.FIX.INT.CT,REVAL.PARAM.POS>
+    LOSS.INT.CATEG = R.REVALUATION.PARAMETER<REVAL.P.LOSS.INT.CATEG,REVAL.PARAM.POS>
+    FIX.LOSS.INT.CATEG = R.REVALUATION.PARAMETER<REVAL.P.LOSS.FIX.INT.CT,REVAL.PARAM.POS>
+    PRFT.PROD.CATEG = R.REVALUATION.PARAMETER<REVAL.P.PRFT.PROD.CATEG,REVAL.PARAM.POS>
+    LOSS.PROD.CATEG = R.REVALUATION.PARAMETER<REVAL.P.LOSS.PROD.CATEG,REVAL.PARAM.POS>
+    PRFT.CR.TXN.CD = R.REVALUATION.PARAMETER<REVAL.P.PRFT.CR.TXN.CD,REVAL.PARAM.POS>
+    PRFT.DB.TXN.CD = R.REVALUATION.PARAMETER<REVAL.P.PRFT.DB.TXN.CD,REVAL.PARAM.POS>
+    LOSS.CR.TXN.CD = R.REVALUATION.PARAMETER<REVAL.P.LOSS.CR.TXN.CD,REVAL.PARAM.POS>
+    LOSS.DB.TXN.CD = R.REVALUATION.PARAMETER<REVAL.P.LOSS.DB.TXN.CD,REVAL.PARAM.POS>
+    REVAL.TYPE = R.REVALUATION.PARAMETER<REVAL.P.REVAL.TYPE,REVAL.PARAM.POS>
+    BOOK.PROFITS = R.REVALUATION.PARAMETER<REVAL.P.BOOK.PROFITS,REVAL.PARAM.POS>
+*
+* Flag to set the REVAL.RATE to be used by the corresponding Revaluation Method.
+    ALLOW.REVAL.RATE = R.REVALUATION.PARAMETER<REVAL.P.REVAL.RATE,REVAL.PARAM.POS>
+*
+** The posting style will be I.O if it is set to it or ADJ if
+** it was set to it and also the categories specified for both
+** the profit & loss sides are the same. Otherwise the posting
+** style will be dependent on whether or not the P&L entry is
+** causing a change in sign.
+*
+    POSTING.STYLE = R.REVALUATION.PARAMETER<REVAL.P.POSTING.STYLE,REVAL.PARAM.POS>
+    IF PRFT.CATEG # LOSS.CATEG AND POSTING.STYLE = "ADJ" THEN
+        POSTING.STYLE = ""
+    END
+*
+** Determine if booking of spot and/or fwds is required
+*
+    BEGIN CASE
+        CASE R.POS.TRAN<POS.TXN.PL.REALISE.DATE>      ;* Reversal of realised P&L must be booked
+            BOOKING = TRUE
+        CASE REVAL.TYPE NE 'RB'
+            BOOKING = (IF SPOT.BOOKING = 'NO' THEN FALSE ELSE TRUE)
+    CASE REVAL.TYPE = 'RB'
+        BOOKING = (IF FWD.BOOKING = 'NO' THEN FALSE ELSE TRUE)
+    END CASE
+
+    RETURN
+
+*----------------------------------------------------------------------------------------------
+CALCULATE.BASE.CURR.AMOUNT.IN.LCY:
+*---------------------------------
+* If the base currency of the contract is foreign currency , then it is multiplied by the mid reval
+* rate.
+
+    IF FOR.CCY = R.POS.TRAN<POS.TXN.CURRENCY.1> THEN
+        BASE.CURR.AMOUNT = R.POS.TRAN<POS.TXN.AMOUNT.1>
+    END ELSE
+        BASE.CURR.AMOUNT = R.POS.TRAN<POS.TXN.AMOUNT.2>
+    END
+    IF FOR.CCY NE LCCY THEN
+        R.CURRENCY = '' ; ERR.MSG = '' ; POS = ''
+        CALL F.READ('F.CURRENCY',FOR.CCY,R.CURRENCY,F.CURRENCY,ERR.MSG)
+        LOCATE CCY.MKT IN R.CURRENCY<EB.CUR.CURRENCY.MARKET,1> SETTING POS THEN
+            BASE.CURR.AMOUNT = BASE.CURR.AMOUNT * R.CURRENCY<EB.CUR.MID.REVAL.RATE,POS>
+        END
+    END
+
+    RETURN
+*-----------------------------------------------------------------------------------------------
+DETERMINE.CURRENT.PARAMS:
+*-----------------------
+
+    CATEG.LIST = ""
+    INT.CATEG.LIST = ""
+    BEGIN CASE
+
+        CASE POSTING.STYLE = "I.O"
+
+            BEGIN CASE
+                CASE EXCHPL < 0 AND R.POS.TRAN<POS.TXN.PL.REALISE.DATE> = ''
+                    CATEG.LIST<1> = LOSS.CATEG
+                    INT.CATEG.LIST<1> = LOSS.INT.CATEG
+                    IF OLDEXCHPL THEN
+                        IF OLDEXCHPL > 0 THEN
+                            CATEG.LIST<2> = PRFT.CATEG
+                            INT.CATEG.LIST<2> = PRFT.INT.CATEG
+                        END ELSE
+                            CATEG.LIST<2> = LOSS.CATEG
+                            INT.CATEG.LIST<2> = LOSS.INT.CATEG
+                        END
+                    END
+
+                CASE EXCHPL < 0       ;* Realised Loss
+                    CATEG.LIST<1> = FIX.LOSS.CATEG
+                    INT.CATEG.LIST<1> = FIX.LOSS.INT.CATEG
+                    IF OLDEXCHPL THEN
+                        IF OLDEXCHPL > 0 THEN
+                            CATEG.LIST<2> = FIX.PRFT.CATEG
+                            INT.CATEG.LIST<2> = FIX.PRFT.INT.CATEG
+                        END ELSE
+                            CATEG.LIST<2> = FIX.LOSS.CATEG
+                            INT.CATEG.LIST<2> = FIX.LOSS.INT.CATEG
+                        END
+                    END
+
+                CASE R.POS.TRAN<POS.TXN.PL.REALISE.DATE> = ''
+                    CATEG.LIST<1> = PRFT.CATEG
+                    INT.CATEG.LIST<1> = PRFT.INT.CATEG
+                    IF OLDEXCHPL THEN
+                        IF OLDEXCHPL < 0 THEN
+                            CATEG.LIST<2> = LOSS.CATEG
+                            INT.CATEG.LIST<2> = LOSS.INT.CATEG
+                        END ELSE
+                            CATEG.LIST<2> = PRFT.CATEG
+                            INT.CATEG.LIST<2> = PRFT.INT.CATEG
+                        END
+                    END
+                    *
+                CASE 1      ;* Realised profit
+                    CATEG.LIST<1> = FIX.PRFT.CATEG
+                    INT.CATEG.LIST<1> = FIX.PRFT.INT.CATEG
+                    IF OLDEXCHPL THEN
+                        IF OLDEXCHPL < 0 THEN
+                            CATEG.LIST<2> = FIX.LOSS.CATEG
+                            INT.CATEG.LIST<2> = FIX.LOSS.INT.CATEG
+                        END ELSE
+                            CATEG.LIST<2> = FIX.PRFT.CATEG
+                            INT.CATEG.LIST<2> = FIX.PRFT.INT.CATEG
+                        END
+                    END
+                    *
+            END CASE
+
+        CASE POSTING.STYLE = "ADJ"
+            IF R.POS.TRAN<POS.TXN.PL.REALISE.DATE> = '' THEN
+                CATEG.LIST<1> = PRFT.CATEG
+                INT.CATEG.LIST<1> = PRFT.INT.CATEG
+            END ELSE    ;* Realised
+                CATEG.LIST<1> = FIX.PRFT.CATEG
+                INT.CATEG.LIST<1> = FIX.PRFT.INT.CATEG
+            END
+
+    END CASE
+
+    RETURN
+*
+*---
+900:
+*---
+*
+    EXCEP.ERROR='EXCHRATE error-':RETURN.CODES:ETEXT
+    ROUTINE="EXCHRATE" ; FNAME="" ; V$KEY = K.TRAN
+    GOSUB EXCEP.LOG
+*
+    RETURN
+*
+*---
+905:
+*---
+*
+    EXCEP.ERROR='FWDRATES error-':RETURN.CODES:ETEXT
+    ROUTINE="FWDRATES" ; FNAME="" ; V$KEY = K.TRAN
+    GOSUB EXCEP.LOG
+*
+    RETURN
+*
+*---
+910:
+*---
+*
+    EXCEP.ERROR='DBR error-':ETEXT:FM:FNAME
+    CALL TXT(EXCEP.ERROR)
+    ROUTINE="DBR"
+    GOSUB EXCEP.LOG
+*
+    RETURN
+*
+*---
+920:
+*---
+*
+    EXCEP.ERROR="POS.TRANSACTION RECORD NOT FOUND FOR ":K.TRAN
+    ROUTINE="REVALUATION" ; FNAME="FOREX" ; V$KEY=K.TRAN
+    GOSUB EXCEP.LOG
+*
+    RETURN
+*
+*---
+940:
+*---
+*
+    EXCEP.ERROR="ACCOUNTING ERROR ":ETEXT
+    ROUTINE="FX.CALL.ACCOUNTING" ; FNAME="" ; V$KEY = K.TRAN ; ERROR.CODE='960'
+    GOSUB EXCEP.LOG ; ERROR.CODE='920'
+*
+    RETURN
+*
+*---------
+EXCEP.LOG:
+*---------
+*  CALL EXCEPTION.LOG FOR ERRORS
+*
+    CALL EXCEPTION.LOG("S","FX","REVALUATION",ROUTINE,ERROR.CODE,"",
+    FNAME,V$KEY,"",EXCEP.ERROR,DEPT)
+    ETEXT=""
+    REVAL.ERROR=1
+*
+    RETURN
+*
+    END
+

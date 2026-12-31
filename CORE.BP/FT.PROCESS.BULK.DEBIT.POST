@@ -1,0 +1,328 @@
+* Version 3 02/06/00  GLOBUS Release No. 200508 30/06/05
+*-----------------------------------------------------------------------------
+* <Rating>-148</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE FT.PROCESS.BULK.DEBIT.POST(BLK.MASTER.ID)
+* This Multithread job will be triggered from the batches DD.END.OF.DAY and DD.START.OF.DAY.
+*
+* This job does two processes for the FT.BULK.MASTER selected with STATUS as PROCESSING and TYPE as DEBIT:
+*
+*(1)When there are one or more FT.BULK.ITEM under this FT.BULK.MASTER:
+*
+*     SINGLE type of master:  Performs sweep from wash account to active account for the
+*                             accumulated amount from all its ITEM in PROCESSED status by raising FT.
+*
+*(2)When there are no FT.BULK.ITEM in READY status under this FT.BULK.MASTER then it is updated as PROCESSED.
+*
+*
+*-----------------------------------------------------------------------------
+* Modification History:
+*----------------------
+* 26/10/09 - EN_10004390
+*            Bulk Debit Processing.
+*
+* 11/11/09 - BG_100025754
+*            Removing the code to populate ORDERING.CUST in FT,Since CUSTOMER fields are now
+*            introduced in FT.BULK.MASTER, Ordering customer can be mapped directly in the
+*            EB.FORMAT.ENTRY -> FT.MASTER.SINGLE.DEBIT.
+*
+* 04/12/09 - BG_100025990
+*            Since the STATUS of the FT.BULK.ITEM is updated in DD.ITEM claim process now,
+*            removed code to update its STATUS here.
+*            VERSION.ID for FT is now retrieved from FT.BULK.UPDATE.TYPE.
+*
+*----------------------------------------------------------------------------------
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_BATCH.FILES
+    $INSERT I_F.FT.BULK.ITEM
+    $INSERT I_F.FT.BULK.MASTER
+    $INSERT I_DAS.FT.BULK.ITEM
+    $INSERT I_F.FT.BULK.UPDATE.TYPE
+    $INSERT I_F.FUNDS.TRANSFER
+    $INSERT I_FT.PROCESS.BULK.DEBIT.POST.COMMON
+    $INSERT I_FT.BULK.MASTER.COMMON
+    $INSERT I_F.DATES
+    $INSERT I_F.ACCOUNT
+*___________________________________________________________________________________
+*
+*
+    GOSUB INITIALISE
+    GOSUB READ.BULK.MASTER
+    GOSUB READ.BULK.UPDATE.TYPE
+*
+* When one or more FT.BULK.ITEM exists in PROCESSED status under a master then
+* raise FT for SINGLE type of MASTER alone.
+*
+    IF SINGLE.MULTI EQ "SINGLE" THEN
+        GOSUB BUILD.PROCESSED.ITEM.LIST
+        IF PROC.ITM.EXIST THEN
+            GOSUB RAISE.FT.AND.UPD.ITEM
+        END
+    END
+*
+* When no FT.BULK.ITEM exists in READY status under the MASTER then update its STATUS as PROCESSED.
+*
+    GOSUB READ.READY.ITEM.LIST
+*
+    IF NOT(READY.ITM.EXIST) THEN
+        R.BLK.MAS<FT.BLK.MAS.STATUS> = 'PROCESSED'
+        GOSUB WRITE.BULK.MASTER
+    END
+
+    RETURN
+*
+*-----------------------------------------------------------------------------
+*
+INITIALISE:
+*----------
+
+    SINGLE.MULTI = CONTROL.LIST<1,1>    ;* Flag to check single/multi
+
+    FT.REC = ''
+    ER = ''
+    ERR = ""
+    THE.ARGS = ''
+    TOTAL.AMT = 0
+* Date variables to select FT.BULK.ITEM.
+    DD.ST.DATE = ""
+    DD.EN.DATE = ""
+*
+    VERSION.ID = ""
+    R.FULL.REC = ''
+    R.SOURCE.REC = ''
+    CALL.INFO = ''
+    R.SOURCE = ""
+    R.FULL.REC = ""
+    PR.COUNT = ""
+    FT.ERR = ""
+    TEMP.REC = ""
+*
+    READY.ITM.EXIST = ""      ;* Flag set when anyone item is in READY status.
+    READY.ITEM.LIST = ""      ;* Holds the list of FT.BULK.ITEM ids with READY status.
+*
+* PROC.ITM.EXIST is a flag set when anyone item is in PROCESSED status and with value date falls within
+* the DD.ITEM processing selection.
+*
+    PROC.ITM.EXIST = ""
+    PROC.ITEM.LIST = ''       ;* Holds the list of FT.BULK.ITEM ids with PROCESSED status.
+
+
+    RETURN
+*
+*-----------------------------------------------------------------------------
+*
+BUILD.PROCESSED.ITEM.LIST:
+*------------------------
+*
+* VALUE.DATE in FT.BULK.ITEM should be compared similar to the selection criteria DD.ITEM claim process,
+* so that FT.BULK.ITEMs whose DD.ITEMs are procesed in current COB alone will be picked.
+*
+    GOSUB GET.VAL.DATE.FOR.ITEM
+
+* Build list of items which are PROCESSED for incoming Master Id.
+
+    PROC.ITEM.LIST   = dasFtBulkItemLikeMasterIdwithStatusbetValuedate
+    THE.ARGS<1> = BLK.MASTER.ID
+    THE.ARGS<2> = 'PROCESSED'
+    THE.ARGS<3> = DD.ST.DATE
+    THE.ARGS<4> = DD.EN.DATE
+
+    CALL DAS("FT.BULK.ITEM", PROC.ITEM.LIST, THE.ARGS,'')
+
+    PROC.ITM.EXIST = DCOUNT(PROC.ITEM.LIST, FM)
+
+    RETURN
+*
+*-----------------------------------------------------------------------------
+*
+RAISE.FT.AND.UPD.ITEM:
+*--------------------
+
+* If single then for each FT.BULK.ITEM in READY status under the MASTER, accumulate the AMOUNT.
+
+    LOOP
+        REMOVE ITEM.KEY FROM PROC.ITEM.LIST SETTING POS
+    WHILE ITEM.KEY:POS
+        R.BLK.ITEM = ''
+        CALL F.READ(FN.FT.BULK.ITEM, ITEM.KEY, R.BLK.ITEM, F.FT.BULK.ITEM, '')
+* Accumulate Total Amount.
+        TOTAL.AMT += R.BLK.ITEM<FT.BLK.IT.AMOUNT>
+    REPEAT
+* Raise FT for the accumulated amount.
+    GOSUB RAISE.FT.TRANSACTION
+    RETURN
+*
+*-----------------------------------------------------------------------------
+*
+RAISE.FT.TRANSACTION:
+*--------------------
+* To raise a FT to DEBIT the WASH.ACCOUNT
+* and credit the ACTIVE.ACCOUNT for the accumulated amount.
+
+    SAVE.APPLICATION = APPLICATION
+    APPLICATION = "FUNDS.TRANSFER"
+
+* The following common variables MASTER.REC and R.UPDATE.REC is assigned here, so that the routines
+* attached in EB.MAPPING.SOURCE will read the MASTER and FT.BULK.UPDATE.TYPE.
+*
+    MAS.ID = BLK.MASTER.ID
+    MAS.UPD.TYPE = R.BLK.MAS<FT.BLK.MAS.BULK.TYPE>
+*
+* The FT.BULK.MASTER.SINGLE.DEBIT.FT is the EB.MAPPING.SOURCE record that is used for
+* creating FT for sweeping.
+*
+    EB.MAPPING.ID = "FT.BULK.MASTER.SINGLE.DEBIT.FT"
+
+    CALL EB.MAPPING("FIELD",EB.MAPPING.ID,R.SOURCE,ERR)
+*
+* The Processing date, ordering customer and  Debit amount field cannot be mapped from any templates, so they are
+* assigned here.
+*
+    R.SOURCE<FT.PROCESSING.DATE> = TODAY
+    R.SOURCE<FT.DEBIT.AMOUNT> = ABS(TOTAL.AMT)
+    R.SOURCE<FT.INWARD.PAY.TYPE> = 'FTBULK-':BLK.MASTER.ID
+
+    R.FULL.REC<-1> = LOWER(R.SOURCE)
+    PR.COUNT = DCOUNT(R.SOURCE, FM)
+*
+*
+    FOR FLD.POS = 1 TO FT.AUDIT.DATE.TIME
+        FOR PR = 1 TO PR.COUNT
+            TEMP.REC = RAISE(R.FULL.REC<PR>)
+            R.SOURCE.REC<FLD.POS> := TEMP.REC<FLD.POS>
+        NEXT PR
+    NEXT FLD.POS
+*
+    GOSUB CREATE.FT
+*
+    RETURN
+*
+*-----------------------------------------------------------------------------
+*
+READ.BULK.MASTER:
+*----------------
+* Read Bulk Master
+    R.BLK.MAS = ''
+    CALL F.READ(FN.FT.BULK.MASTER, BLK.MASTER.ID, R.BLK.MAS, F.FT.BULK.MASTER,ER)
+
+    RETURN
+*
+*-----------------------------------------------------------------------------
+*
+WRITE.BULK.MASTER:
+*-----------------
+* Write updated record.
+
+    CALL F.WRITE(FN.FT.BULK.MASTER, BLK.MASTER.ID, R.BLK.MAS)
+
+    RETURN
+*
+*-----------------------------------------------------------------------------
+*
+GET.VAL.DATE.FOR.ITEM:
+*--------------------
+*
+* The same logic used in selecting the DD.ITEM for processing in DD.PROCESS.CLAIM.EOD and DD.PROCESS.CLAIM.SOD
+* is used here, since for those FT.BULK.ITEM alone the status has to be changed as PROCESSED.
+*
+    IF C$BATCH.START.DATE NE TODAY THEN
+* SOD
+        WORK.DAY = R.DATES(EB.DAT.LAST.WORKING.DAY)
+        DUMMY.DAY = TODAY[7,2]
+    END ELSE
+* EOD
+        WORK.DAY = R.DATES(EB.DAT.NEXT.WORKING.DAY)
+        DUMMY.DAY = WORK.DAY[7,2]
+    END
+*
+** Check for Split Month End
+*
+    IF (TODAY[5,2] NE WORK.DAY[5,2]) AND (DUMMY.DAY <> '01') THEN
+        DD.SPLIT.MONTH.END = 1
+    END ELSE
+        DD.SPLIT.MONTH.END = ''
+    END
+*
+* Decide EOD / SOD
+*
+    IF C$BATCH.START.DATE EQ TODAY THEN ;* EOD...
+        DD.ST.DATE = TODAY
+        YREGION = ''
+        CALL DD.GET.REGION(YREGION)
+        CALL CDT(YREGION,DD.ST.DATE,"+1C")
+        IF DD.SPLIT.MONTH.END THEN
+            DD.EN.DATE = R.DATES(EB.DAT.PERIOD.END)
+        END ELSE
+            DD.EN.DATE = R.DATES(EB.DAT.NEXT.WORKING.DAY)
+        END
+    END ELSE
+        IF DD.SPLIT.MONTH.END THEN
+            DD.ST.DATE = TODAY[1,6]:'01'
+            DD.EN.DATE = TODAY
+        END
+
+    END
+*
+    RETURN
+*
+*-----------------------------------------------------------------------------
+*
+CREATE.FT:
+*---------
+*
+
+* Creation of FT by calling OFS.CALL.BULK.MANAGER.
+
+
+* The formed record is converted into OFS readable format in OFS.BUILD.RECORD.
+* BR.PROCESS - inorder to populate the NOINPUT field INWARD.PAY.TYPE.
+
+    CALL OFS.BUILD.RECORD(APPLICATION,"I","BR.PROCESS",VERSION.ID,"","0",'',R.SOURCE.REC,OFSREC)
+*
+* The OFSREC returned from OFS.BUILD.RECORD is passed to OFS.CALL.BULK.MANAGER to generate FT.
+*
+    CALL.INFO<1> = "FT.BULK.PROCESS"
+    CALL OFS.CALL.BULK.MANAGER(CALL.INFO,OFSREC,OFS.RESPONSE,FT.ERR)
+
+    APPLICATION = SAVE.APPLICATION
+*
+    IF FT.ERR EQ '0' THEN
+        R.BLK.MAS<FT.BLK.MAS.STATUS> = "ERROR"
+        R.BLK.MAS<FT.BLK.MAS.ERROR.DETAILS> = OFS.RESPONSE
+        GOSUB WRITE.BULK.MASTER
+    END
+*
+    RETURN
+*
+*-----------------------------------------------------------------------------
+*
+READ.READY.ITEM.LIST:
+*--------------------
+*
+* Build list of items which are still in READY status under the incoming Master Id.
+* This is to check whether the MASTER can be marked as PROCESSED or not.
+
+    READY.ITEM.LIST   = dasFtBulkItemLikeMasterIdwithStatus
+    THE.ARGS<1> = BLK.MASTER.ID
+    THE.ARGS<2> = 'READY'
+
+    CALL DAS("FT.BULK.ITEM", READY.ITEM.LIST, THE.ARGS,'')
+
+    READY.ITM.EXIST = DCOUNT(READY.ITEM.LIST, FM)
+
+    RETURN
+*
+*-----------------------------------------------------------------------------
+*
+READ.BULK.UPDATE.TYPE:
+*--------------------
+* Read FT.BULK.UPDATE.TYPE to get the VERSION.
+    R.UPDATE.TYPE = ""
+    CALL CACHE.READ("F.FT.BULK.UPDATE.TYPE",R.BLK.MAS<FT.BLK.MAS.BULK.TYPE>,R.UPDATE.TYPE,ERR)
+    VERSION.ID = R.UPDATE.TYPE<FT.BLK.TYP.VERSION>
+    RETURN
+*
+*-----------------------------------------------------------------------------
+*
+END

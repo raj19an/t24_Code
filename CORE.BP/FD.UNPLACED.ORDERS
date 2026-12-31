@@ -1,0 +1,203 @@
+*-----------------------------------------------------------------------------
+* <Rating>-84</Rating>
+*-----------------------------------------------------------------------------
+* Version 3 29/05/01  GLOBUS Release No. G12.0.00 29/06/01
+*------------------------------------------------------
+
+    SUBROUTINE FD.UNPLACED.ORDERS(ORDER.ID)
+*------------------------------------------------------
+*
+** This routine runs as part of the start of day processing. Its main
+** function is to generate new forward entries for those orders that are
+** still unplaced, but have passed the value date, or have a principal
+** change which has not yet been approved by the dealer and is back
+** valued. New forward entries are required to ensure the cash flow is
+** correct as the existing forward entries are cleared by the start of
+** day cash flow processing.
+** This can alos be used to genertae a report of unplaced orders.
+** Currently EXCeption will be called to generate a message
+*
+* 05/10/95 - GB9501139
+*            Clear inappropriate charges due to change in customer residence
+*
+* 25/03/02 - EN_10000569
+*            Routine modified to cater for multi-threading.
+*            Moved initialisation and selection part to seperate
+*            JOB.NAME.LOAD & JOB.NAME.SELECT pgms.
+*
+* 16/03/05 - EN_10002456
+*            Non Stop processing for FD
+*
+* 09/05/08 - BG_100018377
+*            Reduction of compiler ratings
+*------------------------------------------------------
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.FD.FID.ORDER
+    $INSERT I_F.FD.FIDUCIARY
+    $INSERT I_F.FD.BALANCES
+    $INSERT I_F.FD.PARAMETER
+    $INSERT I_F.ACCOUNT
+    $INSERT I_F.CUSTOMER
+    $INSERT I_F.FD.TXN.CODES
+    $INSERT I_FID.COMMON
+*------------------------------------------------------
+    GOSUB NS.CHECK  ;* EN_10002456 S
+    IF NS.CONTRACT THEN
+        RETURN      ;* EN_10002456 E
+    END
+    GOSUB READ.ORDER.RECORD
+    GOSUB REGEN.CHARGES
+    GOSUB GENERATE.FWD.ENTRIES
+    GOSUB CALL.EXCEPTION.LOG
+    IF UPDATE.REQD THEN       ;* Only if accounting called
+        GOSUB UPDATE.ORDER
+    END
+    RETURN
+*
+*-----------------------------------------------------------------------
+*
+NS.CHECK:
+*=========
+    CONT.ID = ORDER.ID
+    CALL NS.CONTRACT.CHECK(CONT.ID, NS.CONTRACT)
+
+    RETURN
+*--------------------------------------------------------------------------
+*=================
+READ.ORDER.RECORD:
+*=================
+*
+    DIM R.OLD.ORDER(FD.ORD.AUDIT.DATE.TIME)
+    YERR = "" ; MAT R.OLD.ORDER = ""
+    MAT FD$R.ORDER = ""
+    CALL F.MATREAD("F.FD.FID.ORDER", ORDER.ID, MAT FD$R.ORDER, FD.ORD.AUDIT.DATE.TIME, F.FD.FID.ORDER, YERR)
+    IF YERR THEN
+        TEXT = "MISSING FD.FID.ORDER RECORD &":FM:ORDER.ID
+        GOSUB FATAL.ERROR
+        RETURN
+    END
+*
+    MAT R.OLD.ORDER = MAT FD$R.ORDER
+    UPDATE.REQD = ""          ;* Set if FWD.ACCOUNTING called
+*
+    RETURN
+*
+*-----------------------------------------------------------------------
+*=============
+REGEN.CHARGES:
+*=============
+** Always regenerate the charges as a chnage in customer residence could
+** invalidate charges and cause a fatal error in accounting
+*
+    IF FD$R.ORDER(FD.ORD.ORDER.STATUS) = "FWD" THEN
+        CALL FD.COMM.CHG("DRAWDOWN", "", "")
+    END
+*
+    RETURN
+*
+*-----------------------------------------------------------------------
+*====================
+GENERATE.FWD.ENTRIES:
+*====================
+** This will check what action is required for the order, set up an
+** appropriate warning message, and call FWD.ACCOUNTING if required
+*
+    EXCEPT.MSG = "" ;* Message reqgrding pooling status
+    ERROR.MSG = ""  ;* Message regarding value date
+    FIRST.CHANGE.DATE = ""    ;* Date of the first unapproved prin change
+*
+** Find the date of the first unapproved prin change
+*
+    AVC = DCOUNT(FD$R.ORDER(FD.ORD.CHANGE.STATUS),VM)
+    FOR YI = 1 TO AVC
+        IF FD$R.ORDER(FD.ORD.CHANGE.STATUS)<1,YI> = "REQUESTED" THEN
+            FIRST.CHANGE.DATE = FD$R.ORDER(FD.ORD.CHANGE.DATE)<1,YI>
+            YI = AVC
+        END
+    NEXT YI
+*
+    FWD.ACCT.DATA = "" ; FWD.CRF.DATA = ""
+    BEGIN CASE
+    CASE FD$R.ORDER(FD.ORD.POOLING.STATUS) = "OPEN"
+        EXCEPT.MSG = "ORDER IS CURRENTLY OPEN , POOLING GROUP ":FD$R.ORDER(FD.ORD.POOLED.GROUP)
+*
+    CASE FD$R.ORDER(FD.ORD.POOLING.STATUS) = "APPROVED" AND NOT(FD$R.ORDER(FD.ORD.FIDUCIARY.NO))
+        EXCEPT.MSG = "ORDER IS APPROVED BUT NOT PLACED, POOLING GROUP ":FD$R.ORDER(FD.ORD.POOLED.GROUP)
+*
+    CASE FD$R.ORDER(FD.REIMBURSE.STATUS) = "REQUESTED"
+        EXCEPT.MSG = "ORDER REIMBURSEMENT NOT APPROVED"
+*
+    CASE 1          ;* Must be unapproved change
+        EXCEPT.MSG = "ORDER PRINCIPAL CHANGE UNAPPROVED"
+    END CASE
+*
+** Now check the value dates and see of accounting should be called
+*
+    BEGIN CASE
+    CASE FD$R.ORDER(FD.ORD.ORDER.STATUS) = "FWD" AND TODAY GT FD$R.ORDER(FD.ORD.MATURITY.DATE) AND FD$R.ORDER(FD.ORD.MATURITY.DATE) GT 999
+        ERROR.MSG = "UNPLACED ORDER HAS PASSED THE MATURITY DATE - ":FD$R.ORDER(FD.ORD.MATURITY.DATE)
+*
+    CASE FD$R.ORDER(FD.ORD.ORDER.STATUS) = "FWD" AND TODAY GT FD$R.ORDER(FD.ORD.VALUE.DATE)
+        ERROR.MSG = "UNPLACED ORDER HAS PASSED VALUE DATE - ":FD$R.ORDER(FD.ORD.VALUE.DATE)
+*
+    CASE FD$R.ORDER(FD.ORD.REIMBURSE.STATUS) = "REQUESTED" AND FD$R.ORDER(FD.ORD.REIMBURSE.DATE) LT TODAY
+        ERROR.MSG = "UNAPPROVED REIMBURSEMENT DATE HAS PASSED"
+*
+    CASE FIRST.CHANGE.DATE LT TODAY AND FIRST.CHANGE.DATE
+        ERROR.MSG = "UNAPPROVED PRINCIPAL CHANGE HAS PASSED"
+*
+    CASE R.OLD.ORDER(FD.ORD.CHARGE.TYPE) NE FD$R.ORDER(FD.ORD.CHARGE.TYPE) AND FD$R.ORDER(FD.ORD.ORDER.STATUS) = "FWD"
+        ERROR.MSG = "CHARGE DEFAULTS AMENEDED ON A FORWARD ORDER"
+*
+    END CASE
+*
+    IF ERROR.MSG THEN
+        UPDATE.REQD = 1
+        FD$R.ORDER(FD.ORD.OVERRIDE) = ""
+        CALL FD.ORDER.FWD.ACCT(FWD.ACCT.DATA, FWD.CRF.DATA, ORDER.ID, MAT R.OLD.ORDER)
+        IF FWD.ACCT.DATA THEN
+            CALL FD.ACCOUNTING("", "INPUT.AUTH", FWD.ACCT.DATA, FWD.CRF.DATA, "FD.FID.ORDER", ORDER.ID)
+        END
+    END
+*
+    RETURN
+*
+*------------------------------------------------------------------------
+*==================
+CALL.EXCEPTION.LOG:
+*==================
+*
+    CALL EXCEPTION.LOG("U",
+    "FD",
+    "FD.UNPLACED.ORDERS",
+    "FD.UNPLACED.ORDERS",
+    "120",
+    ERROR.MSG,
+    FD.FID.ORDER.FILE,
+    ORDER.ID,
+    FD$R.ORDER(FD.ORD.CURR.NO),
+    EXCEPT.MSG,
+    "")
+*
+    RETURN
+*
+*-----------------------------------------------------------------------
+*============
+UPDATE.ORDER:
+*============
+*
+    CALL FD.AUTH.AND.HIST.WRITE("FD.FID.ORDER", ORDER.ID, MAT R.OLD.ORDER, "UNPLACED.ORDER")
+*
+    RETURN
+*------------------------------------------------------
+*===========
+FATAL.ERROR:
+*==========
+*
+    CALL FATAL.ERROR("FD.UNPLACED.ORDERS")
+*
+    RETURN
+*------------------------------------------------------
+
+END

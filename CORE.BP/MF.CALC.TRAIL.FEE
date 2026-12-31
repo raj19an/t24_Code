@@ -1,0 +1,393 @@
+*-----------------------------------------------------------------------------
+* <Rating>-198</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE MF.CALC.TRAIL.FEE(FUND.ID)
+****************************************************************************
+* Routine to handle Agent Trailer Fees.
+* It runs as a multi-threaded job to calculate and post trailer fees based
+* on the frequency set.Trailer fee is defined in MF.TRAIL.FEE table.
+****************************************************************************
+* Modifications:
+*
+* 31/01/07 - CI_10046958
+*            MF Trailer Fees.
+*
+* 24/03/08 - BG_100017816
+*            MF-COB Crash in MF.CALC.TRAIL.FEE job
+*
+* 05/02/09 - BG_100021955
+*            Replace EB.READLIST with DAS in the MF routines.
+*
+* 12/10/09 - GLOBUS_BG_100025447
+*            Locks on Data records
+*
+* 20/07/10 - 68871: Amend SC routines to use the Customer Service API's
+*
+****************************************************************************
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.USER
+    $INSERT I_F.COMPANY
+    $INSERT I_F.ACCOUNT
+    $INSERT I_F.STMT.ENTRY
+    $INSERT I_F.MF.TRAIL.FEE
+    $INSERT I_F.MF.AGENT.POSITION
+    $INSERT I_F.MF.FUND.MASTER
+    $INSERT I_F.SECURITY.MASTER
+    $INSERT I_F.CUSTOMER.SECURITY
+    $INSERT I_MF.CALC.TRAIL.FEE.COMMON
+    $INSERT I_DAS.COMMON
+    $INSERT I_DAS.MF.AGENT.POSITION
+    $INSERT I_CustomerService_AccountOfficer
+****************************************************************************
+
+    GOSUB INITIALISE
+    GOSUB PROCESS
+
+    RETURN
+****************************************************************************
+INITIALISE:
+* A para to initialise the variables.
+
+    R.MF.TRAIL.FEE = '' ; TRAIL.FEE.ERR = '' ; RETRY = ''
+    CALL F.READU(FN.MF.TRAIL.FEE, FUND.ID, R.MF.TRAIL.FEE, FV.MF.TRAIL.FEE, TRAIL.FEE.ERR, RETRY)
+
+    MIN.HOLDING = R.MF.TRAIL.FEE<MF.TF.MIN.HOLDING>
+    MIN.PERIOD = R.MF.TRAIL.FEE<MF.TF.MIN.PERIOD>
+    CALC.BASIS = R.MF.TRAIL.FEE<MF.TF.CALC.BASIS>
+    FEE.CODE = R.MF.TRAIL.FEE<MF.TF.FEE.CODE>
+    FEE.PAY.DATE = R.MF.TRAIL.FEE<MF.TF.FEE.PAY.DATE>
+    DEBIT.ACCOUNT = R.MF.TRAIL.FEE<MF.TF.DEBIT.ACCOUNT>
+
+    R.SECURITY.MASTER = ''
+    CALL CACHE.READ('F.SECURITY.MASTER',FUND.ID,R.SECURITY.MASTER,'')
+
+    R.MF.FUND.MASTER = ''
+    CALL CACHE.READ('F.MF.FUND.MASTER',FUND.ID,R.MF.FUND.MASTER,'')
+
+    GOSUB FIND.FEE.DATE
+
+    RETURN
+****************************************************************************
+PROCESS:
+
+* The Fee Date would have got recycled incase if another company has already
+* processed this job in a Multi-company setup.Hence the Fee Date is checked
+* in the condition below to see if the record is to processed.
+
+    IF FEE.PAY.DATE GT TODAY THEN
+        CALL F.RELEASE(FN.MF.TRAIL.FEE,FUND.ID,FV.MF.TRAIL.FEE)
+        RETURN
+    END
+
+    THE.ARGS = ''
+    AGENT.POS.LIST = dasMfAgentPosition
+    THE.ARGS<1> = FUND.ID
+    DAS.TABLE.SUFFIX = ""
+    dasMode = dasReturnResults
+    CALL DAS('MF.AGENT.POSITION', AGENT.POS.LIST, THE.ARGS, DAS.TABLE.SUFFIX)
+
+    LOOP
+        REMOVE AGENT.POS.ID FROM AGENT.POS.LIST SETTING POS
+    WHILE AGENT.POS.ID:POS
+        R.MF.AGENT.POSITION = '' ; AGENT.POS.ERR = ''
+        CALL F.READ(FN.MF.AGENT.POSITION, AGENT.POS.ID, R.MF.AGENT.POSITION, FV.MF.AGENT.POSITION, AGENT.POS.ERR)
+        AGENT = FIELD(AGENT.POS.ID,'.',2)
+
+        LOCATE FEE.PAY.DATE IN R.MF.AGENT.POSITION<MF.AGENT.POS.VALUE.DATE,1> BY 'AR' SETTING PAY.DT.MV THEN
+            NOMINAL = R.MF.AGENT.POSITION<MF.AGENT.POS.NOMINAL,PAY.DT.MV>
+        END ELSE
+            IF PAY.DT.MV GT 1 THEN
+                PAY.DT.MV = PAY.DT.MV - 1
+                NOMINAL = R.MF.AGENT.POSITION<MF.AGENT.POS.NOMINAL,PAY.DT.MV>   ;* Consider previous available position.
+            END ELSE
+                PAY.DT.MV = 0
+                NOMINAL = 0   ;* No position available as of that date.
+            END
+        END
+
+        IF MIN.HOLDING AND NOMINAL AND (NOMINAL LT MIN.HOLDING) THEN
+            GOSUB UPD.AGENT.POSITION
+            CONTINUE
+        END
+
+        IF NOMINAL THEN
+            GOSUB CALC.TRAIL.FEE
+            GOSUB RAISE.ACCOUNTING
+            GOSUB UPD.AGENT.POSITION
+        END
+    REPEAT
+
+    GOSUB CYCLE.FEE.DATES
+
+    RETURN
+****************************************************************************
+FIND.FEE.DATE:
+* A para to find the fee payment date
+
+    COUNTRY.CODE = R.COMPANY(EB.COM.LOCAL.COUNTRY)
+    YREGION = COUNTRY.CODE:'00'
+    YDAYS = '-':MIN.PERIOD:'C'
+    CALL CDT(YREGION,FEE.PAY.DATE,YDAYS)
+
+    RETURN
+****************************************************************************
+UPD.AGENT.POSITION:
+
+* Delete the multi-values until the value date upto which Agent position
+* is being considered for fees posting.
+
+    FOR I = PAY.DT.MV TO 1 STEP-1
+        DEL R.MF.AGENT.POSITION<MF.AGENT.POS.VALUE.DATE,I>
+        DEL R.MF.AGENT.POSITION<MF.AGENT.POS.NOMINAL,I>
+    NEXT I
+
+    CALL F.WRITE(FN.MF.AGENT.POSITION, AGENT.POS.ID, R.MF.AGENT.POSITION)
+
+    RETURN
+****************************************************************************
+CYCLE.FEE.DATES:
+* A para to cycle the fee payment date and its frequency.
+
+    R.MF.TRAIL.FEE<MF.TF.FEE.LAST.PAY.DATE> = R.MF.TRAIL.FEE<MF.TF.FEE.PAY.DATE>
+    COMI = R.MF.TRAIL.FEE<MF.TF.FEE.FREQUENCY>
+    CALL CFQ
+    R.MF.TRAIL.FEE<MF.TF.FEE.FREQUENCY> = COMI
+    R.MF.TRAIL.FEE<MF.TF.FEE.PAY.DATE> = COMI[1,8]
+
+    CALL F.WRITE(FN.MF.TRAIL.FEE, FUND.ID, R.MF.TRAIL.FEE)
+
+    RETURN
+****************************************************************************
+CALC.TRAIL.FEE:
+* A para to calculate the trailer fees.
+
+    PREVAILING.NAV = R.SECURITY.MASTER<SC.SCM.LAST.PRICE>
+    IF NOT(PREVAILING.NAV) THEN
+        PREVAILING.NAV = R.MF.FUND.MASTER<MF.FM.PRICE.AT.INCEPTION>   ;* Consider New Fund Offer Price
+    END
+    FUND.CCY = R.SECURITY.MASTER<SC.SCM.SECURITY.CURRENCY>
+    TRANS.AMOUNT = NOMINAL * PREVAILING.NAV
+
+    T.DATA = ''
+    T.DATA<1> = FEE.CODE
+    CALL CALCULATE.CHARGE(AGENT,TRANS.AMOUNT,FUND.CCY,CCY.MKT,'','','',T.DATA,'','','')
+
+    FEE.AMT  = ''
+    IF FUND.CCY EQ LCCY THEN
+        FEE.AMT = T.DATA<4,1>
+    END ELSE
+        FEE.AMT = T.DATA<5,1>
+    END
+
+    RETURN
+****************************************************************************
+FORMAT.AMT:
+* A para to format the given amount.
+
+    IF FORMAT.CCY EQ 'CHF' THEN
+        CALL SC.CHF.ROUNDING(FORMAT.AMT)
+    END ELSE
+        CALL SC.FORMAT.CCY.AMT(FORMAT.CCY,FORMAT.AMT)
+    END
+
+    RETURN
+****************************************************************************
+RAISE.ACCOUNTING:
+* A para to raise the accounting entries.
+
+    IF NOT(FEE.AMT) THEN
+        RETURN
+    END
+
+    ENTRY.ARRAY = ''
+    FOR I = 1 TO 2
+        ENTRY.REC = ''
+        GOSUB GET.CR.DR.AC.DETAILS
+        GOSUB UPDATE.AMT.DETAILS
+        GOSUB BUILD.ENTRY
+    NEXT I
+    GOSUB CALL.EB.ACCOUNTING
+
+    RETURN
+****************************************************************************
+GET.CR.DR.AC.DETAILS:
+
+    IF I = 1 THEN
+        R.CUSTOMER.SECURITY = '' ; CS.ERR = ''
+        CALL F.READ(FN.CUSTOMER.SECURITY, AGENT, R.CUSTOMER.SECURITY, FV.CUSTOMER.SECURITY, CS.ERR)
+        ACCOUNT.NUMBER = R.CUSTOMER.SECURITY<SC.CSC.OUR.ACCOUNT>
+        ENTRY.SIGN = '1'
+        ENTRY.TXN.CODE = T.DATA<7,1>
+        CUSTOMER.NO = AGENT
+        customerKey = CUSTOMER.NO
+        customerAccountOfficer = ''
+        CALL CustomerService.getAccountOfficer(customerKey,customerAccountOfficer)
+        IF ETEXT = '' THEN
+            ACCOUNT.OFFICER = customerAccountOfficer<AccountOfficer.accountOfficer>
+        END ELSE
+            ACCOUNT.OFFICER = ''
+            ETEXT = ''
+        END       
+        GOSUB READ.ACCOUNT
+    END ELSE
+        ACCOUNT.NUMBER = R.MF.TRAIL.FEE<MF.TF.DEBIT.ACCOUNT>
+        ENTRY.SIGN = '-1'
+        ENTRY.TXN.CODE = T.DATA<8,1>
+        GOSUB READ.ACCOUNT
+        CUSTOMER.NO = R.ACCOUNT<AC.CUSTOMER>
+        ACCOUNT.OFFICER = R.ACCOUNT<AC.ACCOUNT.OFFICER>
+    END
+
+    ENTRY.CCY = R.ACCOUNT<AC.CURRENCY>
+
+    RETURN
+****************************************************************************
+UPDATE.AMT.DETAILS:
+
+    IF ENTRY.CCY <> FUND.CCY THEN
+        CCY1 = FUND.CCY
+        BUY.AMT = FEE.AMT
+        Y1 = BUY.AMT
+        CCY2 = ENTRY.CCY
+        GOSUB CALL.CUSTRATE
+    END ELSE
+        IF ENTRY.CCY <> LCCY THEN
+            SELL.CCY = LCCY
+            BUY.CCY = ENTRY.CCY ; BUY.AMT = FEE.AMT
+            GOSUB CALL.EXCHRATE
+            AMT = BUY.AMT
+            LOCAL.AMT = SELL.AMT
+            CUST.RATE = EXCH.RATE
+        END ELSE
+            AMT = FEE.AMT
+            CUST.RATE = '1'
+        END
+    END
+
+    ENTRY.REC<AC.STE.CURRENCY>  = ENTRY.CCY
+    IF ENTRY.CCY EQ LCCY THEN
+        YAMT = ENTRY.SIGN * AMT
+        FORMAT.CCY = LCCY ; FORMAT.AMT = YAMT
+        GOSUB FORMAT.AMT
+        YAMT = FORMAT.AMT
+        ENTRY.REC<AC.STE.AMOUNT.LCY> = YAMT
+    END ELSE
+        YAMT1 = ENTRY.SIGN * LOCAL.AMT
+        FORMAT.CCY = LCCY ; FORMAT.AMT = YAMT1
+        GOSUB FORMAT.AMT
+        YAMT1 = FORMAT.AMT
+        ENTRY.REC<AC.STE.AMOUNT.LCY> = YAMT1
+        YAMT2 = ENTRY.SIGN * AMT
+        FORMAT.CCY = ENTRY.CCY ; FORMAT.AMT = YAMT2
+        GOSUB FORMAT.AMT
+        YAMT2 = FORMAT.AMT
+        ENTRY.REC<AC.STE.AMOUNT.FCY> = YAMT2
+        IF ENTRY.CCY EQ FUND.CCY THEN
+            ENTRY.REC<AC.STE.EXCHANGE.RATE> = CUST.RATE
+        END ELSE
+            YFAMT = ENTRY.REC<AC.STE.AMOUNT.FCY> ; YLAMT = ENTRY.REC<AC.STE.AMOUNT.LCY>
+            YMARKET = CCY.MKT ; YFCY = ENTRY.CCY
+            YRATE = ''
+            CALL MIDDLE.RATE.CONV.CHECK(YFAMT,YFCY,YRATE,YMARKET,YLAMT,'','')
+            ENTRY.REC<AC.STE.EXCHANGE.RATE> = YRATE
+        END
+        ENTRY.REC<AC.STE.POSITION.TYPE> = 'TR'
+    END
+
+    RETURN
+****************************************************************************
+BUILD.ENTRY:
+* A para to built the accounting entry array
+
+    ENTRY.REC<AC.STE.CURRENCY> = ENTRY.CCY
+    ENTRY.REC<AC.STE.ACCOUNT.NUMBER> = ACCOUNT.NUMBER       ;* 1
+    ENTRY.REC<AC.STE.COMPANY.CODE> = ID.COMPANY   ;* 2
+    ENTRY.REC<AC.STE.TRANSACTION.CODE> = ENTRY.TXN.CODE     ;* 4
+    ENTRY.REC<AC.STE.NARRATIVE,1> = 'TRAIL FEE FOR AGENT-':AGENT
+    ENTRY.REC<AC.STE.NARRATIVE,2> = 'FOR THE PERIOD ENDING ':FEE.PAY.DATE
+    ENTRY.REC<AC.STE.CUSTOMER.ID> = CUSTOMER.NO   ;* 8
+    ENTRY.REC<AC.STE.ACCOUNT.OFFICER> = ACCOUNT.OFFICER     ;* 9
+    ENTRY.REC<AC.STE.PRODUCT.CATEGORY> = R.ACCOUNT<AC.CATEGORY>       ;* 10
+    ENTRY.REC<AC.STE.VALUE.DATE> = TODAY          ;* 11
+    ENTRY.REC<AC.STE.OUR.REFERENCE> = FUND.ID     ;* 17
+    ENTRY.REC<AC.STE.CURRENCY.MARKET> = CCY.MKT   ;* 20
+    ENTRY.REC<AC.STE.DEPARTMENT.CODE> = R.USER<EB.USE.DEPARTMENT.CODE>          ;* 22
+    ENTRY.REC<AC.STE.TRANS.REFERENCE> = FUND.ID   ;* 23
+    ENTRY.REC<AC.STE.SYSTEM.ID> = 'MF'  ;* 24
+    ENTRY.REC<AC.STE.BOOKING.DATE> = TODAY        ;* 25
+    ENTRY.REC<AC.STE.CRF.TYPE> = ''     ;* 36
+
+    ENTRY.REC = LOWER(ENTRY.REC)
+    ENTRY.ARRAY<-1> = ENTRY.REC
+
+    RETURN
+****************************************************************************
+CALL.EB.ACCOUNTING:
+* A para to call the eb accounting for raising an entry.
+
+    IF ENTRY.ARRAY THEN
+        V = MF.TF.AUDIT.DATE.TIME
+        CALL EB.ACCOUNTING('MF','SAO',ENTRY.ARRAY,'')
+    END
+
+    RETURN
+****************************************************************************
+CALL.EXCHRATE:
+
+    E = '' ;  ETEXT = '' ; RET.CODE = ''
+    BASE.CCY = '' ; EXCH.RATE = '' ; DIFF = '' ; LCY.AMT = '' ; SELL.AMT = ''
+    CALL EXCHRATE(CCY.MKT,BUY.CCY,BUY.AMT,SELL.CCY,SELL.AMT,BASE.CCY,EXCH.RATE,DIFF,LCY.AMT,RET.CODE)
+
+    IF ETEXT THEN
+        ERR.MSG = 'MF.CALC.TRAIL.FEE-EXCHRATE RETURNED CODE-':RET.CODE:'-':ETEXT
+        GOSUB FATAL.ERROR
+    END
+
+    RETURN
+****************************************************************************
+CALL.CUSTRATE:
+
+    IF ENTRY.SIGN EQ '1' THEN
+        BUY.CCY = CCY1 ; SELL.CCY = CCY2
+        BUY.AMT = Y1 ; SELL.AMT = ''
+    END ELSE
+        BUY.CCY = CCY2 ; SELL.CCY = CCY1
+        SELL.AMT = Y1 ; BUY.AMT = ''
+    END
+
+    CUST.RATE = '' ; LOCAL.CCY.BUY = '' ; LOCAL.CCY.SELL = ''
+    CALL CUSTRATE(CCY.MKT,BUY.CCY,BUY.AMT,SELL.CCY,SELL.AMT,'','',CUST.RATE,'','',LOCAL.CCY.BUY,LOCAL.CCY.SELL,'')
+    IF ETEXT THEN
+        RETURN
+    END
+
+    IF ENTRY.SIGN EQ '1' THEN
+        AMT = SELL.AMT
+        LOCAL.AMT2 = LOCAL.CCY.SELL
+        LOCAL.AMT1 = LOCAL.CCY.BUY
+        LOCAL.AMT = LOCAL.CCY.SELL
+    END ELSE
+        AMT = BUY.AMT
+        LOCAL.AMT1 = LOCAL.CCY.SELL
+        LOCAL.AMT2 = LOCAL.CCY.BUY
+        LOCAL.AMT = LOCAL.CCY.BUY
+    END
+
+    RETURN
+
+****************************************************************************
+READ.ACCOUNT:
+* A para to read the account record.
+
+    R.ACCOUNT = '' ; ACC.ERR = ''
+    CALL F.READ(FN.ACCOUNT, ACCOUNT.NUMBER, R.ACCOUNT, FV.ACCOUNT, ACC.ERR)
+
+    RETURN
+****************************************************************************
+FATAL.ERROR:
+
+    CALL FATAL.ERROR(ERR.MSG)
+
+****************************************************************************
+    END

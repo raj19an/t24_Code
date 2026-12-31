@@ -1,0 +1,604 @@
+*-----------------------------------------------------------------------------
+* <Rating>-348</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE AA.PROPERTY.TEMPLATE.ARR.ACTION
+*
+** This routine is the generic action routine processor called from all property
+** classes using the AA architecture.
+** This routine is invoked from THE.TEMPLATE both at unuathorised and authorised time
+** as a result of using THE.TEMPLATE the following is available in COMMON
+**
+** ID.NEW     - property record Id
+** R.NEW      - property record (may be unauth)
+** R.OLD      - last authorised record
+*
+
+*** <region name= Inserts>
+***
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_AA.APP.COMMON
+    $INSERT I_AA.STANDARD.FIELDS
+    $INSERT I_AA.ACTION.CONTEXT
+    $INSERT I_F.AA.ARRANGEMENT.ACTIVITY
+    $INSERT I_F.AA.DEBUG.LOG.DETAILS
+    $INSERT I_GTS.COMMON
+    $INSERT I_AA.LOCAL.COMMON
+    $INSERT I_AA.SIM.COMMON
+*
+*** </region>
+*
+
+*** <region name= Modification History>
+***
+
+*
+* 23/04/07 - BG_100013675
+*            Remove TEST code and get activity details from AA.ARR.GET.ACTIVITY.STATUS
+*
+* 08/07/07 - BG_100014560
+*            Errors from M functions are not handled correctly and not shown by browser
+*
+* 11/07/07 - BG_100014586
+*            Save Etext from action routine.
+*
+* 23/07/07 - BG_100014705
+*            Don't clear the content of the override field unless
+*
+* 03/12/07 - BG_100016146
+*            Validate periodic attributes in the action processing
+*
+* 23/11/07 - EN_10003568
+*            For amend.history, action routine should not be called
+*            Ref: SAR-2005-10-06-0010
+*
+* 26/02/08 - BG_100017257
+*            Ref : TTS0800489
+*            To initialise Uninitialised variables
+*
+* 12/03/08 - BG_100017649
+*            Ref :TTS0800969
+*            Incorrect Override message is thrown for Disbursement of Loan Amount.
+*
+* 28/05/08 - BG_100018600
+*            Ref : TTS0801954
+*            Set the value for local common variables from the CORE AA variables
+*
+* 22/04/08 - EN_10003638
+*            Simulation engine - Capture changes
+*            Do not call action routines in case
+*            we are in simulation mode.
+*            Ref: SAR-2008-01-31-0014
+*
+* 11/09/08 - BG_100018026
+*            Along with END.ERROR we need to check for OFS$ETEXT
+*
+* 24/09/08 - EN_10003860
+*            Ref : SAR-2008-08-29-0001
+*            The Argument has been change to the routine AA.GET.ACTION.USER.ROUTINES.
+*
+* 12/10/08 - BG_100020806
+*            Ref :TTS0804353
+*            Any error from action routine, if activity presentation is a part of product, is displayed twice.
+*
+* 19/11/08 - BG_100020919
+*            Ref : TTS0803362
+*            Apply periodic rule validation during reveral deletion since the action routines follow input logic
+*            during reverse deletion
+*
+* 20/11/08 - BG_100020771
+*            Initialise the new common variables.
+*
+* 22/05/09 - BG_100023700
+*            Ref : TTS0907127
+*            No need to trigger the acton routines for the forward dated activity
+*            any renewal activities.
+*
+* 01/11/09 - BG_100025673
+*            Don't update Forward dated scheduled activity during simulation capture input.
+*
+* 23/07/10 - Ref: 69716
+*            Task: 71125
+*            Local overrides raised by post routines included in
+*            audit trail of AA.ARRANGEMENT.ACTIVITY
+*
+* 10/11/10 - Task : 73353
+*            Enhancement 19422
+*            Zero auth version changes
+*
+* 22/11/10 - Ref: 36164
+*            Task: 109926
+*            If the Activity initiation type not equal to USER then
+*            AF pointer should be set to null. So that, the error message is not wrongly linked with some fields.   
+*
+*** </region>
+*** <region name= Main Control>
+***
+    GOSUB initialise
+    GOSUB logActionStart
+    GOSUB setActionContext
+    GOSUB updateScheduledActivity
+
+    IF doNotProcess ELSE
+        GOSUB getActionRoutines
+        GOSUB setLocalCommons
+        GOSUB doProcess       ;* For Zero auth pass
+
+        IF ZERO.AUTH.M THEN   ;*For all functions other than M the above doProcess para will cater for Auth message.
+            BEGIN CASE
+            CASE c_arrActivityStatus[1,6] EQ 'UNAUTH'
+                c_arrActivityStatus = 'AUTH'      ;*Only for M function, process Auth message here.
+            CASE c_arrActivityStatus[1,1] EQ 'R'
+                c_arrActivityStatus = 'AUTH-REV'  ;*Only for M function, process Auth message here.
+            END CASE
+            GOSUB doProcess
+        END
+    END
+
+    GOSUB storeArrConditions
+    GOSUB logActionEnd
+    GOSUB finalProcess
+
+    IF store_arrActivityStatus THEN     ;*restore back the original status to use for next PC
+        c_arrActivityStatus = store_arrActivityStatus
+    END
+*
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= Initialise>
+***
+initialise:
+*
+    logRoutine = "AA.PROPERTY.TEMPLATE.ARR.ACTION"
+    propertyClassId = AA$PROPERTY.CLASS.ID
+    arrId = AA$ARR.ID
+    effectiveDate = AA$PROP.EFF.DATE
+    actionName = AA$CURR.ACTION
+    thisActivity = AA$ACTIVITY.ID<AA$ACT.ACTIVITY>
+
+    overrideStore = R.NEW(V-9)          ;* Store the old overrides
+    stmtStore = R.NEW(V-10)   ;* Store the entry numbers
+    R.NEW(V-10) = ""
+
+    IF V$FUNCTION EQ "M" THEN
+        CURR.NO = 0
+        CALL STORE.OVERRIDE(CURR.NO)    ;* Clear the previous overrides for 'M' fuction
+    END
+*
+** Initialise the debug log common area and variables
+*
+    CALL AA.LOG.MANAGER("CLEAR", "DEBUG", "", "")
+
+    doNotProcess = ''
+    ETEXT = ''
+    ZERO.AUTH.M = ''
+    IF c_arrActivityStatus THEN         ;*Store it to restore as we may change it for 0 auth
+        store_arrActivityStatus = c_arrActivityStatus
+    END ELSE
+        store_arrActivityStatus = ''
+    END
+
+    RETURN
+*
+
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= update Scheduled Activity>
+*** <desc>update Scheduled Activity for Forward dated property conditions</desc>
+
+updateScheduledActivity:
+
+    IF NOT(aaSimCapture) AND V$FUNCTION MATCHES 'I':VM:'R':VM:'D' THEN          ;*If current functions are other than Input, Reverse and Delete don't update schedule activity.
+        CALL AA.UPDATE.FORWARD.DATED.SCHEDULES(doNotProcess)          ;* Update schedule activity for forward dated property conditions
+    END
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= getActionRoutines>
+*** <desc>Load the pre and post action routines</desc>
+getActionRoutines:
+*
+** Get Action API list
+*
+    preRoutines = ''
+    postRoutines = ''
+    actionInfo = ''
+    User.Api = ''
+    actionInfo<1> = propertyClassId
+    actionInfo<2> = AA$PROPERTY.ID      ;* Name of property
+    actionInfo<3> = actionName
+    actionInfo<4> = c_arrActivityRec<AA.ARR.ACT.ACTIVITY>
+    actionInfo<5> = arrId
+    actionInfo<6> = effectiveDate
+    productId = AA$ARR.PRODUCT.ID       ;* Product of the contract
+    Request.Type = "PRE":FM:"POST"
+    CALL AA.GET.ACTION.USER.ROUTINES(productId, actionInfo, Request.Type, User.Api, "")
+*
+    RETURN
+
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= setLocalCommons>
+*** <desc>Set values for the common variables to be used by local routines</desc>
+setLocalCommons:
+*
+*
+    CALL AA.SET.LOCAL.COMMONS
+
+    RETURN
+
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= Log Action Start>
+*** <desc>If logging is enabled then we need to log the details for the action. The aa logger will check the logging settings</desc>
+logActionStart:
+*
+    logMessage = "START"
+    logType = "TRACE"
+    GOSUB logUpdate
+*
+    RETURN
+*
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= Set Action Context>
+*** <desc>Build the context for the arrangement activity processing</desc>
+setActionContext:
+*
+** If the activity is requested directly from ARR level we should
+** load up arrangement activity directly, assuming that the current
+** ACTION is entered in the template and the function is M
+*
+    IF NOT(c_arrActivityStatus) THEN
+        GOSUB getArrActivityContext
+    END
+*
+    IF c_arrActivityStatus['-',1,1] = 'DELETE' AND AA$R.ARRANGEMENT.ACTIVITY<AA.ARR.ACT.RECORD.STATUS>[3] = 'HLD' THEN
+        doNotProcess = 1      ;* When a property is deleted from Hold, nothing needs to be performed by the Action. Just delete the template and GET out!
+    END
+
+    IF aaSimCapture THEN
+        doNotProcess = 1      ;* No need to call action routines in simulation mode, except for AA.ARRANGEMENT.ACTIVITY Pre/Post action routines
+    END
+
+    IF NOT(doNotProcess) THEN ;* Check for zero authoriser.
+* Previously the property will be called twice for zero authorise each for I & A. Now it'll be just one shot. Hence get the status of auth correctly.
+
+        IF c_arrZeroAuthoriseInput THEN
+
+            BEGIN CASE
+
+            CASE V$FUNCTION = 'R' AND MESSAGE = 'AUT'
+                c_arrActivityStatus = 'AUTH-REV'
+
+            CASE V$FUNCTION = 'I' AND MESSAGE = 'AUT'
+                c_arrActivityStatus = 'AUTH'
+
+            CASE V$FUNCTION = 'M'
+                ZERO.AUTH.M = 1
+            END CASE
+        END
+    END
+
+    GOSUB CHECK.FORWARD.DATED.ACTIVITY  ;* Check for forward dated activity.
+
+    RETURN
+*
+
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= DO.PROCESS>
+*** <desc>Do actual Processing  </desc>
+doProcess:
+
+    GOSUB runPreActionAPI
+    GOSUB doAction
+    GOSUB doPeriodicRules
+    GOSUB handleAccounting
+    GOSUB runPostActionAPI
+    GOSUB handleOverrides
+    GOSUB handleErrors
+
+    RETURN
+*
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= CHECK.FORWARD.DATED.ACTIVITY>
+*** <desc>Check for forward dated activity. </desc>
+CHECK.FORWARD.DATED.ACTIVITY:
+
+    ACTIVITY.EFFECTIVE.DATE = AA$ACTIVITY.EFF.DATE
+
+    IF ACTIVITY.EFFECTIVE.DATE GT TODAY AND AA$R.ARRANGEMENT.ACTIVITY<AA.ARR.ACT.INITIATION.TYPE> EQ "USER" THEN        ;*if forward dated activity need not process now write it in...
+        GOSUB CHECK.PROCESS.ACTION      ;* Check whether to process the action routine routines during forward darted contract.
+    END
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= CHECK.PROCESS.ACTION>
+*** <desc>Check whether to process the action routine routines during forward darted contract. </desc>
+CHECK.PROCESS.ACTION:
+
+    IF AA$RENEWAL.ACTIVITY THEN
+        doNotProcess = 1
+    END
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= Get Arr Activity Context>
+*** <desc>load the context through prompts for online tests</desc>
+*-------------------------------------------------------------------------------
+getArrActivityContext:
+*
+** if there is no action defined we need to work it out from the ARRANGEMENT
+** ACTIVITY record and load up the status etc
+** Find the activity number in the AA.ARRANGEMENT.STATUS record
+*
+    c_arrActivityId = AA$TXN.REFERENCE  ;* Loaded in .RECORD process
+    CALL AA.ARR.GET.ACTIVITY.STATUS(arrId, c_arrActivityId, c_arrActivityStatus, "")
+    c_arrActivityRec = ""
+    CALL OPF("F.AA.ARRANGEMENT.ACTIVITY", F.AA.ARRANGEMENT.ACTIVITY)
+    CALL OPF("F.AA.ARRANGEMENT.ACTIVITY$NAU", F.AA.ARRANGEMENT.ACTIVITY$NAU)
+    readError = ""
+    CALL F.READ("F.AA.ARRANGEMENT.ACTIVITY$NAU", c_arrActivityId, c_arrActivityRec, F.AA.ARRANGEMENT.ACTIVITY$NAU, readError)
+    IF readError THEN
+        CALL F.READ("F.AA.ARRANGEMENT.ACTIVITY", c_arrActivityId, c_arrActivityRec, F.AA.ARRANGEMENT.ACTIVITY, "")
+    END
+*
+    RETURN
+*
+*** </region>
+*------------------------------------------------------------------------------
+
+*** <region name= Run Pre Action API>
+*** <desc>Run any API defined in the ACTIVITY API for the product and action</desc>
+runPreActionAPI:
+*
+	IF c_arrActivityRec<AA.ARR.ACT.INITIATION.TYPE> NE "USER" THEN		
+		AF = ''
+	END
+	
+    apiNames = User.Api<1>    ;* Get all the Pre Routines.
+    GOSUB runApi
+*
+    RETURN
+*
+
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= Run Api>
+*** <desc>Run the API defined</desc>
+runApi:
+*
+** Could be replaced with the same call for the ACTION routine. We should consider
+** that a different number of arguments are required
+** note that a list of API's could be returned
+*
+    LOOP
+        REMOVE theApi FROM apiNames SETTING YD
+    WHILE theApi
+        routineExists = ''
+        CALL AA.VALIDATE.RTN(theApi, "", "", routineExists)
+        IF routineExists THEN
+            logMessage = "CALLING ":theApi
+            logType = "TRACE"
+            GOSUB logUpdate
+            CALL @theApi
+            logMessage = "RETURNED ":theApi
+            logType = "TRACE"
+            GOSUB logUpdate
+        END ELSE
+            logMessage = "ACTION ROUTINE ":theApi:" does not exist"
+            logType = "ERROR"
+            GOSUB logUpdate
+        END
+    REPEAT
+
+*
+    RETURN
+*
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= Run Action>
+*** <desc>Run the action routine. The routine itself will be called AA.PROPERTY.propertyClass.actionName.</desc>
+doAction:
+*
+    IF thisActivity NE 'AMEND.HISTORY' THEN
+        actionRoutineName = "AA.":propertyClassId:".":actionName
+        routineExists = ''
+        CALL AA.VALIDATE.RTN(actionRoutineName, "", "", routineExists)
+        IF routineExists THEN
+            logMessage = "CALLING ":actionRoutineName
+            logType = "TRACE"
+            GOSUB logUpdate
+            CALL @actionRoutineName
+            logMessage = "RETURN ":actionRoutineName
+            logType = "TRACE"
+            GOSUB logUpdate
+        END ELSE    ;* The Action should exist
+            logMessage = "ACTION ROUTINE ":actionRoutineName:" does not exist"
+            logType = "ERROR"
+            GOSUB logUpdate
+        END
+    END
+*
+    RETURN
+*
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= Run Periodic Attribute Check>
+*** <desc>Validate any periodic attributes for this property and action</desc>
+*-----------------------------------------------------------------------------
+doPeriodicRules:
+*
+    IF c_arrActivityStatus["-",1,1] = "UNAUTH" OR c_arrActivityStatus = "DELETE-REV" THEN ;* Apply periodic rule validation during input and reverse deletion
+        retErrors = ''
+        CALL AA.PERIODIC.RULE.VALIDATE("", "", "", "", retErrors)
+
+        IF c_arrActivityStatus["-",1,1] = "UNAUTH" THEN     ;* Populate error message only during unauth stage
+            CALL AA.PERIODIC.RULE.ERROR(retErrors)          ;* Call STORE.OVERRIDE/END.ERROR
+        END
+
+    END
+
+    RETURN
+
+*** </region>
+*------------------------------------------------------------------------------
+
+*** <region name= Handle Overrides>
+*** <desc>Check for overrides generated as part of the process and store them with the arrangement activity record</desc>
+handleOverrides:
+*
+    overrides = R.NEW(V-9)
+    CALL AA.UPDATE.OVERRIDE.AUDIT(ID.NEW, overrides)
+*
+    RETURN
+*
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= Handle Errors>
+*** <desc>Check for errors generated by running the action and store
+*** errors are returned in T.ETEXT and END.ERROR should be set we
+*** can log processing errors at this point
+***</desc>
+handleErrors:
+*
+    BEGIN CASE
+* The application should have set GTSERROR so nothing else required
+    CASE END.ERROR AND (GTSERROR OR OFS$ETEXT)
+*
+*  As OFS$ETEXT is set once in STORE.END.ERROR from Action routines & will be again set for the
+*  same Error msg ,when ERR is called in UNAUTH.RECORD.WRITE.
+*  To avoid displaying the same error msg  twice,END.ERROR is nullified here for not calling the ERR to set
+*  the OFS$ETEXT again in UNAUTH.RECORD.WRITE.
+*
+        IF OFS$ETEXT  THEN
+            END.ERROR = ""
+        END
+    CASE END.ERROR  ;* An error has occurred somewhere
+        ETEXT = "ACTION ERROR"
+        CALL STORE.END.ERROR
+    CASE ETEXT      ;* Not strictly correct appliction should call STORE.END.ERROR
+        AF = AA$STD.ACTION
+        LOCATE actionName IN R.NEW(AF) SETTING ACT.POS ELSE
+            ACT.POS = 1
+        END
+        CALL STORE.END.ERROR
+    END CASE
+*
+    RETURN
+*
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= Handle Accounting>
+*** <desc>The action processing itself will handle the accounting calls but the results of the accountins
+*** such AS STMT.NOS need to be handled here
+*** </desc>
+handleAccounting:
+*
+    stmtNos = R.NEW(V-10)
+    CALL AA.UPDATE.STMT.AUDIT(ID.NEW, stmtNos)
+*
+    RETURN
+*
+
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= Run Post Action API>
+*** <desc>If the Activity API has a post action routine defined then run it here</desc>
+runPostActionAPI:
+*
+    apiNames = User.Api<2>    ;* Get all the Post Routines.
+    GOSUB runApi
+*
+    RETURN
+*
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= Store the Arrangement Conditions>
+*** <desc>Store the arrangement conditions so that it could be accessed for places like messaging</desc>
+storeArrConditions:
+
+    LOCATE AA$PROPERTY.ID IN AA$PROPERTY.CLASS.LIST<AA$PROPERTY.POS, 1> SETTING PROP.POS ELSE
+        PROP.POS = ''
+    END
+*
+    IF PROP.POS THEN
+        MATBUILD NEW.PROP FROM R.NEW
+        MATBUILD OLD.PROP FROM R.OLD
+        AA$PROPERTY.NEW<PROP.POS> = LOWER(NEW.PROP)         ;*Store the records to this variable for later usage - Eg: Activi
+        AA$PROPERTY.OLD<PROP.POS> = LOWER(OLD.PROP)         ;*Store the records to this variable for later usage - Eg: Activit
+    END
+*
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= Log Action End>
+*** <desc>Invoke the logger - logger will decied whether or not to log</desc>
+logActionEnd:
+*
+    logMessage = "END"
+    logType = "TRACE"
+    GOSUB logUpdate
+*
+    RETURN
+*
+
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= Log Update>
+*** <desc>Invoke the logger with the updated message</desc>
+logUpdate:
+*
+** /TODO/ add call to logger decide on message format
+*
+    saveActionError = ETEXT   ;* save it.
+    theMessage = ""
+    theMessage<AA.DL.ROUTINE> = logRoutine
+    theMessage<AA.DL.KEY.NAME> = logMessage
+    CALL AA.LOG.MANAGER("UPDATE", "DEBUG", theMessage, "")
+*
+    ETEXT = saveActionError   ;* restore it.
+
+    RETURN
+
+*** </region>*
+*-----------------------------------------------------------------------------
+
+*** <region name= Final Processing>
+*** <desc>Flush out the log</desc>
+*
+finalProcess:
+*
+** flush out the log messages
+*
+    CALL AA.LOG.MANAGER("COMMIT", "DEBUG", "", "")
+*
+    RETURN
+
+
+*** </region>
+*-----------------------------------------------------------------------------
+END
+

@@ -1,0 +1,253 @@
+*-----------------------------------------------------------------------------
+* <Rating>-59</Rating>
+*-----------------------------------------------------------------------------
+* Version 13 22/06/01  GLOBUS Release No. 200602 09/01/06
+*
+    SUBROUTINE MG.PROCESS.PENALTY.SCHEDS(DAY.TO.PROCESS, ACCT.DATA, SCH.CTR, SCHED.FUNC, SCHED.DATE, SCHED.REC, BASE.ENTRY, ACCT.MULTI.CONT, F.ACCOUNT, F.MG.MORTGAGE.ACCOUNT)
+
+*  This end of day routine will process any penalty schedules due on the
+*  However if the schedule falls on a non working day then the penalty is
+*  not processed but is rescheduled on the next working day. Because
+*  accounts may be used by more than one contract care has to be taken
+*  to only calculate the penalty once per account. This is acheived by
+*  keeping a list of accounts with more than one contract that have
+*  already been processed. Penalties are calculated on a fixed percentage
+*  of any debit balance.
+*
+*  INPUT
+*  -----
+*  DAY.TO.PROCESS     - Date for which schedules are being processed.
+*  SCH.CTR            - Number of schedules to be created/deleted by this
+*                       and the calling routine. Used in the updating
+*                       of the dynamic arrays SCHED.FUNC, SCHED,DATE and
+*                       SCHED.REC.
+*  BASE.ENTRY         - Basic standard accounting entry which contains
+*                       all common contract/module fields and is used as
+*                       a base for the accounting entries.
+*  F.ACCOUNT          - File variable for the account file.
+*  F.MORTGAGE.ACCOUNT - File variable for the mortgage,account file.
+*  ACCT.MULTI.CONT    - Dynamic array containing accounts that have
+*                       more than one contract which have already been
+*                       processed.
+*
+*  OUTPUT
+*  ------
+*  SCHED.FUNC ...     - These three dynamic arrays are used to hold
+*  . SCHED.DATE .       details and types of schedules, thier dates and
+*  ... SCHED.REC        whether they are to be created or deleted. These
+*                       arrays are passed to MG.MAINTAIN.SCHEDULES by
+*                       the calling routine when all processing for the
+*                       contract/schedule is complete.
+*  ACCT.MULTI.CONT    - Updated with mortgage account if account has
+*                       more than one contract.
+*
+*************************************************************************
+*
+* 02/08/93 - GB9301248
+*            Maturity Splitting of Accruals for MGs.
+*            Remove parameter from call to MG.ACCOUNTING.
+*
+*************************************************************************
+
+* 13/09/02 - EN_10001111
+*            Conversion of error messages to error codes.
+*
+* 23/05/11 - Enhancement - 182581 / Task- 191536
+*            Moving Balances to ECB from Account Balance Fields.
+*
+************************************************************************
+
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.MG.MORTGAGE
+    $INSERT I_F.MG.PARAMETER
+    $INSERT I_F.MG.BALANCES
+    $INSERT I_F.MG.PAYMENT
+    $INSERT I_F.MG.ADVICES
+    $INSERT I_F.MG.SCHEDULES
+    $INSERT I_F.MG.PAYMENT.CONTROL
+    $INSERT I_F.SPF
+    $INSERT I_IO.EQUATE
+    $INSERT I_MG.COMMON
+    $INSERT I_MG.ACCT.DATA
+    $INSERT I_F.ACCOUNT
+    $INSERT I_F.DATES
+    $INSERT I_MG.ADVICE.ACTIVITY.CODES
+    $INSERT I_AccountService_WorkingBalance
+
+
+* If the schedule falls on a non working day then re-schedule for the
+* next working day unless there is a repayment due prior to the next
+* working day.
+
+    RESCHEDULE.REQD = ""
+    IF DAY.TO.PROCESS NE TODAY THEN
+        IF DAY.TO.PROCESS LT R.DATES(EB.DAT.NEXT.WORKING.DAY) THEN
+            IF R$MORTGAGE(MG.REPAYMENT.DATE)[1,8] GE R.DATES(EB.DAT.NEXT.WORKING.DAY) THEN
+                RESCHEDULE.REQD = 1
+            END
+        END
+    END
+
+    IF RESCHEDULE.REQD THEN
+
+        PENALTY.DATE = R.DATES(EB.DAT.NEXT.WORKING.DAY)
+        SCH.CTR += 1
+        SCHED.REC<SCH.CTR,MG.SCH.PENALTY.SCH> = "Y"
+        SCHED.FUNC<SCH.CTR> = "ADD"
+        SCHED.DATE<SCH.CTR> = PENALTY.DATE
+
+        * If there is an advice due for the penalty then also move that and ensure
+        * that it is not produced tonight.
+
+        LOCATE MG.AA.PRE.PEN.ADV IN R$SCHEDULES(MG.SCH.ADVICE.SCH)<1,1> SETTING POS THEN
+            DEL R$SCHEDULES(MG.SCH.ADVICE.SCH)<1,POS>
+            DEL R$SCHEDULES(MG.SCH.REL.SCHED.DATE)<1,POS>
+            SCHED.REC<SCH.CTR,MG.SCH.ADVICE.SCH> = MG.AA.PRE.PEN.ADV
+            SCHED.REC<SCH.CTR, MG.SCH.REL.SCHED.DATE> = PENALTY.DATE
+        END
+
+    END ELSE
+
+        * Check to see if this account has already been processed and if not
+        * check the balance to see if a penalty is required.
+
+        GOSUB CHECK.PENALTY.REQD
+
+        * If a penalty is required then calculate the amount and call
+        * MG.ACCOUNTING.
+
+        IF PENALTY.REQD THEN
+            GOSUB APPLY.PENALTY
+        END
+
+        * If the account just processed has more than one contract associated
+        * with it then write the ACCT.MULTI.CONT array. This is done in case the job
+        * is restarted.
+
+        IF UPD.MORTGAGE.ACCOUNT THEN
+            CALL F.WRITE("F.MG.MORTGAGE.ACCOUNT", DAY.TO.PROCESS, ACCT.MULTI.CONT)
+        END
+
+    END
+
+    RETURN
+
+
+CHECK.PENALTY.REQD:
+*==================
+
+* First check that this account has not already been processed because
+* more than one contract uses this account.
+
+    GOSUB READ.MORTGAGE.ACCOUNT.FILE
+    ACCT.ALREADY.PROCESSED = ""
+    PENALTY.REQD = ""
+    UPD.MORTGAGE.ACCOUNT = ""
+    IF R.MORTGAGE.ACCOUNT<2> THEN
+        LOCATE R$MORTGAGE(MG.MORTGAGE.ACCOUNT) IN ACCT.MULTI.CONT<1> BY "AR" SETTING POS THEN
+            ACCT.ALREADY.PROCESSED = 1
+        END ELSE
+            INS R$MORTGAGE(MG.MORTGAGE.ACCOUNT) BEFORE ACCT.MULTI.CONT<POS>
+            UPD.MORTGAGE.ACCOUNT = 1
+        END
+    END
+
+* If this account has not been processed already then chek that the
+* balance and if this is less then 0 then a penalty is required.
+
+    IF ACCT.ALREADY.PROCESSED THEN
+        PENALTY.REQD = ""
+    END ELSE
+        GOSUB READ.ACCOUNT.FILE
+        IF ACCOUNT.BALANCE LT 0 THEN
+            PENALTY.REQD = 1
+        END
+    END
+
+    RETURN
+
+
+APPLY.PENALTY:
+*=============
+
+* This routine calculates the penalty amount by applying penalty rate
+* from MG.MORTGAGE to the balance. This is not calculated on an accrual
+* basis but is a simple percentage on the debit balance on the day of
+* calcualtion
+
+    TMP.AMT = ACCOUNT.BALANCE * R$MORTGAGE(MG.PENALTY.RATE) / 100
+    TMP.CCY = R.ACCOUNT<AC.CURRENCY>
+    CALL EB.ROUND.AMOUNT(TMP.CCY, TMP.AMT, 1, "")
+    PENALTY.AMOUNT = TMP.AMT
+
+* When building ACCT.DATA for penalty details ensure that these go in
+* a seperate multi value to ensure they are processed correctly by
+* the MG.ACCOUNTING routine.
+
+    ACCT.FUNC = "INPUT"
+    ACCT.DATA<AC.DT.TRANSACTION.REFERENCE,-1> = CONTRACT$ID
+    ACCT.DATA<AC.DT.VALUE.DATE,-1> = DAY.TO.PROCESS
+    ACCT.DATA<AC.DT.TRANSACTION.TYPE,-1> = "CHARGE"
+    ACCT.DATA<AC.DT.CHARGE.CODE, -1> = "PENALTY"
+    ACCT.DATA<AC.DT.CHARGE.ACCOUNT, -1> = R$MORTGAGE(MG.MORTGAGE.ACCOUNT)
+    ACCT.DATA<AC.DT.CHARGE.AMOUNT,-1> = PENALTY.AMOUNT
+    ACCT.DATA<AC.DT.CHARGE.CURRENCY,-1> = TMP.CCY
+    X.RT = ''
+    CHRG.AMT.LCY = 0
+    IF TMP.CCY NE LCCY THEN
+        CHRG.AMT.LCY = ''
+        CALL EXCHRATE(R$MORTGAGE(MG.CURRENCY.MARKET),TMP.CCY,
+        PENALTY.AMOUNT,LCCY,CHRG.AMT.LCY,'',X.RT,'','','')
+        CALL EB.ROUND.AMOUNT(LCCY,CHRG.AMT.LCY,'','')
+    END
+    ACCT.DATA<AC.DT.CHARGE.AMOUNT.LCY,1> = CHRG.AMT.LCY
+    ACCT.DATA<AC.DT.CHRG.EXCHRATE,-1> = X.RT
+
+    ACCT.FUNC = "INPUT"
+    CALL MG.ACCOUNTING(ACCT.DATA, ACCT.FUNC, "MORTGAGE")
+
+    RETURN
+
+
+READ.ACCOUNT.FILE:
+*=================
+
+    ETEXT = ""
+    R.ACCOUNT = ""
+    CALL F.READ("F.ACCOUNT", R$MORTGAGE(MG.MORTGAGE.ACCOUNT), R.ACCOUNT, F.ACCOUNT,ETEXT)
+
+    IF ETEXT THEN
+        ETEXT = "MG.RTN.MISS.AC":FM:R$MORTGAGE(MG.MORTGAGE.ACCOUNT):VM:CONTRACT$ID
+        CALL FATAL.ERROR("MG.PROCESS.PENALTY.SCHEDS")
+    END ELSE
+        *get balance using service routine.
+        accountKey = R$MORTGAGE(MG.MORTGAGE.ACCOUNT)
+        response.Details = ''
+        workingBal = ''
+        CALL AccountService.getWorkingBalance(accountKey, workingBal, response.Details)
+        *
+        ACCOUNT.BALANCE = workingBal<Balance.workingBal>
+    END
+
+    RETURN
+
+
+READ.MORTGAGE.ACCOUNT.FILE:
+*==========================
+
+    ETEXT = ""
+    CALL F.READ("F.MG.MORTGAGE.ACCOUNT", R$MORTGAGE(MG.MORTGAGE.ACCOUNT), R.MORTGAGE.ACCOUNT, F.MG.MORTGAGE.ACCOUNT, ETEXT)
+    IF ETEXT THEN
+        R.MORTGAGE.ACCOUNT = ""
+    END
+
+    RETURN
+
+
+
+
+*************************************************************************
+
+    END
+

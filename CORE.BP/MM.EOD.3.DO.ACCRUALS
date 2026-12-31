@@ -1,0 +1,453 @@
+*-----------------------------------------------------------------------------
+* <Rating>-241</Rating>
+*-----------------------------------------------------------------------------
+* Version 21 29/05/01  GLOBUS Release No. G12.2.00 04/04/02
+* Version 9.1.0A released on 29/09/89
+    SUBROUTINE MM.EOD.3.DO.ACCRUALS(NEXT.ID,ERROR.FLAG)
+*
+*************************************************************************
+**  This routine will perform accruals for all floating rate contracts **
+**                  M.Yoxall 12/9/85                                  ***
+*************************************************************************
+*
+* 21/08/02 - CI_10003257
+*            MM records getting locked when running EOD.
+*
+* 26/03/03 - EN_10001666
+*          - API in BASIC INTEREST for MM
+*
+*
+* 12/08/96 - GB9601083
+*            Recalculate the rollover details for the next period
+*
+* 15/05/02 - EN_10000727
+*            Routine modified to allow processing of multi-thread
+*            eod accruals .The parameter FLOAT.CHECK changed to
+*            NEXT.ID Where it holds the contract for which we have
+*            to do the accruals. The select command is moved to
+*            MM.END.OF.DAY.3.SELECT & MM.START.OF.DAY.2.SELECT.
+*            The files are opened in MM.END.OF.DAY.3.LOAD &
+*            MM.START.OF.DAY.2.LOAD .
+*
+* 12/02/03 - EN_10001625
+*            Negative Interest Rate in MM
+*
+* 27/01/04 - CI_10016905
+*            Negative interest rate drawn from BASIC.INTEREST table is not
+*            considered for calculation of interest in MM contract
+*
+* 27/08/04 - CI_10022677
+*            Interest Rates for Floating Rate MM contracts is incorrect
+*            Additional Fix applied on CI_10016905
+*
+* 30/12/05 - BG_100009948
+*            For MM Month End interest schedule, the amount for interest *            calculated was incorrect.
+*
+* 03/01/06 - BG_100009961
+*            For MM Month End interest,  interest amount that was recalculated was
+*            one day more for floating contracts. This happens only
+*            for the last period of the interest schedule and the start date as a holiday..
+*
+* 23/01/06 - BG_100010051
+*            During COB, Interest amount was getting updated as Zero, for
+*            MM Month End Interest payment with SPEC.INT.METHOD in LIC
+*            set to NO/null.
+*
+* 23/05/06 - CI_10041094
+*             Allow Special interest for Call/Notice contracts.
+*
+* 19/06/06 - EN_10002979
+*            Rounding types required for MM interest amounts
+*
+* 29/06/06 - CI_10042270
+*            Preclosed CALL contracts raises extra accrual entries duirng EOD
+*
+* 23/08/06 - BG_100011797
+*            Committed interest amount has to rounded only after adding to the sum
+*            of accrual amounts.
+*
+* 23/07/07 - EN_10003462
+*            Monthly interest settlement accrual decided at contract level
+*
+* 10/09/08 - BG_100019885
+*            TOT.INTEREST.AMT field not updated when SPEC.INT.METHOD is set to NO
+*
+* 18/09/08 - EN_10003799
+*            Last Day accrual processing by setting EB.ACCRUAL.PARAM
+*            value in the contract
+*
+* 27/12/11 - Defect-34286 / Task-145250
+*            Future dated BIs needs to be considered in online for total interest
+*            amount calculation. Forward patching of fixes from R10 to R11.
+*
+**********************************************************************************
+*
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_MM.END.OF.DAY.3.COMMON
+*
+    $INSERT I_F.DATES
+    $INSERT I_F.COMPANY
+    $INSERT I_F.CURRENCY
+    $INSERT I_F.BASIC.INTEREST
+    $INSERT I_F.MM.MONEY.MARKET
+    $INSERT I_F.LMM.ACCOUNT.BALANCES
+    $INSERT I_F.LMM.INSTALL.CONDS
+    $INSERT I_F.BASIC.RATE.TEXT
+    $INSERT I_MM.EOD.COMMONS
+*
+*****************
+*   Variables
+*****************
+*
+    ID.LIST = ""
+    V$ERROR = 0
+    EOD.APPLICATION = "MM"
+    EOD.ROUTINE = "MM.END.OF.DAY.3"
+    ERROR.MODULE = "MM.EOD.3.DO.ACCRUALS"
+    ERROR.OFFICER.DEPT = ""
+    ERROR.CODE = ""
+    RATE.CHANGED = ""
+    ERROR.VALUE = ""
+    LOCAL.CCY = R.COMPANY(EB.COM.LOCAL.CURRENCY)
+    ID.COUNT = 0
+    ACCRUAL.DATE = R.DATES(EB.DAT.TODAY)
+    ABORT.JOB = 0
+*
+    DIM YMAT.RECORD(MM.AUDIT.DATE.TIME)
+    YFILE.NAMES = 'F.MM.MONEY.MARKET'
+    YFILE.NAMES<1,2> = 'F.MM.MONEY.MARKET$NAU'
+    YFILE.NAMES<1,3> = 'F.MM.MONEY.MARKET$HIS'
+*
+    FN.BASIC.RATE.TEXT = "F.BASIC.RATE.TEXT"
+    CALL OPF(FN.BASIC.RATE.TEXT,F.BASIC.RATE.TEXT)
+
+    YF.BASIC.RATE.CHANGE = "F.BASIC.RATE.CHANGE"
+    F.BIC.FILE = ""
+    CALL OPF(YF.BASIC.RATE.CHANGE,F.BIC.FILE)
+    Y.PROCESS.DATE = TODAY
+    READ Y.BIC.REC FROM F.BIC.FILE,Y.PROCESS.DATE ELSE
+        Y.BIC.REC = ""
+    END
+
+*
+*************************************************************************
+*** Main processing section.                                          ***
+*************************************************************************
+*
+    GOSUB READ.INSTALL.CONDS
+    IF ETEXT THEN
+        RETURN
+    END
+
+    IF NEXT.ID[1,2] = "MM" THEN
+        GOSUB READ.CONTRACT.100
+        * For preclosed contracts, adjustment accrual entries are raised online itself.
+        * So no need to generate during EOD.
+        IF CONT.STATUS = "CUR" AND R.CONTRACT<MM.MATURED.ONLINE> NE 'YES' THEN
+            RATE.CHANGED = ""
+            GOSUB CHECK.RATE.CHANGE.500
+            IF RATE.CHANGED OR FLOAT.CHECK = 1 THEN
+                GOSUB PERFORM.ACCRUALS.400
+            END
+        END
+    END
+*
+    RETURN          ;*  To calling program
+*
+*************************************************************************
+*** Get list of all contracts to be accrued.                          ***
+*** Use recs as stored in lmm.rate.type file.                         ***
+*************************************************************************
+*
+*=================
+READ.CONTRACT.100:
+*=================
+*
+    F.FILEX = F.MONEY.MARKET
+    F.FILE.NAME = MM.FILE1
+    READ R.CONTRACT FROM F.FILEX,NEXT.ID ELSE
+        ERROR.FILE = F.FILE.NAME
+        ERROR.KEY = NEXT.ID
+        ERROR.MESSAGE = "FATAL - cant read ":ERROR.FILE:" with ":ERROR.KEY
+        GOSUB CALL.FATAL.ERROR:
+        RETURN
+    END
+    CONT.STATUS = R.CONTRACT <MM.STATUS>
+    R.CONTRACT.SAVE = R.CONTRACT
+    Y.INTERIM.PAY = (R.CONTRACT<MM.SPEC.INT.METHOD> EQ "YES")
+    FIX.INTERIM.PAY = (R.CONTRACT<MM.INT.SCHEDULE> AND Y.INTERIM.PAY)
+*
+    RETURN
+*
+*************************************************************************
+*** Get new interest rate as of today.                                ***
+*************************************************************************
+*
+*=====================
+CHECK.RATE.CHANGE.500:
+*=====================
+*
+    ACCBAL.ID = NEXT.ID:"00"
+    GOSUB READ.ACCBAL.200
+    INT.RATE.CCY = R.CONTRACT<MM.INT.CCY>
+    GOSUB GET.NEW.INT.RATE.150 ;
+    IF V$ERROR THEN
+        RETURN
+    END
+    IF NOT(R.ACCBAL.RATE) THEN
+        *
+        * Set the RATE.CHANGED flag so that comm. int. is recalculated
+        * when the first accrual is done.
+        *
+        RATE.CHANGED = 1
+        *
+        YPOS = COUNT(R.ACCBAL<LD27.DATE.INT.ACC.TO>,VM)+1
+        DATE.INT.TO = R.ACCBAL<LD27.DATE.INT.ACC.TO,YPOS>
+        IF DATE.INT.TO = "" THEN
+            DATE.INT.TO = R.ACCBAL<LD27.START.PERIOD.INT>
+        END
+        IF INT.RATE.DATE LE DATE.INT.TO THEN
+            R.ACCBAL.RATE = NEW.INT.RATE
+        END
+    END
+    IF NEW.INT.RATE # R.ACCBAL.RATE THEN
+        RATE.CHANGED = 1
+    END
+*
+    RETURN
+*
+*====================
+GET.NEW.INT.RATE.150:
+*====================
+*
+    INT.RATE.KEY = R.CONTRACT<MM.INTEREST.KEY>
+    INT.RATE.REC = ""
+    INT.RETURN.CODE = ""
+    INT.RATE.DATE=R.DATES(EB.DAT.TODAY)
+*
+    CALL MM.GET.INTEREST(INT.RATE.KEY,INT.RATE.CCY,
+    INT.RATE.DATE,INT.RATE.REC,INT.RETURN.CODE)
+*
+    IF INT.RETURN.CODE = 0 THEN
+        F.INT.RATE = ""
+        F.INT.RATE.FILE = "F.BASIC.INTEREST"
+        CALL OPF(F.INT.RATE.FILE,F.INT.RATE)
+        ERROR.FILE = F.INT.RATE.FILE
+        ERROR.KEY = INT.RATE.KEY:INT.RATE.CCY:R.DATES(EB.DAT.TODAY)
+        ERROR.MESSAGE = "FATAL - no record found in ":ERROR.FILE:" with ":ERROR.KEY
+        GOSUB CALL.FATAL.ERROR:
+        RETURN
+    END
+    IF INT.RATE.REC<EB.BIN.INTEREST.RATE> THEN
+        NEW.INT.RATE = INT.RATE.REC<EB.BIN.INTEREST.RATE>
+    END ELSE
+        NEW.INT.RATE = INT.RATE.REC<EB.BIN.NEG.INT.RATE>
+    END
+*
+    READ R.BRT FROM F.BASIC.RATE.TEXT,INT.RATE.KEY ELSE
+        R.BRT = ""
+    END
+    IF R.BRT THEN
+        IF R.BRT<EB.BRT.MARGIN.ROUTINE> NE "" THEN
+            MARGIN.RATE = ''
+            LEN.MGN.RTN = LEN(R.BRT<EB.BRT.MARGIN.ROUTINE>)
+            MARGIN.ROUTINE = R.BRT<EB.BRT.MARGIN.ROUTINE>[2,LEN.MGN.RTN]
+            CALL @MARGIN.ROUTINE(R.BRT,MARGIN.RATE)
+            NEW.INT.RATE += MARGIN.RATE
+        END
+    END
+*
+    RETURN
+*
+*===============
+READ.ACCBAL.200:
+*===============
+*
+    READ R.ACCBAL FROM F.LMM.ACCT.BALANCES,ACCBAL.ID ELSE
+        ERROR.FILE = ACCT.BALANCES.FILE1
+        ERROR.KEY = NEXT.ID:"00"
+        ERROR.MESSAGE = "FATAL - cant read ":ERROR.FILE:" with ":ERROR.KEY
+        GOSUB CALL.FATAL.ERROR:
+        RETURN
+    END
+    YPOS = COUNT(R.ACCBAL<LD27.AC.INT.RATE>,VM)+1
+    R.ACCBAL.RATE = R.ACCBAL<LD27.AC.INT.RATE,YPOS> - R.ACCBAL<LD27.AC.INT.SPREAD,YPOS>
+*
+    RETURN
+*
+*====================
+PERFORM.ACCRUALS.400:
+*====================
+*
+* The accrue to date is set as the next day as passing null accrues
+* upto next working day skipping the non working days in between
+* in one go, and doesn't do accruals for change of int rate
+* in the non working day
+*
+*
+    Y.ACCBAL = ''
+    IF RATE.CHANGED THEN
+        Y.ACCRUE.TO.DATE = INT.RATE.DATE
+    END ELSE
+        Y.ACCRUE.TO.DATE = R.DATES(EB.DAT.TODAY)
+    END
+*
+    CALL MM.PERFORM.ACCRUALS(NEXT.ID,
+    Y.ACCRUE.TO.DATE,
+    "I",
+    Y.ACCBAL,"","")
+*
+    R.ACCBAL = Y.ACCBAL
+*
+    RETURN
+*
+*===========
+GET.NEXT.DAY:
+*===========
+
+* Input:  DIETER.FMT.DATE date in YYYYMMDD
+* Output: DIETER.FMT.DATE the input date + 1 in the same format.
+
+    PRIME.DATE = ''
+    CALL DIETER.DATE(DIETER.FMT.DATE, PRIME.DATE, '')
+    PRIME.DATE += 1
+    DIETER.FMT.DATE = ''
+    CALL DIETER.DATE(DIETER.FMT.DATE, PRIME.DATE, '')
+
+    RETURN
+
+*================
+CALL.FATAL.ERROR:
+*================
+*
+    TEXT = ERROR.MESSAGE
+    CALL FATAL.ERROR ("MM.EOD.3.DO.ACCRUALS")
+*
+    RETURN
+*
+*========
+READ.MM:
+*========
+*
+    READ R.CONTRACT FROM F.MONEY.MARKET, NEXT.ID ELSE
+        ERROR.FILE = MM.FILE1
+        ERROR.KEY = NEXT.ID
+        ERROR.MESSAGE = "FATAL - cant read ":ERROR.FILE:" with ":ERROR.KEY
+        GOSUB CALL.FATAL.ERROR:
+        RETURN
+    END
+*
+    RETURN
+*
+*============
+READU.ACCBAL:
+*============
+*
+    ACCBAL.ID = NEXT.ID:"00"
+    READU R.ACCBAL FROM F.LMM.ACCT.BALANCES,ACCBAL.ID ELSE
+    ERROR.FILE = ACCT.BALANCES.FILE1
+    ERROR.KEY = NEXT.ID:"00"
+    ERROR.MESSAGE = "FATAL - cant read ":ERROR.FILE:" with ":ERROR.KEY
+    GOSUB CALL.FATAL.ERROR:
+    RETURN
+    END
+*
+    RETURN
+*
+*========
+WRITE.MM:
+*========
+*
+    LOCAL8 = 0      ;*  SET IF INTEREST HAS CHANGED.
+*
+    ID.NEW = NEXT.ID
+    MAT R.OLD = ""
+    ID.OLD = NEXT.ID:';':R.NEW(MM.CURR.NO)-1
+    MAT YMAT.RECORD = ""
+    MATPARSE YMAT.RECORD FROM R.CONTRACT,FM
+    MAT R.NEW = ""
+    MATPARSE R.OLD FROM R.CONTRACT.SAVE,FM
+*
+    CALL MM.AUTH.RECORD.WRITE(YFILE.NAMES,MAT YMAT.RECORD)
+*
+* WHEN FLOATING RATE CHANGES AND COMMITTED INTEREST IS UPDATED
+* THE NEW AMOUNT IS NOT WRITTEN TO THE FORWARD ENTRY FILE.
+*
+    IF NOT(LOCAL8) THEN
+        V$FUNCTION = "A"
+        CALL MM.FORWARD.ACCOUNTING
+    END ELSE
+        LOCAL8 = 0
+    END
+*
+    RETURN
+*
+*============
+WRITE.ACCBAL:
+*============
+*
+    WRITE R.ACCBAL ON F.LMM.ACCT.BALANCES, ACCBAL.ID
+*
+    RETURN
+*
+*===============
+CALC.INT.PERIOD:
+*===============
+*
+    BASIS = R.CONTRACT<MM.INTEREST.BASIS>
+    ACCRUE.ADJUST = ''
+*
+    INT.SPREAD = R.CONTRACT<MM.INTEREST.SPREAD.1>
+*
+    INT.CCY = R.CONTRACT<MM.INT.CCY>
+    NEW.INT.RATE += INT.SPREAD
+    IF FIX.INTERIM.PAY THEN
+        ACCRUE.ADJUST = 1
+    END
+*
+*    Calling sequence changed to use actual dates rather than fudged dates
+*    and flags.
+*
+    MM.ID = NEXT.ID
+*
+    CALL MM.INT.CALC(PRINC.AMT,
+    NEW.INT.RATE,
+    INT.CCY,
+    CALC.START.DATE,
+    CALC.END.DATE,
+    BASIS,
+    MM.ID,
+    '1',
+    INT.FOR.PERIOD, '', R.CONTRACT, R.ACCBAL, ACCRUE.ADJUST)
+*
+    ACCRUE.ADJUST = ''
+*
+    INT.FOR.PERIOD = ABS(INT.FOR.PERIOD)
+    IF NEW.INT.RATE LT 0 THEN
+        INT.FOR.PERIOD = INT.FOR.PERIOD * (-1)
+    END
+*
+    RETURN
+*
+*******************
+READ.INSTALL.CONDS:
+*******************
+* this will be required for p & l category codes, accrual cycle etc
+*
+    Y.ERROR = "" ; INSTALL.CONDS.REC = '' ; DIM.INSTALL.CONDS.REC = ''
+    CALL EB.READ.PARAMETER(RE.INST.CONDS.FILE1, "N", DIM.INSTALL.CONDS.REC, INSTALL.CONDS.REC,"",F.RE.LMM.INST.CONDS, Y.ERROR)
+*
+    IF Y.ERROR THEN
+        Y.ERROR = "" ; INSTALL.CONDS.REC = '' ; DIM.INSTALL.CONDS.REC = ''
+        CALL EB.READ.PARAMETER(INST.CONDS.FILE1, "N", DIM.INSTALL.CONDS.REC, INSTALL.CONDS.REC,"",F.LMM.INST.CONDS, Y.ERROR)
+
+        IF Y.ERROR THEN
+            ETEXT ="MM.RTN.INSTALL.CONDS.TABLE.MISS.1"
+        END
+    END
+*
+    RETURN
+*
+    END
+

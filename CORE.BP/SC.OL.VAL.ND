@@ -1,0 +1,1218 @@
+*-----------------------------------------------------------------------------
+* <Rating>6506</Rating>
+*-----------------------------------------------------------------------------
+************************************************************************************************
+*
+    SUBROUTINE SC.OL.VAL.ND(ID.SEC.ACC.NO)
+*
+* This is a new valuation routine for Non Deliverable Forward Deals which will be triggered
+* from the Securities valuation routine SC.OL.VAL.SEC with portfolio reference as an incoming
+* argument. This routine can be triggered during online or service or during COB process.
+*
+************************************************************************************************
+* Modification History :
+*
+* 02/06/10 - DEFECT - 51774
+*            NDF deals to be included in the customer.s portfolio and revaluation enquiries
+*
+* 20/07/10 - 68871: Amend SC routines to use the Customer Service API's
+*
+* 01/07/10 - TASK 18655
+*            Online Valution for Portfolio
+*
+* 22/09/10 - TASK 90218 DEFECT -88916
+*            System is not updating the NOTIONAL.RATE or FIXED.RATE in SHORT.NAME field of SC.POS.ASSET
+*
+* 26/11/10 - DEFECT 112168 TASK 112171
+*            REV.FLAG varible is initialized.
+*
+* 21/02/11 - TASK - 158076
+*            Restructing Online Valuation inorder to reduce the I/O count.
+*
+* 09/06/11 - DEFECT 222248 TASK 222730
+*            Removing OPF of ND.DEAL and TXN.ND.COUNTERPARTY file and placing the same
+*            in SC.OL.VAL.SEC.LOAD   
+*
+* 22/06/11 - Enhancement : 126121
+*            Currency volatility based margins
+*
+************************************************************************************************
+
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.ND.DEAL
+    $INSERT I_F.SC.POS.ASSET
+    $INSERT I_F.ASSET.TYPE
+    $INSERT I_F.SEC.ACC.MASTER
+    $INSERT I_F.COMPANY
+    $INSERT I_F.CATEGORY
+    $INSERT I_F.CURRENCY
+    $INSERT I_F.USER
+    $INSERT I_F.SUB.ASSET.TYPE
+    $INSERT I_F.DATES
+    $INSERT I_F.ASSET.BY.CATEG
+    $INSERT I_F.ND.PARAMETER
+    $INSERT I_F.SPF
+    $INSERT I_SC.OL.VAL.SEC.COMMON
+    $INSERT I_F.SC.CUSTOMER.MARGIN
+    $INSERT I_CustomerService_Language
+    $INSERT I_BATCH.FILES
+    $INSERT I_F.SC.PARAMETER
+
+
+    GOSUB INITIALISE
+     GOSUB PROCESS
+
+    RETURN
+*************************************************************************************************
+
+************
+INITIALISE:
+************
+
+    OLD.K.SC.POS.ASSET = ''
+    ASSET.KEYS = ''
+    MAT R.SC.POS.ASSET = ''
+    DIM ASSET.MAT(ASSET.MAT.SIZE)
+    DIM DEAL.TYPES.MAT(ASSET.MAT.SIZE)
+    MAT DEAL.TYPES.MAT = ''
+    SC.VAL.POSITIONS.ASSET.KEYS = ''
+    ERR = ''
+    RECORD.NO = 0
+    FIRST.TXN.DELETE = @FALSE
+    DO.TXN.DELETE  = @FALSE
+    REV.FLAG = ''
+    OLD.EST.VAL = ''; OLD.MARG.VAL = '' ; OLD.SEC.CCY = ''
+    IF RUNNING.UNDER.BATCH AND BATCH.INFO<3> = 'OV.ONLINE.VAL.FINAL' THEN
+        GOSUB SPLIT.ONLINE.VAL.ID ; *Split the incoming online valuation id in to portfolio id and transaction ids for processing
+    END ELSE
+        SEC.ACC.NO = ID.SEC.ACC.NO
+    END
+
+    USER.LNGG = LNGG
+    COMMIT.TXN = 0
+    IF NOT(RUNNING.UNDER.BATCH) AND ( APPLICATION EQ '' OR APPLICATION EQ 'ENQUIRY.SELECT' ) THEN
+        COMMIT.TXN = 1
+    END
+    DATE.TODAY = R.DATES(EB.DAT.TODAY)
+
+* NWD Now Period.End.Date
+
+    NEXT.WORKING.DAY = R.DATES(EB.DAT.PERIOD.END)
+*
+* Parameters For EXCEPTION.LOG Routine
+*
+    ERR.TYPE = 'U'
+    APP = 'SC'
+    ROUTINE = 'SC.OL.VAL.ND'
+    MODULE = 'PORTFOLIO VALUATIONS'
+    ERR.CODE = '970'
+    ERR.VALUE = ''
+    CURR.NUMBER = 0
+    USER.DEPT = R.USER<EB.USE.DEPARTMENT.CODE>
+    COB.IS.ON = ''
+    NS.INSTALLED = 0
+    ONLINE.SESSION = ''
+
+    RETURN
+
+***********
+PROCESS:
+***********
+
+    CALL SC.GET.SYSTEM.STATUS(ONLINE.SESSION,COB.IS.ON,NS.INSTALLED,'','','')
+
+    IF SEC.ACC.NO = '' THEN
+        *   select all records of the security account master
+        SEC.ACC.LIST = SEC.ACC.MASTER.ALL.LIST
+        MAT ASSET.MAT = ''
+        LOOP
+            REMOVE SEC.ACC.NO FROM SEC.ACC.LIST SETTING MORE
+        WHILE SEC.ACC.NO:MORE DO
+            GOSUB PROCESS.ND
+        REPEAT
+    END ELSE
+        MAT ASSET.MAT = ''
+        GOSUB PROCESS.ND
+    END
+    IF COMMIT.TXN THEN
+        CALL JOURNAL.UPDATE(ID.SEC.ACC.NO)
+    END
+    LNGG = USER.LNGG
+
+    RETURN
+
+***********
+PROCESS.ND:
+***********
+*
+**** Remove ND keys from F.SC.VAL.POSITIONS and delete SC.POS.ASSET records
+*
+
+    DEALS.TYPES.FOR.SEC.ACC = ''
+    R.CUSTOMER.ND = ''
+    K.ASSET = SEC.ACC.NO:'.':ND.SUB.ASSET.TYPE.CODE:'.':ND.ASSET.TYPE.CODE
+    CUST.NO = FIELD(SEC.ACC.NO,'-',1)
+    IF (RUNNING.UNDER.BATCH AND BATCH.INFO<3> = 'OV.ONLINE.VAL.FINAL') THEN
+        R.CUSTOMER.ND = OVF.DATA
+    END ELSE
+        GOSUB DELETE.OLD.ASSET
+        CALL F.READ(FN.TXN.ND.COUNTERPARTY,CUST.NO,R.CUSTOMER.ND,F.TXN.ND.COUNTERPARTY,'')
+    END
+
+    R.SEC.ACC.MASTER = ''
+    YERR = ''
+    CALL F.READ(FN.SEC.ACC.MASTER,SEC.ACC.NO,R.SEC.ACC.MASTER,F.SEC.ACC.MASTER,YERR)
+    REF.CCY = R.SEC.ACC.MASTER<SC.SAM.REFERENCE.CURRENCY>
+    MARGIN.ALLOWED = R.SEC.ACC.MASTER<SC.SAM.MARGIN.ALLOWED>
+    IF REF.CCY = 'LUF' THEN
+        REF.CCY = 'BEF'
+    END
+
+    SECURITY.CUST = @FALSE
+    USER.DEF.SEL.LIST = 'N'
+    OUT.ID.LIST = ''
+    IF RUNNING.UNDER.BATCH AND BATCH.INFO<3> = 'OV.ONLINE.VAL.FINAL' ELSE
+        IF ND.USR.PORT.RTN1 THEN
+            PORT.SUBR = ND.USR.PORT.RTN1    ;* Don't corrupt the original Common variable with an object pointer
+            CALL @PORT.SUBR(SEC.ACC.NO,OUT.ID.LIST,'','')
+        END
+        IF OUT.ID.LIST THEN
+            R.CUSTOMER.ND = OUT.ID.LIST
+            USER.DEF.SEL.LIST = 'Y'
+        END
+    END
+    LOOP
+        REMOVE K.ND.DEAL FROM R.CUSTOMER.ND SETTING MORE.ND
+        IF (RUNNING.UNDER.BATCH AND BATCH.INFO<3> = 'OV.ONLINE.VAL.FINAL' AND K.ND.DEAL) THEN
+            DO.TXN.DELETE = @TRUE
+            R.SC.VAL.POSITIONS = SC.POS.ASSET.KEY
+            REV.FLAG = ''
+            REV.FLAG = FIELD(K.ND.DEAL,'.',2)
+            K.ND.DEAL = FIELD(K.ND.DEAL,'.',1)
+            GOSUB DELETE.OLD.ASSET
+            IF REV.FLAG THEN
+                CONTINUE
+            END
+        END
+    WHILE K.ND.DEAL:MORE.ND
+
+        IF COB.IS.ON AND NS.INSTALLED THEN
+            IF NOT(ONLINE.SESSION) THEN
+                AFTER.COB.TXN = 0
+                TXN.ID =  K.ND.DEAL
+                CALL NS.CONTRACT.CHECK(TXN.ID,AFTER.COB.TXN)
+                IF AFTER.COB.TXN THEN
+                    CONTINUE
+                END
+            END
+        END
+        SECURITY.CUST = @TRUE
+        YERR = ''
+        R.ND.DEAL = ''
+        CALL F.READ(FN.ND.DEAL,K.ND.DEAL,R.ND.DEAL,F.ND.DEAL,YERR)
+        IF YERR NE '' THEN
+            SECURITY.CUST = @FALSE
+        END
+        IF R.ND.DEAL<ND.DEAL.DEAL.CURRENCY> = 'LUF' THEN
+            R.ND.DEAL<ND.DEAL.DEAL.CURRENCY> = 'BEF'
+        END
+        IF R.ND.DEAL<ND.DEAL.SETTLEMENT.CCY> = 'LUF' THEN
+            R.ND.DEAL<ND.DEAL.SETTLEMENT.CCY>= 'BEF'
+        END
+        ND.MATURED = @FALSE
+        *
+        ** If the acounts have been posted to treat the deal as mature
+        ** This will only work for single delivery deals, however this is
+        ** true of the whole program
+        *
+        IF R.ND.DEAL<ND.DEAL.STATUS> EQ 'MAT' THEN
+            ND.MATURED = @TRUE
+        END
+        IF R.ND.DEAL<ND.DEAL.VALUE.DATE> LT DATE.TODAY THEN
+            SECURITY.CUST = @FALSE
+        END
+        IF SECURITY.CUST THEN
+            GOSUB CHECK.ND.PORTFOLIO    ;*Check the portfolio on the ND
+        END
+        IF SECURITY.CUST THEN
+
+            customerKey = ND.CUST
+            customerLanguage = ''
+            CALL CustomerService.getLanguage(customerKey,customerLanguage)
+            IF ETEXT = '' THEN
+                LNGG = customerLanguage<Language.language>
+            END ELSE ;* Don't fatal on language retrieval
+                LNGG = ''
+                ETEXT = ''
+            END
+
+            SEC.ACC.NO = ND.CUST:'-':PORTFOLIO.NO
+            K.SC.POS.ASSET = SEC.ACC.NO:'.':ND.SUB.ASSET.TYPE.CODE:'.':ND.ASSET.TYPE.CODE
+            CATEGORY = R.ND.DEAL<ND.DEAL.CATEGORY>
+            VALUE.DAYS = R.ND.DEAL<ND.DEAL.VALUE.DATE> - TODAY
+            ASSET.BY.CATEG.REC = ""
+            YERR = ""
+            CALL CACHE.READ('F.ASSET.BY.CATEG',CATEGORY,ASSET.BY.CATEG.REC,YERR)
+            MARGIN.RATE = ''
+            GOSUB GET.MARGIN.RATE       ;*Get margain rate
+            *
+            PRE.CONV.COST.SOLD = ''
+            PRE.CONV.COST.BOUGHT = ''
+            *
+            OLD.PRICES = @FALSE
+            OLD.SOLD.PRICE = ''
+            OLD.BOUGHT.PRICE = ''
+            LOCATE K.ND.DEAL IN OLD.SECURITY.NOS<1> SETTING POS ELSE
+                POS = 0
+            END
+            IF POS THEN
+                OLD.PRICES = @TRUE
+                OLD.SOLD.PRICE = OLD.COST.PRICES<POS>
+                OLD.BOUGHT.PRICE = OLD.COST.PRICES<POS+1>
+                PRE.CONV.COST.SOLD = PRE.CONV.COST.PRICES<POS>
+                PRE.CONV.COST.BOUGHT = PRE.CONV.COST.PRICES<POS+1>
+            END
+            DEAL.STATUS = R.ND.DEAL<ND.DEAL.STATUS>
+            ALL.CCYS.DIFFER = @FALSE
+            IF R.ND.DEAL<ND.DEAL.DEAL.CURRENCY> # REF.CCY AND R.ND.DEAL<ND.DEAL.SETTLEMENT.CCY> # REF.CCY THEN
+                ALL.CCYS.DIFFER = @TRUE
+            END
+            IF K.SC.POS.ASSET NE OLD.K.SC.POS.ASSET THEN
+                DEALS.TYPES.FOR.SEC.ACC = ''
+                NEW.ASSET = @FALSE
+                LOCATE K.SC.POS.ASSET IN ASSET.KEYS<1,1> SETTING ASSET.NO ELSE
+                    NEW.ASSET = @TRUE
+                END
+                IF NEW.ASSET THEN
+                    DYN.R.SC.POS.ASSET = '' ; ER = '' ; RETRY = ''
+                    CALL F.READU(FN.SC.POS.ASSET,K.SC.POS.ASSET,DYN.R.SC.POS.ASSET,F.SC.POS.ASSET,ER,RETRY)
+                    MATPARSE R.SC.POS.ASSET FROM DYN.R.SC.POS.ASSET
+                END ELSE
+                    MATPARSE R.SC.POS.ASSET FROM ASSET.MAT(ASSET.NO)
+                    DEALS.TYPES.FOR.SEC.ACC = DEAL.TYPES.MAT(ASSET.NO)
+                END
+            END
+            IF DEAL.STATUS = 'OPN' THEN
+                GOSUB CALC.VALUATIONS
+                GOSUB STORE.ASSETS
+                OLD.K.SC.POS.ASSET = K.SC.POS.ASSET
+            END ELSE
+                BUY.OR.SELL = ''
+                BUY.OR.SELL = R.ND.DEAL<ND.DEAL.BUY.SELL.IND>
+                IF BUY.OR.SELL = 'BUY' THEN
+                    GOSUB UPDATE.SOLD
+                END ELSE
+                    GOSUB UPDATE.BOUGHT
+                END
+                GOSUB STORE.ASSETS
+                OLD.K.SC.POS.ASSET = K.SC.POS.ASSET
+            END
+        END
+    REPEAT
+    GOSUB WRITE.ASSETS
+    RETURN
+
+******************
+DELETE.OLD.ASSET:
+******************
+
+    IF NS.INSTALLED AND COB.IS.ON AND ONLINE.SESSION ELSE
+        DEALS.TYPES.FOR.SEC.ACC = ''
+        OLD.COST.PRICES = ''
+        OLD.SECURITY.NOS = ''
+        DEL.ARRAY = ''
+
+        GOSUB RESET.POINTER
+        PRE.CONV.COST.PRICES = ''
+        LOOP
+            REMOVE K.SC.VAL.POSITIONS FROM R.SC.VAL.POSITIONS SETTING MORE.KEYS
+        WHILE K.SC.VAL.POSITIONS:MORE.KEYS
+            DYN.R.SC.POS.ASSET = ''
+            CALL F.READ(FN.SC.POS.ASSET,K.SC.VAL.POSITIONS,DYN.R.SC.POS.ASSET,F.SC.POS.ASSET,ETEXT)
+            NO.FLDS = DCOUNT(DYN.R.SC.POS.ASSET,FM)
+            IF ETEXT = '' THEN
+                MATPARSE R.SC.POS.ASSET FROM DYN.R.SC.POS.ASSET
+                DONE.A.DELETE = @FALSE
+                IF DO.TXN.DELETE THEN
+                    LOCATE K.ND.DEAL IN R.SC.POS.ASSET(SC.PAS.SECURITY.NO)<1,1> SETTING DEAL.POSITION ELSE
+                    END
+                    ACC.LIST = R.SC.POS.ASSET(SC.PAS.SECURITY.NO)<1,DEAL.POSITION>
+                    COST.PRICE.LIST = R.SC.POS.ASSET(SC.PAS.COST.PRICE)<1,DEAL.POSITION>
+                    OLD.COST.PRICE.LIST = R.SC.POS.ASSET(SC.PAS.OLD.COST.PRICE)<1,DEAL.POSITION>
+                    OLD.EST.VAL = R.SC.POS.ASSET(SC.PAS.ESTIMATION)<1,DEAL.POSITION>
+                    OLD.MARG.VAL =  R.SC.POS.ASSET(SC.PAS.MARGIN.VALUE)<1,DEAL.POSITION>
+                    OLD.SEC.CCY = R.SC.POS.ASSET(SC.PAS.SECURITY.CCY)<1,DEAL.POSITION>
+                    GOSUB UPDATE.SAM.VAL.AMT.AND.MARG.AMT ; *To update Valuation amt and Margin Amt of the transaction to the portfolio in SEC.ACC.MASTER file
+                    DEAL.POSITION += 1
+                    IF K.ND.DEAL EQ R.SC.POS.ASSET(SC.PAS.SECURITY.NO)<1,DEAL.POSITION> THEN
+                        ACC.LIST<-1> = R.SC.POS.ASSET(SC.PAS.SECURITY.NO)<1,DEAL.POSITION>
+                        COST.PRICE.LIST<-1> = R.SC.POS.ASSET(SC.PAS.COST.PRICE)<1,DEAL.POSITION>
+                        OLD.COST.PRICE.LIST<-1> = R.SC.POS.ASSET(SC.PAS.OLD.COST.PRICE)<1,DEAL.POSITION>
+                        OLD.EST.VAL = R.SC.POS.ASSET(SC.PAS.ESTIMATION)<1,DEAL.POSITION>
+                        OLD.MARG.VAL =  R.SC.POS.ASSET(SC.PAS.MARGIN.VALUE)<1,DEAL.POSITION>
+                        OLD.SEC.CCY = R.SC.POS.ASSET(SC.PAS.SECURITY.CCY)<1,DEAL.POSITION>
+                        GOSUB UPDATE.SAM.VAL.AMT.AND.MARG.AMT ; *To update Valuation amt and Margin Amt of the transaction to the portfolio in SEC.ACC.MASTER file
+                    END
+                END ELSE
+                    ACC.LIST = R.SC.POS.ASSET(SC.PAS.SECURITY.NO)
+                    COST.PRICE.LIST = R.SC.POS.ASSET(SC.PAS.COST.PRICE)
+                    OLD.COST.PRICE.LIST = R.SC.POS.ASSET(SC.PAS.OLD.COST.PRICE)
+                END
+                GOSUB DELETE.ND.FROM.SCPAS        ;*Delete ND contracts from SC.POS.ASSET
+                IF RUNNING.UNDER.BATCH AND BATCH.INFO<3> = 'OV.ONLINE.VAL.FINAL' ELSE
+                    IF DONE.A.DELETE THEN
+                        GOSUB PROCESS.AFTER.DELETE    ;*Process SC.POS.ASSET after deletes
+                    END
+                END
+            END ELSE
+                ETEXT = ''
+            END
+        REPEAT
+        IF RUNNING.UNDER.BATCH AND BATCH.INFO<3> = 'OV.ONLINE.VAL.FINAL' ELSE
+            GOSUB UPDATE.SC.VAL.POSITIONS   ;*Update sc.val.positions after delete
+        END
+    END
+
+    RETURN
+
+***************
+RESET.POINTER:
+***************
+
+    R.SC.VAL.POSITIONS = R.SC.VAL.POSITIONS
+
+    RETURN
+
+**********************
+DELETE.ND.FROM.SCPAS:
+**********************
+
+    LOOP
+        REMOVE K.SECURITY.NO FROM ACC.LIST SETTING MORE.ACCS
+        REMOVE COST.PRICE FROM COST.PRICE.LIST SETTING DUMMY
+        REMOVE OLD.COST.PRICE FROM OLD.COST.PRICE.LIST SETTING DUMMY
+    WHILE K.SECURITY.NO:MORE.ACCS
+        IF K.SECURITY.NO[1,2] EQ 'ND' THEN
+            IF OLD.SECURITY.NOS = '' THEN
+                OLD.SECURITY.NOS = K.SECURITY.NO
+                OLD.COST.PRICES = COST.PRICE
+                PRE.CONV.COST.PRICES = OLD.COST.PRICE
+            END ELSE
+                OLD.SECURITY.NOS := FM:K.SECURITY.NO
+                OLD.COST.PRICES := FM:COST.PRICE
+                PRE.CONV.COST.PRICES := FM:OLD.COST.PRICE
+            END
+
+            LOCATE K.SECURITY.NO IN R.SC.POS.ASSET(SC.PAS.SECURITY.NO)<1,1> SETTING CNT THEN
+                FOR COWNT = 1 TO NO.FLDS
+                    DEL R.SC.POS.ASSET(COWNT)<1,CNT>
+                NEXT COWNT
+                DONE.A.DELETE = @TRUE
+                IF (RUNNING.UNDER.BATCH AND BATCH.INFO<3> = 'OV.ONLINE.VAL.FINAL') AND R.SC.POS.ASSET(SC.PAS.SECURITY.NO)<1,1> NE '' THEN
+                    GOSUB WRITE.SC.POS.ASSET.RECORD ; *Write  SC.POS.ASSET record
+                END
+            END
+        END
+    REPEAT
+    IF DO.TXN.DELETE AND REV.FLAG AND R.SC.POS.ASSET(SC.PAS.SECURITY.NO)<1,1> EQ '' THEN
+        CALL F.DELETE(FN.SC.POS.ASSET,K.SC.VAL.POSITIONS)
+        VAL.ERR = ''
+        R.SC.VAL.POS = ''
+        RETRY = '' ; VAL.KEY = ''
+        CALL F.READU(FN.SC.VAL.POSITIONS,SEC.ACC.NO,R.SC.VAL.POS,F.SC.VAL.POSITIONS,VAL.ERR,RETRY)
+        IF R.SC.VAL.POS THEN
+            LOCATE K.SC.VAL.POSITIONS IN R.SC.VAL.POS<1> SETTING VAL.KEY THEN
+                DEL R.SC.VAL.POS<VAL.KEY>
+                IF R.SC.VAL.POS = '' THEN
+                    CALL F.DELETE(FN.SC.VAL.POSITIONS,SEC.ACC.NO)
+                END ELSE
+                    CALL F.WRITE(FN.SC.VAL.POSITIONS,SEC.ACC.NO,R.SC.VAL.POS)
+                END
+            END
+        END ELSE
+            CALL F.RELEASE(FN.SC.VAL.POSITIONS,SEC.ACC.NO,F.SC.VAL.POSITIONS)
+        END
+    END
+
+    RETURN
+
+**********************
+PROCESS.AFTER.DELETE:
+**********************
+
+    K.SC.POS.ASSET = K.SC.VAL.POSITIONS
+    GOSUB STORE.ASSETS
+    IF R.SC.POS.ASSET(SC.PAS.SECURITY.NO) = '' THEN
+        CALL F.DELETE(FN.SC.POS.ASSET,K.SC.VAL.POSITIONS)
+        IF SOFT.PORTFOLIO THEN
+            CALL SC.CASH.FLOW.UPD(K.SC.VAL.POSITIONS,DYN.R.SC.POS.ASSET,'DEL')
+        END
+        IF DEL.ARRAY = '' THEN
+            DEL.ARRAY = K.SC.VAL.POSITIONS
+        END ELSE
+            DEL.ARRAY := FM:K.SC.VAL.POSITIONS
+        END
+    END
+
+    RETURN
+
+*************************
+UPDATE.SC.VAL.POSITIONS:
+*************************
+
+    LOOP
+        REMOVE DEL.KEY FROM DEL.ARRAY SETTING MORE.DELS
+    WHILE DEL.KEY:MORE.DELS
+        LOCATE DEL.KEY IN R.SC.VAL.POSITIONS<1> SETTING KEY.FOUND THEN
+            DEL R.SC.VAL.POSITIONS<KEY.FOUND>
+        END
+    REPEAT
+
+    RETURN
+
+**************
+STORE.ASSETS:
+**************
+
+    NEW.KEY = @FALSE
+    LOCATE K.SC.POS.ASSET IN ASSET.KEYS<1,1> SETTING KEY.POS ELSE
+        NEW.KEY = @TRUE
+    END
+    MATBUILD DYN.R.SC.POS.ASSET FROM R.SC.POS.ASSET
+    IF NEW.KEY THEN
+        RECORD.NO += 1
+        ASSET.MAT(RECORD.NO) = DYN.R.SC.POS.ASSET
+        ASSET.KEYS<1,RECORD.NO> = K.SC.POS.ASSET
+        DEAL.TYPES.MAT(RECORD.NO) = DEALS.TYPES.FOR.SEC.ACC
+    END ELSE
+        ASSET.MAT(KEY.POS) = DYN.R.SC.POS.ASSET
+        DEAL.TYPES.MAT(KEY.POS) = DEALS.TYPES.FOR.SEC.ACC
+    END
+
+    RETURN
+
+********************
+CHECK.ND.PORTFOLIO:
+********************
+*** <desc>Check the portfolio on the ND </desc>
+
+    IF USER.DEF.SEL.LIST EQ 'N' THEN
+        ND.CUST = R.ND.DEAL<ND.DEAL.COUNTERPARTY>
+        PORTFOLIO.NO = R.ND.DEAL<ND.DEAL.PORTFOLIO.NUMBER>
+        IF PORTFOLIO.NO = '' AND DEFAULT.ND THEN
+            CALL SC.OL.VAL.PORT.SFX(ND.CUST,PORTFOLIO.NO)   ;* Get portfolio suffix from SEC.ACC.CUST list
+        END
+    END ELSE
+        ND.CUST = FIELD(SEC.ACC.NO,'-',1)
+        PORTFOLIO.NO = FIELD(SEC.ACC.NO,'-',2)
+    END
+    IF SEC.ACC.NO # ND.CUST:'-':PORTFOLIO.NO THEN
+        SECURITY.CUST = @FALSE
+    END
+
+    RETURN
+
+*****************
+GET.MARGIN.RATE:
+*****************
+*** <desc>Get margain rate </desc>
+
+    IF YERR ELSE
+        GOSUB TEST.SC.POS.ASSET.KEY
+        MARGIN.RATE = ASSET.BY.CATEG.REC<SC.ABC.MARGIN.RATE>
+    END
+    IF MARGIN.RATE = '' THEN
+        SCM.ERR = '' ; R.SC.CUST.MARGIN = ''
+        CALL CACHE.READ('F.SC.CUSTOMER.MARGIN',SEC.ACC.NO,R.SCM,SCM.ERR)
+        IF NOT(SCM.ERR) THEN
+            GOSUB PRE.MARGIN.CALCULATION
+        END
+        IF MARGIN.RATE EQ '' THEN
+            CALL CACHE.READ('F.SC.CUSTOMER.MARGIN',ND.CUST,R.SCM,SCM.ERR)
+            GOSUB PRE.MARGIN.CALCULATION
+        END
+    END
+    IF MARGIN.RATE EQ '' THEN
+        R.ASSET.TYPE = ''
+        YERR = ''
+        CALL CACHE.READ('F.ASSET.TYPE',ND.ASSET.TYPE.CODE,R.ASSET.TYPE,YERR)
+        MARGIN.RATE = R.ASSET.TYPE<SC.ASS.MARGIN.RATE>
+    END
+
+    RETURN
+
+**********************
+TEST.SC.POS.ASSET.KEY:
+***********************
+
+    CATEG.SUB.ASSET = ASSET.BY.CATEG.REC<SC.ABC.SUB.ASSET.TYPE>
+    IF CATEG.SUB.ASSET THEN
+        R.SUB.ASSET.TYPE = ''
+        YERR = ''
+        CALL CACHE.READ('F.SUB.ASSET.TYPE',CATEG.SUB.ASSET,R.SUB.ASSET.TYPE,YERR)
+        CATEG.ASSET.TYPE = R.SUB.ASSET.TYPE<SC.CSG.ASSET.TYPE.CODE>
+        IF CATEG.ASSET.TYPE THEN
+            K.SC.POS.ASSET = SEC.ACC.NO:'.':CATEG.SUB.ASSET:'.':CATEG.ASSET.TYPE
+        END
+    END
+
+    RETURN
+
+************************
+PRE.MARGIN.CALCULATION:
+************************
+
+    SAT.CODE = 'S-':ND.SUB.ASSET.TYPE.CODE
+    LOCATE SAT.CODE IN R.SCM<SC.CUS.MAR.ASSET.CODE,1> SETTING SAT.POS THEN
+        MARGIN.RATE = R.SCM<SC.CUS.MAR.MARGIN.RATE,SAT.POS>
+    END ELSE
+        AST.TYP.CODE = 'A-':ND.ASSET.TYPE.CODE
+        LOCATE AST.TYP.CODE IN R.SCM<SC.CUS.MAR.ASSET.CODE,1> SETTING AST.POS THEN
+            MARGIN.RATE = R.SCM<SC.CUS.MAR.MARGIN.RATE,AST.POS>
+        END ELSE
+            ALL.POS = ''
+            LOCATE 'ALL' IN R.SCM<SC.CUS.MAR.ASSET.CODE,1> SETTING ALL.POS THEN
+                MARGIN.RATE = R.SCM<SC.CUS.MAR.MARGIN.RATE,ALL.POS>
+            END
+        END
+    END
+
+    RETURN
+
+*****************
+CALC.VALUATIONS:
+*****************
+
+    GOSUB UPDATE.SOLD
+    GOSUB UPDATE.BOUGHT
+
+    RETURN
+
+*************
+UPDATE.SOLD:
+**************
+
+*While arriving at exchange rate between bought currency of ND and
+*reference currency, base currency should be considered
+*only if reference currency is same as sold currency of ND.
+
+    IF R.ND.DEAL<ND.DEAL.NOTIONAL.RATE> NE '' AND DEAL.STATUS = 'OPN' THEN
+        SELL.AMT.SET = @FALSE
+        IF R.ND.DEAL<ND.DEAL.BUY.SELL.IND> EQ 'BUY' THEN
+            CCY = R.ND.DEAL<ND.DEAL.DEAL.CURRENCY>
+            QTY = R.ND.DEAL<ND.DEAL.DEAL.AMOUNT>
+            OTHER.CCY = R.ND.DEAL<ND.DEAL.SETTLEMENT.CCY>
+        END ELSE
+            CCY = R.ND.DEAL<ND.DEAL.SETTLEMENT.CCY>
+            QTY = R.ND.DEAL<ND.DEAL.NOTIONAL.SETTL.AMT>
+            OTHER.CCY = R.ND.DEAL<ND.DEAL.DEAL.CURRENCY>
+        END
+        IF ETEXT THEN
+            E = ETEXT ; GOSUB FATAL
+        END
+        NOM.QTY = QTY
+        NOM.QTY = QTY * (-1)
+        CALL SC.FORMAT.CCY.AMT(CCY,NOM.QTY)
+        VALUE.DATE = R.ND.DEAL<ND.DEAL.VALUE.DATE>
+        VAL.DATE = ''
+        VAL.MONTH = FIELD(MONTH.LIST,' ',VALUE.DATE[5,2])
+        VAL.DATE = VALUE.DATE[7,2]:' ':VAL.MONTH:' ':VALUE.DATE[1,4]
+        R.CATEGORY = ''
+        YERR = ''
+        CALL CACHE.READ('F.CATEGORY',CATEGORY,R.CATEGORY,YERR)
+        SHORT.NAME = R.CATEGORY<EB.CAT.SHORT.NAME,LNGG>
+        IF SHORT.NAME = '' THEN
+            SHORT.NAME = R.CATEGORY<EB.CAT.SHORT.NAME,1>
+        END
+        BGHT = 'Buy'
+        CALL TXT(BGHT)
+        SHORT.NAME := ' ':BGHT:' ':CCY:' ':'VS':' ':OTHER.CCY:' ':VAL.DATE:SPACE(3)
+        BASE.CURR = ''
+        IF R.ND.DEAL<ND.DEAL.BASE.CURRENCY> AND REF.CCY EQ OTHER.CCY THEN
+            BASE.CURR = R.ND.DEAL<ND.DEAL.BASE.CURRENCY>
+        END
+        GOSUB MARKET.RTE
+        MARKET = MARKET.RATE
+        RTE = 'At Rate'
+        CALL TXT(RTE)
+        IF ALL.CCYS.DIFFER OR R.SC.PARAMETER<SC.PARAM.SETTLE.METHOD> EQ "US" THEN
+            SHORT.NAME := ' ':RTE:' ':R.ND.DEAL<ND.DEAL.NOTIONAL.RATE>
+        END
+        IF OLD.PRICES AND OLD.SOLD.PRICE # '' THEN
+            COST = OLD.SOLD.PRICE
+        END ELSE
+            IF ALL.CCYS.DIFFER THEN
+                COST = MARKET
+            END ELSE
+                COST = R.ND.DEAL<ND.DEAL.NOTIONAL.RATE>
+            END
+        END
+        IF CCY = REF.CCY THEN
+            ESTIMATION = 0
+            REF.ESTIMATION = 0
+            COST = 1
+        END ELSE
+            CCY1 = CCY
+            CCY2 = REF.CCY
+            BUY.AMT = ABS(NOM.QTY)
+            EXCHANGE = MARKET
+            GOSUB CONVERT.AMTS
+            CONVERTED.MARKET = SELL.AMT
+            BUY.AMT = ABS(NOM.QTY)
+            EXCHANGE = COST
+            GOSUB CONVERT.AMTS
+            CONVERTED.COST = SELL.AMT
+            ESTIMATION = CONVERTED.MARKET - CONVERTED.COST
+            IF ESTIMATION # 0 THEN
+                ESTIMATION = -ESTIMATION
+            END
+            CCY1 = REF.CCY
+            CCY2 = CCY
+            BUY.AMT = ESTIMATION
+            REF.ESTIMATION = ESTIMATION
+            EXCHANGE = MARKET
+            GOSUB CONVERT.AMTS
+            ESTIMATION = SELL.AMT
+        END
+    END ELSE
+        SELL.AMT.SET = @FALSE
+        CCY = R.ND.DEAL<ND.DEAL.SETTLEMENT.CCY>
+        CCY1 = R.ND.DEAL<ND.DEAL.SETTLEMENT.CCY>
+        CCY2 = REF.CCY
+        NOM.QTY  = R.ND.DEAL<ND.DEAL.SETTLEMENT.AMT>
+        *
+        * Fixed NDF Sell CCY1 vs. CCY2  Maturity Date @ Fixed Rate
+        *
+        VALUE.DATE = R.ND.DEAL<ND.DEAL.VALUE.DATE>
+        VAL.DATE = ''
+        VAL.MONTH = FIELD(MONTH.LIST,' ',VALUE.DATE[5,2])
+        VAL.DATE = VALUE.DATE[7,2]:' ':VAL.MONTH:' ':VALUE.DATE[1,4]
+        R.CATEGORY = ''
+        YERR = ''
+
+        S.NAME = 'Fixed'
+        CALL CACHE.READ('F.CATEGORY',CATEGORY,R.CATEGORY,YERR)
+        SHORT.NAME = R.CATEGORY<EB.CAT.SHORT.NAME,LNGG>
+        IF SHORT.NAME = '' THEN
+            SHORT.NAME = R.CATEGORY<EB.CAT.SHORT.NAME,1>
+        END
+        SEL = 'Sell'
+        CALL TXT(SEL)
+        SHORT.NAME = S.NAME :' ':SHORT.NAME:' ':SEL:' ':CCY1:' ':'VS':' ':CCY2:' ':VAL.DATE:SPACE(3)
+        BASE.CURR = ''
+        IF R.ND.DEAL<ND.DEAL.BASE.CURRENCY> AND REF.CCY EQ CCY THEN
+            BASE.CURR = R.ND.DEAL<ND.DEAL.BASE.CURRENCY>
+        END
+        GOSUB EXCH.RATE
+        MARKET = MARKET.RATE
+        RTE = 'At Rate'
+        CALL TXT(RTE)
+        IF ALL.CCYS.DIFFER OR R.SC.PARAMETER<SC.PARAM.SETTLE.METHOD> EQ "US" THEN
+            SHORT.NAME := RTE:' ':R.ND.DEAL<ND.DEAL.FIXED.RATE>
+        END
+        FIXED.DATE = ''
+        FIXED.DATE = R.ND.DEAL<ND.DEAL.FIXED.DATE>
+        IF FIXED.DATE = TODAY THEN
+            GOSUB MARKET.RTE
+            COST = MARKET.RATE
+        END ELSE
+            COST = OLD.SOLD.PRICE
+        END
+        ESTIMATION = R.ND.DEAL<ND.DEAL.SETTLEMENT.AMT>
+        REF.ESTIMATION = ESTIMATION
+    END
+    IF R.SPF.SYSTEM<SPF.EXTENDED.PREC> = "Y" THEN
+        COST = OCONV(ICONV(COST,'MD9'),'MD9')
+        MARKET = OCONV(ICONV(MARKET,'MD9'),'MD9')
+    END ELSE
+        COST = OCONV(ICONV(COST,'MD6'),'MD6')
+        MARKET = OCONV(ICONV(MARKET,'MD6'),'MD6')
+    END
+    DEAL.NO = K.ND.DEAL
+    IF ND.MATURED THEN
+    END ELSE
+        PRE.CONV.COST = PRE.CONV.COST.SOLD
+        GOSUB UPDATE.POS.ASSET
+    END
+
+    RETURN
+
+******************
+UPDATE.BOUGHT:
+******************
+*While arriving at exchange rate between sold currency of ND DEAL and reference
+*currency, base currency should be considered only if reference
+*currency is same as bought currency of ND.
+
+    IF R.ND.DEAL<ND.DEAL.NOTIONAL.RATE> NE '' AND DEAL.STATUS = 'OPN' THEN
+        SELL.AMT.SET = @FALSE
+        IF R.ND.DEAL<ND.DEAL.BUY.SELL.IND> EQ 'SELL' THEN
+            CCY = R.ND.DEAL<ND.DEAL.DEAL.CURRENCY>
+            QTY = R.ND.DEAL<ND.DEAL.DEAL.AMOUNT>
+            OTHER.CCY = R.ND.DEAL<ND.DEAL.SETTLEMENT.CCY>
+        END ELSE
+            CCY = R.ND.DEAL<ND.DEAL.SETTLEMENT.CCY>
+            QTY = R.ND.DEAL<ND.DEAL.NOTIONAL.SETTL.AMT>
+            OTHER.CCY = R.ND.DEAL<ND.DEAL.DEAL.CURRENCY>
+        END
+        IF ERR THEN
+            E = ERR ; GOSUB FATAL
+        END
+        SAVE.CONVERTED.COST = ''
+        NOM.QTY = QTY
+        CALL SC.FORMAT.CCY.AMT(CCY,NOM.QTY)
+        VALUE.DATE = R.ND.DEAL<ND.DEAL.VALUE.DATE>
+        VAL.DATE = ''
+        VAL.MONTH = FIELD(MONTH.LIST,' ',VALUE.DATE[5,2])
+        VAL.DATE = VALUE.DATE[7,2]:' ':VAL.MONTH:' ':VALUE.DATE[1,4]
+        R.CATEGORY = ''
+        YERR = ''
+        CALL CACHE.READ('F.CATEGORY',CATEGORY,R.CATEGORY,YERR)
+        SHORT.NAME = R.CATEGORY<EB.CAT.SHORT.NAME,LNGG>
+        IF SHORT.NAME = '' THEN
+            SHORT.NAME = R.CATEGORY<EB.CAT.SHORT.NAME,1>
+        END
+        SLD = 'Sell'
+        CALL TXT(SLD)
+        SHORT.NAME := ' ':SLD:' ':CCY: ' ':'VS':' ':OTHER.CCY:' ':VAL.DATE:SPACE(3)
+        BASE.CURR = ''
+        IF R.ND.DEAL<ND.DEAL.BASE.CURRENCY> AND REF.CCY EQ OTHER.CCY THEN
+            BASE.CURR = R.ND.DEAL<ND.DEAL.BASE.CURRENCY>
+        END
+        GOSUB MARKET.RTE
+        MARKET = MARKET.RATE
+        RTE = 'At Rate'
+        CALL TXT(RTE)
+        IF ALL.CCYS.DIFFER OR R.SC.PARAMETER<SC.PARAM.SETTLE.METHOD> EQ "US" THEN
+            SHORT.NAME := ' ':RTE:' ':R.ND.DEAL<ND.DEAL.NOTIONAL.RATE>
+        END
+        IF OLD.PRICES AND OLD.BOUGHT.PRICE # '' THEN
+            COST = OLD.BOUGHT.PRICE
+        END ELSE
+            IF ALL.CCYS.DIFFER THEN
+                CCY1 = REF.CCY
+                CCY2 = CCY
+                SELL.AMT = QTY
+                EXCHANGE = ''
+                BUY.AMT = CONVERTED.COST
+                SAVE.CONVERTED.COST = CONVERTED.COST
+                SELL.AMT.SET = @TRUE
+                GOSUB CONVERT.AMTS
+                SELL.AMT.SET = @FALSE
+                COST = EXCHANGE
+            END ELSE
+                COST = R.ND.DEAL<ND.DEAL.NOTIONAL.RATE>
+            END
+        END
+        IF CCY = REF.CCY THEN
+            ESTIMATION = 0
+            REF.ESTIMATION = 0
+            COST = 1
+        END ELSE
+            CCY1 = CCY
+            CCY2 = REF.CCY
+            BUY.AMT = ABS(NOM.QTY)
+            EXCHANGE = MARKET
+            GOSUB CONVERT.AMTS
+            CONVERTED.MARKET = SELL.AMT
+            IF SAVE.CONVERTED.COST THEN
+                CONVERTED.COST = SAVE.CONVERTED.COST
+            END ELSE
+                EXCHANGE = COST
+                GOSUB CONVERT.AMTS
+                CONVERTED.COST = SELL.AMT
+            END
+            ESTIMATION = CONVERTED.MARKET - CONVERTED.COST
+            CCY1 = REF.CCY
+            CCY2 = CCY
+            BUY.AMT = ESTIMATION
+            REF.ESTIMATION = ESTIMATION
+            EXCHANGE = MARKET
+            GOSUB CONVERT.AMTS
+            ESTIMATION = SELL.AMT
+        END
+    END ELSE
+        SELL.AMT.SET = @FALSE
+        CCY = R.ND.DEAL<ND.DEAL.SETTLEMENT.CCY>
+        CCY1 = R.ND.DEAL<ND.DEAL.SETTLEMENT.CCY>
+        CCY2 = REF.CCY
+        NOM.QTY  = R.ND.DEAL<ND.DEAL.SETTLEMENT.AMT>
+        *
+        * Fixed NDF Buy CCY1 Vs CCY2  Maturity Date @ Fixed Rate
+        *
+        VALUE.DATE = R.ND.DEAL<ND.DEAL.VALUE.DATE>
+        VAL.DATE = ''
+        VAL.MONTH = FIELD(MONTH.LIST,' ',VALUE.DATE[5,2])
+        VAL.DATE = VALUE.DATE[7,2]:' ':VAL.MONTH:' ':VALUE.DATE[1,4]
+        R.CATEGORY = ''
+        YERR = ''
+        S.NAME = 'Fixed'
+        CALL CACHE.READ('F.CATEGORY',CATEGORY,R.CATEGORY,YERR)
+        SHORT.NAME = R.CATEGORY<EB.CAT.SHORT.NAME,LNGG>
+        IF SHORT.NAME = '' THEN
+            SHORT.NAME = R.CATEGORY<EB.CAT.SHORT.NAME,1>
+        END
+        BUY = 'Buy'
+        CALL TXT(BUY)
+        SHORT.NAME = S.NAME :' ':SHORT.NAME:' ':BUY:' ':CCY1:' ':'VS':' ':CCY2:' ':VAL.DATE:SPACE(3)
+        BASE.CURR = ''
+        IF R.ND.DEAL<ND.DEAL.BASE.CURRENCY> AND REF.CCY EQ CCY THEN
+            BASE.CURR = R.ND.DEAL<ND.DEAL.BASE.CURRENCY>
+        END
+        GOSUB EXCH.RATE
+        MARKET = MARKET.RATE
+        RTE = 'At Rate'
+        CALL TXT(RTE)
+        IF ALL.CCYS.DIFFER OR R.SC.PARAMETER<SC.PARAM.SETTLE.METHOD> EQ "US" THEN
+            SHORT.NAME := RTE:' ':R.ND.DEAL<ND.DEAL.FIXED.RATE>
+        END
+        FIXED.DATE = ''
+        FIXED.DATE = R.ND.DEAL<ND.DEAL.FIXED.DATE>
+        IF FIXED.DATE = TODAY THEN
+            GOSUB MARKET.RTE
+            COST = MARKET.RATE
+        END ELSE
+            COST = OLD.SOLD.PRICE
+        END
+        ESTIMATION = R.ND.DEAL<ND.DEAL.SETTLEMENT.AMT>
+        REF.ESTIMATION = ESTIMATION
+    END
+    IF R.SPF.SYSTEM<SPF.EXTENDED.PREC> = "Y" THEN ;* GB0002260 S
+        COST = OCONV(ICONV(COST,'MD9'),'MD9')
+        MARKET = OCONV(ICONV(MARKET,'MD9'),'MD9')
+    END ELSE
+        COST = OCONV(ICONV(COST,'MD6'),'MD6')
+        MARKET = OCONV(ICONV(MARKET,'MD6'),'MD6')
+    END
+    DEAL.NO = K.ND.DEAL
+    IF ND.MATURED ELSE
+        PRE.CONV.COST = PRE.CONV.COST.BOUGHT
+        GOSUB UPDATE.POS.ASSET
+    END
+
+    RETURN
+
+******************
+UPDATE.POS.ASSET:
+******************
+* STORE ASSETS IN THE ORDER OF THE DEAL TYPE
+* THE TWO SIDES OF THE DEAL MUST BE TOGETHER
+*
+    LOCATE DEAL.NO IN R.SC.POS.ASSET(SC.PAS.SECURITY.NO)<1,1> SETTING DEAL.POS THEN
+        DEAL.POS += 1
+    END
+    INS DEAL.NO BEFORE R.SC.POS.ASSET(SC.PAS.SECURITY.NO)<1,DEAL.POS>
+    INS SHORT.NAME BEFORE R.SC.POS.ASSET(SC.PAS.SHORT.NAME)<1,DEAL.POS>
+    INS CCY BEFORE R.SC.POS.ASSET(SC.PAS.SECURITY.CCY)<1,DEAL.POS>
+    INS NOM.QTY BEFORE R.SC.POS.ASSET(SC.PAS.NO.NOMINAL)<1,DEAL.POS>
+    INS COST BEFORE R.SC.POS.ASSET(SC.PAS.COST.PRICE)<1,DEAL.POS>
+    INS NOM.QTY BEFORE R.SC.POS.ASSET(SC.PAS.V.DATE.NOMINAL)<1,DEAL.POS>
+    INS COST BEFORE R.SC.POS.ASSET(SC.PAS.V.DATE.COST)<1,DEAL.POS>
+    INS MARKET BEFORE R.SC.POS.ASSET(SC.PAS.MARKET.PRICE)<1,DEAL.POS>
+    CALL SC.FORMAT.CCY.AMT(CCY,ESTIMATION)
+    INS ESTIMATION BEFORE R.SC.POS.ASSET(SC.PAS.ESTIMATION)<1,DEAL.POS>
+
+    MARGIN.VAL = 'ND':FM:CATEGORY:FM:ESTIMATION
+
+* SPA.ID is the SC.POS.ASSET ID, SEC.ID is passed as '' because
+* SECURITY.NUMBER is required only for SC module.
+
+    SPA.ID = K.SC.POS.ASSET ; SEC.ID = ''
+    MARGIN.VAL:= FM:SPA.ID:FM:SEC.ID:FM:CCY
+
+    CALL SC.CALCULATE.MARGIN(MARGIN.VAL)
+
+    CALL SC.FORMAT.CCY.AMT(CCY,MARGIN.VAL)
+    IF MARGIN.ALLOWED = 'NONE' THEN
+        INS 0 BEFORE R.SC.POS.ASSET(SC.PAS.MARGIN.VALUE)<1,DEAL.POS>
+    END ELSE
+        INS MARGIN.VAL BEFORE R.SC.POS.ASSET(SC.PAS.MARGIN.VALUE)<1,DEAL.POS>
+    END
+
+    INS 0 BEFORE R.SC.POS.ASSET(SC.PAS.ACCRUED.INT)<1,DEAL.POS>
+    INS ESTIMATION BEFORE R.SC.POS.ASSET(SC.PAS.V.DT.ESTIMATION)<1,DEAL.POS>
+    INS MARGIN.VAL BEFORE R.SC.POS.ASSET(SC.PAS.V.DATE.MARGIN)<1,DEAL.POS>
+    INS REF.ESTIMATION BEFORE R.SC.POS.ASSET(SC.PAS.TOT.UNRL.CCY)<1,DEAL.POS>
+    INS "ND" BEFORE R.SC.POS.ASSET(SC.PAS.APPLICATION)<1,DEAL.POS>
+    INS PRE.CONV.COST BEFORE R.SC.POS.ASSET(SC.PAS.OLD.COST.PRICE)<1,DEAL.POS>
+
+    IF RUNNING.UNDER.BATCH AND BATCH.INFO<3> = 'OV.ONLINE.VAL.FINAL' THEN
+        GOSUB UPDATE.SAM.VAL.AMT.AND.MARG.AMT ; *To update Valuation amt and Margin Amt of the transaction to the portfolio in SEC.ACC.MASTER file
+    END
+
+    RETURN
+
+*************
+WRITE.ASSETS:
+*************
+
+    WRITE.ASSET = @TRUE
+    FOR X = 1 TO RECORD.NO
+        MATPARSE R.SC.POS.ASSET FROM ASSET.MAT(X)
+        NO.FLDS = DCOUNT(ASSET.MAT(X),FM)
+        K.ASSET = ASSET.KEYS<1,X>
+        SEC.ACC.NO = FIELD(K.ASSET,'.',1)
+        GOSUB WRITE.SC.POS.ASSET
+    NEXT X
+    IF NOT(REV.FLAG) THEN
+        GOSUB UPDATE.OV.SC.VAL.POSITIONS ; *Update SC.VAL.POSITIONS for online valuation
+    END
+*
+** RB FIX TO STOP STORING THE ASSET
+*
+    MAT ASSET.MAT = ''
+    MAT DEAL.TYPES.MAT = ''
+    ASSET.KEYS = ''
+    RECORD.NO = 0
+
+    RETURN
+
+************
+MARKET.RTE:
+************
+    IF ALL.CCYS.DIFFER THEN
+        CCY1 = CCY
+        CCY2 = REF.CCY
+        BUY.AMT = ''
+        EXCHANGE = ''
+        GOSUB CONVERT.AMTS
+        IF BASE.CURR = REF.CCY THEN
+            AGAINST.CCY = REF.CCY
+            FOR.CCY = CCY
+        END ELSE
+            AGAINST.CCY = CCY
+            FOR.CCY = REF.CCY
+        END
+    END ELSE
+        AGAINST.CCY = R.ND.DEAL<ND.DEAL.BASE.CURRENCY>
+        IF R.ND.DEAL<ND.DEAL.SETTLEMENT.CCY> = AGAINST.CCY THEN
+            FOR.CCY = R.ND.DEAL<ND.DEAL.DEAL.CURRENCY>
+        END ELSE
+            FOR.CCY = R.ND.DEAL<ND.DEAL.SETTLEMENT.CCY>
+        END
+    END
+
+    INTERPOLATION.MKR = ''
+    DATE.OR.REST = VALUE.DATE
+    REST.TEXT = ''
+    INTERPOLATE = ''
+    FORWARD.RATE = ''
+    FOR.LCY.RATE = ''
+    AGAINST.LCY.RATE = ''
+    DAYS.SINCE.SPOT = ''
+    RETURN.CODE = ''
+    CALL FWDRATES('1',FOR.CCY,AGAINST.CCY,INTERPOLATION.MKR,DATE.OR.REST,REST.TEXT,INTERPOLATE,FORWARD.RATE,FOR.LCY.RATE,AGAINST.LCY.RATE,DAYS.SINCE.SPOT,RETURN.CODE)
+*
+    IF RETURN.CODE AND RUNNING.UNDER.BATCH THEN   ;* USE NDDEAL NOTIONAL RATE INSTEAD
+        FORWARD.RATE = R.ND.DEAL<ND.DEAL.NOTIONAL.RATE>
+        ERR.TEXT = RETURN.CODE:' ':ETEXT:' '
+        ERR.TEXT := 'USED ND.NOTIONAL.RATE ON DEAL NO. '
+        ERR.TEXT := K.ND.DEAL
+        CALL EXCEPTION.LOG(ERR.TYPE,APP,ROUTINE,MODULE,ERR.CODE,ERR.VALUE,'','', CURR.NUMBER,ERR.TEXT,USER.DEPT)
+    END
+
+    IF CCY = REF.CCY THEN
+        MARKET.RATE = 1
+    END ELSE
+        MARKET.RATE = FORWARD.RATE
+    END
+
+    RETURN
+
+*********************************************************
+*  CALL EXCHRATE TO OBTAIN MID.RATE FOR SPOT MARKET RATE
+*********************************************************
+**********
+EXCH.RATE:
+**********
+    CCY.MKT = 1
+    SELL.CCY = REF.CCY
+    BUY.CCY = CCY
+    BUY.AMT = ''
+    SELL.AMT = ''
+    EXCHANGE.RATE = ''
+    DIFFERENCE = ''
+    LCY.AMT = ''
+    RETURN.CODE = ''
+
+    IF BUY.CCY NE SELL.CCY THEN
+        CALL EXCHRATE(CCY.MKT,BUY.CCY,BUY.AMT,SELL.CCY,SELL.AMT,BASE.CURR,EXCHANGE.RATE,DIFFERENCE,LCY.AMT,RETURN.CODE)
+    END ELSE
+        EXCHANGE.RATE = 1
+    END
+    MARKET.RATE = EXCHANGE.RATE
+    IF ETEXT THEN
+        ERR = ETEXT
+    END
+
+    RETURN
+
+*****************
+CONVERT.AMTS:
+*****************
+    CCY.MKT = 1
+    BUY.CCY = CCY1
+    SELL.CCY = CCY2
+    IF NOT(SELL.AMT.SET) THEN
+        SELL.AMT = ''
+    END
+    DIFFERENCE = ''
+    LCY.AMT = ''
+    RETURN.CODE = ''
+    CALL EXCHRATE(CCY.MKT,BUY.CCY,BUY.AMT,SELL.CCY,SELL.AMT,BASE.CURR,EXCHANGE,DIFFERENCE,LCY.AMT,RETURN.CODE)
+    IF ETEXT THEN
+        ERR = ETEXT
+    END
+
+    RETURN
+
+**********************
+WRITE.SC.POS.ASSET:
+**********************
+*
+* Write SC.POS.ASSET here
+*
+    IF R.SC.POS.ASSET(SC.PAS.SECURITY.NO) NE '' THEN
+        MATBUILD DYN.R.SC.POS.ASSET FROM R.SC.POS.ASSET
+        IF ND.USR.PORT.RTN2 THEN
+            PORT.SUBR = ND.USR.PORT.RTN2          ;* Don't corrupt the original Common variable with an object pointer
+            CALL @PORT.SUBR(DYN.R.SC.POS.ASSET)
+        END
+        CALL F.WRITE(FN.SC.POS.ASSET,K.ASSET,DYN.R.SC.POS.ASSET)
+        RELEASE F.SC.POS.ASSET,K.ASSET
+        IF NS.INSTALLED AND COB.IS.ON AND ONLINE.SESSION ELSE
+            IF SOFT.PORTFOLIO THEN
+                CALL SC.CASH.FLOW.UPD(K.ASSET,DYN.R.SC.POS.ASSET,'UPD')
+            END
+            LOCATE K.ASSET IN R.SC.VAL.POSITIONS<1> SETTING KEY.FOUND ELSE
+                INS K.ASSET BEFORE R.SC.VAL.POSITIONS<KEY.FOUND>
+            END
+        END
+    END ELSE
+        *
+        * Release the lock when there is nothing to write
+        *
+        RELEASE F.SC.POS.ASSET,K.ASSET
+    END
+    RETURN
+
+
+*********
+FATAL:
+*********
+
+    BATCH.DETAILS<1> = 0
+    BATCH.DETAILS<2> = E
+    TEXT = E
+    CALL FATAL.ERROR('SC.OL.VAL.ND')
+
+    RETURN
+
+
+*-----------------------------------------------------------------------------
+
+*** <region name= SPLIT.ONLINE.VAL.ID>
+SPLIT.ONLINE.VAL.ID:
+*** <desc>Split the incoming online valuation id in to portfolio id and transaction ids for processing </desc>
+
+    SEC.ACC.NO = FIELD(ID.SEC.ACC.NO,'.',1)
+    OVF.LEN = LEN(ID.SEC.ACC.NO)
+    OVF.DATA = FIELD(ID.SEC.ACC.NO,'*',2,OVF.LEN)
+    SC.POS.ASSET.KEY = FIELD(ID.SEC.ACC.NO,'*',1)
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= UPDATE.SAM.VAL.AMT.AND.MARG.AMT>
+UPDATE.SAM.VAL.AMT.AND.MARG.AMT:
+*** <desc>To update Valuation amt and Margin Amt of the transaction to the portfolio in SEC.ACC.MASTER file </desc>
+
+    IF DO.TXN.DELETE THEN
+        IF OLD.SEC.CCY NE REF.CCY THEN
+            CCY1 = OLD.SEC.CCY
+            CCY2 = REF.CCY
+            BUY.AMT = '' ; BASE.CURR = ''; EXCHANGE = '' ; SELL.AMT.SET = ''
+            BUY.AMT = OLD.EST.VAL
+            IF BUY.AMT THEN
+                GOSUB CONVERT.AMTS
+            END
+            OLD.EST.VAL = SELL.AMT
+            BUY.AMT = '' ; BASE.CURR = ''; EXCHANGE = '' ; SELL.AMT.SET = ''
+            BUY.AMT = OLD.MARG.VAL
+            IF BUY.AMT THEN
+                GOSUB CONVERT.AMTS
+                OLD.MARG.VAL =  SELL.AMT
+            END
+            R.SEC.ACC.MASTER<SC.SAM.VALUATION.AMT> -= OLD.EST.VAL
+            R.SEC.ACC.MASTER<SC.SAM.MARGIN.VALUE> -= OLD.MARG.VAL
+        END ELSE
+            R.SEC.ACC.MASTER<SC.SAM.VALUATION.AMT> -= OLD.EST.VAL
+            R.SEC.ACC.MASTER<SC.SAM.MARGIN.VALUE> -= OLD.MARG.VAL
+        END
+    END ELSE
+        IF CCY NE REF.CCY THEN
+            CCY1 = CCY
+            CCY2 = REF.CCY
+            BASE.CURR = ''; EXCHANGE = ''; SELL.AMT.SET = ''
+            BUY.AMT = ESTIMATION
+            IF BUY.AMT THEN
+                GOSUB CONVERT.AMTS
+                ESTIMATION = SELL.AMT
+            END
+            BUY.AMT = ''; BASE.CURR = ''; EXCHANGE = ''
+            BUY.AMT = MARGIN.VAL
+            IF BUY.AMT THEN
+                GOSUB CONVERT.AMTS
+                MARGIN.VAL<1> =  SELL.AMT
+            END
+            R.SEC.ACC.MASTER<SC.SAM.VALUATION.AMT> += ESTIMATION
+            R.SEC.ACC.MASTER<SC.SAM.MARGIN.VALUE> += MARGIN.VAL
+        END ELSE
+            R.SEC.ACC.MASTER<SC.SAM.VALUATION.AMT> += ESTIMATION
+            R.SEC.ACC.MASTER<SC.SAM.MARGIN.VALUE> += MARGIN.VAL
+        END
+    END
+    CALL F.WRITE(FN.SEC.ACC.MASTER,SEC.ACC.NO,R.SEC.ACC.MASTER)
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= UPDATE.OV.SC.VAL.POSITIONS>
+UPDATE.OV.SC.VAL.POSITIONS:
+*** <desc>Update SC.VAL.POSITIONS for online valuation </desc>
+
+    IF (RUNNING.UNDER.BATCH AND BATCH.INFO<3> = 'OV.ONLINE.VAL.FINAL') THEN
+        IF R.SC.POS.ASSET(SC.PAS.SECURITY.NO)<1,1> NE '' THEN
+            VAL.ERR = ''
+            R.SC.VAL.POS = ''
+            RETRY = '' ; VAL.KEY = ''
+            CALL F.READU(FN.SC.VAL.POSITIONS,SEC.ACC.NO,R.SC.VAL.POS,F.SC.VAL.POSITIONS,VAL.ERR,RETRY)
+            LOCATE SC.POS.ASSET.KEY IN R.SC.VAL.POS<1> SETTING VAL.KEY THEN
+                CALL F.RELEASE(FN.SC.VAL.POSITIONS,SEC.ACC.NO,F.SC.VAL.POSITIONS)
+            END ELSE
+                INS SC.POS.ASSET.KEY BEFORE R.SC.VAL.POS<VAL.KEY>
+                CALL F.WRITE(FN.SC.VAL.POSITIONS,SEC.ACC.NO,R.SC.VAL.POS)
+            END
+        END
+    END
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= WRITE.SC.POS.ASSET.RECORD>
+WRITE.SC.POS.ASSET.RECORD:
+*** <desc>Write  SC.POS.ASSET record </desc>
+
+    MATBUILD DYN.R.SC.POS.ASSET FROM R.SC.POS.ASSET
+    CALL F.WRITE(FN.SC.POS.ASSET,K.SC.VAL.POSITIONS,DYN.R.SC.POS.ASSET)
+
+    RETURN
+*** </region>
+
+    END
+

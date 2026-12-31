@@ -1,0 +1,532 @@
+*-----------------------------------------------------------------------------
+* <Rating>-24</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE PD.PROCESS.OP.BALANCES(CONTRACT.ID)
+*
+*************************************************************************
+*                                                                       *
+*       MODIFICATIONS  :                                                *
+*
+* 11/08/03 - CI_10011625
+*            The PD.HIST.ID is generated with PD.START.DATE as though
+*            PDAC is created. This is changed so that
+*            the PD.HIST.ID don't have the PD.START.DATE
+*
+* 02/12/03 - CI_10015426
+*            When a PD balance is created do not post accrual
+*            instead calculate and update PD.BALANCES.
+*            When the PD.BALANCES which needs to be created for
+*            the OP balances happens to be after the maturity date
+*            then do not create this PD.BALANCES record.
+*
+* 07/12/03 - CI_10015602
+*            While calculating the spread rate for LLR balances
+*            use PD record rate if present.
+*
+* 11/01/04 - EN_10002146
+*            PD Provision and Debt movement mini version.
+*            When the PD contract status is FWOF do not process
+*            for OP Balance.
+*
+* 27/01/04 - CI_10016922
+*            When OP balances is created online, due to back-dated
+*            repayment update PD.PENALTY.DETAILS.
+* 13/03/04 - BG_100006380
+*            Penalty spread accrual entry is not being raised for backdated
+*            PE.SWITCH.PERIOD date change.
+*
+* 06/05/04 - CI_10019623
+*            PEN.INT.ACCR.AMT in PD.BALANCES is zero if a backdated
+*            PD.CAPTURE is done.
+*
+* 26/07/04 - CI_10021540
+*            Don't create OP balances when creation date is equal to
+*            the maturity date.
+*
+* 26/07/04 - CI_10021566
+*            Code restructuring, deletion of concat file
+*            moved from record routine to select routine.
+*
+* 12/04/05 - CI_10029190
+*            When schedules are processed(on holidays) before OP balance
+*            is created, movements of amount are not shown in the OP balance.
+*
+* 17/05/05 - CI_10030286
+*            Capitalisation of PS does not happen for OP balances.
+*
+* 18/07/05 - CI_10032416
+*            Use contract record from PD.RECORD.MANAGER if contract
+*            is still not written.
+*
+* 25/03/09 - CI_10061582
+*            Replace RUNNING.UNDER.BATCH with the OP.MODE of SPF record to update
+*            the record correctly where processed from OFS.MESSAGE.SERVICE
+*************************************************************************
+
+
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_PD.COMMON
+    $INSERT I_PD.LINK.COMMON
+    $INSERT I_F.PD.PAYMENT.DUE
+    $INSERT I_F.PD.BALANCES
+    $INSERT I_F.LMM.ACCOUNT.BALANCES
+    $INSERT I_F.PD.PARAMETER
+    $INSERT I_F.LD.LOANS.AND.DEPOSITS
+    $INSERT I_F.MG.BALANCES
+    $INSERT I_F.MG.MORTGAGE
+    $INSERT I_F.PD.PENALTY.DETAILS
+    $INSERT I_F.BASIC.INTEREST
+    $INSERT I_F.DATES         ;* CI_10030286
+    $INSERT I_F.SPF
+*
+* Main Program
+*
+    GOSUB INITIALISE
+*
+* No updation required when not running under batch as this routine
+* will be called when there is back dated PD.CAPTURE and backdated
+* REPAYMENT.
+*
+    IF R.SPF.SYSTEM<SPF.OP.MODE> = 'B'  THEN
+        $INSERT I_PD.PROCESS.OP.BALANCES.COMMON
+        GOSUB CHECK.UPDATE.REQUIRED
+    END ELSE
+        UPDATE.NOT.REQ = ''
+    END
+*
+    IF NOT( UPDATE.NOT.REQ) THEN
+        GOSUB UPDATE.EXISTING.BALANCES
+        GOSUB CHECK.PD.BALANCES
+        IF CREATE.OP.BALANCES THEN      ;* CI_10015426 S/E
+            GOSUB CREATE.NEW.PD.BALANCES
+            GOSUB UPDATE.PD.PAYMENT.DUE
+*
+* Accruals to be done because one day PS accrual missing and also to do
+* the accrual adjust for the original balances when as OP basis PDB
+* is created backdated.
+*
+            GOSUB CHECK.ACCRUALS
+*
+* No need to call this paragraph while RUNNING.UNDER.BATCH as this para.
+* is required for backdated PD.CAPTURE and REPAYMENT.
+*
+            IF R.SPF.SYSTEM<SPF.OP.MODE> = 'O' THEN
+                GOSUB CLEAR.LLR.BALANCES
+            END
+
+            GOSUB UPDATE.PENALTY.DETAILS.FILE
+
+        END         ;* CI_10015426 S/E
+*
+* No need to call these paragraphs while not RUNNING.UNDER.BATCH because
+* updation of files will automatically happen on PD.UPDATE.FILES.
+*
+        IF R.SPF.SYSTEM<SPF.OP.MODE> = 'B' THEN
+            GOSUB UPDATE.FILES
+        END
+    END
+*
+*
+    RETURN
+***************************************************
+INITIALISE:
+*
+* Open required files.
+*
+    PD.BALANCES.FILE = "F.PD.BALANCES"
+    PD.BALANCES.VAR = ""
+    CALL OPF(PD.BALANCES.FILE,PD.BALANCES.VAR)
+*
+    LIST.CREATE.DATE = ""
+    C$PD.ID = FIELD(CONTRACT.ID,'-',1)
+    CREATE.DATE = FIELD(CONTRACT.ID,'-',2)
+    LIST.CREATE.DATE = CREATE.DATE
+    BALANCE.ID = CONTRACT.ID
+*
+* If a PD.BALANCE record holds the normal PAY.TYPES and the OP type then
+* the status of such an BALANCES record will not be made 'RPD' by setting
+* the flag BAL.PRESENT.
+*
+    IF R.SPF.SYSTEM<SPF.OP.MODE> = 'B' THEN
+        CALL PD.LOAD.COMMON(C$PD.ID)
+    END
+*
+    CREATE.OP.BALANCES = 1    ;* CI_10015426 S/E
+*
+    REPAID.STATUS = ""
+    FN.PD.PENALTY.DETAILS = 'F.PD.PENALTY.DETAILS'
+    FV.PD.PENALTY.DETAILS = ''
+    CALL OPF(FN.PD.PENALTY.DETAILS,FV.PD.PENALTY.DETAILS)
+    CALL F.READ(FN.PD.PENALTY.DETAILS,C$PD.ID,PENALTY.DETAILS.REC,FV.PD.PENALTY.DETAILS,READ.FAILED)
+    GOSUB LOAD.UNDERLYING.CONTRACT
+*
+    RETURN
+*************************************************
+CHECK.PD.BALANCES:
+*
+    PD.BAL.RECORD = ""
+    READ.FAILED = ""
+*
+* If the OP balances creation date is greater than underlying contract
+* maturity date then do not create the balances record.
+* When creation date is equal to the maturity date then in either case ACCRUAL.TODAY
+* NO/YES new accruals should not be updated as of the movement date so
+* no need to create OP balances.
+    IF CREATE.DATE GE R$PD.UNDERLYING.CONTRACT.REC<MAT.DATE> THEN     ;* CI_10015426 S ; * CI_10021540 S/E
+        CREATE.OP.BALANCES = 0
+    END ELSE        ;* CI_10015426 E
+        LOCATE BALANCE.ID IN C$PD.BALANCES.IDS<1> BY "DR" SETTING BAL.POS THEN
+            PD.BAL.RECORD = RAISE(R$PD.BALANCES<BAL.POS>)
+        END ELSE
+            INS BALANCE.ID BEFORE C$PD.BALANCES.IDS<BAL.POS>
+            INS "NEW" BEFORE R$PD.BALANCES<BAL.POS>
+            PD.BAL.RECORD = "NEW"
+        END
+    END
+*
+    RETURN
+*************************************************
+CREATE.NEW.PD.BALANCES:
+*
+    IF PD.BAL.RECORD = "NEW" THEN
+        PD.BAL.RECORD<PD.BAL.CURRENCY> = R$PD.PAYMENT.DUE<PD.CURRENCY>
+        PD.BAL.RECORD<PD.BAL.RECORD.START.DATE> = CREATE.DATE
+* Update the PD creation date, this date is actual date
+* PD.BALANCES record was created and no the RECORD.START.DATE
+        PD.BAL.RECORD<PD.BAL.NO.DAYS.OVERDUE> = 0
+        PD.BAL.RECORD<PD.BAL.BASE.EFF.DATE> = CREATE.DATE
+        PD.BAL.RECORD<PD.BAL.BASE.AMOUNT> = 0
+        PD.BAL.RECORD<PD.BAL.RATE.EFF.DATE> = CREATE.DATE
+        PD.BAL.RECORD<PD.BAL.RATE> = R$PD.PAYMENT.DUE<PD.PENALTY.RATE>
+        GOSUB UPDATE.BASE2.SET
+        PD.BAL.RECORD<PD.BAL.CREATE.DATE> = TODAY
+        PD.BAL.RECORD<PD.BAL.OP.BASIS.SET> = 'YES'
+        R$PD.BALANCES<BAL.POS> = LOWER(PD.BAL.RECORD)
+        UPTO.DATE = TODAY
+        CALL PD.UPDATE.STATUS(UPTO.DATE,"LIVE")
+        PD.BAL.RECORD = RAISE(R$PD.BALANCES<BAL.POS>)
+        RATE2.COUNT = DCOUNT(PD.BAL.RECORD<PD.BAL.RATE2.EFF.DATE>,VM)
+        PD.BAL.RECORD<PD.BAL.RATE2,RATE2.COUNT> = PS.CALC.RATE
+        R$PD.BALANCES<BAL.POS> = LOWER(PD.BAL.RECORD)
+        REPAID.STATUS = R$PD.BALANCES<BAL.POS,PD.BAL.PAYMENT.STATUS>
+    END ELSE
+        GOSUB UPDATE.BASE2.SET
+        PD.BAL.RECORD<PD.BAL.OP.BASIS.SET> = 'YES'
+        RATE2.COUNT = DCOUNT(PD.BAL.RECORD<PD.BAL.RATE2.EFF.DATE>,VM)
+        PD.BAL.RECORD<PD.BAL.RATE2,RATE2.COUNT> = PS.CALC.RATE
+        R$PD.BALANCES<BAL.POS> = LOWER(PD.BAL.RECORD)
+    END
+    RETURN
+******************************************************************
+UPDATE.EXISTING.BALANCES:
+*
+    IF R$PD.PARAMETER<PD.PAR.PEN.CALC.BASIS> NE R$PD.PARAMETER<PD.PAR.POST.GR.PE.CALC> THEN
+        NO.OF.BAL = DCOUNT(C$PD.BALANCES.IDS,FM)
+        FOR BAL.I = 1 TO NO.OF.BAL
+            PD.BAL.RECORD = RAISE(R$PD.BALANCES<BAL.I>)
+            IF PD.BAL.RECORD<PD.BAL.BASE.AMOUNT,1> NE 0 THEN
+                NO.AMT.TYPE = DCOUNT(PD.BAL.RECORD<PD.BAL.AMT.TYPE>,VM)
+                NEW.BASE.AMT = 0
+                FOR AMT.I = 1 TO NO.AMT.TYPE
+                    LOCATE PD.BAL.RECORD<PD.BAL.AMT.TYPE,AMT.I> IN R$PD.PARAMETER<PD.PAR.POST.GR.PE.CALC,1> SETTING YPOS THEN
+                        NEW.BASE.AMT += PD.BAL.RECORD<PD.BAL.ORIGINAL.AMT,AMT.I>
+                    END
+                NEXT AMT.I
+                LOCATE CREATE.DATE IN PD.BAL.RECORD<PD.BAL.BASE.EFF.DATE,1> BY 'DL' SETTING POS THEN
+                    PD.BAL.RECORD<PD.BAL.BASE.AMOUNT,POS> = NEW.BASE.AMT
+                END ELSE
+                    INS CREATE.DATE BEFORE PD.BAL.RECORD<PD.BAL.BASE.EFF.DATE,POS>
+                    INS NEW.BASE.AMT BEFORE PD.BAL.RECORD<PD.BAL.BASE.AMOUNT,POS>
+                END
+            END
+            R$PD.BALANCES<BAL.I> = LOWER(PD.BAL.RECORD)
+        NEXT BAL.I
+    END
+*
+    RETURN
+******************************************************************
+UPDATE.BASE2.SET:
+*
+    NO.PRIN = DCOUNT(R$PD.UNDERLYING.CONTRACT.BAL<OUTS.PRINCIPAL>,VM)
+*=========================================================================
+* When schedules are processed during holidays and OP balance is created
+* during SOD, then the movements of those schedules are not shown in the
+* Balances record. Hence check the dates and if there are any schedules
+* processed after the CREATE.DATE include them as well.
+*=========================================================================
+    IF C$PD.ID[3,2] EQ "MG" THEN        ;* CI_10029190-S
+        LOCATE CREATE.DATE IN R$PD.UNDERLYING.CONTRACT.BAL<EFF.DATE,1> BY 'DL' SETTING DTPOS ELSE
+            NULL
+        END
+        IF DTPOS GE 1 THEN
+            OP.MVMT = DTPOS
+        END ELSE
+            OP.MVMT = 1
+        END
+        FOR OPCNT = OP.MVMT TO 1 STEP -1
+            GOSUB UPDATE.BASE2.AMTS
+        NEXT OPCNT
+
+    END ELSE
+        LOCATE CREATE.DATE IN R$PD.UNDERLYING.CONTRACT.BAL<EFF.DATE,1> BY 'AL' SETTING DTPOS ELSE
+            NULL
+        END
+        DTPOS -=1
+        IF DTPOS LE NO.PRIN THEN
+            OP.MVMT = DTPOS
+        END ELSE
+            OP.MVMT = NO.PRIN
+        END
+        FOR OPCNT = OP.MVMT TO NO.PRIN
+            GOSUB UPDATE.BASE2.AMTS
+        NEXT OPCNT
+    END   ;* CI_10029190-E
+
+*
+* Update the PS calculation rate with rate difference between contract rate and
+* Penalty rate.
+*
+    IF R$PD.UNDERLYING.CONTRACT.REC<INT.RATE> EQ "" THEN
+        LD.INT.KEY = R$PD.UNDERLYING.CONTRACT.REC<INT.KEY>
+        LD.CUR = R$PD.UNDERLYING.CONTRACT.REC<INT.CCY>
+        INT.DATE = CREATE.DATE
+        INT.REC = "" ; RET.CDE = ""
+        CALL MM.GET.INTEREST(LD.INT.KEY,LD.CUR,INT.DATE,INT.REC,RET.CDE)
+        INTEREST.RATE = INT.REC<EB.BIN.INTEREST.RATE> + R$PD.UNDERLYING.CONTRACT.REC<INT.SPREAD,1>
+    END ELSE
+        IF C$PD.ID[3,2] EQ "MG" THEN
+            INTEREST.RATE = R$PD.UNDERLYING.CONTRACT.REC<INT.RATE,1>
+        END ELSE
+            INTEREST.RATE = R$PD.UNDERLYING.CONTRACT.REC<INT.RATE,1> + R$PD.UNDERLYING.CONTRACT.REC<INT.SPREAD,1>
+        END
+    END
+    IF R$PD.UNDERLYING.CONTRACT.REC<PEN.RATE> THEN
+        PS.CALC.RATE = R$PD.UNDERLYING.CONTRACT.REC<PEN.RATE> - INTEREST.RATE
+    END ELSE
+* If rate present in PD record then use that rate for arriving at LLR rate instead of
+* the rate present in PD.PARAMETER.
+        IF R$PD.PAYMENT.DUE<PD.PENALTY.RATE> THEN ;* CI_10015602 S
+            PS.CALC.RATE = R$PD.PAYMENT.DUE<PD.PENALTY.RATE> - INTEREST.RATE
+        END ELSE    ;* CI_10015602 E
+            PS.CALC.RATE = R$PD.PARAMETER<PD.PAR.PENALTY.RATE> - INTEREST.RATE
+        END         ;* CI_10015602 S/E
+    END
+    IF PS.CALC.RATE LT 0 THEN
+        PS.CALC.RATE = 0
+    END
+    LOCATE CREATE.DATE IN PD.BAL.RECORD<PD.BAL.RATE2.EFF.DATE,1> BY 'DL' SETTING POS THEN
+        PD.BAL.RECORD<PD.BAL.RATE2,POS> = PS.CALC.RATE
+    END ELSE
+        INS CREATE.DATE BEFORE PD.BAL.RECORD<PD.BAL.RATE2.EFF.DATE,POS>
+        INS PS.CALC.RATE BEFORE PD.BAL.RECORD<PD.BAL.RATE2>
+    END
+    FOR I = POS-1 TO 1 STEP -1
+        PD.BAL.RECORD<PD.BAL.RATE2,I> = PS.CALC.RATE
+    NEXT I
+*
+    RETURN
+*
+*========================================================
+UPDATE.BASE2.AMTS:
+*========================================================
+
+
+    OUTS.BAL = ABS(R$PD.UNDERLYING.CONTRACT.BAL<OUTS.PRINCIPAL,OPCNT>)
+    IF OPCNT = OP.MVMT THEN
+        OP.DATE = CREATE.DATE
+    END ELSE
+        OP.DATE = R$PD.UNDERLYING.CONTRACT.BAL<EFF.DATE,OPCNT>
+    END
+* Update the Base2 amount with outstanding principal amount in
+* underlying contract.
+    LOCATE OP.DATE IN PD.BAL.RECORD<PD.BAL.BASE2.EFF.DATE,1> BY 'DL' SETTING POS THEN
+        PD.BAL.RECORD<PD.BAL.BASE2.AMOUNT,POS> = OUTS.BAL
+    END ELSE
+        INS OP.DATE BEFORE PD.BAL.RECORD<PD.BAL.BASE2.EFF.DATE,POS>
+        INS OUTS.BAL BEFORE PD.BAL.RECORD<PD.BAL.BASE2.AMOUNT,POS>
+    END
+    FOR ADJ.CNT = POS-1 TO 1 STEP -1
+        PD.BAL.RECORD<PD.BAL.BASE2.AMOUNT,ADJ.CNT> = OUTS.BAL
+    NEXT ADJ.CNT
+    RETURN
+
+*****************************************************
+LOAD.UNDERLYING.CONTRACT:
+*
+    BEGIN CASE
+    CASE C$PD.ID[3,2] EQ "LD"
+        OUTS.PRINCIPAL = LD27.OUTS.CURR.PRINC
+        EFF.DATE = LD27.EFFECTIVE.DATE  ;* CI_10029190
+        PEN.RATE = LD.PENALTY.RATE
+        INT.CCY = LD.CURRENCY
+        INT.RATE = LD.INTEREST.RATE
+        INT.KEY = LD.INTEREST.KEY
+        INT.SPREAD = LD.INTEREST.SPREAD
+        MAT.DATE = LD.FIN.MAT.DATE
+        APPLIC.ID = "LD"
+    CASE C$PD.ID[3,2] EQ "MG"
+        OUTS.PRINCIPAL = MG.BAL.PRIN.BALANCE
+        EFF.DATE = MG.BAL.PRIN.EFF.DATE ;* CI_10029190
+        PEN.RATE = MG.PENALTY.RATE
+        INT.RATE = MG.INTEREST.RATE
+        INT.CCY = MG.CURRENCY
+        INT.KEY = MG.INTEREST.KEY
+        INT.SPREAD = MG.INTEREST.SPREAD
+        MAT.DATE = MG.ORIGINAL.MAT.DATE
+        APPLIC.ID = "MG"
+    END CASE
+*
+    CALL PD.LOAD.UNDERLYING.REC(APPLIC.ID)
+
+    RETURN
+*************************************************
+UPDATE.PD.PAYMENT.DUE:
+*
+    BAL.TYPE = "PS"
+    LOCATE BAL.TYPE IN R$PD.PAYMENT.DUE<PD.TOT.OVRDUE.TYPE,1> SETTING TOT.POS ELSE
+        INS BAL.TYPE BEFORE R$PD.PAYMENT.DUE<PD.TOT.OVRDUE.TYPE, TOT.POS>
+        INS "0" BEFORE R$PD.PAYMENT.DUE<PD.TOT.OD.TYPE.AMT, TOT.POS>
+    END
+    LOCATE CREATE.DATE IN R$PD.PAYMENT.DUE<PD.PAYMENT.DTE.DUE,1> BY "DR" SETTING BPOS THEN
+*         GOSUB UPDATE.PAYMENT.TYPE
+    END ELSE
+        INS CREATE.DATE BEFORE R$PD.PAYMENT.DUE<PD.PAYMENT.DTE.DUE,BPOS>
+        INS "0" BEFORE R$PD.PAYMENT.DUE<PD.PAYMENT.AMOUNT,BPOS>
+        INS "0" BEFORE R$PD.PAYMENT.DUE<PD.PAYMENT.AMT.TAX,BPOS>
+        INS OUTS.BAL BEFORE R$PD.PAYMENT.DUE<PD.OUTSTANDING.AMT,BPOS>
+*
+* the amount from the next PAY.TYPES gets copied to previos one
+* leading to wrong updation of PD.PAYMENT.DUE.
+*
+        FOR AF = PD.PAY.TYPE TO PD.NEW.OUTS.AMT
+            INS "" BEFORE R$PD.PAYMENT.DUE<AF,BPOS>
+        NEXT AF
+    END
+    GOSUB UPDATE.PAYMENT.TYPE
+*
+    RETURN
+*********************************************************
+UPDATE.PAYMENT.TYPE:
+*
+    NEW.TYPE = BAL.TYPE
+    NEW.AMNT = 0
+    REPAY.DATE = CREATE.DATE
+    OUTSTANDING.BAL = OUTS.BAL
+    PAY.STATUS = REPAID.STATUS
+    CALL PD.UPDATE.OTS.DETAILS(NEW.TYPE, NEW.AMNT, REPAY.DATE, OUTSTANDING.BAL, PAY.STATUS)
+*
+    RETURN
+**********************************************************
+UPDATE.FILES:
+*
+    CALL PD.UPDATE.FILES("EOD")
+*
+    R.PD = "" ; ERR.TXT = ""
+    CALL F.READ("F.PD.PAYMENT.DUE", C$PD.ID, R.PD, F$PD.PAYMENT.DUE, ERR.TXT)
+    IF NOT(ERR.TXT) THEN
+        PD.HIST.ID = C$PD.ID:';':R.PD<PD.CURR.NO> ;* CI_10011625
+        CALL F.WRITE("F.PD.PAYMENT.DUE$HIS", PD.HIST.ID, R.PD)
+    END
+*
+** Write the current contract held in common to the PD live file
+** then increment the current number
+*
+    IF CREATE.OP.BALANCES THEN          ;* CI_10015426 S/E
+        R$PD.PAYMENT.DUE<PD.AUTO.SPREAD> = 'YES'
+    END   ;* CI_10015426 S/E
+    R$PD.PAYMENT.DUE<PD.RECORD.STATUS> = ""       ;* Authorised
+    R$PD.PAYMENT.DUE<PD.CURR.NO> += 1
+    CALL F.WRITE("F.PD.PAYMENT.DUE", C$PD.ID, R$PD.PAYMENT.DUE)
+*
+    RETURN
+**********************************************************
+UPDATE.PENALTY.DETAILS.FILE:
+*
+    PENALTY.DETAILS.REC<PD.PEN.PENALTY.CALC> = "OP"
+    PENALTY.DETAILS.REC<PD.PEN.LLR.DATE> = CREATE.DATE
+    CALL F.WRITE(FN.PD.PENALTY.DETAILS,C$PD.ID,PENALTY.DETAILS.REC)
+*
+    RETURN
+*************************************************************
+CHECK.UPDATE.REQUIRED:
+*
+    UPDATE.NOT.REQ = ""
+    BEGIN CASE
+    CASE R$PD.PAYMENT.DUE<PD.STATUS> MATCHES 'CUR':VM:'WOF':VM:'FWOF' ;* EN_10002146 S/E
+        UPDATE.NOT.REQ = 1
+    CASE 1
+        PE.SW.PERIOD = R$PD.PARAMETER<PD.PAR.PE.SWITCH.PERIOD>
+        IF NOT(NUM(PE.SW.PERIOD)) THEN
+            LEN.PE.SW = LEN(PE.SW.PERIOD)
+            NO.OF.INSTALL = PE.SW.PERIOD[1,LEN.PE.SW-1]
+            NO.PD.BAL = DCOUNT(C$PD.BALANCES.IDS,FM)
+            IF NO.PD.BAL LT NO.OF.INSTALL THEN
+                UPDATE.NOT.REQ = 1
+            END
+        END ELSE
+            NO.DUE.DATE = DCOUNT(R$PD.PAYMENT.DUE<PD.PAYMENT.DTE.DUE>,VM)
+            PD.START.DTE = R$PD.PAYMENT.DUE<PD.PAYMENT.DTE.DUE,NO.DUE.DATE>
+            PE.SW.PERIOD += R$PD.PARAMETER<PD.PAR.PRE.GRACE.PERIOD>
+            ADDT.DAYS = "+":PE.SW.PERIOD:"C"
+            CALL CDT('',PD.START.DTE,ADDT.DAYS)
+*==========================================================================================
+* Capitalisation of PS on OP balance does not happen since the OP bal is created only in SOD
+* while Cap happens in EOD itself. Hence this routine is called during EOD stage as well.
+* Hence changing the condition from TODAY to PERIOD.END of dates.
+*==========================================================================================
+            IF PD.START.DTE GT R.DATES(EB.DAT.PERIOD.END) THEN        ;* CI_10030286
+                YAPPL = 'PD.RECORD.MANAGER'
+                PD.START.DTE = R$PD.PAYMENT.DUE<PD.PAYMENT.DTE.DUE,NO.DUE.DATE>
+                CALL PD.UPDATE.OP.LIST(YAPPL,PD.START.DTE)
+                UPDATE.NOT.REQ = 1
+            END
+        END
+    END CASE
+    IF NOT(UPDATE.NOT.REQ) AND R$PD.PARAMETER<PD.PAR.PRE.GRACE.PERIOD> THEN
+        PRE.GRACE.DAYS = R$PD.PARAMETER<PD.PAR.PRE.GRACE.PERIOD>
+        ADDT.DAYS = "-":PRE.GRACE.DAYS:"C"
+        ACT.DATE = CREATE.DATE
+        CALL CDT('',ACT.DATE,ADDT.DAYS)
+        IF CREATE.DATE NE ACT.DATE THEN
+            CREATE.DATE = ACT.DATE
+            BALANCE.ID = C$PD.ID:"-":CREATE.DATE
+        END
+    END
+*
+    RETURN
+*************************************************************
+CLEAR.LLR.BALANCES:
+    IF PENALTY.DETAILS.REC AND CREATE.DATE AND CREATE.DATE GT PENALTY.DETAILS.REC<PD.PEN.LLR.DATE> THEN       ;* PD.CAPTURE
+        LOCATE C$PD.ID:"-":PENALTY.DETAILS.REC<PD.PEN.LLR.DATE> IN C$PD.BALANCES.IDS<1> SETTING LLR.POS THEN
+            LLR.PD.BALANCES = RAISE(R$PD.BALANCES<LLR.POS>)
+* BASE2.AMOUNT shuld be nullified.
+            LLR.PD.BALANCES<PD.BAL.BASE2.AMOUNT> = 0
+            R$PD.BALANCES<LLR.POS> = LOWER(LLR.PD.BALANCES)
+        END
+    END
+    RETURN
+*************************************************************
+CHECK.ACCRUALS:
+*
+*CI_10019623 - The para is modified.
+    ACCRUAL.TO.DATE = TODAY
+    IF R.SPF.SYSTEM<SPF.OP.MODE> = 'B' THEN
+        ADJUSTMENT.DATE = CREATE.DATE
+    END ELSE
+        ADJUSTMENT.DATE = ''
+    END
+    IF R.SPF.SYSTEM<SPF.OP.MODE> = 'B' OR R$PD.PAYMENT.DUE<PD.OPERATION> NE 'REPAYMENT' THEN
+        C$ACCOUNTING.ENTRIES = ''
+        C$SCHEDULE.LIST = ''
+* Do not post accrual.
+        CALL PD.PERFORM.ACCRUAL(ACCRUAL.TO.DATE,ADJUSTMENT.DATE,"1")  ;* CI_10015426 S/E
+        CALL PD.ACCOUNTING
+        IF C$ACCOUNTING.ENTRIES THEN
+            CALL EB.ACCOUNTING('PD','SAO',C$ACCOUNTING.ENTRIES,'0')
+            C$ACCOUNTING.ENTRIES = ''
+            C$SCHEDULE.LIST = ''
+        END
+    END
+    RETURN
+*

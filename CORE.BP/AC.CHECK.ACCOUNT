@@ -1,0 +1,557 @@
+* Version 31 05/06/01  GLOBUS Release No. G14.0.00 03/07/03
+*-----------------------------------------------------------------------------
+* <Rating>1185</Rating>
+*------------------------------------------------------------------------
+    SUBROUTINE AC.CHECK.ACCOUNT(ACCOUNT.ID, R.ACCOUNT, CHECK.DATA, CALL.MODE, ENTRY.REC,RESERVED1,RESERVED2,ERROR.CODE)
+*
+************************************************************************
+*
+* Parameters
+* ==========
+*
+*    Incoming
+*    --------
+*
+*	ACCOUNT.ID – Account number or AA ACTIVITY ID for checking restriction
+*
+*	R.ACCOUNT – Account record or AAA record
+*
+*	CHECK.DATA – This will have the parameter on what type of check need to
+*  Happen. This routine will basically do the below checks.
+*	Valid Account
+*	Any restriction on Account
+*	Balance checks on Account
+*	Portfolio related checks.
+* The routine can be called with the argument as
+*		CHECK.DATA<1> = ALL represents to do full validation
+*		CHECK.DATA<2> = CHECK.ACCOUNT.VALIDITY – Y/N
+*		CHECK.DATA<3> = CHECK.RESTRICTION – Y/N
+*		CHECK.DATA<4> = CHECK.BALANCE – Y/N
+*		CHECK.DATA<5> = CHECK.PORTFOLIO = Y/N
+*
+*	CALL.MODE – Mode in which the routine is called – Online / Batch
+*
+*	ENTRY.REC – Entry array in case of checking balance.
+
+*    Outgoing
+*    --------
+*
+* ERROR.CODE<1> =  common error code like TXN CODE, ACCOUNT.ID not passed
+* ERROR.CODE<2> = error code during CHECK.ACCOUNT.VALIDITY , CHECK.DATA<2> is set
+* ERROR.CODE<3> = error code during CHECK.RESTRICTION , CHECK.DATA<3> is set
+* ERROR.CODE<4> = error code during CHECK.BALANCE , CHECK.DATA<4> is set
+* ERROR.CODE<5> = error code during CHECK.PORTFOLIO , CHECK.DATA<5> is set
+*
+* Account verification module
+*
+* Its functions are :
+*
+*     a. To check that the account is open
+*     b. To check that the account is not inactive
+*     c. To check if any posting retrictions apply
+*        to the account
+*
+* For accounts which are either inactive or have an applicable
+* posting restriction then the override option will be given to
+* the inputter.
+*
+**************************************************************************
+*                  MODIFICATION HISTORY
+**************************************************************************
+*
+* 11/21/2011 - ENHANCEMENT 250100 / TASK 250109
+*              Simplified Accounting for T24 shadow and T24 master accounts
+*
+* 07/12/2011 - DEFECT 312341 / TASK 339685
+*              SHADOW ACCOUNT changes with the simplified accounting routine
+*
+**************************************************************************
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.ACCOUNT
+    $INSERT I_F.COMPANY
+    $INSERT I_CustomerService_Parent
+    $INSERT I_CustomerService_PostingRestriction
+    $INSERT I_AccountService_AvailableBalanceDetails
+    $INSERT I_F.STMT.ENTRY
+    $INSERT I_F.SEC.ACC.MASTER
+    $INSERT I_F.ACCOUNT.PARAMETER
+    $INSERT I_F.COMPANY
+    $INSERT I_F.AA.ARRANGEMENT
+    $INSERT I_F.DATES
+    $INSERT I_AA.APP.COMMON
+
+*
+************************************************************************
+*
+*
+* More efficient to process as fields
+*
+    GOSUB INITIALISE
+*
+
+    IF CHECK.ACCOUNT.VALIDITY THEN
+        GOSUB CHECK.ACCOUNT.EXISTS
+        GOSUB CHECK.ACCOUNT.NOT.INACTIVE
+        GOSUB CHECK.ARRANGEMENT.STATUS ; *Check for arrangement account
+    END
+
+    IF CHECK.PORTFOLIO THEN
+        YERR = ''
+        CALL F.READ('F.ACCOUNT',ACCOUNT.ID, R.ACCOUNT,F.ACCOUNT , YERR)
+
+        IF APPLICATION NE "SEC.OPEN.ORDER" THEN
+            * Do not do the blocked portfolio checks if we are raising accounting
+            * from sec.open.order. The application itself will raise the necessary
+            * overrides.
+            GOSUB CHECK.BLOCKED.PORTFOLIO
+        END
+    END
+
+    BEGIN CASE
+        CASE ENTRY.REC
+
+            IF CHECK.BALANCE THEN
+                GOSUB CHECK.ACCOUNT.OVERDRAFT ; *
+            END
+
+            IF CHECK.RESTRICTION THEN
+                GOSUB CHECK.POSTING.RESTRICTION
+            END
+
+        CASE NOT(ENTRY.REC)
+            IF CHECK.RESTRICTION THEN
+                ERROR.CODE<3,-1> = "AC-ENTRY.MSSING.RESTRICTION.CHECK"
+            END
+            IF CHECK.BALANCE THEN
+                ERROR.CODE<4,-1> = "AC-ENTRY.MSSING.BALANCE.CHECK"
+            END
+    END CASE
+
+    RETURN
+*
+************************************************************************
+*
+INITIALISE:
+*
+* Open files
+*
+    LOCATE "SC" IN R.COMPANY(EB.COM.APPLICATIONS)<1,1> SETTING SC.INSTALLED ELSE
+        SC.INSTALLED = ""
+    END
+
+    FN.ACCOUNT.CLOSURE$NAU = 'F.ACCOUNT.CLOSURE$NAU'
+    F.ACCOUNT.CLOSURE$NAU = ''
+    CALL OPF(FN.ACCOUNT.CLOSURE$NAU,F.ACCOUNT.CLOSURE$NAU)
+*
+    DIM YR.ACCOUNT(AC.AUDIT.DATE.TIME)
+
+    OBJECT.CLASS.ID = ''
+    CALL AA.GET.PROPERTY.CLASS(CURRENT.OBJECT, OBJECT.CLASS.ID)
+
+    ALL.VALIDATION = (CHECK.DATA<1> EQ 'ALL' OR CHECK.DATA EQ '')
+
+    IF ALL.VALIDATION THEN
+        CHECK.ACCOUNT.VALIDITY = 1
+        CHECK.RESTRICTION = 1
+        CHECK.BALANCE = 1
+        CHECK.PORTFOLIO = 1
+    END ELSE
+        CHECK.ACCOUNT.VALIDITY = (CHECK.DATA<2>[1,1] EQ 'Y')
+        CHECK.RESTRICTION = (CHECK.DATA<3>[1,1] EQ 'Y')
+        CHECK.BALANCE = (CHECK.DATA<4>[1,1] EQ 'Y')
+        CHECK.PORTFOLIO = (CHECK.DATA<5>[1,1] EQ 'Y')
+    END
+
+    SYS.ID.IN = ''
+    ANY.VD.PRODUCTS = ''
+    BLANK.PARAM = ''
+    CALL AC.VALUE.DATED.ACCTNG(SYS.ID.IN, '', '', '', ANY.VD.PRODUCTS, BLANK.PARAM)
+
+    RETURN
+*
+*-----------------------------------------------------------------------------
+*** <region name= CHECK.ACCOUNT.EXISTS>
+*** <desc>CHECK.ACCOUNT.EXISTS </desc>
+*
+CHECK.ACCOUNT.EXISTS:
+*
+* Check account exists
+*
+
+    YERR = ''
+    CALL F.READ('F.ACCOUNT',ACCOUNT.ID, R.ACCOUNT,F.ACCOUNT , YERR)
+
+    IF YERR THEN
+        * Check History record exists
+        HIS.ACCNO = ACCOUNT.ID
+        R.HIS.ACC = ''
+        HIS.ERR = ''
+
+        F.ACCOUNT.HIS=''
+        CALL OPF("F.ACCOUNT$HIS",F.ACCOUNT.HIS)
+        CALL EB.READ.HISTORY.REC(F.ACCOUNT.HIS,HIS.ACCNO,R.HIS.ACC,HIS.ERR)
+
+        BEGIN CASE
+            CASE R.HIS.ACC<AC.RECORD.STATUS> NE "CLOSED"
+                * If history record doesn't exists
+                ERROR.CODE<2,-1> = "MISSING ACCOUNT ID = ":ACCOUNT.ID
+            CASE R.HIS.ACC<AC.RECORD.STATUS> EQ "CLOSED"
+                * If account is closed
+                ERROR.CODE<2,-1> = "AC-ACCOUNT.CLOSED.STATUS"
+        END CASE
+    END ELSE
+        ARRANGEMENT.ID = R.ACCOUNT<AC.ARRANGEMENT.ID>
+    END
+*** </region>
+
+    RETURN
+
+
+************************************************************************
+*
+CHECK.ACCOUNT.NOT.INACTIVE:
+*
+* Check if account is inactive
+*
+
+    IF R.ACCOUNT<AC.INACTIV.MARKER> = "Y" THEN
+        ERROR.CODE<2,-1> = "Account is INACTIVE"
+    END
+
+    RETURN
+*
+*-----------------------------------------------------------------------
+
+CHECK.POSTING.RESTRICTION:
+*
+* Check Posting Restriction
+*
+    IF CALL.MODE EQ 'ONLINE' THEN
+        CALL ACCOUNT.VERIFY(ENTRY.REC,'','','','SNP') ;* Call with SNP , so that OVERRIDE text will be returned.
+        ERROR.CODE<3,-1> = TEXT
+    END ELSE
+        YACCNO = ENTRY.REC<AC.STE.ACCOUNT.NUMBER>
+
+        IF ENTRY.REC<AC.STE.CURRENCY> = LCCY OR ENTRY.REC<AC.STE.CURRENCY> = "" THEN
+            YAMT = ENTRY.REC<AC.STE.AMOUNT.LCY>         ;* Use local amount
+            YCCY = LCCY ;*  local currency
+        END ELSE
+            YAMT = ENTRY.REC<AC.STE.AMOUNT.FCY>
+            YCCY = ENTRY.REC<AC.STE.CURRENCY> ;* Foreign
+        END
+
+        IF YAMT >= 0 THEN         ;* Signal credit
+            YSIGN = "C"
+        END ELSE
+            YSIGN = "D"
+        END
+
+        YTRANS = ENTRY.REC<AC.STE.TRANSACTION.CODE>
+        YTXN.REF = ENTRY.REC<AC.STE.TRANS.REFERENCE>
+        YERR.MESS = ENTRY.REC<AC.STE.REVERSAL.MARKER>   ;* Used to pass rev marker
+        YTXN.CCY.MKT = ENTRY.REC<AC.STE.CURRENCY.MARKET>
+        YACC.CCY = ""
+        YSUSP = ""      ;* Indicate if we should suspense
+        YTYPE = 'SNP'
+        YACCNO.OLD = YACCNO
+        CALL EOD.ACCOUNT.VERIFY(YACCNO,YAMT,YSIGN,YTRANS,YCCY,YTXN.REF,YTYPE,YERR.MESS,YACC.CCY,YSUSP,YTXN.CCY.MKT,YACCTOFR, ENTRY.REC)
+        ERROR.CODE<3,-1> = LOWER(YERR.MESS)
+    END
+
+    RETURN
+
+*------------------------------------------------------------------------
+CHECK.BLOCKED.PORTFOLIO:
+*=======================
+** See if the account is part of a blocked portfolio
+*
+    IF SC.INSTALLED THEN
+        SAM.ID = R.ACCOUNT<AC.PORTFOLIO.NO><1>
+        IF SAM.ID # '' THEN   ;* On a portfolio
+            R.PORT.REC = "" ; YERR = ""
+            CALL F.READ("F.SEC.ACC.MASTER", SAM.ID, R.PORT.REC, F.SEC.ACC.MASTER, YERR)
+            IF R.PORT.REC<SC.SAM.BLOCKING.DATE> THEN        ;* Amend Override to display correctly
+                BLOCK.NARR = ''
+                BLOCK.NARR = R.PORT.REC<SC.SAM.BLOCKING.NARR>
+                IF BLOCK.NARR THEN
+                    ERROR.CODE<5,-1> = "ACCT.PORTFOLIO":FM:ACCOUNT.ID:VM:SAM.ID:VM:R.PORT.REC<SC.SAM.BLOCKING.NARR>
+                END ELSE
+                    ERROR.CODE<5,-1> = 'ACCOUNT.PORT.BLOCKED':FM:ACCOUNT.ID:VM:SAM.ID:VM:R.PORT.REC<SC.SAM.BLOCKING.DATE>
+                END
+            END
+        END
+    END
+*
+    RETURN
+*
+
+************************************************************************
+
+*-----------------------------------------------------------------------------
+
+*** <region name= CHECK.ARRANGEMENT.STATUS>
+CHECK.ARRANGEMENT.STATUS:
+*** <desc>Check for arrangement account </desc>
+
+    CALL AA.GET.ARRANGEMENT(ARRANGEMENT.ID, R.ARRANGEMENT, ERROR.CODE)
+    IF NOT(ERROR.CODE) AND (R.ARRANGEMENT<AA.ARR.ARR.STATUS> MATCHES 'PENDING.CLOSURE':VM:'EXPIRED':VM:'CLOSE') THEN
+        ERROR.CODE<2,-1> = "AA-INVARRSTATUS"
+    END
+    RETURN
+*** </region>
+
+
+*-----------------------------------------------------------------------------
+
+*** <region name= CHECK.ACCOUNT.OVERDRAFT>
+CHECK.ACCOUNT.OVERDRAFT:
+*** <desc> </desc>
+* Call get account service to fetch the working balance of account
+    CALL AccountService.getWorkingBalance(ACCOUNT.ID, workingBal, response)
+
+    MTR.UPD.AMT = 0
+    MTR.BEF.WORK.BAL = 0
+
+* YCOMP.BAL = for locked balance & overdraft
+* YENT.AMT = for limits & collateral
+
+    LOCKED.WITH.LIMIT = ""
+    AVAIL.CHECK = ""
+    R.ACCT.GROUP.CONDITION = ""
+    AVAIL.BAL.UPD = ""
+    LOCK.INC.MVMT = ""
+    MAT YR.ACCOUNT = ""
+    F.ACCOUNT = ''
+    SIZE = AC.AUDIT.DATE.TIME
+    YERR = ''
+    CALL F.MATREAD('F.ACCOUNT', ACCOUNT.ID,MAT YR.ACCOUNT,SIZE,F.ACCOUNT,YERR)
+    CALL GET.CREDIT.CHECK(AVAIL.CHECK, LOCKED.WITH.LIMIT,MAT YR.ACCOUNT, R.ACCT.GROUP.CONDITION,AVAIL.BAL.UPD ,LOCK.INC.MVMT)
+* ACCOUNT SERVICE FOR CASH POOL
+    AC.AVAIL.BAL.DET=''
+    CALL AccountService.getAvailableBalanceDetails(ACCOUNT.ID,AC.AVAIL.BAL.DET,RESPONSE)
+    YCOMP.BAL = workingBal
+
+    BEGIN CASE
+        CASE AVAIL.CHECK = "WORKING" OR AVAIL.CHECK = "AVAILWORK"
+            OVERDRAFT.CHECK = @TRUE
+        CASE AVAIL.CHECK = "FORWARD" OR AVAIL.CHECK = "AVAILFWD"
+            OVERDRAFT.CHECK = @TRUE
+            LOCATE TODAY IN AC.AVAIL.BAL.DET<AvailableBalanceDetails.availableDate> BY "AR" SETTING TODAY.POS THEN
+                FORWARD.MVMTS = AC.AVAIL.BAL.DET<AvailableBalanceDetails.forwardMvmts,TODAY.POS>
+                YCOMP.BAL += FORWARD.MVMTS
+            END
+        CASE OTHERWISE
+            OVERDRAFT.CHECK = @FALSE
+    END CASE
+
+    GOSUB CHECK.OVERDRAFT ; *
+
+    GOSUB CHECK.WITH.LIMIT ; *
+
+    RETURN
+*** </region>
+
+
+*-----------------------------------------------------------------------------
+
+*** <region name= CHECK.WITH.LIMIT>
+CHECK.WITH.LIMIT:
+*** <desc> </desc>
+
+    EXP.DATE = ENTRY.REC<AC.STE.EXPOSURE.DATE>
+    UPD.BAL = ''
+    IF EXP.DATE LE TODAY THEN
+
+        IF ANY.VD.PRODUCTS THEN
+            SYS.ID.IN = ENTRY.REC<AC.STE.SYSTEM.ID>
+            ENTRY.IN = ENTRY.REC
+            ANY.VD = ''
+            VD.SYS = ''
+            CALL AC.VALUE.DATED.ACCTNG(SYS.ID.IN, ENTRY.IN, '', '', ANY.VD, VD.SYS)
+        END ELSE
+            VD.SYS = @FALSE
+        END
+
+        IF NOT(VD.SYS AND ENTRY.REC<AC.STE.VALUE.DATE> > R.DATES(EB.DAT.PERIOD.END) AND ENTRY.REC<AC.STE.SUSPENSE.CATEGORY>) THEN
+            UPD.BAL = 1
+        END
+    END
+    IF UPD.BAL  EQ '' THEN
+        RETURN
+    END
+    TEXT = ''
+    ETEXT = ''
+    customerKey = YR.ACCOUNT(AC.CUSTOMER)
+    customerParent = ''
+* get the customer liability
+    CALL CustomerService.getParent(customerKey, customerParent)
+    IF ETEXT THEN
+        ETEXT=""
+        E = "AC.RTN.MISS.FILE..ID..":FM:"F.CUSTOMER":VM:YR.ACCOUNT(AC.CUSTOMER)
+    END
+
+    PLIAB.ORIG = customerParent<Parent.customerLiability>
+    PCUST.NO = YR.ACCOUNT(AC.CUSTOMER)
+    PREF.NO = FIELD(YR.ACCOUNT(AC.LIMIT.REF),".",1)     ;*DH*
+    PSER.NO = FIELD(YR.ACCOUNT(AC.LIMIT.REF),".",2)     ;*DH*
+
+    PTXN.REF.MNE = ENTRY.REC<AC.STE.TRANS.REFERENCE>
+    PTXN.DATE = ''
+    PTXN.CCY = ENTRY.REC<AC.STE.CURRENCY>
+    PTXN.AMT = ENTRY.REC<AC.STE.AMOUNT.LCY>
+
+    POTH.CCY.OR.COMMITM = ''
+    PDEAL.DESK = ''
+
+    PACC.CO = YR.ACCOUNT(AC.CO.CODE)
+    PACC.NO = ACCOUNT.ID
+* Call get account service to fetch the working balance of account
+    CALL AccountService.getWorkingBalance(ACCOUNT.ID, workingBal, response)
+
+    PACC.BAL = workingBal + ENTRY.REC<AC.STE.AMOUNT.LCY>
+    PACC.CCY = YR.ACCOUNT(AC.CURRENCY)
+    PCURR.NO = 1
+    PFIND.REC = "Y"
+    IF CALL.MODE EQ "ONLINE" THEN
+        PCALL.TIME = 'V'
+    END ELSE
+        PCALL.TIME = 'B'
+    END
+
+    PCALL.ID = "VAL"
+    PRETURN.CODE = ''
+
+    CALL LIMIT.CHECK (PLIAB.ORIG, PCUST.NO, PREF.NO, PSER.NO,
+    PTXN.REF.MNE, PTXN.DATE, PTXN.CCY, PTXN.AMT, POTH.CCY.OR.COMMITM,
+    PDEAL.DESK, PACC.CO, PACC.NO, PACC.BAL, PACC.CCY, PCURR.NO,
+    PFIND.REC, PCALL.TIME, PCALL.ID, PRETURN.CODE)
+
+    IF TEXT THEN
+        ERROR.CODE<4,-1> = LOWER(TEXT)
+        TEXT = ''
+    END
+    RETURN
+*** </region>
+
+
+*-----------------------------------------------------------------------------
+
+*** <region name= CHECK.OVERDRAFT>
+CHECK.OVERDRAFT:
+*** <desc> </desc>
+    IF OVERDRAFT.CHECK THEN
+
+        EXP.DATE = ENTRY.REC<AC.STE.EXPOSURE.DATE>
+        UPD.BAL = ''
+        IF EXP.DATE LE TODAY THEN
+
+            IF ANY.VD.PRODUCTS THEN
+                SYS.ID.IN = ENTRY.REC<AC.STE.SYSTEM.ID>
+                ENTRY.IN = ENTRY.REC
+                ANY.VD = ''
+                VD.SYS = ''
+                CALL AC.VALUE.DATED.ACCTNG(SYS.ID.IN, ENTRY.IN, '', '', ANY.VD, VD.SYS)
+            END ELSE
+                VD.SYS = @FALSE
+            END
+
+            IF NOT(VD.SYS AND ENTRY.REC<AC.STE.VALUE.DATE> > R.DATES(EB.DAT.PERIOD.END) AND ENTRY.REC<AC.STE.SUSPENSE.CATEGORY>) THEN
+                UPD.BAL = 1
+            END
+        END
+
+        IF UPD.BAL THEN
+
+            IF YCOMP.BAL < 0 THEN
+                * Only do the new SB stuff if an override would have been generated anyway
+                GROUP.BAL = 0     ;* the combined balance of the whole group
+                GROUP.ID = YR.ACCOUNT(AC.SB.GROUP.ID)
+                RESULT = ""       ;* don't set any fatal errors as accounting could fall over for everybody!!!!
+                CHECK.AMT = YCOMP.BAL *-1   ;* Set our check to the existing bal
+
+                *
+                * Add a check to the new field in ACCOUNT.
+                IF GROUP.ID NE "" THEN
+                    * Call the routine that calculates the shared balace
+                    CALL AC.CP.CHECK.SHARED.BAL(YACCNO, YAMT, GROUP.BAL, GROUP.ID,"","",RESULT)
+
+                    * check what is returned to see if we now need the override. Transaction
+                    * amount still greater than the combined balances of the group.
+                    CHECK.AMT = YAMT *-1    ;* reverse the sign for our check.
+                END
+
+                IF CHECK.AMT > GROUP.BAL THEN
+                    * We definitely need an override. There may be no SB Group in operation
+                    * Decide which message comes out - GROUP for a SB account otherwise the old
+                    *
+                    * GROUP.ID will be null if no SB group in operation.
+
+                    IF GROUP.ID NE "" THEN
+                        AFFECTED.GROUP.BAL = GROUP.BAL
+                        * produce the new override
+                        TEXT = "SB.GROUP.UNAUTH.OD"
+                        TEXT<1,2> = YR.ACCOUNT(AC.CURRENCY):VM:GROUP.BAL:VM:GROUP.ID:VM:YACCNO
+                        TEXT<1,3> = YR.ACCOUNT(AC.CURRENCY)
+                        TEXT<1,4> = ABS(YCOMP.BAL)
+                        TEXT<1,5> = YACCNO    ;* Account number
+                        TEXT<1,6> = YR.ACCOUNT(AC.CUSTOMER)
+
+                    END ELSE
+                        AFFECTED.BAL = YCOMP.BAL
+                        * generate the normal override as before
+                        TEXT = "ACCT.UNAUTH.OD"
+                        TEXT<1,2> = YR.ACCOUNT(AC.CURRENCY):VM:ABS(YCOMP.BAL): VM : YACCNO
+                        TEXT<1,3> = YR.ACCOUNT(AC.CURRENCY)
+                        TEXT<1,4> = ABS(YCOMP.BAL)
+                        TEXT<1,5> = YACCNO    ;* Account number
+                        TEXT<1,6> = YR.ACCOUNT(AC.CUSTOMER)
+
+
+                    END ;* of Shared balance changes
+
+                    * specific changes Start, both overrides
+                    * will have this section in common.
+                    * Build Limit Id field.
+                    LIMIT.ID.PART1 = TEXT<1,6>
+                    LIMIT.ID.PART2 = FMT(FIELD(YR.ACCOUNT(AC.LIMIT.REF),".",1),"R%7")
+                    LIMIT.ID.PART3 = FIELD(YR.ACCOUNT(AC.LIMIT.REF),".",2)
+
+                    LIMIT.ID = ""
+                    IF NUM(YR.ACCOUNT(AC.LIMIT.REF)) AND YR.ACCOUNT(AC.LIMIT.REF) NE "" THEN
+                        LIMIT.ID = LIMIT.ID.PART1 : "." : LIMIT.ID.PART2 : "." : LIMIT.ID.PART3
+                    END
+
+                    * Build POSTING.RESTRICT Id
+                    PR.ID.TEST1 = YR.ACCOUNT(AC.POSTING.RESTRICT)
+
+                    custId = TEXT<1,6>
+                    custPostingRestriction = ''
+                    * gettting the posting restriction from the customer by calling .getPostingRestriction api.
+                    CALL CustomerService.getPostingRestriction(custId, custPostingRestriction)
+                    PR.ID.TEST2 = custPostingRestriction<PostingRestriction.restriction>
+
+                    * Initally assign POSTING.RESTRICT.ID from ACCOUNT record.
+                    * If this is not setup assign the POSTING.RESTRICT.ID from the CUSTOMER record.
+                    PR.ID = PR.ID.TEST1
+                    IF PR.ID = "" THEN
+                        PR.ID = PR.ID.TEST2
+                    END
+
+                    TEXT<1,7> = ENTRY.REC<AC.STE.TRANSACTION.CODE>        ;* Transaction Code
+                    TEXT<1,8> = LIMIT.ID      ;* Limit Id
+                    TEXT<1,9> = PR.ID         ;* Posting Restrict Id
+                END
+            END
+        END
+    END
+
+    IF TEXT THEN
+        ERROR.CODE<4,-1> = LOWER(TEXT)
+        TEXT = ''
+    END
+    RETURN
+*** </region>
+
+    END
+

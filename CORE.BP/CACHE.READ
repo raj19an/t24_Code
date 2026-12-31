@@ -1,0 +1,239 @@
+*-----------------------------------------------------------------------------
+* <Rating>-126</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE CACHE.READ(C.FILENAME,C.ID,RECORD,ER)
+*--------------------------------------------------------------------------
+* This routine is used to access frequently used but by their nature
+* static records in the database. The cache of these records is maintained
+* for a period of time - default 60seconds. Hence if a record is accessed
+* and it's cached record is older than 60seconds then it is read from disk.
+* It can also stored list of file IDs.
+*
+* FILENAME = Name of file - without the mnemonic (so just F.CUSTOMER for example)
+* ID       = The key or 'SelectIDs' for a list of IDs in the file
+* RECORD   = Data returned
+* ER       = RECORD NOT FOUND for example
+*
+* To support GIT I've added SSelectIDs and SSelectARs - to sort and sort by
+* ascending right justified. This means we get rid of the GIT cache.
+*
+*--------------------------------------------------------------------------
+* Modifications:
+* -------------
+*
+* 20/04/04 - BG_100006017
+*            The array STATIC.DATA is initialised to NULL
+*
+* 06/07/04 - BG_100006927
+*            1. Core Code Review Changes. In multi-company, it was not
+*            storing COMPANY.ID in STATIC.DETAILS variable.
+*            2. Don't expire the cache when running under batch
+*            Allow SSelects and by 'AR' - to support GIT
+*            3. Initialising ER and ETEXT to NULL
+*
+* 08/07/04 - BG_100006928
+*            Changes done to solve the REMOVE pointer problem
+*
+* 19/07/04 - BG_100006900
+*            1. Don't expire the cache when running under batch
+*            2. Allow SSelects and by 'AR' - to support GIT
+*            3. Parameterise expiry time of cache. Use CATALOG field in SPF -
+*            change to CACHE.EXPIRY. Never expire when Running Under Batch.
+*            4. Drop F. or Fxxx. if passed in file name
+*
+* 03/12/04 - BG_100007844
+*            Bug fix in calling EB.READLIST when trying to do SSELECT BY AR.
+*
+* 24/04/05 - CI_10029548
+*            check FINANCIAL.COM (lead company) not ID.COMPANY to decide wether to re select
+*
+* 04/02/08 - CI_10053555
+*            Temporary change to avoid STATIC.INDEX array from getting corrupted.
+*
+* 24/10/08  -BG_100020625
+*            Select Cache need to be isolated from Read cache
+*            New common variable SELECT.DETAILS,SELECT.DATA,SELECT.INDEX are introduced
+*            to store the Select Cache Details
+*            Ref:SAR-2008-08-29-0004
+*
+* 19/11/09 - BG_100025820/BG_100026048
+*            Cache maintanence with TAFC functions.
+*            TAFC functions are availabe from TAFC_PB200908
+*            REF:SAR-2009-11-20-0006
+*
+* 25/08/10 - Task:79873 / Defect:79844
+*            TIME.STAMP common variable should be replaced by the local variable CURRENT.TIME.
+*
+*-------------------------------------------------------------------------
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_STATIC.CACHE.COMMON
+    $INSERT I_F.SPF
+    $INSERT I_F.COMPANY
+    INCLUDE JBC.h
+*--------------------------------------------------------------------------
+
+    GOSUB INITIALISATION
+
+    IF CACHE.EXPIRY EQ 0 THEN ;* Don't load cache
+        GOSUB LOAD.RECORD     ;* Get Record contents
+    END ELSE
+        GOSUB SEARCH.CACHE    ;* Search it in cache
+    END
+
+    IF RECORD = '### Record not Found ###' THEN   ;* Flag denotes missing record
+        RECORD = ''
+        ER = 'RECORD NOT FOUND'         ;* Standard error message
+    END
+
+    GOSUB ADD.TEC.INFO        ;* Inform the TEC and do an analysis on Monitor
+
+    RETURN
+*--------------------------------------------------------------------------
+
+INITIALISATION:
+*
+
+    ER = ''
+    ETEXT = ''
+*
+    C.FILENAME = C.FILENAME   ;* For remove purpose
+    REMOVE FILENAME FROM C.FILENAME SETTING DPOS  ;* Just take the first value
+
+    C.ID = C.ID     ;* For remove purpose
+    REMOVE ID FROM C.ID SETTING DPOS    ;* In case someone send data with delimiters
+
+    SELECT.CACHE = INDEX(C.ID,'Select',1)         ;* Check if it is a select cache
+
+    IF SELECT.CACHE THEN      ;* Select cache need to be checked
+        s_bucketname = "SelectCache"    ;* Set Bucket name for Select cache
+    END ELSE
+        s_bucketname = "StaticCache"    ;* Set Bucket name for Static cache
+    END
+
+    s_bucketname = s_bucketname:"_":FILENAME      ;* Cache maintained at file levels
+
+    IF STATIC.INDEX = 0 THEN  ;* First time or someone has reset it at the end of a job
+        STATIC.INDEX = ''     ;* initialise index for Read and Select Cache
+        CACHE.STATS = ''      ;* Stores Cache Hit ,Cache Miss and Cache refresh times
+        CALL System.clearStaticCache    ;* Clear Static cache alone
+    END
+
+    CACHE.EXPIRY = R.SPF.SYSTEM<SPF.CACHE.EXPIRY> ;*The expiry time set  : 0 - dont use cache , null dont expire cache others - set a time limit
+    IF RUNNING.UNDER.BATCH THEN         ;*No Cache Expiry
+        CACHE.EXPIRY = ''     ;*Set the variable to null so that cache is not expired
+    END
+
+    RETURN
+*--------------------------------------------------------------------------
+SEARCH.CACHE:
+* Scan the cache index for the file and id - if you can't find it then read
+* the record and load the cache.
+*
+    CACHEIDX = ID   ;* Use the Key passed
+
+    CALL System.getCache(s_bucketname,CACHEIDX,CacheExist)
+
+    IF CacheExist THEN        ;* when cache exist
+        RECORD = CacheExist   ;* Set RECORD from CacheExist
+        COMPANYID = RECORD<1> ;* Get the company Id from cache details  I would have loaded it while storing
+        DEL RECORD<1>         ;* Delete Company Id details from record before returning it
+        IF CACHE.EXPIRY NE  '' THEN     ;* When cache need to be expired within some time
+            CACHE.TIME = RECORD<1>      ;*Get the time when the cache was loaded
+            DEL RECORD<1>     ;* Delete Last accessed time details
+            IF (TIME() GT CACHE.TIME + CACHE.EXPIRY) OR (CACHE.TIME GT TIME()) THEN     ;*The cache has expired or flipped passed midnight
+                CACHE.STATS<2> +=1      ;* Refresh the cache
+                CALL System.deleteCache(s_bucketname,CACHEIDX,CACHE.DELETED)
+                CacheExist = ''         ;*Set the cache exists value as null so that we reload it
+            END
+        END
+    END
+
+    BEGIN CASE
+        CASE NOT(CacheExist)      ;* So not found in file loaded bucket
+            GOSUB LOAD.CACHE      ;* Go read and load the cache
+            CACHE.STATS<1> +=1    ;* Miss Every Miss is costly....Missing a penalty in the final
+        CASE COMPANYID AND COMPANYID # R.COMPANY(EB.COM.FINANCIAL.COM)    ;* Company was changed (don't bother for F.s)
+            GOSUB LOAD.CACHE      ;* This is a record being read for a new company so load the cache
+        CASE OTHERWISE
+            CACHE.STATS<3> +=1    ;* Hit What a pleasure we have at last qualified for the WC
+    END CASE
+
+    RETURN
+*---------------------------------------------------------------------------
+LOAD.CACHE:
+* Couldn't find record in cache - read it from disk and load it into cache
+*
+
+    GOSUB LOAD.RECORD         ;* Read record contents from disk
+
+    IF CACHE.EXPIRY NE '' THEN          ;* No cache expiry so no need to check time
+        *TIME.STAMP common variable has been replaced by the local variable CURRENT.TIME.
+        CURRENT.TIME = TIME()   ;*The Current time
+        RECORD = CURRENT.TIME:FM:RECORD   ;* Store the time along with record
+    END
+
+* Get Company Id for loading the cache details of Static cache /Select cache
+    IF FN.FILENAME['.',1,1] = 'F' THEN  ;* Installation level file
+        COMPANY.ID = ''       ;* Don't store company
+    END ELSE
+        COMPANY.ID = R.COMPANY(EB.COM.FINANCIAL.COM)        ;* We need this in case the company changes especially if they only pass F.filename
+    END
+
+    RECORD = COMPANY.ID:FM:RECORD       ;* Store Company Id along with record (Again company could be null)
+
+    CALL System.putCache(s_bucketname,CACHEIDX,RECORD,RECORD.LOADED)  ;* Load the Record in to Filename bucket(SelectCache_F.USER)
+    STATIC.INDEX += RECORD.LOADED        ;* Increment Static Index
+    DEL RECORD<1>   ;*Delete Company Id details from record before returning it
+    IF CACHE.EXPIRY NE  '' THEN         ;* Cache expiry time is defined
+        DEL RECORD<1>         ;*Delete the time stamp also from the record before returning it
+    END
+
+    RETURN
+*--------------------------------------------------------------------------
+
+*** <region name= LOAD.RECORD>
+LOAD.RECORD:
+*** <desc>Load record contents from disk</desc>
+
+    FN.FILENAME = FILENAME
+    CALL OPF(FN.FILENAME,F.FILENAME)    ;* Get file variable ready for a read
+
+    BEGIN CASE
+        CASE ID = 'SelectIDs'     ;* List of keys rather than a record
+            CALL EB.READLIST('SELECT ':FN.FILENAME,RECORD,'','','')       ;* Return list
+        CASE ID = 'SSelectIDs'    ;* Sorted list
+            CALL EB.READLIST('SSELECT ':FN.FILENAME,RECORD,'','','')      ;* Return list
+        CASE ID = 'SSelectARs'    ;* Sorted ascending right justified
+            CALL EB.READLIST('SSELECT ':FN.FILENAME:' BY AR',RECORD,'','','')       ;* Return list
+        CASE OTHERWISE
+            CALL F.READ(FN.FILENAME,ID,RECORD,F.FILENAME,ER)    ;* Read from another cache
+    END CASE
+
+
+    IF ER THEN      ;* record not found
+        RECORD = '### Record not Found ###'       ;* So we know for the next read
+    END
+
+    RETURN
+*** </region>
+*-------------------------------------------------------------------------------
+
+*** <region name= ADD.TEC.INFO>
+ADD.TEC.INFO:
+***<desc> Inform TEC to do analyse the Cache status
+*** whenever bucket size goes beyond 20
+***</desc>
+
+    TEC.KEY = CACHEIDX        ;* Filename which need to be reported
+    BUCKET.SIZE = CacheStats(s_bucketname,CACHE_NB_ITEMS)       ;* Get no of records loaded in Bucket
+    IF BUCKET.SIZE > 20 THEN  ;* Check if bucket size goes beyond 20
+        CALL TEC.RECORD.ACTIVITY("CACHE.STATS",TEC.KEY,s_bucketname,BUCKET.SIZE)          ;* Analyse the Bucketsize in Tec
+        CALL TEC.RECORD.ACTIVITY("CACHE.MISS",TEC.KEY,s_bucketname,CACHE.STATS<1>)     ;* Analyse the CACHE.MISS in Tec
+        CALL TEC.RECORD.ACTIVITY("CACHE.HIT",TEC.KEY,s_bucketname,CACHE.STATS<3>)      ;* Analyse the CACHE.HIT in Tec
+    END
+
+    RETURN
+*** </region>
+
+    END

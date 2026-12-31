@@ -1,0 +1,807 @@
+* Version 29 25/10/00  GLOBUS Release No. G11.0.00 29/06/00
+*-----------------------------------------------------------------------------
+* <Rating>-476</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE MM.ISSUE.CLAIMS.ADV(DATA.ARRAY,
+    EOD,
+    PAYMENT.ACCOUNTING,
+    ACCBALANCE.REC,
+    SCHED.PAST.REC,
+    ERR.MESS,
+    TIME.DATE,
+    R.MONEY,
+    CAT.CODE,
+    CHANGES.ARRAY,
+    ADDREC.2,
+    ORIGINAL.INT.AMT)
+*
+* 17/08/94 - GB9400954
+*            Handoff the contract record and the Local reference field
+*
+*
+* 15/09/00 - GB0002097
+*            Modification to call to Application Handoff to produce MT320
+*            S.W.I.FT Messages in the new format instead of MT324's.
+*
+* 10/03/02 - GLOBUS_EN_10000715
+*            Message for activity 1020 produces for MM rollover put into
+*            Repair.
+*
+* 30/03/02 - CI-10001449
+*            Contract still in CUR status and the interest amount is not
+*            being set to zero though the contract is liquidated online
+*
+* 31/10/02 - GLOBUS_CI_10004488
+*            OVERRIDE MESSAGES ARE MISSING AFTER EOD.
+*
+* 31/01/03 - CI_10006740
+*            generate MT330 for early liquidation of CALL/NOTICE
+*
+* 14/10/03 - CI_10013520
+*          - R.MONEY is checked instead of R.NEW
+*
+* 08/12/03 - CI_10015629
+*          - MT350 interest liq advice going to repair status
+*
+* 10/06/05 - EN_10002563
+*          - Maturity Advice MT320 generation for Fixed Contracts.
+*
+* 27/06/08 - CI_10056354
+*            320 messages  not generated for back dated contracts when
+*            authorized through ONLINE SERVICES
+*
+* 15/12/08 - BG_100021300
+*            Unable to Authorise MM contract during NS
+*
+*************************************************************************
+*** Prepare record for delivery handoff.                              ***
+***                   M.YOXALL    11/2/85                             ***
+*************************************************************************
+*
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+*
+    $INSERT I_F.SPF ;* for using COB.MODE variable from SPF record
+    $INSERT I_F.DATES
+    $INSERT I_F.MM.MONEY.MARKET
+*
+* WHEN FORECASTING INTEREST WE MUST STORE AND RESTORE THE ORIGINAL
+* AMOUNT BEFORE WRITING THE MAIN DEAL.
+* THEREFORE THE ORIGINAL AMOUNT HAS BEEN PASSED AS A NEW ARGUMENT.
+*
+* WHEN ADVICE IS SENT VIA PAYMENT OR RECEIPT ENTRY THE DELIVERY STAMP
+* MUST BE WRITTEN TO THE PAYMENT RECEIPT FILE.
+*
+    $INSERT I_F.MM.PAYMENT.ENTRY
+    $INSERT I_F.MM.RECEIPT.ENTRY
+*
+
+*
+    $INSERT I_F.LMM.HISTORY.LIST
+*
+    NS.CONTRACT.ID = ''
+    NS.CONTRACT.CHECK = 0
+    COB.MODE = R.SPF.SYSTEM<SPF.OP.MODE> EQ "B"   ;* assigning value to the COB.MODE variable from SPF record
+    GOSUB GENERAL.SETUP:
+    IF V$ERROR THEN
+        RETURN
+    END
+*
+*************************************************************************
+*** Main loop.                                                        ***
+*************************************************************************
+*
+
+    LOOP UNTIL DATA.ARRAY<1,NEXT.ADVICE>="" OR V$ERROR DO
+        CONTRACT.NO = DATA.ARRAY<1,NEXT.ADVICE>
+        ACTIVITY.CODE = DATA.ARRAY<2,NEXT.ADVICE>[1,4]
+        CUST.PART.CODE = DATA.ARRAY<3,NEXT.ADVICE>
+        ALONE.MERGE = DATA.ARRAY<4,NEXT.ADVICE>
+        NARRATIVE = DATA.ARRAY<5>       ;* Narrative always the same
+        FILENAME = DATA.ARRAY<6,NEXT.ADVICE>
+        ERR.MSG = ""
+        V$ERROR = FALSE
+        TIME.DATE = ""
+
+        GOSUB PREPARE.RECORDS.FOR.ADE:
+
+        IF NOT(V$ERROR) THEN
+            IF ERR.MSG THEN
+                GOSUB REPORT.ERRORS:
+            END ELSE
+                GOSUB WRITE.DELIVERY.ACKNOWLEDGEMENT:
+                GOSUB WRITE.HISTORY.LIST:
+            END
+        END
+        NEXT.ADVICE+=1
+    REPEAT
+*
+    RETURN          ;*TO CALLING PROGRAM
+*
+*************************************************************************
+*** Prepare records.                                                  ***
+*************************************************************************
+PREPARE.RECORDS.FOR.ADE:
+
+*
+* We no longer need to fudge the Contract record as change details are
+* now always passed in the ADDNAL record - BD8700094 has been removed.
+*
+*** FORMAT ADDITIONAL RECORD ***
+*
+    CALL MM.FMT.ADDNAL.REC(CONTRACT.NO,
+    R.MONEY,
+    V$ERROR,
+    ACTIVITY.CODE,
+    R.ADDITIONAL,
+    PAYMENT.ACCOUNTING,
+    EOD,CAT.CODE)
+*
+    IF V$ERROR THEN
+*
+        RETURN
+    END
+*
+*
+
+*** Field 17 is used for narrative and for special interest types for
+*** swift. As we can only have 6 lines in this field we may loose
+*** some comments.
+    CONVERT SM TO VM IN NARRATIVE
+    IF NARRATIVE THEN
+        R.ADDITIONAL<17,-1>=NARRATIVE
+* Swift
+        IF COUNT(R.ADDITIONAL<17>,VM) > 5 THEN
+            DUMMY.ADDITIONAL=R.ADDITIONAL<17>
+            R.ADDITIONAL<17>=""
+            FOR I = 1 TO 6
+                R.ADDITIONAL<17,I>=DUMMY.ADDITIONAL<1,I>
+            NEXT I
+        END
+* Print
+        R.ADDITIONAL<61>=NARRATIVE
+    END
+    GOSUB EARLY.LIQUIDATION.320.0R.330:
+    GOSUB GET.MAP.KEY:
+    MESSAGE.TYPE=FIELD(MAP.KEY,'.',1)
+    SEND.MESSAGE=1
+    IF MESSAGE.TYPE='210' THEN
+        CURRENCY=R.MONEY<2> ; CUSTOMER=R.ADDITIONAL<2> ; AMOUNT=R.ADDITIONAL<80>
+        CALL VERIFY.MESSAGE(MESSAGE.TYPE,CURRENCY,CUSTOMER,AMOUNT,SEND.MESSAGE)
+    END
+    IF NOT(EOD) THEN
+        IF SEND.MESSAGE THEN PRINT EPOS:FMT("    SENDING ADVICE ":MAP.KEY,"72R"):
+    END
+
+*    The interest amount was blanked out under some circumstances eg floating
+*    rate contracts. Interest amount is now always passed - Format Print now
+*    has to decide whether to print it or not.
+
+** If accbal rec then this routine has been called @eod
+    IF ACCBALANCE.REC THEN
+        GOSUB ACCBALANCE.REC.EOD
+    END ELSE
+        GOSUB NOT.ACCBALANCE.REC
+    END
+
+*
+    RETURN
+******************
+ACCBALANCE.REC.EOD:
+******************
+
+    IF MAP.KEY="320.MM.1070" OR MAP.KEY="320.MM.1071" OR MAP.KEY = "210.MM.1" OR MAP.KEY = "320.MM.1020" OR MAP.KEY = "350.MM.1090" THEN    ;* CI_10000715 S/E ;* CI_10015629 S/E
+        DELIV.REC2 = R.MONEY
+        IF SEND.MESSAGE THEN
+*-----------------------------
+* The following call to SC.FORMAT.CCY.AMT has been incorporated to format the
+* digits after the decimal according to the deal currency
+*------------------------------
+
+            TOT.INTEREST.AMT.TEMP = R.MONEY< MM.TOT.INTEREST.AMT >
+            CALL SC.FORMAT.CCY.AMT(R.MONEY<MM.INT.CCY>, TOT.INTEREST.AMT.TEMP )
+            R.MONEY< MM.TOT.INTEREST.AMT > = TOT.INTEREST.AMT.TEMP
+            REC4 = RAISE(R.MONEY<MM.LOCAL.REF>)
+*---------
+
+            CALL APPLICATION.HANDOFF(R.MSG,
+            R.MONEY,
+            R.ADDITIONAL,
+            REC4,"","","","","",
+            MAP.KEY,
+            TIME.DATE,
+            ERR.MSG)
+
+            IF ACTIVITY.CODE=1040 THEN
+                GOSUB CHECK.TIME.DATE
+
+                CALL APPLICATION.HANDOFF(R.MSG,
+                R.MONEY,
+                R.ADDITIONAL,
+                REC4,"","","","","",
+                "320.MM.1040",
+                TIME.DATE,
+                ERR.MSG)
+            END
+
+            IF ACTIVITY.CODE=1050 THEN
+                GOSUB CHECK.TIME.DATE
+                CALL APPLICATION.HANDOFF(R.MSG,
+                R.MONEY,
+                R.ADDITIONAL,
+                REC4,"","","","","",
+                "320.MM.1050",
+                TIME.DATE,
+                ERR.MSG)
+            END
+
+        END ELSE
+            TIME.DATE='NOT SENT' ; ERR.MSG=''
+        END
+*
+    END ELSE
+        DELIV.REC2 = ACCBALANCE.REC
+*
+        IF SEND.MESSAGE THEN
+            CALL APPLICATION.HANDOFF(R.MSG,
+            ACCBALANCE.REC,
+            SCHED.PAST.REC,
+            R.ADDITIONAL,
+            "","","","","",
+            MAP.KEY,
+            TIME.DATE,
+            ERR.MSG)
+
+            IF ACTIVITY.CODE=1040 THEN
+                GOSUB CHECK.TIME.DATE
+                CALL APPLICATION.HANDOFF(R.MSG,
+                ACCBALANCE.REC,
+                SCHED.PAST.REC,
+                R.ADDITIONAL,
+                "","","","","",
+                "320.MM.1040",
+                TIME.DATE,
+                ERR.MSG)
+            END
+
+            IF ACTIVITY.CODE=1050 THEN
+                GOSUB CHECK.TIME.DATE
+                CALL APPLICATION.HANDOFF(R.MSG,
+                ACCBALANCE.REC,
+                SCHED.PAST.REC,
+                R.ADDITIONAL,
+                "","","","","",
+                "320.MM.1050",
+                TIME.DATE,
+                ERR.MSG)
+            END
+
+        END ELSE
+            TIME.DATE='NOT SENT' ; ERR.MSG=''
+        END
+*
+    END
+    ERR.MESS=ERR.MSG          ;* For MM.OBTAIN.CLAIMS.ADV
+*
+    RETURN
+*
+*****************
+NOT.ACCBALANCE.REC:
+*****************
+
+    DELIV.REC2 = R.MONEY
+*
+    IF SEND.MESSAGE THEN
+
+*-----------------------------
+* The following call to SC.FORMAT.CCY.AMT has been incorporated to format the
+* digits after the decimal according to the deal currency
+*------------------------------
+
+        TOT.INTEREST.AMT.TEMP = R.MONEY< MM.TOT.INTEREST.AMT >
+        IF APPLICATION = 'MM.RECEIPT.ENTRY' THEN
+            IF ACTIVITY.CODE = '1020' THEN
+*
+                TOT.INTEREST.AMT.TEMP -= R.NEW(MM.RE.INTEREST.RECEIVED)
+*
+            END
+        END
+        CALL SC.FORMAT.CCY.AMT(R.MONEY<MM.INT.CCY>, TOT.INTEREST.AMT.TEMP )
+        R.MONEY< MM.TOT.INTEREST.AMT > = TOT.INTEREST.AMT.TEMP
+*--------------
+        IF ACTIVITY.CODE NE '1050' AND ACTIVITY.CODE NE '1040' THEN
+            IF DAYS.CALL.NOTICE THEN
+                R.MONEY.TMP = R.MONEY
+                R.MONEY.TMP<MM.MATURITY.DATE> = DAYS.CALL.NOTICE
+                R.REC2 = R.MONEY.TMP
+            END ELSE
+                R.REC2 = R.MONEY
+            END
+
+            CALL APPLICATION.HANDOFF(R.MSG,
+            R.REC2,
+            R.ADDITIONAL,
+            "","","","","","",
+            MAP.KEY,
+            TIME.DATE,
+            ERR.MESS)
+        END
+        IF ACTIVITY.CODE=1040 THEN
+            GOSUB CHECK.TIME.DATE
+            CALL APPLICATION.HANDOFF(R.MSG,
+            R.MONEY,
+            R.ADDITIONAL,
+            "","","","","","",
+            "320.MM.1040",
+            TIME.DATE,
+            ERR.MESS)
+        END
+        GOSUB CHECK.ACTIVITY.CODE.1050
+
+    END ELSE
+        TIME.DATE='NOT SENT' ; ERR.MSG=''
+    END
+*
+    RETURN
+*
+**************************
+CHECK.ACTIVITY.CODE.1050:
+**************************
+
+    IF ACTIVITY.CODE=1050 THEN
+        GOSUB CHECK.TIME.DATE
+*Replace  fixed 320.MM.1050 with SEND.MAP(320.MM.1050 OR 330.MM.1050)
+        IF DAYS.CALL.NOTICE THEN
+            R.MONEY.TMP = R.MONEY
+            R.MONEY.TMP<MM.MATURITY.DATE> = DAYS.CALL.NOTICE
+            R.REC2 = R.MONEY.TMP
+        END ELSE
+            R.REC2 = R.MONEY
+        END
+        CALL APPLICATION.HANDOFF(R.MSG,
+        R.REC2,
+        R.ADDITIONAL,
+        "","","","","","",
+        SEND.MAP,
+        TIME.DATE,
+        ERR.MESS)
+    END
+*
+    RETURN
+*
+****************
+CHECK.TIME.DATE:
+****************
+
+    IF TIME.DATE NE '' THEN
+        GOSUB WRITE.DELIVERY.ACKNOWLEDGEMENT
+        TIME.DATE = ''
+    END
+
+    RETURN
+*
+*************************************************************************
+* Find NOTICE PERIOD FOR CALL/NOTICE
+*************************************************************************
+EARLY.LIQUIDATION.320.0R.330:
+
+    CURR.NO = R.MONEY<MM.CURR.NO>
+    HIST.NO = CURR.NO - 1
+* Find out the lastest CALL/NOTICE period for 38A
+    DAYS.CALL.NOTICE = ""
+
+    IF HIST.NO > 0 THEN
+        VERSION.NO = 0
+        MATURITY.DATE = ""
+        LOOP
+            CALL DBR("MM.MONEY.MARKET$HIS":FM:MM.MATURITY.DATE,CONTRACT.NO : ";" : VERSION.NO,MATURITY.DATE)
+            IF LEN(MATURITY.DATE) < 8 THEN
+                DAYS.CALL.NOTICE = MATURITY.DATE
+            END
+            VERSION.NO = VERSION.NO + 1
+        WHILE VERSION.NO < CURR.NO
+        REPEAT
+    END
+
+    IF LEN(R.MONEY<MM.MATURITY.DATE>) < 8 THEN
+        DAYS.CALL.NOTICE = R.MONEY<MM.MATURITY.DATE>
+    END
+
+    IF DAYS.CALL.NOTICE THEN
+        SEND.MAP = "330.MM.1050"
+    END ELSE
+        SEND.MAP = "320.MM.1050"
+    END
+    RETURN
+
+*************************************************************************
+*** Report errors.
+*** The only error that can be returned by handoff is if the map key  ***
+*** or all the 9 passed records are blank. Any other error will be    ***
+*** highlighted in the repair queue when mapped etc...                ***
+*************************************************************************
+REPORT.ERRORS:
+    ERROR.KEY=CONTRACT.NO
+    ERROR.MESSAGE=ERR.MSG:" ":ERROR.KEY
+    GOSUB FATAL.ERROR:
+    RETURN
+*************************************************************************
+*** If we are reversing then write activity/time date stamp on history **
+*** record, else update live record.                                  ***
+*************************************************************************
+WRITE.DELIVERY.ACKNOWLEDGEMENT:
+    IF ACTIVITY.CODE[1,3]=103 THEN
+        GOSUB UPDATE.HISTORY:
+    END ELSE
+*
+* WHEN ADVICE SENT VIA PAYMENT OR RECEIPT ENRTY THE DELIVERY STAMP
+* SHOULD BE WRITTEN TO THE PAYMENT OR RECEIPT FILE.
+*
+        BEGIN CASE
+        CASE APPLICATION = "MM.PAYMENT.ENTRY" ;
+            IF R.NEW(MM.PA.RECORD.STATUS) = "REVE" THEN
+                GOSUB UPDATE.HISTORY.PAYMENT:
+            END ELSE
+                GOSUB UPDATE.LIVE.PAYMENT:
+            END
+*
+        CASE APPLICATION = "MM.RECEIPT.ENTRY" ;
+*
+            IF R.NEW(MM.RE.RECORD.STATUS) = "REVE" THEN
+                GOSUB UPDATE.HISTORY.RECEIPT:
+            END ELSE
+                GOSUB UPDATE.LIVE.RECEIPT:
+            END
+*
+        CASE 1 ;
+*
+* WHEN A FORECASTED INTEREST AMOUNT IS PASSED WE MUST RESTORE THE
+* ORIGINAL VALUE BEFORE UPDATING THE DEAL.
+*
+            R.MONEY<MM.TOT.INTEREST.AMT> = ORIGINAL.INT.AMT
+*
+*
+            R.MONEY<MM.ACTIVITY.CODE,-1> = ACTIVITY.CODE
+            R.MONEY<MM.ADVICE.SENT,-1> = TIME.DATE
+* the RUNNING.UNDER.BATCH variable is replaced by COB.MODE to ensure that, this variable is set
+* only when COB is (running) active
+* NS.CONTRACT.CHECK is set to '1' when contract is inputted in Non Stop processing.
+
+            NS.CONTRACT.ID = CONTRACT.NO
+            CALL NS.CONTRACT.CHECK(NS.CONTRACT.ID, NS.CONTRACT.CHECK)
+
+            IF NOT(COB.MODE) OR NS.CONTRACT.CHECK THEN
+                CALL F.WRITE ("F.MM.MONEY.MARKET",CONTRACT.NO,R.MONEY)
+            END ELSE
+                V = MM.AUDIT.DATE.TIME
+                DIM DIM.CURRENT.CONTRACT(V)
+                MAT DIM.CURRENT.CONTRACT = ""
+                MATPARSE DIM.CURRENT.CONTRACT FROM R.MONEY,CHARX(254)
+                FILE.NAMES = ""
+                FILE.NAMES<1,-1> = "F.MM.MONEY.MARKET"
+                FILE.NAMES<1,-1> = "F.MM.MONEY.MARKET$NAU"
+                FILE.NAMES<1,-1> = "F.MM.MONEY.MARKET$HIS"
+*
+                CALL MM.AUTH.RECORD.WRITE(FILE.NAMES,MAT DIM.CURRENT.CONTRACT)
+                GOSUB FORM.R.MONEY.ARRAY
+            END
+        END CASE
+*
+    END
+*
+    RETURN
+*
+*******************
+FORM.R.MONEY.ARRAY:
+*******************
+
+    FOR FIELD.NO = 1 TO V
+        R.MONEY <FIELD.NO> = DIM.CURRENT.CONTRACT (FIELD.NO)
+    NEXT FIELD.NO
+*
+    RETURN
+*
+***********************
+*
+*===================
+UPDATE.LIVE.PAYMENT:
+*===================
+*
+    F.MM.PAYMENT.ENTRY = ""
+    CALL OPF ("F.MM.PAYMENT.ENTRY" , F.MM.PAYMENT.ENTRY)
+*
+    R.PAYMENT.ENTRY = ""
+*
+    CALL F.READ ("F.MM.PAYMENT.ENTRY",
+    CONTRACT.NO : "00",
+    R.PAYMENT.ENTRY,
+    F.MM.PAYMENT.ENTRY,
+    "")
+*
+    IF R.PAYMENT.ENTRY THEN
+        R.PAYMENT.ENTRY <MM.PA.ACTIVITY,-1> = ACTIVITY.CODE
+        R.PAYMENT.ENTRY <MM.PA.TIME.DATE.STAMP,-1> = TIME.DATE
+*
+        CALL F.WRITE("F.MM.PAYMENT.ENTRY",CONTRACT.NO:"00",R.PAYMENT.ENTRY)
+*
+    END
+*
+    RETURN
+*
+*===================
+UPDATE.LIVE.RECEIPT:
+*===================
+*
+    F.MM.RECEIPT.ENTRY = ""
+    CALL OPF ("F.MM.RECEIPT.ENTRY" , F.MM.RECEIPT.ENTRY)
+*
+    R.RECEIPT.ENTRY = ""
+*
+    CALL F.READ ("F.MM.RECEIPT.ENTRY",
+    CONTRACT.NO : "00",
+    R.RECEIPT.ENTRY,
+    F.MM.RECEIPT.ENTRY,
+    "")
+*
+    IF R.RECEIPT.ENTRY THEN
+        R.RECEIPT.ENTRY <MM.RE.ACTIVITY,-1> = ACTIVITY.CODE
+        R.RECEIPT.ENTRY <MM.RE.TIME.DATE.STAMP,-1> = TIME.DATE
+*
+        CALL F.WRITE("F.MM.RECEIPT.ENTRY",CONTRACT.NO:"00",R.RECEIPT.ENTRY)
+*
+    END
+*
+    RETURN
+*
+*======================
+UPDATE.HISTORY.PAYMENT:
+*======================
+*
+    F.MM.PAYMENT.ENTRY$HIS = ""
+    CALL OPF ("F.MM.PAYMENT.ENTRY$HIS" , F.MM.PAYMENT.ENTRY$HIS)
+*
+    R.PAYMENT.ENTRY$HIS = ""
+*
+    CALL F.READ ("F.MM.PAYMENT.ENTRY$HIS",
+    CONTRACT.NO :"00" :";":R.NEW(MM.PA.CURR.NO),
+    R.PAYMENT.ENTRY$HIS,
+    F.MM.PAYMENT.ENTRY$HIS,
+    "")
+*
+    IF R.PAYMENT.ENTRY$HIS THEN
+        R.PAYMENT.ENTRY$HIS <MM.PA.ACTIVITY,-1> = ACTIVITY.CODE
+        R.PAYMENT.ENTRY$HIS <MM.PA.TIME.DATE.STAMP,-1> = TIME.DATE
+*
+        CALL F.WRITE("F.MM.PAYMENT.ENTRY$HIS",
+CONTRACT.NO: "00" :";":R.NEW(MM.PA.CURR.NO),
+        R.PAYMENT.ENTRY$HIS)
+*
+    END
+*
+    RETURN
+*
+*======================
+UPDATE.HISTORY.RECEIPT:
+*======================
+*
+    F.MM.RECEIPT.ENTRY$HIS = ""
+    CALL OPF ("F.MM.RECEIPT.ENTRY$HIS" , F.MM.RECEIPT.ENTRY$HIS)
+*
+    R.RECEIPT.ENTRY$HIS = ""
+*
+    CALL F.READ ("F.MM.RECEIPT.ENTRY$HIS",
+    CONTRACT.NO :"00" :";":R.NEW(MM.RE.CURR.NO),
+    R.RECEIPT.ENTRY$HIS,
+    F.MM.RECEIPT.ENTRY$HIS,
+    "")
+*
+    IF R.RECEIPT.ENTRY$HIS THEN
+        R.RECEIPT.ENTRY$HIS <MM.RE.ACTIVITY,-1> = ACTIVITY.CODE
+        R.RECEIPT.ENTRY$HIS <MM.RE.TIME.DATE.STAMP,-1> = TIME.DATE
+*
+        CALL F.WRITE("F.MM.RECEIPT.ENTRY$HIS",
+        CONTRACT.NO :"00" :";":R.NEW(MM.RE.CURR.NO),
+        R.RECEIPT.ENTRY$HIS)
+*
+    END
+*
+    RETURN
+*
+*
+*************************************************************************
+*** If we are reversing then the date time stamp is required on the   ***
+*** history record not live.                                          ***
+*************************************************************************
+UPDATE.HISTORY:
+    MM.HIS="F.MM.MONEY.MARKET$HIS"
+    F.MM.HIS=""
+    CALL OPF(MM.HIS,F.MM.HIS)
+    MM.HIS.ID=ID.NEW:";":R.MONEY<MM.CURR.NO>
+    CALL F.READ("F.MM.MONEY.MARKET$HIS",MM.HIS.ID,R.MM.HIS,F.MM.HIS,"")
+    IF R.MM.HIS="" THEN
+        R.MM.HIS=R.MONEY
+    END
+    R.MM.HIS<MM.ACTIVITY.CODE,-1>=ACTIVITY.CODE
+    R.MM.HIS<MM.ADVICE.SENT,-1>=TIME.DATE
+    CALL F.WRITE("F.MM.MONEY.MARKET$HIS",MM.HIS.ID,R.MM.HIS)
+    RETURN
+*************************************************************************
+*** History list.                                                     ***
+*************************************************************************
+WRITE.HISTORY.LIST:
+*
+    IO.ERR = ''
+    R.HISTORY = ""
+*
+    CALL F.READU('F.LMM.HISTORY.LIST',
+CONTRACT.NO: R.DATES(EB.DAT.TODAY),
+    R.HISTORY, F.HISTORY, IO.ERR, '')
+*
+    NO.OF.VALUES = ''
+    IF R.HISTORY<LD26.SEQUENCE.NO> NE '' THEN
+        NO.OF.VALUES = COUNT(R.HISTORY<LD26.SEQUENCE.NO>,VM) + 1
+    END
+    NO.OF.VALUES += 1
+    R.HISTORY<LD26.SEQUENCE.NO,NO.OF.VALUES> = '00'
+    R.HISTORY<LD26.CUSTOMER.CODE,NO.OF.VALUES>=CUST.PART.CODE
+    R.HISTORY<LD26.VALUE.DATE,NO.OF.VALUES>=R.DATES(EB.DAT.TODAY)
+    R.HISTORY<LD26.ACTION.CODE,NO.OF.VALUES> = CAT.CODE[3,3]:"009"
+    R.HISTORY<LD26.CURRENCY.CODE,NO.OF.VALUES> = ''
+    R.HISTORY<LD26.AMOUNT,NO.OF.VALUES> = ''
+    R.HISTORY<LD26.INTEREST.RATE,NO.OF.VALUES> = ''
+    R.HISTORY<LD26.ADVICE.CODE,NO.OF.VALUES> = ACTIVITY.CODE
+*
+* WHEN CALLING THRO PAYMENT OR RECEIPT ENTRY DETAILS MUST RELATE
+* TO THESE FILES.
+*
+    BEGIN CASE
+    CASE APPLICATION = "MM.PAYMENT.ENTRY" ;
+        Y.APP.FILE = "F.MM.PAYMENT.ENTRY"
+        Y.CONTRACT.NO = CONTRACT.NO:"00"
+        Y.CURR.NO = R.NEW(MM.PA.CURR.NO)
+    CASE APPLICATION = "MM.RECEIPT.ENTRY" ;
+        Y.APP.FILE = "F.MM.RECEIPT.ENTRY"
+        Y.CONTRACT.NO = CONTRACT.NO:"00"
+        Y.CURR.NO = R.NEW(MM.RE.CURR.NO)
+    CASE 1 ;
+        Y.APP.FILE = "F.MM.MONEY.MARKET"
+        Y.CONTRACT.NO = CONTRACT.NO
+        Y.CURR.NO = R.MONEY<MM.CURR.NO>
+    END CASE
+*
+    CALL OPF(Y.APP.FILE,"")
+*
+    R.HISTORY<LD26.FILE.NAME,NO.OF.VALUES> = Y.APP.FILE
+    R.HISTORY<LD26.FILE.KEY,NO.OF.VALUES> = Y.CONTRACT.NO
+    R.HISTORY<LD26.ALONE.MERGE,NO.OF.VALUES> = ALONE.MERGE
+    R.HISTORY<LD26.STATUS,NO.OF.VALUES> = ''
+    IF EOD = "EOD" THEN
+        R.HISTORY<LD26.AUTHOR,NO.OF.VALUES> = TNO:"_":OPERATOR
+    END ELSE
+        R.HISTORY<LD26.AUTHOR,NO.OF.VALUES> = R.MONEY<MM.AUTHORISER>
+    END
+    R.HISTORY<LD26.CURRENT.NO,NO.OF.VALUES> = Y.CURR.NO
+*
+*
+    CALL F.WRITE('F.LMM.HISTORY.LIST',
+CONTRACT.NO: R.DATES(EB.DAT.TODAY), R.HISTORY)
+*
+    RETURN
+*************************************************************************
+*** Get map key from activity code.                                   ***
+*************************************************************************
+GET.MAP.KEY:
+*
+*------------------------------------------------
+* MODIFICATION FOR PIF CB88-00916
+*      Map key is set for activity code 1040 delivery for maturity
+    BEGIN CASE
+    CASE ACTIVITY.CODE=1010 ; MAP.KEY="320.MM.1010"
+    CASE ACTIVITY.CODE=1011 ; MAP.KEY="330.MM.1011"
+    CASE ACTIVITY.CODE=1020 ; MAP.KEY="320.MM.1020"
+    CASE ACTIVITY.CODE=1021 ; MAP.KEY="330.MM.1021"
+    CASE ACTIVITY.CODE=1030 ; MAP.KEY="320.MM.1030"
+    CASE ACTIVITY.CODE=1031 ; MAP.KEY="330.MM.1031"
+    CASE ACTIVITY.CODE=1040 ; MAP.KEY="320.MM.1040"         ;* EN_10002563 - S/E
+*CI_10006740 S Replace MT324 with MT320/MT330
+*CASE ACTIVITY.CODE=1050 ; MAP.KEY="324.MM.1050"
+    CASE ACTIVITY.CODE=1050 ; MAP.KEY=SEND.MAP
+*CI_10006740 E
+    CASE ACTIVITY.CODE=1070 ; MAP.KEY="320.MM.1070"
+    CASE ACTIVITY.CODE = 1090 ; MAP.KEY = '350.MM.1090'
+    CASE ACTIVITY.CODE = 1091 ; MAP.KEY = '350.MM.1091'
+    CASE ACTIVITY.CODE = 210 ; MAP.KEY = '210.MM.1'
+*
+* SET MAPPING KEY FOR CAPITALISATION ADVICE 2051.
+*
+    CASE ACTIVITY.CODE = "2051" ; MAP.KEY = "390.MM.2051"
+*
+*
+    END CASE
+*************************************************************************
+****  Change '330' to '350' if necessary.                            ****
+*************************************************************************
+    IF MAP.KEY[1,3] = '330' THEN
+        IF CHANGES.ARRAY THEN
+            YI = "1"
+            GOSUB LOOP.CHANGES.ARRAY
+        END
+    END
+
+    RETURN
+*
+*******************
+LOOP.CHANGES.ARRAY:
+*******************
+
+    LOOP UNTIL CHANGES.ARRAY<YI> = '' DO
+        IF CHANGES.ARRAY<YI,1> = MM.LIQ.DEFER.INTEREST THEN
+            IF CHANGES.ARRAY<YI,3> = 'L' THEN
+                MAP.KEY[1,3] = '350'
+            END
+        END
+        YI += 1
+    REPEAT
+*
+    RETURN
+*
+*************************************************************************
+*** Get MSG.CTL rec.                                                  ***
+*************************************************************************
+GET.MSG.CTL:
+    R.MSG="" ; R.ADDITIONAL=""
+    DEL.LINK=R.MONEY<MM.DELIVERY.LINK>
+*
+    R.MSG = ""
+    CALL F.READ ("F.MESSAGE.CONTROL",
+    DEL.LINK,
+    R.MSG,
+    F.MSG,
+    "")
+*
+    IF NOT(R.MSG) THEN
+        ERROR.MESSAGE="FATAL - cant read ":F.MESSAGE.CONTROL:" with ":DEL.LINK
+        GOSUB FATAL.ERROR:
+        RETURN
+    END
+    RETURN
+*************************************************************************
+*** General setup .                                                   ***
+*************************************************************************
+GENERAL.SETUP:
+    TRUE=1 ; FALSE=NOT(TRUE)
+    V$ERROR=FALSE
+    EPOS=@(7,22):@(-4):@(7,22)
+    NEXT.ADVICE=1
+    CONTRACT.NO=""
+    MAP.KEY=""
+    TIME.DATE=""
+    ERR.MSG=""
+    F.HISTORY="" ; F.MONEY="" ; F.MSG="" ; F.FILENAME=""
+*
+    HISTORY.LIST="F.LMM.HISTORY.LIST"
+    F.MM.MONEY.MARKET="F.MM.MONEY.MARKET"
+    F.MESSAGE.CONTROL="F.MESSAGE.CONTROL"
+    CALL OPF(HISTORY.LIST,F.HISTORY)
+    CALL OPF(F.MM.MONEY.MARKET,F.MONEY)
+    CALL OPF(F.MESSAGE.CONTROL,F.MSG)
+
+    GOSUB GET.MSG.CTL:
+    RETURN
+*************************************************************************
+*** Log all errors to file.                                           ***
+*************************************************************************
+FATAL.ERROR:
+    IF NOT(EOD) THEN
+        TEXT = ERROR.MESSAGE
+        CALL REM
+    END ELSE
+        TEXT = ERROR.MESSAGE
+        CALL FATAL.ERROR("MM.ISSUE.CLAIMS.ADV")
+    END
+    V$ERROR=TRUE
+    RETURN
+
+
+****************************************************************************
+END

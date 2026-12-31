@@ -1,0 +1,416 @@
+*-----------------------------------------------------------------------------
+* <Rating>-97</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE OBC.STOCK.SWITCH.PURCH
+*-----------------------------------------------------------------------------
+** Simple SUBROUTINE template
+* @author dgearing@temenos.com
+* @stereotype subroutine
+* @package infra.eb
+*!
+*-----------------------------------------------------------------------------
+* Modification History:
+*
+* 19/04/07 - GLOBUS_EN_10003311
+*            New routine, extracted from order.by.cust.check.fields
+*            so that it can be called by service based processes
+*
+* 23/07/07 - EN_10003435 cgraf@temenos.com
+*            Block Orders - Include NET.OPN.ORD.VAL from SAM in valuation
+*            if OBC INC.OPEN.ORDERS is YES
+*
+* 31/08/07 - BG_100015077
+*            Field length excedes display capabilities
+*
+* 08/10/07 - EN_10003532
+*            Switch Orders
+*
+* 29/01/08 - CI_10053467
+*            Changes to allow AUTO.SELECT as 'YES' for n*n Switch Orders
+*
+* 09/05/09 - CI_10054990
+*            Changes corresponding to the introduction of the missing fields
+*            MINIMUM.LOT.CR,MAXIMUM.LOT.CR
+*
+* 16/06/08 - BG_100018760
+*            Changes due to field length exceeding maximum allowed size
+*
+* 20/10/08 - GLOBUS_CI_10058364 - dgearing@temenos.com
+*            stock switch not generating correct sell/buy orders when sell
+*            security is in multiple depositories.
+*            minimum/maximum lots applied incorrectly.
+*
+* 07/11/08 - GLOBUS_CI_10058758 - cgraf@temenos.com
+*            If ALL.VIEW is NO remove zero nominals from suggested orders
+*
+* 10/12/08 - GLOBUS_CI_10059326 - cgraf@temenos.com
+*            Include accrued interest in the calculation of LAST.PRICE if the
+*            security you are dealing with is a bond, the PRICE.TYPE PRICE.BASIS
+*            is EXC.ACCR and SC.OBC.INC.ACCRD.INT is set to 'ALL'
+*
+* 03/04/09 - GLOBUS_CI_10061869 - dgearing@temenos.com
+*            Switch orders n to 1 were only using the 1st security sale proceeds
+*            for the purchase, this was because of the checks added in CI_10058365
+*            for multiple depositories.
+*
+* 08/11/10 - GLOBUS_CI_10071932-DEFECT:102173 -TASK:105775
+*            Trading units of SECURIY.MASTER takes precedence of ORDER.BY.CUST while calculating nominals.
+*
+*-----------------------------------------------------------------------------
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_ORDER.BY.CUST.COMMON
+    $INSERT I_ORDER.BY.CUST.VARS.COMMON
+    $INSERT I_F.ORDER.BY.CUST
+    $INSERT I_F.SECURITY.MASTER
+    $INSERT I_F.PRICE.TYPE
+    $INSERT I_F.SEC.ACC.MASTER
+*-----------------------------------------------------------------------------
+
+    GOSUB INITIALISE
+*EN_10003532 S
+    YYZ = DCOUNT(R.NEW(SC.ORD.SECURITY.NO),VM)
+    I = OBC$AV.POS
+    PROCESS.SCACS = OBC$PROCESS.SCACS
+* due to the changes made for DB we now have multiple positions
+* for the same security/portfolio coming though, but for the buy
+* side all we need to do is have a list of the portfolios for which
+* we are now going to buy 1 or more securities, this routine will
+* be called multiple times for each buy but the sale proceeds will
+* be set once this process is called
+    GOSUB THIN.OUT.PROCESS.SCACS        ;* trim the list down so that it only contains 1 position per portfolio
+    NO.OF.SAM = DCOUNT(PROCESS.SCACS,FM)
+    GOSUB PROCESS
+*EN_10003532 E
+    DEFAULTED.FIELD  = OBC$DEFAULTED.FIELD
+    TRANSACTION.TYPE = OBC$TRANSACTION.TYPE
+
+    RETURN
+*-----------------------------------------------------------------------------
+PROCESS:
+
+    HOLD.VALUATION = R.NEW(SC.ORD.VALUE)
+
+    R.SM = ''
+    SECURITY.MASTER.ID = R.NEW(SC.ORD.SECURITY.NO.CR)<1,I>  ;*EN_10003532
+    CALL F.READ(FN.SECURITY.MASTER,SECURITY.MASTER.ID,R.SM,F.SECURITY.MASTER,'')
+    YYZ += 1        ;*EN_10003532
+
+    R.NEW(SC.ORD.SECURITY.NO)<1,YYZ> = R.NEW(SC.ORD.SECURITY.NO.CR)<1,I>        ;*EN_10003532
+    OBC$SECURITY.LIST = R.NEW(SC.ORD.SECURITY.NO.CR)<1,I>
+    OBC$TRADING.UNITS = R.NEW(SC.ORD.TRADE.UNITS.CR)<1,I>
+*-- set trading units (keep copy of sales units)
+    DB.SW.TRD.UNITS = R.NEW(SC.ORD.ROUNDING.FACTOR)
+    TRD.UNITS = R.SM<SC.SCM.TRADING.UNITS>
+    R.NEW(SC.ORD.ROUNDING.FACTOR) = TRD.UNITS
+    YY = 1          ;* EN_10003311
+
+    MAX.X = NO.OF.SAM
+    FOR X = 1 TO MAX.X
+        GOSUB UPDATE.ORDER
+    NEXT X
+*-- reset orig DB trad units
+
+    R.NEW(SC.ORD.ROUNDING.FACTOR) = DB.SW.TRD.UNITS
+
+    NEW.ORDER = R.NEW(SC.ORD.ORDER.PRESENT)
+    IF NEW.ORDER = '' THEN
+        NEW.ORDER = 'SECURITY'
+    END
+
+    IF R.NEW(SC.ORD.ALL.VIEW) = 'NO' THEN         ;*CI_10058758 S
+        FOR X = MAX.X TO 1 STEP -1
+            IF R.NEW(SC.ORD.NOMINAL)<1,YYZ,X> = 0 THEN
+                FOR XX = SC.ORD.SEC.ACC.NO TO SC.ORD.CASH.BALANCE
+                    DEL R.NEW(XX)<1,YYZ,X>
+                NEXT XX
+            END
+        NEXT X
+    END   ;*CI_10058758 E
+
+    CALL OBC.ORDER.PRESENTATION(NEW.ORDER)
+
+    RETURN
+*-----------------------------------------------------------------------------
+UPDATE.ORDER:
+
+    YSEC.POS.KEY = FIELD(PROCESS.SCACS<X>,"*",1,1)
+    YSEC.ACC.NO = FIELD(YSEC.POS.KEY,'.',1)
+* For the purchased security, work out the default depository according to the
+* rules setup.
+    CALL SC.DEFAULT.DEPO (SECURITY.MASTER.ID, YSEC.ACC.NO, DEFAULTED.DEPOSITORY,DEFAULT.SUB.ACCOUNT)
+    R.NEW(SC.ORD.SEC.ACC.NO)<1,YYZ,X> = YSEC.ACC.NO
+    R.NEW(SC.ORD.DEPOSITORY)<1,YYZ,X> = DEFAULTED.DEPOSITORY          ;* CI_10058364
+
+    IF DEFAULTED.FIELD = '' THEN
+        DEFAULTED.FIELD = SC.ORD.INVEST.PROG:'.':YYZ:'.':X
+    END ELSE
+        DEFAULTED.FIELD := FM:SC.ORD.INVEST.PROG:'.':YYZ:'.':X
+    END
+    DEFAULTED.FIELD := FM:SC.ORD.DEPOSITORY:'.':YYZ:'.':X   ;* CI_10058364
+
+    CALL F.READ(FN.SEC.ACC.MASTER,YSEC.ACC.NO,R.SAM,F.SEC.ACC.MASTER,'')
+    R.NEW(SC.ORD.INVEST.PROG)<1,YYZ,X> = R.SAM<SC.SAM.INVESTMENT.PROGRAM>
+    REF.CCY = R.SAM<SC.SAM.REFERENCE.CURRENCY>
+    VALUATION.AMT = R.SAM<SC.SAM.VALUATION.AMT,1>
+    IF R.NEW(SC.ORD.INC.OPEN.ORDERS) = "YES" THEN ;* EN_10003435 S
+        * Add the open order val to the valuation amount
+        VALUATION.AMT += R.SAM<SC.SAM.NET.OPN.ORD.VAL>      ;* BG_100015077
+    END   ;* EN_10003435 E
+    IF VALUATION.AMT = '' THEN          ;* BG_10009264 s
+        VALUATION.AMT = 0
+    END   ;* BG_100009264 e
+    IF REF.CCY = R.NEW(SC.ORD.SETTLE.CCY.CR)<1,I> ELSE      ;*EN_10003532
+        AMT1 = VALUATION.AMT
+        AMT2 = ''
+        CCY1 = REF.CCY
+        CCY2 = R.NEW(SC.ORD.SETTLE.CCY.CR)<1,I>   ;*EN_10003532
+        GOSUB CALL.EXCHRATE
+        VALUATION.AMT = AMT2
+    END
+    R.NEW(SC.ORD.VALUE)<1,YYZ,X> = VALUATION.AMT
+    R.NEW(SC.ORD.TRANS.TYPE)<1,YYZ,X> = R.NEW(TRANSACTION.TYPE)
+    GROSS.AMOUNT = R.NEW(SC.ORD.MARKET.VALUE)<1,YYZ,X>
+    GOSUB WORK.OUT.NOMINAL.STSW
+    IF NOMINAL = '' THEN      ;* BG_100009330 s
+        NOMINAL = 0
+    END   ;* BG_100009330 e
+    R.NEW(SC.ORD.THEOR.NOM)<1,YYZ,X> = NOMINAL
+
+    IF NOT(OBC$TRADING.UNITS) THEN
+        OBC$TRADING.UNITS = R.SM<SC.SCM.TRADING.UNITS>
+    END
+    OBC$NOMINAL = NOMINAL
+    CALL OBC.ROUND.NOMINAL
+    NOMINAL = OBC$NOMINAL
+    CALL OBC.NEW.NOMINAL.FORMAT
+    NOMINAL = OBC$NOMINAL
+
+    BEGIN CASE
+        CASE NOMINAL LT R.NEW(SC.ORD.MINIMUM.LOT.CR)<1,I> AND R.NEW(SC.ORD.MINIMUM.LOT.CR)<1,I> NE ''         ;* CI_10058364
+            * this is different from the standard minimum lot, for switch orders
+            * if it's below minimum then apply zero. The standard (for purchase orders)
+            * is to apply the minimum. DO NOT CONFUSE THESE.
+            NOMINAL = 0
+        CASE NOMINAL GT R.NEW(SC.ORD.MAXIMUM.LOT.CR)<1,I> AND R.NEW(SC.ORD.MAXIMUM.LOT.CR)<1,I> NE ''         ;* CI_10058364
+            NOMINAL = R.NEW(SC.ORD.MAXIMUM.LOT.CR)<1,I>
+    END CASE
+
+    R.NEW(SC.ORD.NOMINAL)<1,YYZ,X> = NOMINAL
+    GOSUB VALUE.SW.PURCH      ;* calc market val for purch side of switch
+
+    GOSUB CALC.CHARGE
+
+    RETURN
+*-----------------------------------------------------------------------------
+CALL.EXCHRATE:
+* Call EXCHRATE routine
+
+    AMT2 = '' ; Y1 = '' ; EX.RATE = '' ; Y2 = '' ; Y3 = '' ; RT.CODE = ''
+    CALL EXCHRATE(1,CCY1,AMT1,CCY2,AMT2,Y1,EX.RATE,Y2,Y3,RT.CODE)
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+WORK.OUT.NOMINAL.STSW:
+
+    PRICE.TYPE = R.SM<SC.SCM.PRICE.TYPE>
+    AMT1 = R.NEW(SC.ORD.MARKET.PRICE.CR)<1,I>     ;*EN_10003532
+    IF R.NEW(SC.ORD.LIMIT.PRICE.CR)<1,I> THEN
+        AMT1 = R.NEW(SC.ORD.LIMIT.PRICE.CR)<1,I>
+    END
+
+    R.PRICE.TYPE = ''
+    YERR = ''
+    CALL CACHE.READ('F.PRICE.TYPE',PRICE.TYPE,R.PRICE.TYPE,YERR)
+    PRICE.BASIS = R.PRICE.TYPE<SC.PRT.PRICE.BASIS>
+    IF R.SM<SC.SCM.BOND.OR.SHARE,1> = 'B' AND PRICE.BASIS = 'EXC.ACCR' AND R.NEW(SC.ORD.INC.ACCRD.INT) = 'ALL' THEN
+        * You want to include the accrued interest amount in the price for calculation of the nominal
+        * LAST.PRICE will therefore include the accrued interest amount
+        CALL SC.CALC.OBC.DIRTY.PRICE(R.SM,SECURITY.MASTER.ID,AMT1)
+    END
+
+    SEC.CURR = R.SM<SC.SCM.SECURITY.CURRENCY>
+    UNPAID.AMOUNT = R.SM<SC.SCM.UNPAID.AMOUNT>    ;* BG_100003314
+    CCY1 = SEC.CURR
+    CCY2 = R.NEW(SC.ORD.SETTLE.CCY.CR)<1,I>       ;*EN_10003532
+    AMT2 = '' ; EX.RATE = R.NEW(SC.ORD.EXCH.RATE.CR)<1,I>   ;*EN_10003532
+    IF CCY1 <> CCY2 THEN      ;* CI_10006004 S/E
+        GOSUB CALL.EXCHRATE
+        LAST.PRICE = AMT2
+        IF UNPAID.AMOUNT THEN ;* BG_100003314 s
+            AMT1 = UNPAID.AMOUNT
+            GOSUB CALL.EXCHRATE
+            UNPAID.AMOUNT = AMT2
+        END         ;* BG_100003314 e
+    END ELSE        ;* CI_10006004 S
+        LAST.PRICE = AMT1
+    END   ;* CI_10006004 E
+
+    PRICE.PERCENT = R.PRICE.TYPE<SC.PRT.PERCENTAGE>
+    IF PRICE.PERCENT = 'Y' THEN
+        PRICE.PERCENT = 100
+    END ELSE
+        PRICE.PERCENT = 1
+    END
+    MULTI.FACTOR = R.PRICE.TYPE<SC.PRT.MULTIPLY.FACTOR>
+    IF R.SM<SC.SCM.NOMINAL.FACTOR> THEN
+        IF R.SM<SC.SCM.FACTOR.TYPE> = "DIVIDE" THEN
+            MULTI.FACTOR = 1 / R.SM<SC.SCM.NOMINAL.FACTOR>
+        END ELSE
+            MULTI.FACTOR = R.SM<SC.SCM.NOMINAL.FACTOR>
+        END
+    END
+
+*EN_10003532 S
+* we need to work out the sale proceeds for this buy to work with,
+* so find all occurrences of the portfolio as there may be many and
+* add all the values up, sales identified by the transaction code.
+* no need to check anything else as the list of positions is trimmed
+* down to only contain each portfolio once.
+    TOT.MARKET.VALUE = 0
+    END.OF.LOOP = @FALSE      ;* CI_10058364 s
+    OCCURENCE = 1
+    LOOP
+        FIND YSEC.ACC.NO IN R.NEW(SC.ORD.SEC.ACC.NO),OCCURENCE SETTING FM.CNT,VM.CNT,SM.CNT ELSE
+        END.OF.LOOP = @TRUE
+    END
+    WHILE END.OF.LOOP = @FALSE
+    IF R.NEW(SC.ORD.TRANS.TYPE)<1,VM.CNT,SM.CNT> NE R.NEW(TRANSACTION.TYPE) THEN
+        TOT.MARKET.VALUE += R.NEW(SC.ORD.MARKET.VALUE)<1,VM.CNT,SM.CNT>
+    END
+    OCCURENCE += 1
+    REPEAT          ;* CI_10058364 e
+*EN_10003532 E
+
+    NOMINAL = TOT.MARKET.VALUE * PRICE.PERCENT / ((LAST.PRICE - UNPAID.AMOUNT) * MULTI.FACTOR)      ;* BG_100003314 ;*EN_10003532
+    NOMINAL = NOMINAL * R.NEW(SC.ORD.PERCENTAGE.CR)<1,I> / 100        ;*EN_10003532
+    NOMINAL = FMT(NOMINAL,"R6")
+
+* Check for Number of Units
+    TRADING.UNITS = R.SM<SC.SCM.TRADING.UNITS>
+    IF R.NEW(SC.ORD.POLICY.REQD) = "Y" OR R.NEW(SC.ORD.CASH.AVAIL.REQD) THEN
+        IF R.NEW(SC.ORD.ROUNDING.FACTOR) THEN
+            NOMINAL = NOMINAL - MOD(NOMINAL,R.NEW(SC.ORD.ROUNDING.FACTOR))
+        END
+    END
+
+    RETURN
+
+*----------------------------------------------------------------------------------
+CALC.CHARGE:
+* Charges Calculation                     ; * GLOBUS_EN_10000051 S
+
+    IF R.NEW(SC.ORD.CASH.AMOUNT) EQ '' THEN
+        RETURN
+    END
+    IF R.NEW(SC.ORD.CU.CHRGS.DEF) = 'GROSS' THEN
+        R.NEW(SC.ORD.CALC.CHRGS)<1,YYZ,X> = 'YES'
+        R.NEW(SC.ORD.CASH.CHRGS)<1,YYZ,X> = 'GROSS'
+        R.NEW(SC.ORD.CU.CASH.AMT)<1,YYZ,X> = R.NEW(SC.ORD.MARKET.VALUE)<1,YYZ,X>          ;* GLOBUS_EN_10000275 S/E
+    END ELSE
+        R.NEW(SC.ORD.CALC.CHRGS)<1,YYZ,X> = 'NO'
+        R.NEW(SC.ORD.CASH.CHRGS)<1,YYZ,X> = 'GROSS'
+    END
+
+    IF R.NEW(SC.ORD.CALC.CHRGS)<1,YYZ,X> <> 'YES' THEN      ;* Calculate Charges
+        RETURN
+    END
+
+    CHARGE.INPUT = ''
+    CHARGE.INPUT<1> = R.NEW(SC.ORD.SEC.ACC.NO)<1,YYZ,X>     ;* Portfolio
+    CHARGE.INPUT<2> = R.NEW(SC.ORD.SECURITY.NO.CR)<1,I>     ;* Security No ;*EN_10003532
+    CHARGE.INPUT<3> = R.NEW(SC.ORD.MARKET.VALUE)<1,YYZ,X>   ;* Deal Amount
+    CHARGE.INPUT<4> = R.NEW(SC.ORD.TRADE.CCY)     ;* Deal CCY
+    CHARGE.INPUT<5> = ''
+    CHARGE.INPUT<6> = 'TRADE'
+    CHARGE.INPUT<7> = R.NEW(SC.ORD.TRANS.TYPE)<1,YYZ,X>     ;* Transaction Code
+    CHARGE.INPUT<8> = TODAY   ;* Trade Date
+    CHARGE.INPUT<9> = ''      ;* Interest Amount
+    CHARGE.INPUT<10> = R.NEW(SC.ORD.STOCK.EXCH.CR)<1,I>     ;* Stock Exchange ;*EN_10003532
+
+    CHARGE.TYPE = 'ALL'
+    CHARGE.DATA = ''
+
+    ERR = ''
+    CALL SC.CUSTOMER.CHGE.CALC(CHARGE.INPUT, CHARGE.DATA, CHARGE.TYPE, ERR)
+
+    LOCATE 'COM' IN CHARGE.DATA<1> SETTING POS THEN
+        IF CHARGE.DATA<2,POS> # '' THEN
+            R.NEW(SC.ORD.CU.COMM)<1,YYZ,X> = CHARGE.DATA<2,POS>       ;* Commission
+            R.NEW(SC.ORD.CU.COMM.TAX)<1,YYZ,X> = CHARGE.DATA<8>       ;* Commission Tax
+            R.NEW(SC.ORD.COMM.CODE)<1,YYZ,X> = CHARGE.DATA<6>         ;* Commission Code
+            R.NEW(SC.ORD.COM.TAX.CODE)<1,YYZ,X> = CHARGE.DATA<10>     ;* Tax Code
+            R.NEW(SC.ORD.COM.TAX.BCUR)<1,YYZ,X> = CHARGE.DATA<9>      ;* Tax LCCY
+            R.NEW(SC.ORD.COM.TAX.XRTE)<1,YYZ,X> = CHARGE.DATA<7>      ;* Tax Exch Rate
+            R.NEW(SC.ORD.COMM.PERCENT)<1,YYZ,X> = CHARGE.DATA<11,POS> ;* Charge %
+            R.NEW(SC.ORD.CU.DISC.PCNT)<1,YYZ,X> = CHARGE.DATA<12,POS> ;* Disc %
+        END
+    END
+
+    LOCATE 'STAMP' IN CHARGE.DATA<1> SETTING POS THEN
+        R.NEW(SC.ORD.CU.STAMP.TAX)<1,YYZ,X> = CHARGE.DATA<2,POS>      ;* Stamp Tax
+    END
+
+    LOCATE 'EBV' IN CHARGE.DATA<1> SETTING POS THEN
+        R.NEW(SC.ORD.CU.EBV.FEES)<1,YYZ,X> = CHARGE.DATA<2,POS>       ;* EBV Fees
+    END
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+VALUE.SW.PURCH:
+* Calc Market Value - work out value using already calculated nominal
+
+    MARKET.VALUE = ''         ;* GB9801068
+    YSECURITY.NO = R.NEW(SC.ORD.SECURITY.NO.CR)<1,I>        ;*EN_10003532
+    PASS.NOMINAL = NOMINAL    ;* CI_10059326 s
+    IF R.NEW(SC.ORD.INC.ACCRD.INT) = 'ALL' THEN
+        PASS.NOMINAL<3> = 'INC.AI'
+    END   ;* CI_10059326 e
+    CALL SC.CALC.CONSID(YSECURITY.NO,PASS.NOMINAL,LAST.PRICE,TODAY,MARKET.VALUE,CAP.RATE,CAP.AMT,FACTOR)      ;* CI_10059326
+    LOCAL6 = 1      ;* CI_10023721 S/E
+    R.NEW(SC.ORD.MARKET.VALUE)<1,YYZ,X> = MARKET.VALUE
+
+    IF VALUATION.AMT AND MARKET.VALUE THEN
+        PORT.PERC = (MARKET.VALUE / VALUATION.AMT) * 100
+    END ELSE
+        PORT.PERC = 0
+    END
+    PORT.PERC = OCONV(ICONV(PORT.PERC,'MD2'),'MD2')
+    R.NEW(SC.ORD.PORT.PERCENT)<1,YYZ,X> = PORT.PERC
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+INITIALISE:
+* Do nothing here, everything should be done once and loaded into
+* the named common i_order.by.cust.common. This is loaded in order.by.cust
+* or am.sc.movement.load
+
+    TRANSACTION.TYPE = OBC$TRANSACTION.TYPE       ;* EN_10003311
+    DEFAULTED.FIELD = OBC$DEFAULTED.FIELD
+
+    RETURN
+
+*------------------------------------------------------------------------
+THIN.OUT.PROCESS.SCACS:
+* trim the list down so that it only contains 1 position per portfolio
+
+    NEW.ARRAY = '' ; PORTFOLIO.ARRAY = ''
+    LOOP
+        REMOVE POSITION.ID FROM PROCESS.SCACS SETTING MORE.POS
+    WHILE POSITION.ID:MORE.POS
+        POSITION.ID = FIELD(POSITION.ID,'*',1)
+        PORTFOLIO = FIELD(POSITION.ID,'.',1)
+        LOCATE PORTFOLIO IN PORTFOLIO.ARRAY<1> SETTING DUM1 ELSE
+            PORTFOLIO.ARRAY<-1> = PORTFOLIO
+            NEW.ARRAY<-1> = POSITION.ID
+        END
+    REPEAT
+
+    PROCESS.SCACS = NEW.ARRAY
+
+    RETURN
+
+    END

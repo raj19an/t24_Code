@@ -1,0 +1,3939 @@
+*-----------------------------------------------------------------------------
+* <Rating>35056</Rating>
+*-----------------------------------------------------------------------------
+      PROGRAM DM.GENERATE.ERWIN
+*************************************************************************
+* Module    : DM.GENERATE.ERWIN
+* Project   : Support
+* Author    : Matt Sinclair
+* Date      : 12 May 2010
+* Function  : Analyse the STANDARD.SELECTION structure & export to an
+*           : Erwin compatible XML file (and text).
+*------------------------------------------------------------------------
+* 24 Jan 2011 Initialise spooler for REDEMPTION.JOURNAL.
+*             Adjust KYPLIST when normalising.
+* 25 Jan 2011 Fixed erroneous key location after normalisation.
+*             Cleanup debugging for release.
+*             Add to villain list for bits of T24 that just crash.
+* 26 Jan 2011 Don't remove tabs from help - let Erwin decide how to display.
+*             Change & to &amp; in the filename (Locator).
+* 22 Feb 2011 Make normalised tables logical only. This should help
+*             identifying them on export from Erwin.
+* 08 Mar 2011 Control characters in help text stopping Erwin.
+*------------------------------------------------------------------------
+* This program takes as input several files from Temenos T24 and creates
+* one or more import friendly XML documents for Erwin, a data modelling
+* tool. It is compiled and run in an active T24 environment, as it needs
+* to call T24 modules.
+*
+* Normally, it will be run from another program, e.g. SC_COMP, in order
+* to create a complete map of an existing T24 application.
+*
+* The 'completeness' of the of the diagrams is up for discussion until
+* some compliance tools are created.
+*
+*------------------------------------------------------------------------
+* To run against an individual file with one degree of separation:
+*
+* C:\mb\bnk\bnk.run>c:\matt\dev\bin\DM.GENERATE.ERWIN.exe
+* outpath=\tmp\dmdocs\R10.000_CUSTOMER base=CUSTOMER degree=1 normalise=all
+* sortatt=1 normcol=00FF00
+*------------------------------------------------------------------------
+* Executiom
+* =========
+*
+* Ensure JBCEMULATE=prime, else locates go awry.
+*------------------------------------------------------------------------
+* Design Creep
+* ============
+*
+* Certain field information is 'hidden' in T24 modules, not just
+* STANDARD.SELECTION, meaning this has to be run from a compiled T24
+* application.
+*
+* If there is a STANDARD.SELECTION item MELISSA there is *possibly* also
+* a program called MELISSA, which, by setting V$FUNCTION to more than one
+* character, (eg. 'AA'), supposedly *only* returns field information such
+* as a mandatory requirement. Unfortunately it doesn't *only* do that &
+* goes on to open other files & check T24 security information. This
+* means we have to fake a logged on status. Sack the T24 implementor.
+*
+* It appears that the program associated with a filename is not updated
+* with SS, so the information is wrong. See the final fields in CUSTOMER.
+*------------------------------------------------------------------------
+* ERwin XML documents
+* ===================
+*
+* Erwin XML only has one CR/LF after the first line, after that it is
+* 'binary' format, but normal XML. This program outputs two documents,
+* one with CR/LF and indentation (.txt) and the other in ERwin format
+* (.xml).
+*
+* There is an exception to the above, where multiline text fields are
+* required. These have embedded <CR><LF> pairs, so look like:
+*
+* <MyField>First line<CR><LF>Second line<CR><LF>Third line</MyField>
+*
+* Identities
+* ----------
+* All objects are referenced by an identity (id=) of the format
+* {XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}+XXXXXXXX, which is a seemingly
+* random hex number.
+*
+* Sections
+* --------
+* Following the header, there are thirteen sections:
+*
+*  1. Entities		Describe the files & attributes (fields).
+*  2. Domains           Data types - string, integer, etc.
+*  3. Bitmaps           How to represent data types.
+*  4. Subject Areas     General display parameters
+*  5. Relationships     The logical links between files defined by
+*                          Subject area
+*                          Entity
+*                          Child entity
+*                          Drawing object
+*                          Key group
+*                          Attribute
+*  6. Name Mapping
+*  7. Naming Options
+*  8. History Information
+*  9. Fonts
+* 10. Default fonts & colours
+* 11. Model Proxy Objects
+* 12. Stored Display Proxys
+* 13. Subject Area Proxies
+*
+* Actually more - there are loads of sections, none documented. See demo
+* eMovies.erwin, exported to eMovies.xml and converted to text using
+* SHOWXML.
+*------------------------------------------------------------------------
+* Where relationships are concerned, the subject needs to know about the
+* object and the object needs to know about the subject, which is
+* obviously a many to many relationship. This requires preallocation of
+* all unique ids.
+*------------------------------------------------------------------------
+* It is possible that each SS record will be read three times:
+* 1. Build related file list on degree of separation.
+* 2. Read all records to assign unique ids.
+* 3. Actually process the records.
+*------------------------------------------------------------------------
+* PRODUCT takes a file list from F.FILE.CONTROL, PRODUCT[,SUB.PRODUCT]
+* where COMPONENT works from F.PGM.DATA.CONTROL, COMPONENT, selecting on
+* PRODUCT.
+*
+* COMPONENT still produces one output file per product, but each contains
+* a separate Subject_Area for individual components. It may not make
+* sense to use PRODUCT and COMPONENT together.
+*------------------------------------------------------------------------
+* TODO: Get select field validation for fields and local ref.
+*       Get new help format.
+*       Get LOCAL.REF relationship in.
+*************************************************************************
+      EQUATE MODULE TO "DM.GENERATE.ERWIN"
+
+      EQUATE TAB TO CHAR(9), LF TO CHAR(10), CR TO CHAR(13)
+
+      EQUATE HUGE TO 999999999
+
+      EQUATE RO_OPT TO ' ReadOnly="Y"'        ;* Not sure if we want this
+
+      EQUATE COUNTRY TO "GB"                  ;* Help text key modifier
+
+      EQUATE DEFORG TO "Temenos Model Bank"   ;* Default organisation
+      EQUATE DEFAUTH TO "Temenos UK"          ;* Default author
+      EQUATE MVPCORD TO 0                     ;* MV parent/child order
+
+      DIM ATTIDS(20000)                        ;* Must be > file count
+
+      EQUATE SSFN TO "F.STANDARD.SELECTION"
+      EQUATE PGFN TO "F.PGM.FILE"
+      EQUATE HTFN TO "F.HELPTEXT"
+      EQUATE SPFN TO "F.SPF"
+
+      EQUATE T24USER TO "AUTHORISER"          ;* REDEMPTION.JOURNAL needs user
+
+      EQUATE DOM_ROOT            TO 1         ;* Root
+      EQUATE DOM_DEFAULT         TO 2         ;* Default
+      EQUATE DOM_STRING          TO 3         ;* String
+      EQUATE DOM_NUMBER          TO 4         ;* Number
+      EQUATE DOM_DATETIME        TO 5         ;* Date/time
+      EQUATE DOM_BLOB            TO 6         ;* Blob
+
+      EQUATE DOM_MAX             TO DOM_BLOB  ;* Max domain id.
+
+      EQUATE BMP_DEFENTITY       TO 1         ;* Default entity
+      EQUATE BMP_DEFSMALLENT     TO 2         ;* Default small entity
+      EQUATE BMP_DEFUNKNOWN      TO 3         ;* Default unknown
+      EQUATE BMP_DEFSTRING       TO 4         ;* Default string
+      EQUATE BMP_DEFNUMBER       TO 5         ;* Default number
+      EQUATE BMP_DEFDATETIME     TO 6         ;* Default date/time
+      EQUATE BMP_DEFBLOB         TO 7         ;* Default blob
+
+      EQUATE BMP_MAX             TO BMP_DEFBLOB
+
+*     INCLUDE jThreadB.h                      ;* Licensing
+      EQUATE JBASE_PRODUCT_DM_EXPORT TO 23    ;* Hard code as above not shipped
+
+      INCLUDE I_COMMON                              ;* Input parameters
+
+      INCLUDE I_F.STANDARD.SELECTION
+      INCLUDE I_F.PGM.FILE
+      INCLUDE I_F.HELPTEXT
+      INCLUDE I_F.SPF
+      INCLUDE I_F.COMPANY
+      INCLUDE I_F.FILE.CONTROL                      ;* Product/sub-product
+      INCLUDE I_Table                               ;* Force reload on CALL@
+      INCLUDE I_F.EB.PRODUCT                        ;* Product description
+      INCLUDE I_F.PGM.DATA.CONTROL                  ;* Product/Component
+
+      INCLUDE I_F.USER                              ;* REDEMPTION.JOURNAL
+
+*---- Reserve extra fields for GUIDs, etc.
+      EQUATE SS_FIELD_DEF_MIN TO SSL.SYS.FIELD.NAME
+      EQUATE SS_FIELD_DEF_XID TO SSL.SYS.REL.FILE + 1 ;* GUID
+      EQUATE SS_FIELD_DEF_PFX TO SSL.SYS.REL.FILE + 2 ;* Field postfix
+      EQUATE SS_FIELD_DEF_HLP TO SSL.SYS.REL.FILE + 3 ;* Help text key
+      EQUATE SS_FIELD_DEF_DBG TO SSL.SYS.REL.FILE + 4 ;* Debugging info
+
+      EQUATE SS_FIELD_T24_MAX TO SSL.SYS.REL.FILE ;* Max T24 attr
+      EQUATE SS_FIELD_DEF_MAX TO SS_FIELD_DEF_DBG ;* Max extended attr
+
+*---- Bitmap of normalisation policy
+      EQUATE NADA TO 0                        ;* Attribute
+      EQUATE ADMV TO 1                        ;* Start multivalue
+      EQUATE ADSV TO 2                        ;* Start subvalue
+      EQUATE INMV TO 4                        ;* In multivalue
+      EQUATE INSV TO 8                        ;* In subvalue
+      EQUATE EXMV TO 16                       ;* Leaving multivalue
+      EQUATE EXSV TO 32                       ;* Leaving subvalue
+
+      EQUATE DEFDLM TO "_"                    ;* Default replacement delimiter
+      EQUATE OLDDLM TO "."                    ;* Delimiter to replace
+
+      EQUATE NORM_NONE TO 0                   ;* Don't normalise
+      EQUATE NORM_ALL  TO 1                   ;* Normalise all files
+      EQUATE NORM_BASE TO 2                   ;* Normalise only base files
+
+      EQUATE POSTFILE TO 1                    ;* Postfix normalised files
+
+      EQUATE LOCALREF TO "LOCAL.REF"          ;* Er, that's what it's called.
+
+*     EQUATE MINDINC  TO 4                    ;* Menu indent increment
+      EQUATE MINDINC  TO 0                    ;* Menu indent increment
+*************************************************************************
+* Some Erwin defs
+*************************************************************************
+*---- Cardinality takes a positive number (Exact) or:
+      EQUATE CARD.ZOOM   TO -3                ;* Zero, one or more
+      EQUATE CARD.OOM    TO -2                ;* One or more
+      EQUATE CARD.ZOO    TO -1                ;* Zero or one
+
+*---- Relationship types ...
+      EQUATE IDENT.YES   TO 2                 ;* Identifying
+      EQUATE IDENT.NO    TO 7                 ;* Not identifying
+
+      PROMPT ''
+*************************************************************************
+      GOSUB 1000                              ;* Initialise
+
+      GOSUB 2000                              ;* Process
+
+      GOSUB 1900                              ;* Terminate
+
+      STOP                                    ;* STOP! STOP! STOP!
+1000:********************************************************************
+* Initialise
+*************************************************************************
+      ISUNIX = (SYSTEM(1017) = "UNIX")
+
+      IF ISUNIX THEN
+         SLASH = "/"
+         DIRCMD = "ls -R1 "
+      END ELSE
+         SLASH = "\"
+         DIRCMD = @IM:"kCMD /c DIR /b/s "
+      END
+
+$IFDEF JBUILD_OPTION_NOLICENSE
+$ELSE
+      IF NOT(VALIDATE_PRODUCT_LICENSE(JBASE_PRODUCT_DM_EXPORT)) THEN
+          CRT "ERROR! The license for Data Modelling export cannot be found"
+          EXIT(2)
+      END
+$ENDIF
+
+      TMPFILEPATH = SLASH:"tmp"
+
+*---- Colouring entities
+      COLOURS = ''
+*     COLOURS<-1> = "FFFFCC,FFFF99,FFFF66,FFFF33,FFFF00,FFCCFF,FFCCCC,FFCC99"
+      COLOURS<-1> = "FFCCFF,FFCCCC,FFCC99"    ;* Yellow is reserved
+      COLOURS<-1> = "FFCC66,FFCC33,FFCC00,FF99FF,FF99CC,FF9999,FF9966,FF9933"
+      COLOURS<-1> = "FF9900,FF66FF,FF66CC,FF6699,FF6666,FF6633,FF6600,FF33FF"
+      COLOURS<-1> = "FF33CC,FF3399,FF3366,FF3333,FF3300,FF00FF,FF00CC,FF0099"
+      COLOURS<-1> = "FF0066,FF0033,FF0000,CCFFFF,CCFFCC,CCFF99,CCFF66,CCFF33"
+      COLOURS<-1> = "CCFF00,CCCCFF,CCCCCC,CCCC99,CCCC66,CCCC33,CCCC00,CC99FF"
+      COLOURS<-1> = "CC99CC,CC9999,CC9966,CC9933,CC9900,CC66FF,CC66CC,CC6699"
+      COLOURS<-1> = "CC6666,CC6633,CC6600,CC33FF,CC33CC,CC3399,CC3366,CC3333"
+      COLOURS<-1> = "CC3300,CC00FF,CC00CC,CC0099,CC0066,CC0033,CC0000,99FFFF"
+      COLOURS<-1> = "99FFCC,99FF99,99FF66,99FF33,99FF00,99CCFF,99CCCC,99CC99"
+      COLOURS<-1> = "99CC66,99CC33,99CC00,9999FF,9999CC,999999,999966,999933"
+      COLOURS<-1> = "999900,9966FF,9966CC,996699,996666,996633,996600,9933FF"
+      COLOURS<-1> = "9933CC,993399,993366,993333,993300,9900FF,9900CC,990099"
+
+*---- Either Erwin is wrong or the table below stores BGR, not red/green/blue
+*---- http://www.webdevelopersnotes.com/design/web_safe_colors_list.php3
+      CONVERT "," TO @AM IN COLOURS
+      NUMCOLOURS = DCOUNT(COLOURS, @AM)
+      FOR I1 = 1 TO NUMCOLOURS
+         C1 = COLOURS<I1>
+         C1 = C1[5, 2]:C1[3, 2]:C1[1, 2]
+         COLOURS<I1> = ICONV(C1, "MCD")
+      NEXT I1
+
+      * Bad characters appearing in help.
+      BADCHARS = ICONV("0001020304050607080B0C0E0F101112131415161718191A1B1C1D1E1F", "MX0C")
+      REPCHARS = STR(" ", LEN(BADCHARS))
+
+      IMPCOLOUR = ICONV("00FFFF", "MCD")      ;* Important file (yellow)
+      IMPSDMULT  = 1.645                      ;* #SD's for 90% of files
+
+      NORMCOLDEF = ICONV("00FF00", "MCD")     ;* Hideous green colour
+      NORMCOLBAD = ICONV("000000", "MCD")     ;* Can't have black
+
+      IGNOREFLDS = ''                         ;* Fields to ignore
+      IGNOREMTCH = ''                         ;* Field matches to ignore
+
+      IGNOREFILE = ''
+      IGNOREFILE<-1> = "'NOFILE.'0X"
+
+      BADCALLS = ''
+      BADCALLS<-1> = "TEMPLATE.FIELDS"
+      BADCALLS<-1> = "PATCH.RELEASE"          ;* Requires keyboard input!
+      BADCALLS<-1> = "SPOOL.REPORT"           ;* Problem with &HOLD&, OPENSEQ
+      BADCALLS<-1> = "REDEMPTION.JOURNAL"     ;* Another problem with &HOLD&
+
+*---- String input validation
+      SIVAL = @AM                             ;* Null validation = any
+      SIVAL<-1> = ' '                         ;* Who knows
+      SIVAL<-1> = '.ALLACCVAL'                ;* ?
+      SIVAL<-1> = '28'                        ;* ?
+      SIVAL<-1> = '353'                       ;* ?
+      SIVAL<-1> = '481'                       ;* ?
+      SIVAL<-1> = 'A'                         ;* Any (?)
+      SIVAL<-1> = 'AA'                        ;* Alphanum
+      SIVAL<-1> = 'AAA'                       ;* Alphanum
+      SIVAL<-1> = 'ACC'                       ;* Acct including mnemonic
+      SIVAL<-1> = 'AL.DATES'                  ;* ?
+      SIVAL<-1> = 'ALL'                       ;* Acct including mnemonic
+      SIVAL<-1> = 'AMR#5'                     ;* ?
+      SIVAL<-1> = 'ANY'                       ;* Any
+      SIVAL<-1> = 'ARR'                       ;* ?
+      SIVAL<-1> = 'BRK'                       ;* ?
+      SIVAL<-1> = 'CAT'                       ;* Category code
+      SIVAL<-1> = 'CCY'                       ;* ISO currency code
+      SIVAL<-1> = 'CHG'                       ;* Charge type
+      SIVAL<-1> = 'COM'                       ;* Company
+      SIVAL<-1> = 'COMPFQU'                   ;* ?
+      SIVAL<-1> = 'CPARTY'                    ;* ?
+      SIVAL<-1> = 'CUST'                      ;* ?
+      SIVAL<-1> = 'CUST.BIC'                  ;* ?
+      SIVAL<-1> = 'DAO'                       ;* Dept Acct Officer
+      SIVAL<-1> = 'DEC'                       ;* Abbreviated numbers
+      SIVAL<-1> = 'DEF'                       ;* ?
+      SIVAL<-1> = 'DELACC'                    ;* ?
+      SIVAL<-1> = 'DXCM'                      ;* Contract mnemonic
+      SIVAL<-1> = 'DXEM'                      ;* Exchange mnemonic
+      SIVAL<-1> = 'DXMATDT'                   ;* ?
+      SIVAL<-1> = 'FOREXD'                    ;* Alphanum
+      SIVAL<-1> = 'FQF'                       ;* Alphanum
+      SIVAL<-1> = 'FQO'                       ;* Alphanum
+      SIVAL<-1> = 'FQU'                       ;* Alphanum
+      SIVAL<-1> = 'FQUAZ'                     ;* Alphanum
+      SIVAL<-1> = 'FWDR'                      ;* ?
+      SIVAL<-1> = 'GMF'                       ;* Alphanum
+      SIVAL<-1> = 'HOOK'                      ;* ?
+      SIVAL<-1> = 'IFRSSUBTYP'                ;* ?
+      SIVAL<-1> = 'IFRSPOSTYPE'               ;* ?
+      SIVAL<-1> = 'INT'                       ;* Internal account number
+      SIVAL<-1> = 'LCCY'                      ;* Alphanum
+      SIVAL<-1> = 'LETT'                      ;* Letter of credit
+      SIVAL<-1> = 'MATBL'                     ;* ?
+      SIVAL<-1> = 'MATLMM'                    ;* ?
+      SIVAL<-1> = 'MATLC'                     ;* ?
+      SIVAL<-1> = 'MATLI'                     ;* ?
+      SIVAL<-1> = 'MNE'                       ;* ?
+      SIVAL<-1> = 'MNELC'                     ;* ?
+      SIVAL<-1> = 'MNEM'                      ;* ?
+      SIVAL<-1> = 'N'                         ;* ?
+      SIVAL<-1> = 'NDDATE'                    ;* ?
+      SIVAL<-1> = 'PASSWD'                    ;* Password
+      SIVAL<-1> = 'PERIOD'                    ;* Abbreviated period
+      SIVAL<-1> = 'PG'                        ;* ?
+      SIVAL<-1> = 'PLANT'                     ;* P/L account
+      SIVAL<-1> = 'POSANT'                    ;* Abbreviated period
+      SIVAL<-1> = 'PRD'                       ;* ?
+      SIVAL<-1> = 'PRODCAT'                   ;* ?
+      SIVAL<-1> = 'PV'                        ;* Program version
+      SIVAL<-1> = 'R.AMT'                     ;* ?
+      SIVAL<-1> = 'RELTIME'                   ;* ?
+      SIVAL<-1> = 'S'                         ;* Any
+      SIVAL<-1> = 'SAM'                       ;* SEC.ACC.MASTER
+      SIVAL<-1> = 'SEC'                       ;* SECURITY.MASTER key
+      SIVAL<-1> = 'SETACC'                    ;* ?
+      SIVAL<-1> = 'SORT.CODE'                 ;* ?
+      SIVAL<-1> = 'SS'                        ;* Any
+      SIVAL<-1> = 'SSS'                       ;* Alphanum
+      SIVAL<-1> = 'SW'                        ;* Alphanum
+      SIVAL<-1> = 'SWI'                       ;* Alphanum
+      SIVAL<-1> = 'SWAG'                      ;* ?
+      SIVAL<-1> = 'T'                         ;* Translate
+      SIVAL<-1> = 'TATEMENT.ID.VAL'           ;* ?
+      SIVAL<-1> = 'TAX'                       ;* Tax code
+      SIVAL<-1> = 'TFS.AC'                    ;* ?
+      SIVAL<-1> = 'TEXT'                      ;* Alphanum
+      SIVAL<-1> = 'VAULT'                     ;* Vault id or mnemonic
+      SIVAL<-1> = 'VER'                       ;* ?
+      SIVAL<-1> = 'Y_N'                       ;* ?
+      SIVAL<-1> = 'YM'                        ;* ?
+
+*---- Initialise processing ...
+
+      GOSUB 1100                              ;* Analyse arguments
+
+      GOSUB 1200                              ;* Open T24 files
+
+      GOSUB 1300                              ;* Initialise Erwin stuff
+
+      GOSUB 1400                              ;* Build standard selection list
+
+      GOSUB 1500                              ;* Build help x-ref
+
+      GOSUB 9100                              ;* Open export files
+
+      RETURN
+1100:*******************************************************************
+* Sort out arguments
+************************************************************************
+      SSLISTID   = ''                         ;* Select list id
+      OUTFN      = DOWNCASE(MODULE)           ;* Output filename(s)
+      DEGSEP     = 0                          ;* Degree of separation
+      REVSEP     = 0                          ;* Reverse degree sep.
+      BASELIST   = ''                         ;* DoS base files
+      PRODUCT    = ''                         ;* F.FILE.CONTROL, PRODUCT
+      SORTATT    = 0                          ;* Sort attributes in entities
+      SUBPROD    = ''                         ;* F.FILE.CONTROL, SUB.PRODUCT
+      ONEREL     = 0                          ;* No multiple relationships
+      NORMALISE  = NORM_NONE                  ;* Normalise data model
+      DOCOLUR    = 1                          ;* Randlomly colour tables
+      NEWDLM     = DEFDLM                     ;* Default replacement delimiter
+      VERBOSE    = 0                          ;* Verbose output
+      NORMCOL    = NORMCOLBAD                 ;* Not allowed colour
+      ORGNAME    = DEFORG                     ;* Organisation
+      OVERREL    = ''                         ;* Override release info
+      AUTHOR     = DEFAUTH                    ;* Default author
+      DOCTITLE   = "Main Subject Area"        ;* Default title
+      SUBTITLE   = "Display1"                 ;* Default subtitle
+      COMPONENT  = ''                         ;* F.PGM.DATA.CONTROL ids
+      SUPPDESC   = 0                          ;* Suppress field description
+      SUPPHELP   = 0                          ;* Suppress field help text
+      SUPPHIST   = 0                          ;* Suppress history
+      SUPPFLDS   = 0                          ;* Suppress system fields
+      SUPPUAMV   = 0                          ;* Suppress unassociated mvs
+      TRACESS    = 0                          ;* Create debugging file
+      PHYNORMKEY = 0                          ;* Physical normalised key attr
+      POSTFIXF   = 0                          ;* Postfix normalised fields
+*     T24HELPDIR = 'c:\docs\t24docs'          ;* Help directory path
+      T24HELPDIR = '..\..\HelpText\HelpText'  ;* Help directory path
+      XMLTRACE   = 0                          ;* Debugging XML help
+
+      CALL S.DM.ARGUMENTS(SEN)
+      ANO = 0                                 ;* Argument number
+
+      LOOP
+         ANO += 1
+         AG = SEN<ANO>
+      UNTIL AG = '' DO
+         AGP = DOWNCASE(FIELD(AG, '=', 1))    ;* Parameter
+         AGV = AG[COL2() + 1, HUGE]           ;* Value
+
+         BEGIN CASE
+            CASE AGP = 'author'
+               AUTHOR = AGV
+            CASE AGP = 'base'
+               BASELIST = AGV
+
+               CONVERT ',' TO @AM IN BASELIST
+            CASE AGP = 'component'            ;* Use F.PGM.DATA.CONTROL
+               COMPONENT = AGV
+            CASE AGP = 'degree'               ;* Degree of separation
+               DEGSEP = OCONV(AGV, "MCN") + 0
+            CASE AGP = 'delim'                ;* Replacement delimiter
+               NEWDLM = FMT(AGV[1. 1], "#1")
+            CASE AGP = 'doctitle'             ;* Document title
+               DOCTITLE = AGV
+            CASE AGP = 'helpdir'              ;* T24 help root directory
+               T24HELPDIR = AGV
+            CASE AGP = 'normalise'            ;* Normalise mv/sv data
+               BEGIN CASE
+                  CASE AGV = "base"
+                     NORMALISE = NORM_BASE
+                  CASE AGV = "all"
+                     NORMALISE = NORM_ALL
+                  CASE 1
+                     ERRMSG = "Invalid normalise parameter."
+                     GOSUB 9500               ;* Usage & exit
+               END CASE
+            CASE AGP = 'normcol'
+               NORMCOL = ICONV(AGV, "MCD")
+            CASE AGP = 'onerel'               ;* One relationship only
+               ONEREL = 1
+            CASE AGP = 'organisation'
+               ORGNAME=AGV
+            CASE AGP = 'outpath'              ;* E.g. ss_to_erwin.xml
+               OUTFN = UPCASE(AGV)
+               EXTEN = OUTFN[LEN(OUTFN) - 3, 4]
+               IF EXTEN = ".TXT" OR EXTEN = ".XML" THEN
+                  OUTFN = OUTFN[1, LEN(OUTFN) - 4]
+               END
+            CASE AGP = 'phynormkey'           ;* Physical normalised key
+               PHYNORMKEY = OCONV(AGV, "MCN")
+            CASE AGP = 'postfix'              ;* Postfix normalised fields
+               POSTFIXF = OCONV(AGV, "MCN")
+            CASE AGP = 'product'              ;* Product in F.FILE.CONTROL
+               PRODUCT = FIELD(AGV, ',', 1)
+               SUBPROD = FIELD(AGV, ',', 2)
+            CASE AGP = 'release'
+               OVERREL = AGV
+            CASE AGP = 'select'               ;* Select list of files
+               SSLISTID = AGV
+            CASE AGP = 'sortatt'              ;* Sort attributes
+               SORTATT = OCONV(AGV, "MCN")
+            CASE AGP = 'subtitle'             ;* Subtitle
+               SUBTITLE = AGV
+            CASE AGP = 'suppdesc'             ;* Suppress fields description
+               SUPPDESC = OCONV(AGV, "MCN")
+            CASE AGP = 'suppflds'             ;* Suppress system fields
+               SUPPFLDS = OCONV(AGV, "MCN")
+            CASE AGP = 'supphelp'             ;* Suppress field help text
+               SUPPHELP = OCONV(AGV, "MCN")
+            CASE AGP = 'supphist'             ;* Suppress history
+               SUPPHIST = OCONV(AGV, "MCN")
+            CASE AGP = 'suppuamv'             ;* Suppress unassociated mvs
+               SUPPUAMV = OCONV(AGV, "MCN")
+            CASE AGP = 'tracess'              ;* Trace to MODULE:'_TRACE'
+               TRACESS = OCONV(AGV, "MCN")
+            CASE AGP = 'verbose'              ;* Verbose output
+               VERBOSE = OCONV(AGV, "MCN")
+            CASE AGP = 'xdegree'              ;* Reverse degree sep.
+               REVSEP = OCONV(AGV, "MCN")
+            CASE AGP = 'xmldebug'             ;* Debug XML help text
+               XMLTRACE = OCONV(AGV, "MCN")
+            CASE 1
+               ERRMSG = "Invalid argument: '":AGP:"'."
+               GOSUB 9500                     ;* Usage & exit
+         END CASE
+      REPEAT
+
+      RETURN
+1200:********************************************************************
+* Open required T24 files
+*************************************************************************
+      PRINT @(-1):
+      CALL T24.INITIALISE
+
+      OPEN SSFN TO SSFP ELSE                  ;* Open F.STANDARD.SELECTION
+         ERRMSG = "Cannot open ":SSFN
+         GOSUB 9990                           ;* Fatal
+      END
+
+      OPENPATH PGFN TO PGFP ELSE              ;* Open F.PGM.FILE
+         ERRMSG = "Cannot open ":PGFN
+         GOSUB 9990                           ;* Fatal
+      END
+
+      OPENPATH HTFN TO HTFP ELSE              ;* Open F.HELPTEXT
+         ERRMSG = "Cannot open ":HTFN
+         GOSUB 9990                           ;* Fatal
+      END
+
+      IF OVERREL # '' THEN
+         SPVER = OVERREL
+      END ELSE
+         OPEN SPFN TO SPFP ELSE               ;* Open F.SPF
+            ERRMSG = "Cannot open ":SPFN
+            GOSUB 9990                        ;* Fatal
+         END
+
+         READ SPREC FROM SPFP, "SYSTEM" ELSE
+            ERRMSG = "Cannot read ":SPFN:", SYSTEM"
+            GOSUB 9990                        ;* Fatal
+         END
+
+         SPVER = SPREC<SPF.CURRENT.RELEASE>   ;* E.g. 200912.005
+      END
+
+      T24MODELNAME = "Temenos T24 ":SPVER
+      CONVERT OLDDLM TO NEWDLM IN T24MODELNAME
+
+*---- Just grab the first company we find
+      OPEN "F.COMPANY" TO COMFP ELSE
+         ERRMSG = "Cannot open F.COMPANY"
+         GOSUB 9990                            ;* Fatal
+      END
+
+      SELECT COMFP TO COMSL
+      READNEXT ID.COMPANY FROM COMSL ELSE
+         ERRMSG = "Cannot readnext F.COMPANY"
+         GOSUB 9990                            ;* Fatal
+      END
+
+      MATREAD R.COMPANY FROM COMFP, ID.COMPANY ELSE
+         ERRMSG = "Cannot read F.COMPANY, ":ID.COMPANY
+         GOSUB 9990                            ;* Fatal
+      END
+
+      OPEN "F.FILE.CONTROL" TO FCFP ELSE
+         ERRMSG = "Cannot open F.FILE.CONTROL"
+         GOSUB 9990                            ;* Fatal
+      END
+
+      OPEN "F.EB.PRODUCT" TO PRDFP ELSE
+         ERRMSG = "Cannot open F.EB.PRODUCT"
+         GOSUB 9990                            ;* Fatal
+      END
+
+      OPEN "F.PGM.DATA.CONTROL" TO PDCFP ELSE
+         ERRMSG = "Cannot open F.PGM.DATA.CONTROL"
+         GOSUB 9990                            ;* Fatal
+      END
+
+      CLEARSELECT COMSL
+
+*---- Open/Create debug file - Erwin is too slow for realistic debugging
+      IF TRACESS THEN
+         TRACEFN = MODULE:"_TRACE"
+
+         OPEN TRACEFN TO TRACEFP THEN
+            CLEARFILE TRACEFP
+         END ELSE
+            CMD = "CREATE-FILE ":TRACEFN:" TYPE=JR"
+            GOSUB 8000                  ;* Execute command
+
+            OPEN TRACEFN TO TRACEFP ELSE
+               ERRMSG = "Cannot open/create ":TRACEFN
+               GOSUB 9990               ;* Fatal
+            END
+         END
+      END
+
+      RETURN
+1300:********************************************************************
+* Initialise Erwin counters, spooler, etc.
+*************************************************************************
+      UICOUNT = 0                             ;* Incremental counter
+      UITYPE  = 0                             ;* System objects
+ 
+      GUIDDESC = "Model id"
+      GOSUB 9000; MODELUID = UNIQUEID         ;* The entire model id
+
+      IF GETENV("JBCEMULATE", EMULATION) = 0 THEN
+         ERRMSG = "Cannot retrieve JBCEMULATE environment variable."
+         GOSUB 9990                           ;* Fatal
+      END ELSE
+         IF EMULATION # "prime" THEN
+            ERRMSG = "Environment variable JBCEMULATE # prime."
+            GOSUB 9990                        ;* Fatal
+         END
+      END
+
+*---- REDEMPTION.JOURNAL requires a spooler directory to exist ...
+      IF GETENV("JBCSPOOLERDIR", JBCSPOOLERDIR) = 0 THEN
+         ERRMSG = "Cannot retrieve JBCSPOOLERDIR environment variable."
+         GOSUB 9990                           ;* Fatal
+      END ELSE
+         OPEN JBCSPOOLERDIR TO SPOOLFP ELSE
+            ERRMSG = "Cannot open spooler directory ":JBCSPOOLERDIR
+            GOSUB 9990                        ;* Fatal
+         END
+      END
+
+*---- Again, REDEMPTION.JOURNAL needs a user record set up ...
+      OPEN "F.USER" TO USERFP ELSE
+         ERRMSG = "Cannot open F.USER"
+         GOSUB 9990                           ;* Fatal
+      END
+
+      READ R.USER FROM USERFP, T24USER ELSE
+         ERRMSG = "Cannot read F.USER, ":T24USER
+         GOSUB 9990                           ;* Fatal
+      END
+
+*---- SPOOL.REPORT requires &SAVEDLISTS&
+      OPEN "&SAVEDLISTS&" TO SLFP ELSE
+         ERRMSG = "Cannot open &SAVEDLISTS&"
+         GOSUB 9990                           ;* Fatal
+      END
+
+*---- SPOOL.REPORT requires &HOLD&: "OPENSEQ '&HOLD&',FULL.ID TO F.HOLD.SEQ ELSE"
+*     HFN = ".":SLASH:"&HOLD&"
+*     OPEN HFN TO HFP ELSE
+*        ERRMSG = "Cannot open ":HFN
+*        GOSUB 9990                           ;* Fatal
+*     END
+
+      NORMALIDX = 0
+
+*---- Fields to ignore ...
+      IGNOREFLDS<-1> = "OVERRIDE"
+      IGNOREFLDS<-1> = "RECORD.STATUS"
+      IGNOREFLDS<-1> = "CURR.NO"
+      IGNOREFLDS<-1> = "INPUTTER"
+      IGNOREFLDS<-1> = "DATE.TIME"
+      IGNOREFLDS<-1> = "AUTHORISER"
+      IGNOREFLDS<-1> = "CO.CODE"
+      IGNOREFLDS<-1> = "DEPT.CODE"
+      IGNOREFLDS<-1> = "AUDITOR.CODE"
+      IGNOREFLDS<-1> = "AUDIT.DATE.TIME"
+
+      IGNOREMTCH<-1> = "'RESERVED.'1N0N"
+      IGNOREMTCH<-1> = "'RESERVED'1N0N"
+
+      RETURN
+1400:********************************************************************
+* Expand select list + base file list to include files within the DoS.
+*************************************************************************
+      SSLIST = ''                       ;* Standard selection list
+
+*---- Add base files
+      LOOP
+         REMOVE SSID FROM BASELIST SETTING SSMORE
+         IF SSID # '' THEN
+            LOCATE SSID IN SSLIST BY "AL" SETTING POS ELSE
+               SSLIST = INSERT(SSLIST, POS; SSID)
+            END
+         END
+      WHILE SSMORE DO
+      REPEAT
+
+      ORIGLIST = SSLIST                 ;* Save for later
+      SSCNT = DCOUNT(SSLIST, @AM)
+
+*---- Add degree of separation files
+      IF DEGSEP > 0 AND SSCNT > 0 THEN
+         DSLST = SSLIST
+         DSSEP = STR(0:@AM, COUNT(SSLIST, @AM)):'0' ;* Base/select seps.
+         DSIDX = 0
+         DSCNT = SSCNT
+
+         LOOP
+            DSIDX += 1
+         UNTIL DSIDX > DSCNT DO
+            SSID  = DSLST<DSIDX>
+            CUSEP = DSSEP<DSIDX>
+
+            IF CUSEP < DEGSEP THEN
+               READ SSREC FROM SSFP, SSID THEN
+                  DSREL = SSREC<SSL.SYS.REL.FILE>
+
+                  LOOP
+                     REMOVE DSID FROM DSREL SETTING DSMORE
+
+                     IF DSID # '' THEN
+                        LOCATE DSID IN DSLST BY '' SETTING DSPOS ELSE
+                           DSLST<-1> = DSID
+                           DSSEP<-1> = CUSEP + 1
+                           DSCNT += 1
+
+                           LOCATE DSID IN SSLIST BY "AL" SETTING POS ELSE
+                              SSLIST = INSERT(SSLIST, POS; DSID)
+                           END
+                        END
+                     END
+                  WHILE DSMORE DO
+                  REPEAT
+               END ELSE
+                  ERRMSG = "Cannot read ":SSFN:", ":SSID
+                  GOSUB 9980                    ;* Warning
+               END
+            END
+         REPEAT
+      END
+
+*---- Add reverse degree of separation
+      IF REVSEP > 0 AND SSCNT > 0 THEN
+         DSBASE = ORIGLIST                      ;* Get *original* list
+
+         DSLST = ''                             ;* Temp SS list (am)
+         DSSEP = ''                             ;* Degree of separation (am)
+         DSREL = ''                             ;* Related files (mv)
+
+*------- Start with base list
+         ORIGLIST = ORIGLIST
+         LOOP
+            REMOVE SSID FROM ORIGLIST SETTING ORIGMORE
+            IF SSID # '' THEN
+               LOCATE SSID IN DSLST BY "AL" SETTING POS ELSE
+                  DSLST = INSERT(DSLST, POS; SSID)
+                  DSSEP = INSERT(DSSEP, POS; 0)  ;* Zero DoS
+                  DSREL = INSERT(DSREL, POS; '') ;* Who cares base relations?
+               END
+            END
+         WHILE ORIGMORE DO
+         REPEAT
+ 
+*------- Create a list of related SS records with separation from base files
+         SELECT SSFP TO SSSL
+         LOOP WHILE READNEXT SSID FROM SSSL DO
+            READ SSREC FROM SSFP, SSID THEN
+               RELLIST = TRIM(SSREC<SSL.SYS.REL.FILE>, @VM)
+
+               IF RELLIST # '' THEN
+                  LOCATE SSID IN DSLST BY "AL" SETTING POS ELSE
+                     DSLST = INSERT(DSLST, POS; SSID)
+                     DSSEP = INSERT(DSSEP, POS; HUGE)
+                     DSREL = INSERT(DSREL, POS; RELLIST)
+                  END
+               END
+            END
+         REPEAT
+
+*------- Now repeatedly run through the list adjusting the DoS until we're
+*------- above REVSEP or nothing changes.
+         DISTANCE = 0
+         LOOP
+            DISTANCE += 1
+            CHANGED = 0
+            DSLST = DSLST                         ;* Reset for remove
+
+            DSIDX = 0
+            LOOP
+               DSIDX += 1
+               REMOVE SSID FROM DSLST SETTING DSMORE
+               IF SSID # '' THEN
+                  RELLIST = RAISE(DSREL<DSIDX>)
+
+                  FOR I1 = DCOUNT(RELLIST, @AM) TO 1 STEP -1
+                     SSID = RELLIST<I1>
+
+                     LOCATE SSID IN DSLST BY "AL" SETTING POS THEN
+                        RELSEP = DSSEP<POS> + 1      ;* Relative separation
+
+                        IF RELSEP <= REVSEP AND RELSEP < DSSEP<DSIDX> THEN
+                           CHANGED = 1
+                           DSSEP<DSIDX> = RELSEP
+                        END
+                     END
+                  NEXT I1
+               END
+            WHILE DSMORE DO
+            REPEAT
+         WHILE CHANGED AND DISTANCE < REVSEP DO
+         REPEAT
+
+*------- Now insert any files with a DoS <= REVSEP into SSLIST
+         DSLST = DSLST                        ;* Reset for remove
+
+         DSIDX = 0
+         LOOP
+            REMOVE RELSEP FROM DSSEP SETTING DSMORE
+            REMOVE SSID   FROM DSLST SETTING DSMORE
+
+            IF SSID # '' THEN
+               IF RELSEP <= REVSEP THEN
+                  LOCATE SSID IN SSLIST BY "AL" SETTING POS ELSE
+                     SSLIST = INSERT(SSLIST, POS; SSID)
+                  END
+               END
+            END
+         WHILE DSMORE DO
+         REPEAT
+      END
+
+*---- Add products & subproducts if specified
+      IF PRODUCT # '' THEN
+         SSELECT FCFP TO FCSL
+         LOOP WHILE READNEXT FCID FROM FCSL DO
+            READ FCREC FROM FCFP, FCID THEN
+               DOIT = 0
+
+               IF FCREC<EB.FILE.CONTROL.APPLICATION> = PRODUCT THEN
+                  IF SUBPROD = '' OR FCREC<EB.FILE.SUB.PRODUCT> = SUBPROD THEN
+                     DOIT = 1
+                  END
+               END
+
+               IF DOIT THEN
+                  SSID = FCID
+
+                  LOCATE SSID IN SSLIST BY "AL" SETTING POS ELSE
+                     SSLIST = INSERT(SSLIST, POS; SSID)
+                  END
+               END
+            END
+         REPEAT
+      END
+
+*---- Get select list id of SS filenames
+      IF SSLISTID # '' THEN
+         GETLIST SSLISTID TO SSSL THEN
+            LOOP WHILE READNEXT SSID FROM SSSL DO
+               LOCATE SSID IN SSLIST BY "AL" SETTING POS ELSE
+                  SSLIST = INSERT(SSLIST, POS; SSID)
+               END
+            REPEAT
+         END ELSE
+            ERRMSG = "Cannot get list '":SSLISTID:"'"
+            GOSUB 9990                        ;* Fatal
+         END
+      END
+
+*---- Do a component level selection? The selection is coming from
+*---- PGM.DATA.CONTROL, not STANDARD.SELECTION, so CMPLIST will be
+*---- reassigned later so that it has exactly the same number of
+*---- attributes as the other lists, e.g. FILLIST.
+      CMPLIST = ''                       ;* Components aligned to SSLIST
+
+      IF COMPONENT # '' THEN
+         READV COMPDESC FROM PRDFP, COMPONENT, EB.PRD.DESCRIPTION THEN
+            COMPDESC = TRIM(COMPDESC)
+
+            CHANGE "&" TO "&amp;" IN COMPDESC
+
+            T24MODELNAME = "Temenos T24 ":SPVER:' ':COMPDESC
+         END
+
+         COMPXREF = ''
+         COMPEFNS = ''
+         COMPGIDS = ''                   ;* Subject_Area GUID
+
+         SELECT PDCFP
+         LOOP WHILE READNEXT PDCID DO
+            SSID = FIELD(PDCID, '>', 2)
+            ENTFN = SSID
+            CONVERT OLDDLM TO NEWDLM IN ENTFN
+
+            IF FIELD(PDCID, '>', 1) = SSFN AND ENTFN[1, 6] # "NOFILE" THEN
+               READ PDCREC FROM PDCFP, PDCID THEN
+                  IF PDCREC<PDC.PRODUCT> = COMPONENT THEN
+                     COMPNAME = PDCREC<PDC.COMPONENT>
+                     CONVERT OLDDLM TO NEWDLM IN COMPNAME
+
+                     LOCATE SSID IN SSLIST BY "AL" SETTING POS THEN
+                        CMPLIST<POS> = COMPNAME
+                     END ELSE
+                        SSLIST = INSERT(SSLIST, POS; SSID)
+                        CMPLIST = INSERT(CMPLIST, POS; COMPNAME)
+                     END
+
+                     LOCATE COMPNAME IN COMPXREF BY "AL" SETTING POS1 THEN
+                        LOCATE ENTFN IN COMPEFNS<POS1, 1> BY "AL" SETTING POS2 THEN
+                           ERRMSG = "Filename ":SSID:" repeated for component ":COMPNAME
+                           GOSUB 9980         ;* Warning
+                        END ELSE
+                           COMPEFNS = INSERT(COMPEFNS, POS1, POS2; ENTFN)
+                        END
+                     END ELSE
+                        COMPXREF = INSERT(COMPXREF, POS1; COMPNAME)
+                        COMPEFNS = INSERT(COMPEFNS, POS1; ENTFN)
+
+                        GUIDDESC = "Component ":COMPNAME:", ":ENTFN
+                        GOSUB 9000; COMPGIDS = INSERT(COMPGIDS, POS1; UNIQUEID)
+                     END
+                  END
+               END
+            END
+         REPEAT
+      END
+
+*---- Do everything?
+      IF SSLIST = '' THEN
+         SELECT SSFP TO SSSL                  ;* Default to all files
+
+         LOOP WHILE READNEXT SSID FROM SSSL DO
+            LOCATE SSID IN SSLIST BY "AL" SETTING POS ELSE
+               SSLIST = INSERT(SSLIST, POS; SSID)
+            END
+         REPEAT
+      END
+
+*---- Record the file list
+      OPENPATH TMPFILEPATH TO TMPFP THEN
+         WRITE SSLIST ON TMPFP, "ERWINFILES*":DATE():"*":TIME()
+
+         CLOSE TMPFP
+      END
+         
+      RETURN
+1500:********************************************************************
+* Build list of help files, if available
+*------------------------------------------------------------------------
+* Using the product from F.EB.PRODUCT or application from F.FILE.CONTROL
+* seems a hopeless case, so just build our own list of all help files.
+*************************************************************************
+      HLPSRCH = ''
+      HLPLIST = ''
+      HLPPRDS = ''
+
+      OPENPATH T24HELPDIR TO T24HELPFP THEN
+         VERBOSE -= 1                         ;* Don't bother o/p
+         CMD = DIRCMD:T24HELPDIR
+         GOSUB 8000                           ;* Execute command
+         VERBOSE += 1                         ;* Reset verbosity
+
+         DIRLIST = CMDOUT
+
+         CONVERT CR TO '' IN DIRLIST          ;* DOS adds CR per line
+
+         LOOP
+            REMOVE DIRLIN FROM DIRLIST SETTING DIRMORE
+
+            IF DIRLIN # '' THEN
+               HLPDOCN = FIELD(DIRLIN, SLASH, DCOUNT(DIRLIN, SLASH))
+               HLPPROD = FIELD(DIRLIN, SLASH, DCOUNT(DIRLIN, SLASH) - 1)
+
+               LCHDOCN = DOWNCASE(HLPDOCN)        ;* Lower case
+
+               LOCATE LCHDOCN IN HLPSRCH BY "AL" SETTING POS THEN
+                  ERRMSG = HLPDOCN:" duplicated under ":HLPPRDS<POS>:", ":HLPPROD
+                  GOSUB 9980                   ;* Warning
+               END ELSE
+                  HLPSRCH = INSERT(HLPSRCH, POS; LCHDOCN)
+                  HLPLIST = INSERT(HLPLIST, POS; HLPDOCN)
+                  HLPPRDS = INSERT(HLPPRDS, POS; HLPPROD)
+               END
+            END
+         WHILE DIRMORE DO
+         REPEAT
+      END ELSE
+         ERRMSG = "Cannot open ":T24HELPDIR
+         GOSUB 9980                               ;* Warning
+      END
+
+      RETURN
+1900:********************************************************************
+* Terminate
+*************************************************************************
+      GOSUB 9300                              ;* Close export files
+
+      CLOSE SSFP
+
+      RETURN
+2000:********************************************************************
+* Process
+*************************************************************************
+      GOSUB 2100                              ;* Assign some unique ids
+
+      GOSUB 3000                              ;* Initialise model
+
+      GOSUB 3100                              ;* Model properties
+
+      GOSUB 3700                              ;* Domain list
+
+      GOSUB 2300                              ;* Entity list
+
+      GOSUB 3800                              ;* Bitmap list
+
+      GOSUB 5000                              ;* Subject area groups
+
+      GOSUB 4200                              ;* Relationship groups
+
+      GOSUB 4300                              ;* Name mapping groups
+
+      GOSUB 4400                              ;* Naming options groups
+
+      GOSUB 4500                              ;* History information groups
+
+      GOSUB 4600                              ;* Font groups
+
+      GOSUB 4700                              ;* Default fonts and colours
+
+      GOSUB 4800                              ;* EM2:Model_Proxy_Object
+
+      TAGLIST<-1> = DOMTAGS                   ;* Domain groups
+      TAGLIST<-1> = BMPTAGS                   ;* Bitmap groups
+      TAGLIST<-1> = SAGTAGS                   ;* Subject area groups
+      TAGLIST<-1> = RELTAGS                   ;* Relationship groups
+      TAGLIST<-1> = NMPTAGS                   ;* Name mapping groups
+      TAGLIST<-1> = NOPTAGS                   ;* Naming options groups
+      TAGLIST<-1> = HIGTAGS                   ;* History information groups
+      TAGLIST<-1> = FONTAGS                   ;* Font tags
+      TAGLIST<-1> = DFCTAGS                   ;* Default fonts and colours
+
+      TAGLIST<-1> = '</EMX:Model>'            ;* For want of a better place
+
+      TAGLIST<-1> = MPOTAGS                   ;* Model Proxy Object
+
+      GOSUB 4900                              ;* Terminate model
+
+      GOSUB 8100                              ;* Output tags
+
+      RETURN
+2100:********************************************************************
+* Assign some id's that we know we'll need
+*************************************************************************
+      GUIDDESC = "Font id"
+      GOSUB 9000; FONTID = UNIQUEID     ;* Font
+
+      GUIDDESC = "Default fonts & colours"
+      GOSUB 9000; DFCID  = UNIQUEID     ;* Default fonts and colours
+
+      DOMLIST = ''
+      FOR I1 = 1 TO DOM_MAX
+         GUIDDESC = "Domain ":I1
+         GOSUB 9000; DOMLIST<I1> = UNIQUEID
+      NEXT I1
+
+      BMPLIST = ''
+      FOR I1 = 1 TO BMP_MAX
+         GUIDDESC = "BMP ":I1
+         GOSUB 9000; BMPLIST<I1> = UNIQUEID
+      NEXT I1
+
+      GUIDDESC = "Stored display proxy"
+      GOSUB 9000; SDPROXID = UNIQUEID   ;* Stored display proxy
+
+      GUDDESC = "Subject area proxy"
+      GOSUB 9000; SAPROXID = UNIQUEID   ;* Subject area proxy
+
+      GUIDDESC = "Subject area id"
+      GOSUB 9000; SUBAREAID = UNIQUEID  ;* Subject area id
+
+      GUIDDESC = "Stored display"
+      GOSUB 9000; STORDISID = UNIQUEID  ;* Stored display
+
+      RETURN
+2300:********************************************************************
+* Entities (files) & attributes (fields)
+*------------------------------------------------------------------------
+* The normalised attribute lists are postfix]filename]mvfield]svfield, so
+* that the fieldname_mv is retained in the child file, the derived key is
+* fieldname_ID and the entity name is filename_fieldname.
+*************************************************************************
+      TAGLIST = ''
+
+      INDENT = 3
+
+      DORLIST = ''                      ;* Drawing_Objects_Ref
+      RELTAGS = ''                      ;* Relationship tags
+      DOBTAGS = ''                      ;* Drawing objects
+
+      MVIDS = ''                        ;* Generated MV field names
+      SVIDS = ''                        ;* Generated SV field names
+
+      MVIDX = 0                         ;* Current MV entity count
+      SVIDX = 0                         ;* Current SV entity count
+
+      MVLST = ''                        ;* SS fields describing MVs.
+      SVLST = ''                        ;* SS fields describing SVs.
+
+      MVCMP = ''                        ;* MV component list
+      SVCMP = ''                        ;* SV component list
+
+      TAGLIST = ''
+      TAGLIST<-1> = '<Entity_Groups>'
+
+      GOSUB 2700                        ;* Assign GUIDs to files/attrs
+
+      SSCNT = 0
+
+      LOOP
+         SSCNT += 1
+         FILEOK = 0                           ;* Wait for affirmation
+
+         * Do not remove CMPID last as there may be no components
+         REMOVE SSID  FROM FILLIST SETTING ENTMORE  ;* T24 filenames
+         REMOVE ENTFN FROM EFNLIST SETTING ENTMORE  ;* Erwin filenames
+         REMOVE ENTID FROM EIDLIST SETTING ENTMORE  ;* Erwin ids
+         REMOVE KYGID FROM KYGLIST SETTING ENTMORE  ;* Key group list
+         REMOVE CMPID FROM CMPLIST SETTING ENTMORE  ;* Components
+         REMOVE DOBID FROM DOBLIST SETTING ENTMORE  ;* Drawing objects
+
+         IF SSID # '' THEN
+            IF NORMALIDX THEN
+               FILEOK = 1 
+               SSREC = RAISE(SUBTABS<NORMALIDX>)
+               PRODCODE = ''
+               FILEDESC = ''
+
+               KEYPOS = 1                           ;* First field is 'key'
+            END ELSE
+               GOSUB 6000                           ;* Read help text
+
+               FREETEXT = ''
+
+               IF TBLDESC # '' THEN                 ;* XML successful read
+                  FREETEXT = TBLDESC
+               END ELSE
+                  READ FCREC FROM FCFP, SSID THEN
+                     FREETEXT = FCREC<EB.FILE.CONTROL.DESC>
+                  END ELSE
+                     ERRMSG = "Failed to read table description for ":SSID
+                     GOSUB 9980                     ;* Warning
+                  END
+               END
+
+               IF FREETEXT = '' THEN
+                  FILEDESC = ''
+               END ELSE
+                  GOSUB 9400                        ;* Erwin format
+
+                  FILEDESC = FREETEXT
+               END
+
+               GOSUB 8500                           ;* Read SSREC
+
+               IF FILEOK THEN
+                  READ PGREC FROM PGFP, SSID THEN
+                     PRODCODE = PGREC<EB.PGM.PRODUCT>
+                  END ELSE
+                     PRODCODE = ''
+
+                     ERRMSG = "Cannot read ":PGFN:", ":SSID
+                     GOSUB 9980                     ;* Warning
+                  END
+               END
+            END
+         END
+
+         IF FILEOK THEN
+            IF TRACESS THEN
+               WRITE SSREC ON TRACEFP, ENTFN
+            END
+
+            GOSUB 8600                              ;* Call definition sub.
+
+            DONORM = (NORMALISE = NORM_ALL)
+            IF NORMALISE = NORM_BASE THEN
+               LOCATE SSID IN BASELIST BY "" SETTING POS THEN
+                  DONORM = 1
+               END
+            END
+
+            IF DONORM AND NOT(NORMALIDX) THEN
+               GOSUB 2800                           ;* Normalise record
+            END
+
+            IF VERBOSE > 0 THEN
+               PRINT "Processing: ":SSCNT, KYPLIST<SSCNT>, SSID, SSREC<1>
+            END
+
+            CHANGE @SM TO "_FC" IN SSREC      ;* Lose SMs in I-types
+
+            GOSUB 3200                        ;* Entity properties
+
+            GOSUB 2400                        ;* Process record
+
+            GOSUB 2500                        ;* Collate information
+
+            GOSUB 4100                        ;* Drawing entity objects
+         END
+
+*------- If normalising, the known files may run out and then there are a
+*------- a bunch of artificially created virtual files created from multivalues.
+*------- Relationships still need the full list of files, so append the virtual
+*------- files to the existing list & reread up to where we were ...
+         IF NORMALIDX THEN
+            NORMALIDX += 1
+         END ELSE
+            IF NOT(ENTMORE) AND MVIDS # '' THEN
+               ENTMORE = 1                    ;* Carry on
+               NORMALIDX = 1
+
+               NEWCMPS = MVCMP:@AM:SVCMP
+               NEWENTS = MVIDS:@AM:SVIDS
+               NUMENTS = MVIDX + SVIDX
+
+               FOR I1 = 1 TO NUMENTS 
+                  NEWENT = RAISE(NEWENTS<I1>)
+
+                  IF NEWENT<1> = "mv" THEN
+                     IF POSTFILE THEN
+                        ENTFN = NEWENT<2>:NEWDLM:NEWENT<3>:NEWDLM:"MV"
+                     END ELSE
+                        ENTFN = NEWENT<2>:NEWDLM:NEWENT<3>
+                     END
+
+                     FILLIST<-1> = NEWENT<2>:OLDDLM:NEWENT<3>
+                     EFNLIST<-1> = ENTFN
+                  END ELSE
+                     IF POSTFILE THEN
+                        ENTFN = NEWENT<2>:NEWDLM:NEWENT<3>:NEWDLM:NEWENT<4>:NEWDLM:"SV"
+                     END ELSE
+                        ENTFN = NEWENT<2>:NEWDLM:NEWENT<3>:NEWDLM:NEWENT<4>
+                     END
+
+                     FILLIST<-1> = NEWENT<2>:OLDDLM:NEWENT<3>:OLDDLM:NEWENT<4>
+                     EFNLIST<-1> = ENTFN
+                  END
+
+                  KYPLIST<-1> = 1                 ;* Inserted field from parent
+
+                  GUIDDESC = "Key group, norm idx ":NORMALIDX:", ":ENTFN
+                  GOSUB 9000; KYGLIST<-1> = UNIQUEID
+
+                  GUIDDESC = "Drawing object, norm idx ":NORMALIDX:", ":ENTFN
+                  GOSUB 9000; DOBLIST<-1> = UNIQUEID
+
+                  GUIDDESC = "Entity id, norm idx ":NORMALIDX:", ":ENTFN
+                  GOSUB 9000; ENTID = UNIQUEID
+                  EIDLIST<-1> = ENTID
+
+                  IF COMPONENT # '' THEN
+                     COMPNAME = NEWCMPS<I1>
+
+                     LOCATE COMPNAME IN COMPXREF BY "AL" SETTING POS1 THEN
+                        LOCATE ENTFN IN COMPEFNS<POS1, 1> BY "AL" SETTING POS2 THEN
+                           ERRMSG = "Filename ":SSID:" repeated for component ":COMPNAME
+                           GOSUB 9980         ;* Warning
+                        END ELSE
+                           COMPEFNS = INSERT(COMPEFNS, POS1, POS2; ENTFN)
+                        END
+                     END ELSE
+                        COMPXREF = INSERT(COMPXREF, POS1; COMPNAME)
+                        COMPEFNS = INSERT(COMPEFNS, POS1; ENTFN)
+
+                        GUIDDESC = "Component (norm) ":COMPNAME:", ":ENTFN
+                        GOSUB 9000; COMPGIDS = INSERT(COMPGIDS, POS1; ENTID)
+                     END
+                  END
+               NEXT I1
+
+               SUBTABS = ''
+               SUBTABS<-1> = MVLST
+               SUBTABS<-1> = SVLST
+
+               CMPLIST<-1> = MVCMP
+               CMPLIST<-1> = SVCMP
+
+               FOR I1 = 1 TO SSCNT
+                  * Do not remove CMPID last as there may be no components
+                  REMOVE SSID  FROM FILLIST SETTING ENTMORE  ;* T24 filenames
+                  REMOVE ENTFN FROM EFNLIST SETTING ENTMORE  ;* Erwin filenames
+                  REMOVE ENTID FROM EIDLIST SETTING ENTMORE  ;* Erwin ids
+                  REMOVE KYGID FROM KYGLIST SETTING ENTMORE  ;* Key group list
+                  REMOVE CMPID FROM CMPLIST SETTING ENTMORE  ;* Components
+                  REMOVE DOBID FROM DOBLIST SETTING ENTMORE  ;* Drawing objects
+               NEXT I1
+
+               FOR I1 = DCOUNT(SUBTABS, @AM) TO 1 STEP -1
+                  ATTIDS(SSCNT + I1) = RAISE(RAISE(SUBTABS<I1, SS_FIELD_DEF_XID>))
+               NEXT I1
+            END
+         END
+      WHILE ENTMORE DO
+      REPEAT
+
+      TAGLIST<-1> = '</Entity_Groups>'
+
+      GOSUB 8100                              ;* Output XML
+
+      RETURN
+2400:********************************************************************
+* Process STANDARD.SELECTION record
+*************************************************************************
+      GUIDDESC = "Iconref ":ENTFN
+      GOSUB 9000; ICONREF = UNIQUEID              ;* Icon reference
+
+      GUIDDESC = "Drawref ":ENTFN
+      GOSUB 9000; DRAWREF = UNIQUEID              ;* Draw reference
+
+      ATTTAGS = ''                                ;* Attribute tags
+      ATTTAGS<-1> = '<Attribute_Groups>'
+
+      KEYTAGS = ''                                ;* Key field tags
+
+*---- Sort the attributes?
+      IF SORTATT THEN
+         XSREC = SSREC
+         SSREC = ''
+
+         XATTIDS = ATTIDS(SSCNT)
+*        ATTIDS(SSCNT) = ''
+
+         FOR I1 = DCOUNT(XSREC<SS_FIELD_DEF_MIN>, @VM) TO 1 STEP -1
+            SORTNAM = XSREC<SSL.SYS.FIELD.NAME, I1>
+
+            LOCATE SORTNAM IN SSREC<SSL.SYS.FIELD.NAME, 1> BY "AL" SETTING SSPOS THEN
+               ERRMSG = "Duplicate field name ":XSREC<SS_FIELD_DEF_MIN, I1>:" in ":SSID
+               GOSUB 9980                         ;* Warning
+            END ELSE
+               FOR I2 = SS_FIELD_DEF_MIN TO SS_FIELD_DEF_MAX
+                  SSREC = INSERT(SSREC, I2, SSPOS; XSREC<I2, I1>)
+               NEXT I2
+
+*              ATTIDS(SSCNT) = INSERT(ATTIDS(SSCNT), SSPOS; XATTIDS<I1>)
+            END
+         NEXT I1
+
+*------- Move the key field position ...
+         OLDKEY = XSREC<SSL.SYS.FIELD.NAME, KYPLIST<SSCNT>>
+
+         LOCATE OLDKEY IN SSREC<SSL.SYS.FIELD.NAME, 1> BY "AL" SETTING POS THEN
+            KYPLIST<SSCNT> = POS
+         END ELSE
+            ERRMSG = "Cannot relocate key field ":OLDKEY:" in ":SSID
+            GOSUB 9990                             ;* Fatal
+         END
+      END
+
+      FIELDLIST = SSREC<SSL.SYS.FIELD.NAME>
+
+      FLDIDX = 0                                  ;* Field index
+      ATTIDX = 0                                  ;* Attribute index
+
+      LOOP
+         REMOVE FIELDNAME FROM FIELDLIST SETTING FLDMORE
+         FLDIDX += 1
+
+         ORIGFIELDNAME = FIELDNAME                ;* T24 field name
+
+         FLDOK = 1
+
+         IF FIELDNAME = '' THEN
+            FLDOK = 0
+         END ELSE
+            IF BITAND(SUPPFLDS, 1) THEN
+               LOCATE FIELDNAME IN IGNOREFLDS BY "" SETTING JUNK THEN
+                  FLDOK = 0
+               END
+            END
+
+            IF FLDOK AND BITAND(SUPPFLDS, 2) THEN
+               IGNOREMTCH = IGNOREMTCH
+
+               LOOP
+                  REMOVE MATCHF FROM IGNOREMTCH SETTING IGNMORE
+
+                  IF MATCHF # '' THEN
+                     IF FIELDNAME MATCHES MATCHF THEN
+                        FLDOK = 0
+                     END
+                  END
+               WHILE FLDOK AND IGNMORE DO
+               REPEAT
+            END
+         END
+
+         IF FLDOK THEN
+            ATTIDX += 1                          ;* Accepted attribute
+ 
+            ISKEY = (FLDIDX = KYPLIST<SSCNT>)
+
+            IF ISKEY AND NOT(NORMALIDX) THEN
+               FIELDNAME = ENTFN:NEWDLM:"ID"     ;* Remove @ID
+            END
+
+            T24ATTR = FIELDNAME                  ;* T24 attribute id
+
+            PHYATTR = T24ATTR
+            CONVERT OLDDLM TO NEWDLM IN PHYATTR  ;* Physical attribute id
+
+            T24NAME = T24ATTR; GOSUB 8400; LOGATTR = LOGNAME ;* Logical id
+
+            XTYPE = FMT(SSREC<SSL.SYS.TYPE, FLDIDX>, "#1")
+
+            GOSUB 2600                           ;* Get help text
+
+            LOGATTR := SSREC<SS_FIELD_DEF_PFX, FLDIDX>
+            PHYATTR := UPCASE(SSREC<SS_FIELD_DEF_PFX, FLDIDX>)
+
+            BEGIN CASE
+            CASE INDEX("DSA", XTYPE, 1)
+               ATTRID = ATTIDS(SSCNT)<FLDIDX>
+
+               XPROD = PRODCODE
+               XATTR = SSREC<SSL.SYS.FIELD.NO, FLDIDX>
+               XIVAL = FIELD(SSREC<SSL.SYS.VAL.PROG, FLDIDX>, "&", 1)[4, HUGE]
+               XCONV = SSREC<SSL.SYS.CONVERSION, FLDIDX>
+               XWIDE = OCONV(SSREC<SSL.SYS.DISPLAY.FMT, FLDIDX>, "MCN")
+               XJUST = OCONV(SSREC<SSL.SYS.DISPLAY.FMT, FLDIDX>, "MCA")
+               XMULT = SSREC<SSL.SYS.SINGLE.MULT, FLDIDX>
+               XRELF = SSREC<SSL.SYS.REL.FILE, FLDIDX>
+               XMAND = FIELD(N(FLDIDX), '.', 2) + 0     ;* Minimum input (mandatory)
+
+               IF NOT(SUPPDESC) THEN
+                  IF NORMALIDX THEN
+                     FLDNO = FLDIDX                     ;* Meaningless
+                  END ELSE
+                     FLDNO = XATTR
+                  END
+
+                  FLDINFO = ''
+
+                  FLDINFO := "Field name: "   :ORIGFIELDNAME    :CR:LF
+                  FLDINFO := "Field no: "     :FLDNO            :CR:LF
+                  FLDINFO := "Validation: "   :XIVAL            :CR:LF
+                  FLDINFO := "Width: "        :XWIDE            :CR:LF
+                  FLDINFO := "Justification: ":XJUST            :CR:LF
+                  FLDINFO := "Conversion: "   :XCONV            :CR:LF
+                  FLDINFO := "Multivalue: "   :XMULT            :CR:LF
+                  FLDINFO := "Relation: "     :XRELF            :CR:LF
+                  FLDINFO := "Mandatory: "    :XMAND            :CR:LF
+                  FLDINFO := "Attribute: "    :PHYATTR          :CR:LF
+
+                  IF HELPTEXT = '' THEN
+                     HELPTEXT = FLDINFO
+                  END ELSE
+                     HELPTEXT = FLDINFO:CR:LF:HELPTEXT
+                  END
+               END
+
+               CONVERT OLDDLM TO NEWDLM IN XRELF
+
+               IF ISKEY THEN
+                  GOSUB 3400                     ;* Key definition
+               END
+
+               GOSUB 3300                  ;* Attribute output
+
+               GOSUB 3600                  ;* History information groups
+            CASE XTYPE = 'I'
+               ERRMSG = "ITYPE reference ":SSID:", ":FIELDNAME:", ":SSREC<SSL.SYS.FIELD.NO, FLDIDX>
+               GOSUB 9980                  ;* Warning
+            CASE XTYPE = 'J'               ;* Field join.
+               NULL
+*PRINT ")))))))", SSID, ORIGFIELDNAME, SSREC<SSL.SYS.FIELD.NO, FLDIDX>
+            CASE 1
+               ERRMSG = "Unknown data type in ":SSID:", ":FIELDNAME:": ":XTYPE
+               GOSUB 9980                  ;* Warning
+            END CASE
+         END
+      WHILE FLDMORE DO
+      REPEAT
+
+      ATTTAGS<-1> = '</Attribute_Groups>'
+
+      RETURN
+2500:********************************************************************
+* Collate information on this entity
+*************************************************************************
+      TAGLIST<-1> = '<Entity id="':ENTID:'+00000000" name="':ENTFN:'">'
+
+      TAGLIST<-1> = EPRTAGS
+
+      TAGLIST<-1> = ATTTAGS
+
+      TAGLIST<-1> = KEYTAGS
+
+      TAGLIST<-1> = HISTAGS
+
+      TAGLIST<-1> = '</Entity>'
+
+*---- If there are no fields in the next entity don't leave duplicate
+*---- tags to be output.
+      EPRTAGS = ''
+      ATTTAGS = ''
+      KEYTAGS = ''
+      HISTAGS = ''
+
+      GOSUB 8100                        ;* Output data
+
+      RETURN
+2600:********************************************************************
+* Get help text
+*------------------------------------------------------------------------
+* CR/LF pairs are normally absent from Erwin docs except in multiline
+* data. To keep the formatting of T24 information we can add them in.
+*------------------------------------------------------------------------
+* The standard accounting entry fields wouldn't never have help, so don't
+* even look.
+*************************************************************************
+      HELPTEXT = ''
+      INPUTVAL = ''
+
+      IF NOT(SUPPHELP) THEN
+         FLDOK = 1
+
+         IF FIELDNAME = '' THEN
+            FLDOK = 0
+         END ELSE
+            LOCATE FIELDNAME IN IGNOREFLDS BY "" SETTING JUNK THEN
+               FLDOK = 0
+            END
+
+            IF FLDOK THEN
+               IGNOREMTCH = IGNOREMTCH
+
+               LOOP
+                  REMOVE MATCHF FROM IGNOREMTCH SETTING IGNMORE
+
+                  IF MATCHF # '' THEN
+                     IF FIELDNAME MATCHES MATCHF THEN
+                        FLDOK = 0
+                     END
+                  END
+               WHILE FLDOK AND IGNMORE DO
+               REPEAT
+            END
+         END
+
+         IF FLDOK THEN
+            LOCATE ORIGFIELDNAME IN HLPFLDS BY "" SETTING POS THEN
+               HELPTEXT = HLPTXTS<POS>
+            END ELSE
+               ERRMSG = "Cannot find ":HLPPATH:", ":ORIGFIELDNAME
+               GOSUB 9980                        ;* Warning
+
+               IF NOT(NORMALIDX) THEN            ;* Derived fields not on file
+                  IF SSREC<SS_FIELD_DEF_HLP, FLDIDX> = '' THEN
+                     HTID = SSID:"*":ORIGFIELDNAME:"-":COUNTRY
+                  END ELSE
+                     HTID = SSREC<SS_FIELD_DEF_HLP, FLDIDX>
+                  END
+
+                  READ HTREC FROM HTFP, HTID THEN
+                     FREETEXT = "[HT]":@VM:HTREC<EB.HLP.DETAIL>
+
+                     GOSUB 9400                     ;* Convert to Erwin format
+
+                     HELPTEXT = FREETEXT
+
+                     FREETEXT = "[HT]":@VM:HTREC<EB.HLP.RULE>
+
+                     GOSUB 9400                     ;* Convert to Erwin format
+
+                     INPUTVAL = FREETEXT
+
+                     ERRMSG = "Using ":HTFN:" for ":SSID:", ":ORIGFIELDNAME
+                     GOSUB 9980                     ;* Warning
+                  END ELSE
+                     ERRMSG = "Cannot read ":HTFN:", ":HTID
+                     GOSUB 9980                     ;* Warning
+                  END
+               END
+            END
+         END
+      END
+
+      CONVERT BADCHARS TO REPCHARS IN HELPTEXT
+      CONVERT BADCHARS TO REPCHARS IN INPUTVAL
+
+      RETURN
+2700:********************************************************************
+* Assign ids to each of the entities, attributes, key groups &
+* relationships.
+*------------------------------------------------------------------------
+* Where a relationship exists there are both forward and backward
+* references, so preallocate a list of GUIDs for referenced fields
+*
+* Not all fields are used, but just in case they are, unused fields are
+* assigned a GUID.
+*
+* If no @ID is present, one must be allocated in case a child file points
+* to this as a parent, in which case it messes up GUID allocation.
+*
+* Where a degree of separation is specified the list may expand
+*************************************************************************
+      TMPLIST = CMPLIST
+
+      FILLIST = ''                      ;* T24 filenames
+      EFNLIST = ''                      ;* Erwin filenames
+      EIDLIST = ''                      ;* Erwin ids
+      KYGLIST = ''                      ;* Key list
+      KYPLIST = ''                      ;* Key pos list
+      DOBLIST = ''                      ;* Drawing object list
+      CMPLIST = ''                      ;* Component list
+
+      MAT ATTIDS = ''
+
+*---- Child to parent relationship
+      RELCCHLD = ''                      ;* Child filename
+      RELCPRNT = ''                      ;* Parent file
+
+*---- And a reverse list, for every field referencing a parent
+      RELPPRNT = ''                     ;* The referenced file
+      RELPCHLD = ''                     ;* The referencing file
+      RELPATTR = ''                     ;* Debugging use only
+      RELPLIST = ''                     ;* GUID of reference
+      RELPTYPE = ''                     ;* Identifying / non id.
+
+      FLDTOT = 0                        ;* Most attrs of any ent.
+      FLDSSQ = 0                        ;* Sum squares
+
+      SSCNT = 0
+      LOOP
+         REMOVE SSID FROM SSLIST SETTING SSMORE
+
+         IF SSID # '' THEN
+            FILEOK = 1
+
+            IF SSID MATCHES IGNOREFILE THEN
+               FILEOK = 0
+            END ELSE
+               GOSUB 8500                  ;* Read SSREC
+            END
+
+            IF FILEOK THEN
+               SSCNT += 1
+
+               GUIDDESC = "Entity id ":SSID
+               GOSUB 9000; ENTID = UNIQUEID      ;* Entity id
+
+               GUDDESC = "Key group ":SSID
+               GOSUB 9000; KYGID = UNIQUEID      ;* Key group id
+
+               GUIDDESC = "Drawing object ":SSID
+               GOSUB 9000; DOBID = UNIQUEID      ;* Drawing object
+
+               ENTFN = SSID
+
+               CONVERT OLDDLM TO NEWDLM IN ENTFN
+
+               FILLIST<-1> = SSID                ;* Standard selection id
+               EFNLIST<-1> = ENTFN               ;* Cleaned up id for SQL
+               EIDLIST<-1> = ENTID               ;* Entity id
+               KYGLIST<-1> = KYGID               ;* Entity key group id (@ID)
+               KYPLIST<-1> = KEYPOS              ;* Position of key in SS rec
+               DOBLIST<-1> = DOBID               ;* Drawing object
+               CMPLIST<-1> = TMPLIST<SSCNT>      ;* Component id (if any)
+
+               FLDCNT = DCOUNT(SSREC<SSL.SYS.FIELD.NAME>, @VM)
+
+               FLDTOT += FLDCNT
+               FLDSSQ = FLDSSQ + (FLDCNT * FLDCNT)
+
+               FOR I1 = 1 TO FLDCNT
+                  GUIDDESC = "Attribute ":SSID:", ":I1:", ":SSREC<SSL.SYS.FIELD.NAME, I1>
+                  GOSUB 9000; ATTIDS(SSCNT)<I1> = UNIQUEID
+               NEXT I1
+
+               GOSUB 2900                        ;* Assign relationships
+            END
+         END
+      WHILE SSMORE DO
+      REPEAT
+
+      IF SSCNT = 0 THEN
+         IMPLIMIT = 0
+      END ELSE
+         MEAN = FLDTOT / SSCNT
+         VARIANCE = ABS((FLDSSQ / SSCNT) - (MEAN * MEAN))
+         FLDSTDDEV = SQRT(VARIANCE)
+         IMPLIMIT = FLDSTDDEV * IMPSDMULT
+      END
+
+      RETURN
+2800:********************************************************************
+* Normalise record
+*------------------------------------------------------------------------
+* Normalising involves the removal to separate entities of all mv/sv
+* groups. The attributes may be associated, in which case there will be
+* more than one attribute, otherwise there will be a single attribute.
+*
+* The new entities will be assigned a GUID and referenced by the
+* controlling attribute in the parent entity. All other attributes are
+* removed to the child entity.
+*
+* The list of new entities and their dummy SS records are held for
+* processing after the main entity list is complete.
+*
+* Within a single SS record there may be multiple mv records and multiple
+* sv records within them, all requiring new entities.
+*
+* NOTE: The SS record attributes are in no particular attribute order,
+* therefore any correlation to the F() array must be by locating the
+* field name within the SS record. The attribute definition order within
+* F() must be followed due to the proximity of associated multivalues.
+*
+* Just to save space & reuse some GUIDs, the field beyond SS_FIELD_DEF_XID
+* has been used to store mv/sv GUIDs.
+*************************************************************************
+*---- If there are user defined fields, we don't want a separate LOCAL.REF
+*---- field to be normalised out.
+      IF USRREC # '' THEN
+         LOCATE "LOCAL.REF" IN SSREC<SSL.SYS.FIELD.NAME, 1> BY "" SETTING POS THEN
+            FOR I1 = SS_FIELD_DEF_MIN TO SS_FIELD_DEF_MAX
+               USRREC = INSERT(USRREC, I1, 1; SSREC<I1, POS>)
+               SSREC = DELETE(SSREC, I1, POS)
+            NEXT I1
+         END ELSE
+            ERRMSG = "Cannot locate LOCAL.REF for user fields in ":SSID
+            GOSUB 9980                             ;* Warning
+         END
+      END
+
+      LOOP
+         REMOVE FLDNAM FROM FLDLIST SETTING FLDMORE
+         REMOVE BITMAP FROM FLDSTAT SETTING FLDMORE
+
+*------- If suppressing unassociated values, check if entry & exit similtaneous.
+         IF SUPPUAMV THEN
+            IF (BITAND(BITMAP, ADMV + EXMV) = ADMV + EXMV) THEN
+               BITMAP = BITAND(BITMAP, BITNOT(ADMV + INMV + EXMV))
+            END
+
+            IF (BITAND(BITMAP, ADSV + EXSV) = ADSV + EXSV) THEN
+               BITMAP = BITAND(BITMAP, BITNOT(ADSV + INSV + EXSV))
+            END
+         END
+
+         OLDNAM = FLDNAM                       ;* Need to locate in SS
+         CONVERT OLDDLM TO NEWDLM IN FLDNAM
+
+         IF FLDNAM # '' THEN
+            LOCATE OLDNAM IN SSREC<SSL.SYS.FIELD.NAME, 1> BY "" SETTING SSPOS THEN
+*------------- The help text item id will lose the connection with the filename on
+*------------- any normalisation, so ensure it gets copied down along with the
+*------------- definition.
+               SSREC<SS_FIELD_DEF_HLP, SSPOS> = SSID:"*":OLDNAM:"-":COUNTRY
+
+*------------- Start new MV? The latter case shouldn't happen.
+*------------- In the case of an smv starting in the same attr as an mv we start both,
+*------------- and copy the field definition to both levels.
+               IF BITAND(BITMAP, ADMV) OR (BITAND(BITMAP, ADSV) AND NOT(BITAND(BITMAP, INMV))) THEN
+                  MVIDX += 1
+                  MVIDS<MVIDX> = "mv":@VM:ENTFN:@VM:FLDNAM
+                  MVCMP<MVIDX> = CMPLIST<SSCNT>            ;* Inherit component
+
+                  FOR I1 = SS_FIELD_DEF_MIN TO SS_FIELD_DEF_MAX
+                     IF I1 = SS_FIELD_DEF_MAX THEN
+                        GUIDDESC = "NormMV ":SSPOS:", ":ENTFN:", ":FLDNAM
+                        GOSUB 9000; MVLST<MVIDX, SS_FIELD_DEF_XID, -1> = UNIQUEID ;* Attr GUID
+                     END ELSE
+                        MVLST<MVIDX, I1, -1> = SSREC<I1, SSPOS>
+                     END
+                  NEXT I1
+               END
+
+*------------- Start new SV?
+               IF BITAND(BITMAP, ADSV) THEN
+                  SVIDX += 1
+                  SVIDS<SVIDX> = "sv":@VM:ENTFN:@VM:MVIDS<MVIDX, 3>:@VM:FLDNAM
+                  SVCMP<SVIDX> = CMPLIST<SSCNT>            ;* Inherit component
+
+                  FOR I1 = SS_FIELD_DEF_MIN TO SS_FIELD_DEF_MAX
+                     IF I1 = SS_FIELD_DEF_XID THEN
+                        GUIDDESC = "NormSV ":SSPOS:", ":ENTFN:", ":FLDNAM
+                        GOSUB 9000; SVLST<SVIDX, SS_FIELD_DEF_XID, -1> = UNIQUEID ;* Attr GUID
+                     END ELSE
+                        SVLST<SVIDX, I1, -1> = SSREC<I1, SSPOS>
+                     END
+                  NEXT I1
+               END
+
+*------------- Copy non-control fields out to sub-table. Non-control fields will
+*------------- be copied either to MV or to SV, not both.
+               IF NOT(BITAND(BITMAP, ADMV + ADSV)) THEN
+                  IF BITAND(BITMAP, INSV) THEN
+                     FOR I1 = SS_FIELD_DEF_MIN TO SS_FIELD_DEF_MAX
+                        IF I1 = SS_FIELD_DEF_XID THEN
+                           SVLST<SVIDX, I1, -1> = ATTIDS(SSCNT)<SSPOS>
+                        END ELSE
+                           SVLST<SVIDX, I1, -1> = SSREC<I1, SSPOS>
+                        END
+                     NEXT I1
+                  END ELSE
+                     IF BITAND(BITMAP, INMV) THEN
+                        FOR I1 = SS_FIELD_DEF_MIN TO SS_FIELD_DEF_MAX
+                           IF I1 = SS_FIELD_DEF_XID THEN
+                              MVLST<MVIDX, I1, -1> = ATTIDS(SSCNT)<SSPOS>
+                           END ELSE
+                              MVLST<MVIDX, I1, -1> = SSREC<I1, SSPOS>
+                           END
+                        NEXT I1
+                     END
+                  END
+               END
+
+*------------- Remove dependent mv/sv from the parent.
+*              IF NOT(BITAND(BITMAP, ADMV + ADSV)) AND BITAND(BITMAP, INMV + INSV) THEN
+               IF BITAND(BITMAP, INMV + INSV) THEN
+                  FOR I1 = SS_FIELD_DEF_MIN TO SS_FIELD_DEF_MAX
+                     SSREC = DELETE(SSREC, I1, SSPOS)
+                  NEXT I1
+
+                  ATTIDS(SSCNT) = DELETE(ATTIDS(SSCNT), SSPOS) ;* Remove SS GUID
+               END
+
+*------------- New multivalue field name?
+               IF BITAND(BITMAP, ADMV) THEN
+                  IF POSTFILE THEN
+                     PRNTFN = MVIDS<MVIDX, 2>:NEWDLM:MVIDS<MVIDX, 3>:NEWDLM:"MV"
+                  END ELSE
+                     PRNTFN = MVIDS<MVIDX, 2>:NEWDLM:MVIDS<MVIDX, 3>
+                  END
+
+*---------------- Set the normalised record postfix & related SS record.
+                  I1 = DCOUNT(MVLST<MVIDX, SSL.SYS.FIELD.NAME>, @SVM)
+
+                  IF POSTFIXF THEN
+                     MVLST<MVIDX, SS_FIELD_DEF_PFX, I1> = NEWDLM:"mv"
+                  END
+
+                  MVLST<MVIDX, SSL.SYS.REL.FILE, I1> = PRNTFN
+
+                  GUIDDESC = "NormMVRel ":PRNTFN:", ":ENTFN:", ":FLDNAM
+                  GOSUB 9000; RELID = UNIQUEID
+
+                  IF MVPCORD THEN                   ;* Swap parent/child
+                     TMPPRNT = PRNTFN
+                     TMPCHLD = ENTFN
+                  END ELSE
+                     TMPPRNT = ENTFN
+                     TMPCHLD = PRNTFN
+                  END
+
+                  LOCATE TMPPRNT IN RELPPRNT BY "AL" SETTING POS THEN
+                     LOCATE TMPCHLD IN RELPCHLD<POS, 1> BY "AL" SETTING POS2 ELSE NULL
+
+                     RELPCHLD = INSERT(RELPCHLD, POS, POS2; TMPCHLD)
+                     RELPATTR = INSERT(RELPATTR, POS, POS2; FLDNAM)
+                     RELPLIST = INSERT(RELPLIST, POS, POS2; RELID)
+                     RELPTYPE = INSERT(RELPTYPE, POS, POS2; IDENT.YES)
+                  END ELSE
+                     RELPPRNT = INSERT(RELPPRNT, POS; TMPPRNT)
+                     RELPCHLD = INSERT(RELPCHLD, POS; TMPCHLD)
+                     RELPATTR = INSERT(RELPATTR, POS; FLDNAM)
+                     RELPLIST = INSERT(RELPLIST, POS; RELID)
+                     RELPTYPE = INSERT(RELPTYPE, POS; IDENT.YES)
+                  END
+               END
+
+*------------- New subvalue field name?
+               IF BITAND(BITMAP, ADSV) THEN
+                  IF POSTFILE THEN
+                     CHLDFN = MVIDS<MVIDX, 2>:NEWDLM:MVIDS<MVIDX, 3>:NEWDLM:"MV"
+                     PRNTFN = MVIDS<MVIDX, 2>:NEWDLM:MVIDS<MVIDX, 3>:NEWDLM:FLDNAM:NEWDLM:"SV"
+                  END ELSE
+                     CHLDFN = MVIDS<MVIDX, 2>:NEWDLM:MVIDS<MVIDX, 3>
+                     PRNTFN = CHLDFN:NEWDLM:FLDNAM
+                  END
+
+*---------------- Set the subvalue record postfix & related multivalue file.
+                  I1 = DCOUNT(SVLST<SVIDX, SSL.SYS.FIELD.NAME>, @SVM)
+
+                  IF POSTFIXF OR BITAND(BITMAP, ADMV) THEN ;* Else duplicate fields
+                     SVLST<SVIDX, SS_FIELD_DEF_PFX, I1> = NEWDLM:"sv"
+                  END
+
+                  SVLST<SVIDX, SSL.SYS.REL.FILE, I1> = PRNTFN
+
+                  GUIDDESC = "NormSVRel ":PRNTFN:", ":CHLDFN:", ":FLDNAM
+                  GOSUB 9000; RELID = UNIQUEID
+
+                  IF MVPCORD THEN                   ;* Swap parent/child
+                     TMPPRNT = PRNTFN
+                     TMPCHLD = CHLDFN
+                  END ELSE
+                     TMPPRNT = CHLDFN
+                     TMPCHLD = PRNTFN
+                  END
+
+                  LOCATE TMPPRNT IN RELPPRNT BY "AL" SETTING POS THEN
+                     LOCATE TMPCHLD IN RELPCHLD<POS, 1> BY "AL" SETTING POS2 ELSE NULL
+
+                     RELPCHLD = INSERT(RELPCHLD, POS, POS2; TMPCHLD)
+                     RELPATTR = INSERT(RELPATTR, POS, POS2; FLDNAM)
+                     RELPLIST = INSERT(RELPLIST, POS, POS2; RELID)
+                     RELPTYPE = INSERT(RELPTYPE, POS, POS2; IDENT.YES)
+                  END ELSE
+                     RELPPRNT = INSERT(RELPPRNT, POS; TMPPRNT)
+                     RELPCHLD = INSERT(RELPCHLD, POS; TMPCHLD)
+                     RELPATTR = INSERT(RELPATTR, POS; FLDNAM)
+                     RELPLIST = INSERT(RELPLIST, POS; RELID)
+                     RELPTYPE = INSERT(RELPTYPE, POS; IDENT.YES)
+                  END
+               END
+
+*------------- PHYATTR is the replacement for @ID, set when the record is
+*------------- read. If normalised, the field may have moved so relocate
+*------------- & set the KYPLIST (key position) value.
+               LOCATE PHYATTR IN SSREC<SSL.SYS.FIELD.NAME, 1> BY "" SETTING KEYPOS THEN
+                  KYPLIST<SSCNT> = KEYPOS
+               END ELSE
+                  ERRMSG = "Cannot relocate ":PHYATTR:" in ":SSID:" after normalisation."
+                  GOSUB 9980                    ;* Warning
+               END
+            END ELSE
+               ERRMSG = "Cannot locate ":OLDNAM:" in SS rec ":SSID
+               GOSUB 9980                       ;* Warning
+            END
+         END
+      WHILE FLDMORE DO
+      REPEAT
+*************************************************************************
+* Now deal with the user defined fields
+*------------------------------------------------------------------------
+* We only look at the really simple field definitions acting on LOCAL.REF
+* else we could be parsing all day.
+*************************************************************************
+      USROK = 0                       ;* No useable fields
+
+      NFLDS = DCOUNT(USRREC<SSL.SYS.TYPE>, @VM)
+      FOR I1 = 1 TO NFLDS
+         IF USRREC<SSL.SYS.TYPE, I1> = 'I' THEN
+            FN = USRREC<SSL.SYS.FIELD.NO, I1>
+
+            CONVERT ' ' TO '' IN FN
+
+            IF FN MATCHES "'LOCAL.REF<'1N0N','1N0N'>'" THEN
+               USRREC<SSL.SYS.TYPE, I1> = 'D'
+               USRREC<SSL.SYS.FIELD.NO, I1> = FIELD(FIELD(FN, ",", 2), ">", 1)
+
+               MVIDX += NOT(USROK)    ;* Increment on first only
+               USROK += 1             ;* At least 1 useable field
+
+               FOR I2 = SS_FIELD_DEF_MIN TO SS_FIELD_DEF_MAX
+                  IF I2 = SS_FIELD_DEF_XID THEN
+                     GUIDDESC = "Local ":ENTFN:", ":USRREC<SSL.SYS.FIELD.NAME, I1>
+                     GOSUB 9000; MVLST<MVIDX, SS_FIELD_DEF_XID, -1> = UNIQUEID
+                  END ELSE
+                     MVLST<MVIDX, I2, -1> = USRREC<I2, I1>
+                  END
+               NEXT I2
+            END
+         END
+      NEXT I1
+
+      IF USROK THEN
+         MVIDS<MVIDX> = "mv":@VM:ENTFN:@VM:LOCALREF
+         MVCMP<MVIDX> = CMPLIST<SSCNT>
+
+         IF POSTFILE THEN
+            PRNTFN = MVIDS<MVIDX, 2>:NEWDLM:MVIDS<MVIDX, 3>:NEWDLM:"MV"
+         END ELSE
+            PRNTFN = MVIDS<MVIDX, 2>:NEWDLM:MVIDS<MVIDX, 3>
+         END
+
+         MVLST<MVIDX, SSL.SYS.REL.FILE, I1> = PRNTFN
+
+         GUIDDESC = "LocalMVRel ":PRNTFN:", ":ENTFN:", ":LOCALREF
+         GOSUB 9000; RELID = UNIQUEID
+
+         IF MVPCORD THEN
+            TMPPRNT = PRNTFN
+            TMPCHLD = ENTFN
+         END ELSE
+            TMPPRNT = ENTFN
+            TMPCHLD = PRNTFN
+         END
+
+         LOCATE TMPPRNT IN RELPPRNT BY "AL" SETTING POS THEN
+            LOCATE TMPCHLD IN RELPCHLD<POS, 1> BY "AL" SETTING POS2 ELSE NULL
+
+            RELPCHLD = INSERT(RELPCHLD, POS, POS2; TMPCHLD)
+            RELPATTR = INSERT(RELPATTR, POS, POS2; LOCALREF)
+            RELPLIST = INSERT(RELPLIST, POS, POS2; RELID)
+            RELPTYPE = INSERT(RELPTYPE, POS, POS2; IDENT.YES)
+         END ELSE
+            RELPPRNT = INSERT(RELPPRNT, POS; TMPPRNT)
+            RELPCHLD = INSERT(RELPCHLD, POS; TMPCHLD)
+            RELPATTR = INSERT(RELPATTR, POS; LOCALREF)
+            RELPLIST = INSERT(RELPLIST, POS; RELID)
+            RELPTYPE = INSERT(RELPTYPE, POS; IDENT.YES)
+         END
+      END
+
+      RETURN
+2900:********************************************************************
+* Assign Relationships - having initially read in the SS record, create a
+* dual list of subject and object entities. This is so the relationship
+* identities are known before further processing.
+*
+* Where there is an error in F.STANDARD.SELECTION, e.g. RELFILE points to
+* a non-existent table, the reference must not be assigned as this would
+* lead to orphan GUID references.
+*************************************************************************
+      RELS = SSREC<SSL.SYS.REL.FILE>
+
+      FLDIDX = 0
+      RELMORE = 1
+      LOOP
+         FLDIDX += 1
+         REMOVE SSRELFILE FROM RELS SETTING RELMORE
+
+         RELFILE = SSRELFILE
+         CONVERT OLDDLM TO NEWDLM IN RELFILE
+
+         IF RELFILE # '' THEN
+            ATTRNAM = SSREC<SSL.SYS.FIELD.NAME, FLDIDX>
+            CONVERT OLDDLM TO NEWDLM IN ATTRNAM
+
+            READ TMPREC FROM SSFP, SSRELFILE THEN
+               GUIDDESC = "Relationship ":SSID:", ":ATTRNAM:", ":SSRELFILE
+               GOSUB 9000; RELID = UNIQUEID
+
+*------------- Reference of child to parent relationship. This is only
+*------------- for the reverse degree of separation.
+               LOCATE ENTFN IN RELCCHLD BY "AL" SETTING CHLDPOS ELSE
+                  RELCCHLD = INSERT(RELCCHLD, CHLDPOS; ENTFN)
+                  RELCPRNT = INSERT(RELCPRNT, CHLDPOS; RELFILE)
+               END
+
+*------------- Cross reference table of relationship (many to many) as
+*------------- there may be more than one field defined by the parent.
+               LOCATE RELFILE IN RELPPRNT BY "AL" SETTING PRNTPOS THEN
+                  LOCATE ENTFN IN RELPCHLD<PRNTPOS, 1> BY "AL" SETTING POS THEN
+                     IF ONEREL THEN
+                        POS = -1
+                     END
+                  END
+
+                  IF POS > 0 THEN
+                     RELPCHLD = INSERT(RELPCHLD, PRNTPOS, POS; ENTFN)
+                     RELPATTR = INSERT(RELPATTR, PRNTPOS, POS; ATTRNAM)
+                     RELPLIST = INSERT(RELPLIST, PRNTPOS, POS; RELID)
+                     RELPTYPE = INSERT(RELPTYPE, PRNTPOS, POS; IDENT.NO)
+                  END
+               END ELSE
+                  RELPPRNT = INSERT(RELPPRNT, PRNTPOS; RELFILE)
+                  RELPCHLD = INSERT(RELPCHLD, PRNTPOS; ENTFN)
+                  RELPATTR = INSERT(RELPATTR, PRNTPOS; ATTRNAM)
+                  RELPLIST = INSERT(RELPLIST, PRNTPOS; RELID)
+                  RELPTYPE = INSERT(RELPTYPE, PRNTPOS; IDENT.NO)
+               END
+            END ELSE
+               ERRMSG = "Cannot read related file ":SSRELFILE:" for ":SSID:", ":ATTRNAM
+               GOSUB 9980                         ;* Warning
+            END
+         END
+      WHILE RELMORE DO
+      REPEAT
+ 
+      RETURN
+3000:********************************************************************
+* Initialise model
+*************************************************************************
+      FIRST_OUTPUT = 1
+      INDENT = 0
+
+      GUIDDESC = "Model id"
+      GOSUB 9000; MODELID = UNIQUEID          ;* Get unique model id
+
+      GUIDDESC = "Persist id"
+      GOSUB 9000; PERSUID = UNIQUEID          ;* Get unique persist id
+
+      TAGLIST = ''
+      TAGLIST<-1> = '<?xml version="1.0" encoding="UTF-8" standalone="no"?>'
+
+      TAGLIST<-1> = '<ERwin xmlns="http://www.ca.com/erwin"'
+      TAGLIST := ' xmlns:UDP="http://www.ca.com/erwin/metadata"'
+      TAGLIST := ' xmlns:EMX="http://www.ca.com/erwin/data"'
+      TAGLIST := ' xmlns:EM2="http://www.ca.com/erwin/EM2data"'
+      TAGLIST := ' FileVersion="7.3.2235" Format="ERwin">'
+
+      TAGLIST<-1> = '<EMX:Model id="':MODELID:'+00000000"'
+      TAGLIST := ' name="':T24MODELNAME:'" xmlns="http://www.ca.com/erwin/data">'
+
+      TAGLIST<-1> = '<ModelEnvProps>'
+
+      EXMLFN = XMLFN                          ;* Escaped XML filename
+      CHANGE "&" TO "&amp;" IN EXMLFN
+
+      TAGLIST<-1> = '<Locator>erwin://':EXMLFN:'<>'
+      TAGLIST<-1> = '<Disposition>Read_Only = Yes;<>'
+
+      TAGLIST<-1> = '<Persistence_Unit_Id>':PERSUID:'+00000000<>'
+      TAGLIST<-1> = '<Organization>':ORGNAME:'<>'
+      TAGLIST<-1> = '<Model_Type>3<>'
+      TAGLIST<-1> = '<Active_Model>-1<>'
+      TAGLIST<-1> = '<Hidden_Model>0<>'
+      TAGLIST<-1> = '<Storage_Format>4012<>'
+      TAGLIST<-1> = '</ModelEnvProps>'
+
+      GOSUB 8100                              ;* Output XML
+
+      RETURN
+3100:********************************************************************
+* Model properties ...
+*************************************************************************
+      GUIDDESC = "Short proxy id"
+      GOSUB 9000; SPROXUID = UNIQUEID         ;* Get short proxy id
+
+      TAGLIST = ''
+
+      TAGLIST<-1> = '<ModelProps>'
+      TAGLIST<-1> = '<Name>':T24MODELNAME:'<>'
+      TAGLIST<-1> = '<Long_Id>':MODELID:'+00000000<>'
+      TAGLIST<-1> = '<Owner_Path Derived="Y"><>'
+      TAGLIST<-1> = '<Type>1<>'
+      TAGLIST<-1> = '<Naming_Standards_File_Name><>'
+      TAGLIST<-1> = '<Allow_Special_Characters>false<>'
+      TAGLIST<-1> = '<Remove_Vowels_In_Name_Mapping>false<>'
+      TAGLIST<-1> = '<Special_Character_Action_Type>0<>'
+      TAGLIST<-1> = '<Replacement_Character>95<>'
+      TAGLIST<-1> = '<Tracking_History_Objects>65535<>'
+      TAGLIST<-1> = '<Tracking_History_Events>65535<>'
+      TAGLIST<-1> = '<Author>':AUTHOR:'<>'
+      TAGLIST<-1> = '<Enforce_Unique_Naming>0<>'
+      TAGLIST<-1> = '<Option_Non_Key_Attributes_Not_Null>0<>'
+      TAGLIST<-1> = '<Logical_Notation_Type>1<>'
+      TAGLIST<-1> = '<Physical_Notation_Type>1<>'
+      TAGLIST<-1> = '<Max_View_Expression_Display_Length>20<>'
+      TAGLIST<-1> = '<Max_Definition_Display_Length>40<>'
+      TAGLIST<-1> = '<Option_Non_Identifying_Relationship_Not_Null>100<>'
+      TAGLIST<-1> = '<Parent_Update_Rule_Identifying>10000<>'
+      TAGLIST<-1> = '<Parent_Delete_Rule_Identifying>10004<>'
+      TAGLIST<-1> = '<Parent_Insert_Rule_Identifying>0<>'
+      TAGLIST<-1> = '<Child_Update_Rule_Identifying>10012<>'
+      TAGLIST<-1> = '<Child_Delete_Rule_Identifying>0<>'
+      TAGLIST<-1> = '<Child_Insert_Rule_Identifying>10008<>'
+      TAGLIST<-1> = '<Parent_Update_Rule_Nonidentifying>10002<>'
+      TAGLIST<-1> = '<Parent_Delete_Rule_Nonidentifying>10006<>'
+      TAGLIST<-1> = '<Parent_Insert_Rule_Nonidentifying>0<>'
+      TAGLIST<-1> = '<Child_Update_Rule_Nonidentifying>10014<>'
+      TAGLIST<-1> = '<Child_Delete_Rule_Nonidentifying>0<>'
+      TAGLIST<-1> = '<Child_Insert_Rule_Nonidentifying>10010<>'
+      TAGLIST<-1> = '<Parent_Update_Rule_Nonidentifying_Not_Null>10000<>'
+      TAGLIST<-1> = '<Parent_Delete_Rule_Nonidentifying_Not_Null>10004<>'
+      TAGLIST<-1> = '<Parent_Insert_Rule_Nonidentifying_Not_Null>0<>'
+      TAGLIST<-1> = '<Child_Update_Rule_Nonidentifying_Not_Null>10012<>'
+      TAGLIST<-1> = '<Child_Delete_Rule_Nonidentifying_Not_Null>0<>'
+      TAGLIST<-1> = '<Child_Insert_Rule_Nonidentifying_Not_Null>10008<>'
+      TAGLIST<-1> = '<Parent_Update_Rule_Subtype>10001<>'
+      TAGLIST<-1> = '<Parent_Delete_Rule_Subtype>10005<>'
+      TAGLIST<-1> = '<Parent_Insert_Rule_Subtype>0<>'
+      TAGLIST<-1> = '<Child_Update_Rule_Subtype>10012<>'
+      TAGLIST<-1> = '<Child_Delete_Rule_Subtype>0<>'
+      TAGLIST<-1> = '<Child_Insert_Rule_Subtype>10008<>'
+      TAGLIST<-1> = '<Metadata_Version>700<>'
+      TAGLIST<-1> = '<Dependent_Objects_Ref_Array':RO_OPT:' Derived="Y"/>'
+      TAGLIST<-1> = '<Proxy_Short_Id Tool="Y"':RO_OPT:'>':SPROXUID:'+00000000<>'
+      TAGLIST<-1> = '<Option_Use_Data_Type_In_Unification>true<>'
+      TAGLIST<-1> = '<Trans_History_Process_Executing_Type>1<>'
+      TAGLIST<-1> = '<User_Formatted_Name':RO_OPT:' Derived="Y">':T24MODELNAME:'<>'
+      TAGLIST<-1> = '<Processing_Mode>0<>'
+      TAGLIST<-1> = '</ModelProps>'
+
+      GOSUB 8100                                     ;* Expand to XML
+
+      RETURN
+3200:********************************************************************
+* Entity properties
+*************************************************************************
+      EPRTAGS = ''
+
+      EPRTAGS<-1> = '<EntityProps>'
+      EPRTAGS<-1> = '<Definition>':FILEDESC:'<>'
+      EPRTAGS<-1> = '<Name>':ENTFN:'<>'
+
+      EPRTAGS<-1> = '<Long_Id>':ENTID:'+00000000<>'
+      EPRTAGS<-1> = '<Owner_Path Derived="Y">':T24MODELNAME:'<>'
+      EPRTAGS<-1> = '<Type Tool="Y"':RO_OPT:'>1<>'
+
+      IF NORMALIDX THEN                              ;* Normalised logical only
+         EPRTAGS<-1> = '<Is_Logical_Only>true<>'
+      END
+
+*---- Drawing_Objects_Ref_Array
+      GUIDDESC = "Drawing objects ref array ":SSCNT:", ":ENTFN
+      GOSUB 9000; DORLIST<SSCNT, -1> = UNIQUEID
+
+      EPRTAGS<-1> = '<Drawing_Objects_Ref_Array Tool="Y"':RO_OPT:'>'
+
+      FOR I = 0 TO 0
+         EPRTAGS<-1> = '<Drawing_Objects_Ref index="':I:'">':UNIQUEID:'+00000000<>'
+      NEXT I
+
+      EPRTAGS<-1> = '</Drawing_Objects_Ref_Array>'
+
+*---- Dependent_Objects_Ref_Array
+      EPRTAGS<-1> = '<Dependent_Objects_Ref_Array':RO_OPT:' Derived="Y">'
+      EPRTAGS<-1> = '<Dependent_Objects_Ref index="0">':SUBAREAID:'+00000000<>'
+      EPRTAGS<-1> = '<Dependent_Objects_Ref index="1">':DOBID:'+00000000<>'
+      EPRTAGS<-1> = '</Dependent_Objects_Ref_Array>'
+
+*---- Parent_Relationships_Ref_Array
+      LOCATE ENTFN IN RELPPRNT BY "AL" SETTING I1 THEN
+         EPRTAGS<-1> = '<Parent_Relationships_Ref_Array Tool="Y"':RO_OPT:'>'
+
+         PRRLIST = RELPLIST<I1>
+         I1 = 0
+         LOOP
+            REMOVE PRRID FROM PRRLIST SETTING PRRMORE
+
+            IF PRRID # '' THEN
+               EPRTAGS<-1> = '<Parent_Relationships_Ref index="':I1:'">':PRRID:'+00000000<>'
+
+               I1 += 1
+            END
+         WHILE PRRMORE DO
+         REPEAT
+
+         EPRTAGS<-1> = '</Parent_Relationships_Ref_Array>'
+      END
+
+*---- Attributes_Order_Ref_Array
+      EPRTAGS<-1> = '<Attributes_Order_Ref_Array>'
+
+      ATTCNT = DCOUNT(ATTIDS(SSCNT), @AM)
+      FOR I1 = 1 TO ATTCNT
+         EPRTAGS<-1> = '<Attributes_Order_Ref index="':I1 - 1:'">':ATTIDS(SSCNT)<I1>:'+00000000<>'
+      NEXT I1
+
+      EPRTAGS<-1> = '</Attributes_Order_Ref_Array>'
+
+*---- User_Formatted_Name
+      EPRTAGS<-1> = '<User_Formatted_Name':RO_OPT:' Derived="Y">':ENTFN:'<>'
+
+      EPRTAGS<-1> = '</EntityProps>'
+
+      RETURN
+3300:********************************************************************
+* Attribute definition
+*************************************************************************
+      GOSUB 8300                          ;* Get input validation
+
+      ATTTAGS<-1> = '<Attribute id="':ATTRID:'+00000000" name="':PHYATTR:'">'
+
+      ATTTAGS<-1> = '<AttributeProps>'
+
+      IF NOT(ISKEY) OR (NORMALIDX AND NOT(PHYNORMKEY)) THEN
+         ATTTAGS<-1> = '<Name>':LOGATTR:'<>'
+      END ELSE
+         ATTTAGS<-1> = '<Name>':PHYATTR:'<>'
+      END
+
+      ATTTAGS<-1> = '<Long_Id>':ATTRID:'+00000000<>'
+
+      ATTTAGS<-1> = '<Owner_Path Derived="Y">':T24MODELNAME:'.':ENTFN:'<>'
+
+      ATTTAGS<-1> = '<Type>100<>'                ;* CHANGEME
+      ATTTAGS<-1> = '<Physical_Data_Type Derived="Y">VARCHAR(':XWIDE:')<>'
+
+      IF INPUTVAL # '' THEN
+         ATTTAGS<-1> = '<Note>':INPUTVAL:'<>'
+      END
+
+      IF HELPTEXT # '' THEN                  ;* Special for multi-line
+         ATTTAGS<-1> = '<Definition>':HELPTEXT:'<>'
+      END
+
+      ATTTAGS<-1> = '<Icon_Ref Derived="Y">':ICONREF:'+00000000<>'
+
+      IF XMAND THEN
+         ATTTAGS<-1> = '<Null_Option_Type Derived="Y">1<>'   ;* Mandatory
+      END ELSE
+         ATTTAGS<-1> = '<Null_Option_Type Derived="Y">0<>'   ;* Non-mandatory
+      END
+
+      ATTTAGS<-1> = '<Physical_Name>':PHYATTR:'<>'
+
+      IF DOMIDX = DOM_STRING THEN
+         ATTTAGS<-1> = '<Logical_Data_Type>CHAR(':XWIDE:')<>' ;* CHANGEME
+      END ELSE
+         ATTTAGS<-1> = '<Logical_Data_Type>':DOMAINMAP<DOMIDX, 3>:'<>' ;* CHANGEME
+      END
+
+      ATTTAGS<-1> = '<Parent_Domain_Ref>':IVALID:'+00000000<>'
+
+      ATTTAGS<-1> = '<Hide_In_Logical Tool="Y"':RO_OPT:'>false<>'
+      ATTTAGS<-1> = '<Font_Color Derived="Y">0<>'
+      ATTTAGS<-1> = '<Master_Attribute_Ref Tool="Y"':RO_OPT:' Derived="Y">':ATTRID:'+00000000<>'
+      ATTTAGS<-1> = '<Font_Ref Derived="Y">':FONTID:'+00000000<>'
+      ATTTAGS<-1> = '<Attribute_Order':RO_OPT:' Derived="Y">':FLDIDX:'<>'
+
+      ATTTAGS<-1> = '<Dependent_Objects_Ref_Array':RO_OPT:' Derived="Y">'
+
+      ATTTAGS<-1> = '<Dependent_Objects_Ref index="0">':ENTID:'+00000000<>'
+      ATTTAGS<-1> = '<Dependent_Objects_Ref index="1">':DRAWREF:'+00000000<>'
+
+      ATTTAGS<-1> = '</Dependent_Objects_Ref_Array>'
+
+*     ATTTAGS<-1> = '<User_Formatted_Name':RO_OPT:' Derived="Y">':PHYATTR:'<>'
+
+      ATTTAGS<-1> = '<User_Formatted_Name':RO_OPT:' Derived="Y">':LOGATTR:'<>'
+      ATTTAGS<-1> = '<User_Formatted_Physical_Name ':RO_OPT:' Derived="Y">':PHYATTR:'<>'
+      ATTTAGS<-1> = '</AttributeProps>'
+
+      GOSUB 3500                                 ;* History information
+
+      ATTTAGS<-1> = '</Attribute>'
+
+      RETURN
+3400:********************************************************************
+* Key field definition
+*************************************************************************
+      GUIDDESC = "Members order ref ":ENTFN:", ":LOGATTR
+      GOSUB 9000; MEMBID = UNIQUEID
+
+      KATTID = ATTRID                         ;* Record as a key field
+
+      KEYTAGS<-1> = '<Key_Group_Groups>'
+      KEYTAGS<-1> = '<Key_Group id="':KYGID:'+00000000" name="XPK':ENTFN:'">'
+      KEYTAGS<-1> = '<Key_GroupProps>'
+      KEYTAGS<-1> = '<Name Derived="Y">XPK':ENTFN:'<>'
+      KEYTAGS<-1> = '<Long_Id>':KYGID:'+00000000<>'
+      KEYTAGS<-1> = '<Owner_Path Derived="Y">':T24MODELNAME:'.':ENTFN:'<>'
+      KEYTAGS<-1> = '<Key_Group_Type>PK<>'
+
+      IF NORMALIDX THEN                       ;* Normalised logical only
+         KEYTAGS<-1> = '<Is_Logical_Only>true<>'
+      END
+
+      KEYTAGS<-1> = '<Dependent_Objects_Ref_Array':RO_OPT:' Derived="Y"/>'
+      KEYTAGS<-1> = '<Key_Group_Members_Order_Ref_Array>'
+      KEYTAGS<-1> = '<Key_Group_Members_Order_Ref index="0">':MEMBID:'+00000000<>'
+      KEYTAGS<-1> = '</Key_Group_Members_Order_Ref_Array>'
+      KEYTAGS<-1> = '<User_Formatted_Name':RO_OPT:' Derived="Y">XPK':ENTFN:'<>'
+      KEYTAGS<-1> = '</Key_GroupProps>'
+
+      KEYTAGS<-1> = '<Key_Group_Member_Groups>'
+      KEYTAGS<-1> = '<Key_Group_Member id="':MEMBID:'+00000000" name="':PHYATTR:'">'
+      KEYTAGS<-1> = '<Key_Group_MemberProps>'
+      KEYTAGS<-1> = '<Name Derived="Y">':PHYATTR:'<>'
+      KEYTAGS<-1> = '<Long_Id>':MEMBID:'+00000000<>'
+      KEYTAGS<-1> = '<Owner_Path Derived="Y">':T24MODELNAME:'.':ENTFN:'.XPK':ENTFN:'<>'
+      KEYTAGS<-1> = '<Attribute_Ref>':KATTID:'+00000000<>'
+      KEYTAGS<-1> = '<Dependent_Objects_Ref_Array':RO_OPT:' Derived="Y">'
+      KEYTAGS<-1> = '<Dependent_Objects_Ref index="0">':KYGID:'+00000000<>'
+      KEYTAGS<-1> = '</Dependent_Objects_Ref_Array>'
+      KEYTAGS<-1> = '<User_Formatted_Name':RO_OPT:' Derived="Y">':PHYATTR:'<>'
+      KEYTAGS<-1> = '<Key_Group_Member_Order Tool="Y"':RO_OPT:'>1<>'
+      KEYTAGS<-1> = '</Key_Group_MemberProps>'
+      KEYTAGS<-1> = '</Key_Group_Member>'
+      KEYTAGS<-1> = '</Key_Group_Member_Groups>'
+
+      KEYTAGS<-1> = '</Key_Group>'
+      KEYTAGS<-1> = '</Key_Group_Groups>'
+
+      RETURN
+3500:********************************************************************
+* History information (per attribute)
+*************************************************************************
+      IF NOT(SUPPHIST) THEN
+         GUIDDESC = "History ":ENTFN:", ":LOGATTR
+         GOSUB 9000; HISTID = UNIQUEID
+
+         DT = OCONV(DATE(), "D4/"):" ":OCONV(TIME(), "MTS")
+
+         ATTTAGS<-1> = '<History_Information_Groups>'
+         ATTTAGS<-1> = '<History_Information id="':HISTID:'+00000000" name="History_Event_':FLDIDX:'">'
+         ATTTAGS<-1> = '<History_InformationProps>'
+         ATTTAGS<-1> = '<Name>History_Event_':FLDIDX:'<>'
+         ATTTAGS<-1> = '<Long_Id>':HISTID:'+00000000<>'
+         ATTTAGS<-1> = '<Owner_Path Derived="Y">':T24MODELNAME:'.':ENTFN:'.':PHYATTR:'<>'
+         ATTTAGS<-1> = '<Description>Created in current model<>'
+         ATTTAGS<-1> = '<History_Event_Type>1<>'
+         ATTTAGS<-1> = '<Dependent_Objects_Ref_Array':RO_OPT:' Derived="Y"/>'
+         ATTTAGS<-1> = '<User_Formatted_Name':RO_OPT:' Derived="Y">History_Event_':FLDIDX:'<>'
+         ATTTAGS<-1> = '<Creation_Time>':DT:'<>'
+         ATTTAGS<-1> = '</History_InformationProps>'
+         ATTTAGS<-1> = '</History_Information>'
+         ATTTAGS<-1> = '</History_Information_Groups>'
+      END
+
+      RETURN
+3600:********************************************************************
+* History information groups (per entity)
+*************************************************************************
+      HISTAGS = ''
+
+      IF NOT(SUPPHIST) THEN
+         HISTAGS<-1> = '<History_Information_Groups>'
+
+         DT = OCONV(DATE(), "D4/"):" ":OCONV(TIME(), "MTS")
+
+         TYPELIST = 16384:@AM:16384:@AM:16384:@AM:1
+
+         LOOP
+            REMOVE ET FROM TYPELIST SETTING HISMORE
+
+            IF ET # '' THEN
+*              GUIDDESC = "Entity history ":ENTFN        ;* Don't care about this
+               GOSUB 9000; HISTID = UNIQUEID
+
+               HISTAGS<-1> = '<History_Information id="':HISTID:'+00000000" name="History_Event_':SSCNT:'">'
+               HISTAGS<-1> = '<History_InformationProps>'
+               HISTAGS<-1> = '<Name>History_Event_':SSCNT:'<>'
+               HISTAGS<-1> = '<Long_Id>':HISTID:'+00000000<>'
+               HISTAGS<-1> = '<Owner_Path Derived="Y">':T24MODELNAME:'.':ENTFN:'<>'
+               HISTAGS<-1> = '<Description>API<>'
+               HISTAGS<-1> = '<History_Event_Type>':ET:'<>'
+               HISTAGS<-1> = '<Dependent_Objects_Ref_Array':RO_OPT:' Derived="Y"/>'
+               HISTAGS<-1> = '<User_Formatted_Name':RO_OPT:' Derived="Y">History_Event_':SSCNT:'<>'
+               HISTAGS<-1> = '<Creation_Time>':DT:'<>'
+               HISTAGS<-1> = '</History_InformationProps>'
+               HISTAGS<-1> = '</History_Information>'
+            END
+         WHILE HISMORE DO
+         REPEAT
+
+         HISTAGS<-1> = '</History_Information_Groups>'
+      END
+
+      RETURN
+3700:********************************************************************
+* Domain list
+*************************************************************************
+*---- Fields in map are Built_In_Id, Type, and Name.
+
+      DOMAINMAP = ''
+      DOMAINMAP<DOM_ROOT>     = "6/4/CHAR(18)/&lt;root&gt;"
+      DOMAINMAP<DOM_DEFAULT>  = "1/3/CHAR(18)/&lt;default&gt;"
+      DOMAINMAP<DOM_STRING>   = "2/5/VARCHAR(20)/String"
+      DOMAINMAP<DOM_NUMBER>   = "3/6/DECIMAL/Decimal"
+      DOMAINMAP<DOM_DATETIME> = "4/7/DATE/Datetime"
+      DOMAINMAP<DOM_BLOB>     = "5/8/LARGE BINARY/Blob"
+
+      CONVERT '/' TO @VM IN DOMAINMAP
+
+      DOMTAGS = ''
+      DOMTAGS<-1> = '<Domain_Groups>'
+
+      FOR I1 = 1 TO DOM_MAX
+         DOMBIID = DOMAINMAP<I1, 1>
+         DOMTYPE = DOMAINMAP<I1, 2>
+         DOMDESC = DOMAINMAP<I1, 3>
+         DOMNAME = DOMAINMAP<I1, 4>
+
+         GOSUB 8200                   ;* Determine bitmap id
+
+         DOMID = DOMLIST<I1>          ;* Preassigned ids
+
+         DOMTAGS<-1> = '<Domain id="':DOMID:'+00000000" name="':DOMNAME:'">'
+         DOMTAGS<-1> = '<DomainProps>'
+         DOMTAGS<-1> = '<Built_In_Id>':DOMBIID:'<>'
+         DOMTAGS<-1> = '<Name>':DOMNAME:'<>'
+         DOMTAGS<-1> = '<Long_Id>':DOMID:'+00000000<>'
+         DOMTAGS<-1> = '<Owner_Path Derived="Y">':T24MODELNAME:'<>'
+         DOMTAGS<-1> = '<Type>':DOMTYPE:'<>'
+
+         IF I1 = DOM_ROOT THEN
+            DOMTAGS<-1> = '<Null_Option_Type>0<>'
+         END ELSE
+            DOMTAGS<-1> = '<Icon_Ref>':BMPID:'+00000000<>'
+            DOMTAGS<-1> = '<Null_Option_Type Derived="Y">0<>'
+         END
+
+         DOMTAGS<-1> = '<Logical_Data_Type>':DOMDESC:'<>'
+         DOMTAGS<-1> = '<Dependent_Objects_Ref_Array':RO_OPT:' Derived="Y">'
+
+         FOR I2 = 0 TO 0
+           GUIDDESC = "Dependent objects ref (domain) ":I2:", ":DOMNAME
+           GOSUB 9000; DOBID = UNIQUEID
+
+           DOMTAGS<-1> = '<Dependent_Objects_Ref index="':I2:'">':DOBID:'+00000000<>'
+         NEXT I2
+
+         DOMTAGS<-1> = '</Dependent_Objects_Ref_Array>'
+         DOMTAGS<-1> = '<Attribute_Name Derived="Y">%AttDomain<>'
+         DOMTAGS<-1> = '<Column_Name Derived="Y">%AttName<>'
+
+         GUIDDESC = "Icon id (domain) ":DOMNAME
+         GOSUB 9000; ICONID = UNIQUEID
+
+         DOMTAGS<-1> = '<Attribute_Icon_Ref Derived="Y">':ICONID:'+00000000<>'
+         DOMTAGS<-1> = '<User_Formatted_Name':RO_OPT:' Derived="Y">':DOMNAME:'<>'
+         DOMTAGS<-1> = '</DomainProps>'
+         DOMTAGS<-1> = '</Domain>'
+      NEXT I1
+
+      DOMTAGS<-1> = '</Domain_Groups>'
+
+      RETURN
+3800:********************************************************************
+* Bitmap groups
+*************************************************************************
+*---- BMP Map is Built_In_Id, Image_Id, Built_In_Bitmap_Type, name
+
+      BMPTAGS = ''
+
+      BMPMAP = ''
+      BMPMAP<BMP_DEFENTITY   > = "21/1/65/Default Entity Icon"
+      BMPMAP<BMP_DEFSMALLENT > = "22/2/128/Default Entity Small Icon"
+      BMPMAP<BMP_DEFUNKNOWN  > = "11/4/2/Default &lt;unknown&gt; Icon/":DOM_DEFAULT
+      BMPMAP<BMP_DEFSTRING   > = "12/5/32/Default String Icon/":DOM_STRING
+      BMPMAP<BMP_DEFNUMBER   > = "13/6/16/Default Number Icon/":DOM_NUMBER
+      BMPMAP<BMP_DEFDATETIME > = "14/7/8/Default Datetime Icon/":DOM_DATETIME
+      BMPMAP<BMP_DEFBLOB     > = "15/8/4/Default Blob Icon/":DOM_BLOB
+
+      CONVERT '/' TO @VM IN BMPMAP
+
+      BMPTAGS = ''
+      BMPTAGS<-1> = '<Bitmap_Groups>'
+
+      FOR I1 = 1 TO BMP_MAX
+         BMPBIID = BMPMAP<I1, 1>
+         BMPIMID = BMPMAP<I1, 2>
+         BMPTYPE = BMPMAP<I1, 3>
+         BMPNAME = BMPMAP<I1, 4>
+         BMPDOMN = BMPMAP<I1, 5>
+
+         BMPID = BMPLIST<I1>
+
+         BMPTAGS<-1> = '<Bitmap id="':BMPID:'+00000000" name="':BMPNAME:'">'
+         BMPTAGS<-1> = '<BitmapProps>'
+         BMPTAGS<-1> = '<Built_In_Id>':BMPBIID:'<>'
+         BMPTAGS<-1> = '<Name>':BMPNAME:'<>'
+         BMPTAGS<-1> = '<Long_Id>':BMPID:'+00000000<>'
+         BMPTAGS<-1> = '<Owner_Path Derived="Y">':T24MODELNAME:'<>'
+         BMPTAGS<-1> = '<Bitmap_File_Name Derived="Y">':BMPNAME:'<>'
+         BMPTAGS<-1> = '<Built_In_Bitmap_Type>':BMPTYPE:'<>'
+         BMPTAGS<-1> = '<Image_Id>':BMPIMID:'<>'
+
+         IF BMPDOMN = '' THEN
+            BMPTAGS<-1> = '<Dependent_Objects_Ref_Array':RO_OPT:' Derived="Y"/>'
+         END ELSE
+            BMPTAGS<-1> = '<Dependent_Objects_Ref_Array':RO_OPT:' Derived="Y">'
+            BMPTAGS<-1> = '<Dependent_Objects_Ref index="0">':DOMLIST<BMPDOMN>:'+00000000<>'
+            BMPTAGS<-1> = '</Dependent_Objects_Ref_Array>'
+         END
+
+         BMPTAGS<-1> = '<User_Formatted_Name':RO_OPT:' Derived="Y">':BMPNAME:'<>'
+         BMPTAGS<-1> = '</BitmapProps>'
+         BMPTAGS<-1> = '</Bitmap>'
+      NEXT I1
+
+      BMPTAGS<-1> = '</Bitmap_Groups>'
+
+      RETURN
+4100:********************************************************************
+* Drawing object entity groups
+*************************************************************************
+      GUIDDESC = "Definition font ref ":ENTFN
+      GOSUB 9000; DFRID = UNIQUEID
+
+      GUIDDESC = "Font ref ":ENTFN
+      GOSUB 9000; FRFID = UNIQUEID
+
+      IF NORMALIDX AND NORMCOL # NORMCOLBAD THEN
+         COLOUR = NORMCOL
+      END ELSE
+         IF DCOUNT(ATTIDS(SSCNT), @AM) >= IMPLIMIT THEN
+            COLOUR = IMPCOLOUR
+         END ELSE
+            COLOUR = COLOURS<RND(NUMCOLOURS) + 1>
+         END
+      END
+
+      DOBTAGS<-1> = '<Drawing_Object_Entity id="':DOBID:'+00000000" name="':ENTFN:'">'
+      DOBTAGS<-1> = '<Drawing_Object_EntityProps>'
+      DOBTAGS<-1> = '<Name Derived="Y">':ENTFN:'<>'
+      DOBTAGS<-1> = '<Long_Id>':DOBID:'+00000000<>'
+      DOBTAGS<-1> = '<Owner_Path Derived="Y">':T24MODELNAME:'.&lt;':DOCTITLE:'&gt;.':SUBTITLE:'<>'
+*     DOBTAGS<-1> = '<Location_Rectangle Tool="Y"':RO_OPT:' Derived="Y">32 15 232 85<>'
+      DOBTAGS<-1> = '<Model_Object_Ref>':ENTID:'+00000000<>'
+      DOBTAGS<-1> = '<Font_Color Derived="Y">0<>'
+      DOBTAGS<-1> = '<Fill_Color>':COLOUR:'<>'
+      DOBTAGS<-1> = '<Outline_Color Derived="Y">0<>'
+      DOBTAGS<-1> = '<Definition_Font_Ref Derived="Y">':DFRID:'+00000000<>'
+      DOBTAGS<-1> = '<Font_Ref Derived="Y">':FRFID:'+00000000<>'
+      DOBTAGS<-1> = '<Dependent_Objects_Ref_Array':RO_OPT:' Derived="Y">'
+
+      FOR DORIDX = 0 TO 0
+         DOBTAGS<-1> = '<Dependent_Objects_Ref index="':DORIDX:'">':ENTID:'+00000000<>'
+      NEXT DORIDX
+
+      DOBTAGS<-1> = '</Dependent_Objects_Ref_Array>'
+*     DOBTAGS<-1> = '<Anchor_Point>132 50<>'
+*     DOBTAGS<-1> = '<Fixed_Size_Point>200 70<>'
+      DOBTAGS<-1> = '<Definition_Color Derived="Y">2<>'
+      DOBTAGS<-1> = '<User_Formatted_Name':RO_OPT:' Derived="Y">':ENTFN:'<>'
+      DOBTAGS<-1> = '</Drawing_Object_EntityProps>'
+      DOBTAGS<-1> = '</Drawing_Object_Entity>'
+
+      RETURN
+4200:********************************************************************
+* Relationships
+*************************************************************************
+      PRNTCNT = DCOUNT(RELPPRNT, @AM)          ;* Parent count
+
+      RELTAGS = '<Relationship_Groups>'
+
+      RELNO = 0
+
+      FOR I1 = 1 TO PRNTCNT
+         CHLDCNT  = DCOUNT(RELPCHLD<I1>, @VM)
+
+         PRNTFN = RELPPRNT<I1>                 ;* Parent filename
+
+         FOR I2 = 1 TO CHLDCNT
+            RELNO += 1
+
+            CHLDFN  = RELPCHLD<I1, I2>
+            ATTNAM  = RELPATTR<I1, I2>
+            RELID   = RELPLIST<I1, I2>
+            RELTYPE = RELPTYPE<I1, I2>
+
+            ERRMSG = ''                        ;* Use as a flag
+
+            LOCATE PRNTFN IN EFNLIST BY "" SETTING PRTPOS THEN
+               PRNTID = EIDLIST<PRTPOS>
+               KEYGID = KYGLIST<PRTPOS>
+            END ELSE
+               ERRMSG = "Cannot locate parent ":PRNTFN:" in entity list for ":CHLDFN:", ":ATTNAM
+*------------- This simply means the table references another that is not in the
+*------------- file select list. Given a full list would have 3.5K files, we will
+*------------- never produce a full listing, so it's not worth showing (for now).
+*              GOSUB 9980                         ;* Warning
+            END
+
+            LOCATE CHLDFN IN EFNLIST BY "" SETTING CLDPOS THEN
+               CHLDID = EIDLIST<CLDPOS>
+            END ELSE
+               ERRMSG = "Cannot locate child ":CHLDFN:" in entity list for ":PRNTFN:", ":ATTNAM
+               GOSUB 9980                         ;* Warning
+            END
+
+            IF ERRMSG = '' THEN
+               RELNAM = 'R':FMT(RELNO, "R%6")
+
+               IF TRACESS THEN
+                  REC = ''
+                  REC<1> = RELID
+                  REC<2> = PRNTFN
+                  REC<3> = PRNTID
+                  REC<4> = ATTNAM
+                  REC<5> = KEYGID
+                  REC<6> = CHLDFN
+                  REC<7> = CHLDID
+
+                  WRITE REC ON TRACEFP, RELNAM
+               END
+
+               GOSUB 4250                         ;* Produce some output
+            END
+         NEXT I2
+      NEXT I1
+
+      RELTAGS<-1> = '</Relationship_Groups>'
+
+      RETURN
+4250:********************************************************************
+* Having verified the reference, produce some output
+*************************************************************************
+      RELTAGS<-1> = '<Relationship id="':RELID:'+00000000" name="':RELNAM:'">'
+      RELTAGS<-1> = '<RelationshipProps>'
+      RELTAGS<-1> = '<Name>':RELNAM:'<>'
+      RELTAGS<-1> = '<Long_Id>':RELID:'+00000000<>'
+      RELTAGS<-1> = '<Owner_Path Derived="Y">Model_1<>'
+      RELTAGS<-1> = '<Type>':RELTYPE:'<>'
+*     RELTAGS<-1> = '<Type>7<>'
+      RELTAGS<-1> = '<Null_Option_Type Derived="Y">100<>'
+      RELTAGS<-1> = '<Child_To_Parent_Verb_Phrase />'
+*     RELTAGS<-1> = '<Cardinality AutoCalculated="Y">-3<>'
+      RELTAGS<-1> = '<Cardinality>-3<>'
+      RELTAGS<-1> = '<Key_Group_Ref>':KEYGID:'+00000000<>'
+      RELTAGS<-1> = '<Parent_Update_Rule Derived="Y">10002<>'
+      RELTAGS<-1> = '<Parent_Delete_Rule Derived="Y">10006<>'
+      RELTAGS<-1> = '<Parent_Insert_Rule Derived="Y">0<>'
+      RELTAGS<-1> = '<Child_Update_Rule Derived="Y">0<>'
+      RELTAGS<-1> = '<Child_Delete_Rule Derived="Y">0<>'
+      RELTAGS<-1> = '<Child_Insert_Rule Derived="Y">0<>'
+      RELTAGS<-1> = '<Parent_Entity_Ref>':PRNTID:'+00000000<>'
+      RELTAGS<-1> = '<Child_Entity_Ref>':CHLDID:'+00000000<>'
+*---- The logic in the program got parent & child inverted.
+*     RELTAGS<-1> = '<Parent_Entity_Ref>':CHLDID:'+00000000<>'
+*     RELTAGS<-1> = '<Child_Entity_Ref>':PRNTID:'+00000000<>'
+
+      RELTAGS<-1> = '<Drawing_Objects_Ref_Array Tool="Y"':RO_OPT:'>'
+      RELTAGS<-1> = '<Drawing_Objects_Ref index="0">':SUBAREAID:'+00000000<>'
+      RELTAGS<-1> = '</Drawing_Objects_Ref_Array>'
+
+      RELTAGS<-1> = '<Dependent_Objects_Ref_Array':RO_OPT:' Derived="Y">'
+      RELTAGS<-1> = '<Dependent_Objects_Ref index="0">':SUBAREAID:'+00000000<>'
+      RELTAGS<-1> = '<Dependent_Objects_Ref index="1">':CHLDID:'+00000000<>'
+      RELTAGS<-1> = '<Dependent_Objects_Ref index="2">':PRNTID:'+00000000<>'
+*     RELTAGS<-1> = '<Dependent_Objects_Ref index="3">{}+00000000<>'
+*     RELTAGS<-1> = '<Dependent_Objects_Ref index="4">{}+00000000<>'
+*     RELTAGS<-1> = '<Dependent_Objects_Ref index="5">{}+00000000<>'
+      RELTAGS<-1> = '</Dependent_Objects_Ref_Array>'
+      RELTAGS<-1> = '<User_Formatted_Name':RO_OPT:' Derived="Y">':RELNAM:'" (':PRNTFN:' to ':CHLDFN:')<>'
+      RELTAGS<-1> = '</RelationshipProps>'
+      RELTAGS<-1> = '</Relationship>'
+
+      RETURN
+4300:********************************************************************
+* Name mapping groups
+*************************************************************************
+*---- Name map is Built_In_Id, TypeCode, Macro_Text, name
+
+      NMPMAP = ''
+      NMPMAP<-1> = "41/40200003/%EntityName()/EntityNameMappingOption/true"
+      NMPMAP<-1> = "42/40200005/%AttName/AttributeNameMappingOption/true"
+      NMPMAP<-1> = "43/40200007/%DomainName/DomainNameMappingOption/true"
+      NMPMAP<-1> = "44/40200028//RelationshipNameMappingOption/false"
+      NMPMAP<-1> = "45/40200009/%KeyName/Key_GroupNameMappingOption/false"
+      NMPMAP<-1> = "46/4020002C//Validation_RuleNameMappingOption/false"
+
+      CONVERT '/' TO @VM IN NMPMAP
+
+      NMPLIST = ''
+
+      NMPTAGS = ''
+      NMPTAGS<-1> = '<Name_Mapping_Groups>'
+
+      GUIDDESC = "Object typecode"
+      GOSUB 9000; TYPEID = UNIQUEID
+
+      NMPCOUNT = DCOUNT(NMPMAP, @AM)
+      FOR I1 = 1 TO NMPCOUNT
+         NMPBIID = NMPMAP<I1, 1>
+         NMPTYPE = NMPMAP<I1, 2>
+         NMPMACR = NMPMAP<I1, 3>
+         NMPNAME = NMPMAP<I1, 4>
+         NMPALTA = NMPMAP<I1, 5>
+
+         GUIDDESC = "Name mapping ":NMPNAME
+         GOSUB 9000; NMPID = UNIQUEID
+
+         NMPLIST<-1> = NMPID
+
+         NMPTAGS<-1> = '<Name_Mapping id="':NMPID:'+00000000" name="':NMPNAME:'">'
+         NMPTAGS<-1> = '<Name_MappingProps>'
+         NMPTAGS<-1> = '<Built_In_Id>':NMPBIID:'<>'
+         NMPTAGS<-1> = '<Name>':NMPNAME:'<>'
+         NMPTAGS<-1> = '<Long_Id>':NMPID:'+00000000<>'
+         NMPTAGS<-1> = '<Owner_Path Derived="Y">':T24MODELNAME:'<>'
+         NMPTAGS<-1> = '<Use_Name_Mapping_Glossary>false<>'
+         NMPTAGS<-1> = '<Use_Alternate_Abbreviation>':NMPALTA:'<>'
+         NMPTAGS<-1> = '<Macro_Text>':NMPMACR:'<>'
+         NMPTAGS<-1> = '<Name_Mapping_Prefix><>'
+         NMPTAGS<-1> = '<Suffix><>'
+         NMPTAGS<-1> = '<Dependent_Objects_Ref_Array':RO_OPT:' Derived="Y"/>'
+*        NMPTAGS<-1> = '<Object_Typecode>':TYPEID:'+':NMPTYPE:'<>'
+         NMPTAGS<-1> = '<User_Formatted_Name':RO_OPT:' Derived="Y">':NMPNAME:'<>'
+         NMPTAGS<-1> = '</Name_MappingProps>'
+         NMPTAGS<-1> = '</Name_Mapping>'
+      NEXT I1
+
+      NMPTAGS<-1> = '</Name_Mapping_Groups>'
+
+      RETURN
+4400:********************************************************************
+* Naming option groups
+*************************************************************************
+*---- Name map is Built_In_Id, TypeCode, name
+
+      NOPTAGS = ''
+
+      NOPMAP = ''
+      NOPMAP<-1> = "251/40200003/LogicalEntityNamingOption"
+      NOPMAP<-1> = "252/40200005/LogicalAttributeNamingOption"
+      NOPMAP<-1> = "253/40200007/LogicalDomainNamingOption"
+      NOPMAP<-1> = "254/40200028/LogicalRelationshipNamingOption"
+      NOPMAP<-1> = "255/40200009/LogicalKey_GroupNamingOption"
+      NOPMAP<-1> = "256/4020002C/LogicalValidation_RuleNamingOption"
+
+      CONVERT '/' TO @VM IN NOPMAP
+
+      NOPLIST = ''
+
+      NOPTAGS = ''
+      NOPTAGS<-1> = '<Naming_Options_Groups>'
+
+      GUIDDESC = "Naming option"
+      GOSUB 9000; TYPEID = UNIQUEID
+
+      NOPCOUNT = DCOUNT(NOPMAP, @AM)
+      FOR I1 = 1 TO NOPCOUNT
+         NOPBIID = NOPMAP<I1, 1>
+         NOPTYPE = NOPMAP<I1, 2>
+         NOPNAME = NOPMAP<I1, 3>
+
+         GUIDDESC = "Naming options (":NOPNAME:")"
+         GOSUB 9000; NOPID = UNIQUEID
+
+         NOPLIST<-1> = NOPID
+
+         NOPTAGS<-1> = '<Naming_Options id="':NOPID:'+00000000" name="':NOPNAME:'">'
+         NOPTAGS<-1> = '<Naming_OptionsProps>'
+         NOPTAGS<-1> = '<Built_In_Id>':NOPBIID:'<>'
+         NOPTAGS<-1> = '<Name>':NOPNAME:'<>'
+         NOPTAGS<-1> = '<Long_Id>':NOPID:'+00000000<>'
+         NOPTAGS<-1> = '<Owner_Path Derived="Y">':T24MODELNAME:'<>'
+         NOPTAGS<-1> = '<Is_Logical_Only>true<>'
+         NOPTAGS<-1> = '<Case_Conversion_Type>0<>'
+         NOPTAGS<-1> = '<Max_Length>254<>'
+         NOPTAGS<-1> = '<Dependent_Objects_Ref_Array':RO_OPT:' Derived="Y"/>'
+*        NOPTAGS<-1> = '<Object_Typecode>':TYPEID:'+':NOPTYPE:'<>'
+         NOPTAGS<-1> = '<User_Formatted_Name':RO_OPT:' Derived="Y">':NOPNAME:'<>'
+         NOPTAGS<-1> = '</Naming_OptionsProps>'
+         NOPTAGS<-1> = '</Naming_Options>'
+      NEXT I1
+
+      NOPTAGS<-1> = '</Naming_Options_Groups>'
+
+      RETURN
+4500:********************************************************************
+* History information groups (per document)
+*************************************************************************
+      HIGTAGS = ''
+
+      IF NOT(SUPPHIST) THEN
+         HIGTAGS<-1> = '<History_Information_Groups>'
+
+         FOR I1 = 0 TO 4
+            GUIDDESC = "History information ":I1
+            GOSUB 9000; HISTID = UNIQUEID
+
+            HIGTAGS<-1> = '<History_Information id="':HISTID:'+00000000" name="History_Information_ID_51">'
+            HIGTAGS<-1> = '<History_InformationProps>'
+            HIGTAGS<-1> = '<Built_In_Id>51<>'
+            HIGTAGS<-1> = '<Name>History_Information_ID_51<>'
+            HIGTAGS<-1> = '<Long_Id>':HISTID:'+00000000<>'
+            HIGTAGS<-1> = '<Owner_Path Derived="Y">':T24MODELNAME:'<>'
+            HIGTAGS<-1> = '<Description>Current model was created<>'
+            HIGTAGS<-1> = '<History_Event_Type>1<>'
+            HIGTAGS<-1> = '<Dependent_Objects_Ref_Array':RO_OPT:' Derived="Y"/>'
+            HIGTAGS<-1> = '<User_Formatted_Name':RO_OPT:' Derived="Y">History_Information_ID_51<>'
+            HIGTAGS<-1> = '</History_InformationProps>'
+            HIGTAGS<-1> = '</History_Information>'
+         NEXT I1
+
+         HIGTAGS<-1> = '</History_Information_Groups>'
+      END
+
+      RETURN
+4600:********************************************************************
+* Font groups
+*************************************************************************
+      FONTAGS = ''
+
+      FONTAGS<-1> = '<Font_Groups>'
+      FONTAGS<-1> = '<Font id="':FONTID:'+00000000" name="Microsoft Sans Serif-10-false-false-false-false-">'
+      FONTAGS<-1> = '<FontProps>'
+      FONTAGS<-1> = '<Built_In_Id>307<>'
+      FONTAGS<-1> = '<Name Derived="Y">Microsoft Sans Serif-10-false-false-false-false-<>'
+      FONTAGS<-1> = '<Long_Id>':FONTID:'+00000000<>'
+      FONTAGS<-1> = '<Owner_Path Derived="Y">T24_data_model<>'
+      FONTAGS<-1> = '<Font_Type_Face>Microsoft Sans Serif<>'
+      FONTAGS<-1> = '<Font_Size>10<>'
+      FONTAGS<-1> = '<Is_Font_Bold>false<>'
+      FONTAGS<-1> = '<Is_Font_Italic>false<>'
+      FONTAGS<-1> = '<Is_Font_Underlined>false<>'
+      FONTAGS<-1> = '<Is_Font_Strikeout>false<>'
+      FONTAGS<-1> = '<Dependent_Objects_Ref_Array':RO_OPT:' Derived="Y">'
+      FONTAGS<-1> = '<Dependent_Objects_Ref index="0">':DFCID:'+00000000<>'
+      FONTAGS<-1> = '</Dependent_Objects_Ref_Array>'
+      FONTAGS<-1> = '<User_Formatted_Name':RO_OPT:' Derived="Y">Microsoft Sans Serif-10-false-false-false-false-<>'
+      FONTAGS<-1> = '</FontProps>'
+      FONTAGS<-1> = '</Font>'
+      FONTAGS<-1> = '</Font_Groups>'
+
+      RETURN
+4700:********************************************************************
+* Default fonts and colour groups
+*************************************************************************
+      DFCTAGS = ''
+
+      DFCTAGS<-1> = '<Default_Fonts_And_Colors_Groups>'
+      DFCTAGS<-1> = '<Default_Fonts_And_Colors id="':DFCID:'+00000000" name="Default Font and Color">'
+      DFCTAGS<-1> = '<Default_Fonts_And_ColorsProps>'
+      DFCTAGS<-1> = '<Built_In_Id>311<>'
+      DFCTAGS<-1> = '<Name>Default Font and Color<>'
+      DFCTAGS<-1> = '<Long_Id>':DFCID:'+00000000<>'
+      DFCTAGS<-1> = '<Owner_Path Derived="Y">T24_data_model<>'
+      DFCTAGS<-1> = '<Default_Entity_Name_Font_Ref Derived="Y">':FONTID:'+00000000<>'
+      DFCTAGS<-1> = '<Default_Entity_Definition_Font_Ref Derived="Y">':FONTID:'+00000000<>'
+      DFCTAGS<-1> = '<Default_Subtype_Name_Font_Ref Derived="Y">':FONTID:'+00000000<>'
+      DFCTAGS<-1> = '<Default_General_Font_Ref>':FONTID:'+00000000<>'
+      DFCTAGS<-1> = '<Default_Relation_Name_Font_Ref Derived="Y">':FONTID:'+00000000<>'
+      DFCTAGS<-1> = '<Default_Owned_Attribute_Font_Ref Derived="Y">':FONTID:'+00000000<>'
+      DFCTAGS<-1> = '<Default_FK_Attribute_Font_Ref Derived="Y">':FONTID:'+00000000<>'
+      DFCTAGS<-1> = '<Default_Drawing_Object_Font_Ref Derived="Y">':FONTID:'+00000000<>'
+      DFCTAGS<-1> = '<Default_DO_Word_Break>true<>'
+      DFCTAGS<-1> = '<Default_DO_Adjust_Fit>false<>'
+      DFCTAGS<-1> = '<Default_DO_Vertical_Alignment>256<>'
+      DFCTAGS<-1> = '<Default_DO_Horizontal_Alignment>1<>'
+      DFCTAGS<-1> = '<Default_DO_Background_Style>0<>'
+      DFCTAGS<-1> = '<Default_DO_Background_Pattern>0<>'
+      DFCTAGS<-1> = '<Default_DO_Outline_Width>1<>'
+      DFCTAGS<-1> = '<Default_DO_Outline_Style>0<>'
+      DFCTAGS<-1> = '<Dependent_Objects_Ref_Array':RO_OPT:' Derived="Y"/>'
+      DFCTAGS<-1> = '<Default_DO_Fill_Color>16777215<>'
+      DFCTAGS<-1> = '<Default_Drawing_Object_Color>0<>'
+      DFCTAGS<-1> = '<Default_DO_Outline_Color>0<>'
+      DFCTAGS<-1> = '<Default_Entity_Definition_Color>0<>'
+      DFCTAGS<-1> = '<Default_Entity_Fill_Color>16777215<>'
+      DFCTAGS<-1> = '<Default_Entity_Name_Color>0<>'
+      DFCTAGS<-1> = '<Default_Entity_Outline_Color>0<>'
+      DFCTAGS<-1> = '<Default_General_Background_Color>16777215<>'
+      DFCTAGS<-1> = '<Default_Owned_Attribute_Color>0<>'
+      DFCTAGS<-1> = '<Default_Relation_Name_Color>0<>'
+      DFCTAGS<-1> = '<Default_Subtype_Fill_Color>16777215<>'
+      DFCTAGS<-1> = '<Default_Subtype_Outline_Color>0<>'
+      DFCTAGS<-1> = '<Default_FK_Attribute_Color_Inheritance_Type>-1<>'
+      DFCTAGS<-1> = '<Default_FK_Attribute_Font_Inheritance_Type>-1<>'
+      DFCTAGS<-1> = '<Default_Relation_Color_Inherited>true<>'
+      DFCTAGS<-1> = '<Default_Relation_Name_Font_Inherited>true<>'
+      DFCTAGS<-1> = '<Default_Subtype_Color_Inherited>true<>'
+      DFCTAGS<-1> = '<Default_Subtype_Name_Font_Inherited>true<>'
+      DFCTAGS<-1> = '<User_Formatted_Name':RO_OPT:' Derived="Y">Default Font and Color<>'
+      DFCTAGS<-1> = '</Default_Fonts_And_ColorsProps>'
+      DFCTAGS<-1> = '</Default_Fonts_And_Colors>'
+      DFCTAGS<-1> = '</Default_Fonts_And_Colors_Groups>'
+
+      RETURN
+4800:********************************************************************
+* EM2:Model_Proxy_Object
+*************************************************************************
+      MPOTAGS = ''
+
+      GUIDDESC = "Model Proxy Object"
+      GOSUB 9000; MPOID = UNIQUEID
+
+      MPOTAGS<-1> = '<EM2:Model_Proxy_Object id="':MPOID:'+00000000" name="Model_Proxy_Object_1" xmlns="http://www.ca.com/erwin/EM2data">'
+      MPOTAGS<-1> = '<Model_Proxy_ObjectProps>'
+      MPOTAGS<-1> = '<Name>Model_Proxy_Object_1<>'
+      MPOTAGS<-1> = '<Long_Id>':MPOID:'+00000000<>'
+      MPOTAGS<-1> = '<Proxied_Object_Id Tool="Y"':RO_OPT:'>':MODELID:'+00000000<>'
+      MPOTAGS<-1> = '<Current_Subject_Area_Ref>':SUBAREAID:'+00000000<>'
+      MPOTAGS<-1> = '<Next_Udp_Id>1<>'
+      MPOTAGS<-1> = '<Next_Name_Id_Entity Tool="Y"':RO_OPT:'>2<>'
+      MPOTAGS<-1> = '</Model_Proxy_ObjectProps>'
+      MPOTAGS<-1> = '<Stored_Display_Proxy_Object_Groups>'   ;* Subject area proxy
+      MPOTAGS<-1> = '<Stored_Display_Proxy_Object id="':SDPROXID:'+00000000" name="Stored_Display_Proxy_Object_2">'
+      MPOTAGS<-1> = '<Stored_Display_Proxy_ObjectProps>'
+      MPOTAGS<-1> = '<Name>Stored_Display_Proxy_Object_2<>'
+      MPOTAGS<-1> = '<Long_Id>':SDPROXID:'+00000000<>'
+      MPOTAGS<-1> = '<DisplayLevel_Logical>1<>'
+      MPOTAGS<-1> = '<DisplayLevel_Physical>1<>'
+      MPOTAGS<-1> = '<Display_FK_Designator_Physical>true<>'
+      MPOTAGS<-1> = '<Proxied_Object_Id Tool="Y"':RO_OPT:'>':STORDISID:'+00000000<>'
+      MPOTAGS<-1> = '<Shadow_On>true<>'
+      MPOTAGS<-1> = '<Shadow_Width>5<>'
+      MPOTAGS<-1> = '<Shadow_Height>5<>'
+      MPOTAGS<-1> = '<Display_DW_Icons>false<>'
+      MPOTAGS<-1> = '<Is_Physical_View_Active>false<>'
+      MPOTAGS<-1> = '<Prohibit_Manual_Entity_Resize>false<>'
+      MPOTAGS<-1> = '<Display_FK_Designator_Logical>true<>'
+      MPOTAGS<-1> = '<Display_Subcat_Name>1<>'
+      MPOTAGS<-1> = '<Display_View_Column_Data_Type>true<>'
+      MPOTAGS<-1> = '<Display_View_Relations>true<>'
+      MPOTAGS<-1> = '<Display_Views>true<>'
+      MPOTAGS<-1> = '<Horizontal_Scroll_Position>0<>'
+      MPOTAGS<-1> = '<Show_Migrated_Attributes>true<>'
+      MPOTAGS<-1> = '<Vertical_Scroll_Position>0<>'
+      MPOTAGS<-1> = '<Zoom_Option_Deprecated>0<>'
+      MPOTAGS<-1> = '<Display_Ungenerated_Relationships>true<>'
+      MPOTAGS<-1> = '<Display_Ungenerated_Tables>true<>'
+      MPOTAGS<-1> = '<Display_Ungenerated_Views>true<>'
+      MPOTAGS<-1> = '</Stored_Display_Proxy_ObjectProps>'
+      MPOTAGS<-1> = '</Stored_Display_Proxy_Object>'
+      MPOTAGS<-1> = '</Stored_Display_Proxy_Object_Groups>'
+      MPOTAGS<-1> = '<Subject_Area_Proxy_Object_Groups>'
+      MPOTAGS<-1> = '<Subject_Area_Proxy_Object id="':SAPROXID:'+00000000" name="Subject_Area_Proxy_Object_3">'
+      MPOTAGS<-1> = '<Subject_Area_Proxy_ObjectProps>'
+      MPOTAGS<-1> = '<Name>Subject_Area_Proxy_Object_3<>'
+      MPOTAGS<-1> = '<Long_Id>':SAPROXID:'+00000000<>'
+      MPOTAGS<-1> = '<Proxied_Object_Id Tool="Y"':RO_OPT:'>':SUBAREAID:'+00000000<>'
+      MPOTAGS<-1> = '<Current_Stored_Display_Ref>':STORDISID:'+00000000<>'
+      MPOTAGS<-1> = '</Subject_Area_Proxy_ObjectProps>'
+      MPOTAGS<-1> = '</Subject_Area_Proxy_Object>'
+      MPOTAGS<-1> = '</Subject_Area_Proxy_Object_Groups>'
+      MPOTAGS<-1> = '</EM2:Model_Proxy_Object>'
+
+      RETURN
+4900:********************************************************************
+* Terminate document
+*************************************************************************
+      TAGLIST<-1> = '</ERwin>'                    ;* End document
+
+      RETURN
+5000:********************************************************************
+* Subject area groups
+*************************************************************************
+      SAGTAGS = ''
+      SAGTAGS<-1> = '<Subject_Area_Groups>'
+
+      FOR SAGIDX = 0 TO 0                             ;* For now, only one
+         SAGTAGS<-1> = '<Subject_Area id="':SUBAREAID:'+00000000" name="&lt;':DOCTITLE:'&gt;">'
+         SAGTAGS<-1> = '<Subject_AreaProps>'
+         SAGTAGS<-1> = '<Built_In_Id>31<>'
+         SAGTAGS<-1> = '<Name>&lt;':DOCTITLE:'&gt;<>'
+         SAGTAGS<-1> = '<Long_Id>':SUBAREAID:'+00000000<>'
+         SAGTAGS<-1> = '<Owner_Path Derived="Y">':T24MODELNAME:'<>'
+
+         SAGTAGS<-1> = '<Referenced_Entities_Ref_Array>'
+
+         FOR I2 = 0 TO 0
+            GUIDDESC = "Subject area ref obj ":I2
+            GOSUB 9000; RERID = UNIQUEID
+
+            SAGTAGS<-1> = '<Referenced_Entities_Ref index="':I2:'">':RERID:'+00000000<>'
+         NEXT I2
+
+         SAGTAGS<-1> = '</Referenced_Entities_Ref_Array>'
+         SAGTAGS<-1> = '<Object_Order>0<>'
+         SAGTAGS<-1> = '<Is_Main_Subject_Area>true<>'
+         SAGTAGS<-1> = '<Dependent_Objects_Ref_Array':RO_OPT:' Derived="Y"/>'
+
+         SAGTAGS<-1> = '<Proxy_Short_Id>':SAPROXID:'+00000000<>'
+         SAGTAGS<-1> = '<User_Formatted_Name':RO_OPT:' Derived="Y">&lt;':DOCTITLE:'&gt;<>'
+
+         DT = OCONV(DATE(), "D4/"):" ":OCONV(TIME(), "MTS")
+         SAGTAGS<-1> = '<Creation_Time>':DT:'<>'
+
+         SAGTAGS<-1> = '</Subject_AreaProps>'
+
+         GOSUB 5800                                ;* Stored display groups
+
+         SAGTAGS<-1> = '</Subject_Area>'
+      NEXT SAGIDX
+
+      IF COMPONENT # '' THEN
+         GOSUB 5100                                ;* Other subject areas
+      END
+
+      SAGTAGS<-1> = '</Subject_Area_Groups>'
+
+      RETURN
+5100:********************************************************************
+* Other subject areas
+*************************************************************************
+      FOR I1 = DCOUNT(COMPXREF, @AM) TO 1 STEP -1
+         SAGTAGS<-1> = '<Subject_Area id="':COMPGIDS<I1>:'+00000000" name="':COMPXREF<I1>:'">'
+         SAGTAGS<-1> = '<Subject_AreaProps>'
+         SAGTAGS<-1> = '<Name>':COMPXREF<I1>:'<>'
+         SAGTAGS<-1> = '<Long_Id>':COMPGIDS<I1>:'+00000000<>'
+
+         SAGTAGS<-1> = '<Referenced_Entities_Ref_Array>'
+         ENTIDX = 0
+
+         EFNCNT = DCOUNT(COMPEFNS<I1>, @VM)
+         FOR I2 = 1 TO EFNCNT
+            ENTFN = COMPEFNS<I1, I2>
+
+            LOCATE ENTFN IN EFNLIST BY "" SETTING POS1 THEN
+               SAGTAGS<-1> = '<Referenced_Entities_Ref index="':ENTIDX:'">'
+               SAGTAGS    := EIDLIST<POS1>:'+00000000<>'
+
+               ENTIDX += 1
+            END ELSE
+               ERRMSG = "Cannot locate SA ":SSID:'.'
+               GOSUB 9980                            ;* Warning
+            END
+         NEXT I2
+         SAGTAGS<-1> = '</Referenced_Entities_Ref_Array>'
+
+         * Only include relationships if both parent and child are in the
+         * diagram.
+         SAGTAGS<-1> = '<Referenced_Relationships_Ref_Array Tool="Y"':RO_OPT:'>'
+
+         RELCNT = 0
+         FOR I2 = 1 TO EFNCNT
+            ENTFN = COMPEFNS<I1, I2>
+
+            LOCATE ENTFN IN RELPPRNT BY "AL" SETTING PRNTPOS THEN
+               FIN = 0
+               FOR I3 = 1 TO EFNCNT UNTIL FIN
+                  IF I3 # I2 THEN
+                     LOCATE COMPEFNS<I1, I3> IN RELPCHLD<PRNTPOS, 1> BY "AL" SETTING POS THEN
+                        FIN = 1
+                        SAGTAGS<-1> = '<Referenced_Relationships_Ref index="':RELCNT:'">'
+                        SAGTAGS    := RELPLIST<PRNTPOS, POS>:'+00000000<>'
+
+                        RELCNT += 1
+                     END
+                  END
+               NEXT I3
+            END
+         NEXT I2
+         
+         SAGTAGS<-1> = '</Referenced_Relationships_Ref_Array>'
+
+         SAGTAGS<-1> = '<Dependent_Objects_Ref_Array ':RO_OPT:' Derived="Y"/>'
+         SAGTAGS<-1> = '</Subject_AreaProps>'
+         SAGTAGS<-1> = '</Subject_Area>'
+      NEXT I1
+
+      RETURN
+5800:********************************************************************
+* Stored display groups (subsection of Subject area group)
+*************************************************************************
+      SAGTAGS<-1> = '<Stored_Display_Groups>'
+
+      FOR SDGIDX = 0 TO 0
+         SAGTAGS<-1> = '<Stored_Display id="':STORDISID:'+00000000" name="':SUBTITLE:'">'
+         SAGTAGS<-1> = '<Stored_DisplayProps>'
+         SAGTAGS<-1> = '<Definition><>'
+         SAGTAGS<-1> = '<Name>':SUBTITLE:'<>'
+         SAGTAGS<-1> = '<Long_Id>':STORDISID:'+00000000<>'
+         SAGTAGS<-1> = '<Owner_Path Derived="Y">':T24MODELNAME:'.&lt;':DOCTITLE:'&gt;<>'
+         SAGTAGS<-1> = '<Author>':AUTHOR:'<>'
+         SAGTAGS<-1> = '<Object_Order>0<>'
+         SAGTAGS<-1> = '<Dependent_Objects_Ref_Array':RO_OPT:' Derived="Y"/>'
+
+         SAGTAGS<-1> = '<Proxy_Short_Id>':SDPROXID:'+00000000<>'
+
+         SAGTAGS<-1> = '<Print_Border>true<>'
+         SAGTAGS<-1> = '<Print_Bottom_Margin>0<>'
+         SAGTAGS<-1> = '<Print_Color>true<>'
+         SAGTAGS<-1> = '<Print_Footer>%CurrentPage% / %TotalPages% -- %Time% , %Date%<>'
+         SAGTAGS<-1> = '<Print_Header>%File% -- %Display% / %SubjectArea%<>'
+         SAGTAGS<-1> = '<Print_Left_Margin>0<>'
+         SAGTAGS<-1> = '<Print_Orientation>1<>'
+         SAGTAGS<-1> = '<Print_Paper_Size>A4<>'
+         SAGTAGS<-1> = '<Print_Printer_Name>HP LaserJet 4100 Series PS<>'
+         SAGTAGS<-1> = '<Print_Range>1<>'
+         SAGTAGS<-1> = '<Print_Right_Margin>0<>'
+         SAGTAGS<-1> = '<Print_Scaling>100<>'
+         SAGTAGS<-1> = '<Print_Top_Margin>0<>'
+         SAGTAGS<-1> = '<User_Formatted_Name':RO_OPT:' Derived="Y">':SUBTITLE:'<>'
+         SAGTAGS<-1> = '<Print_Paper_Dimensions>571.817<>'
+         SAGTAGS<-1> = '<Print_Paper_Form_Type>9<>'
+         SAGTAGS<-1> = '<Creation_Time>17/05/2010 11:33:15<>'
+
+         DT = OCONV(DATE(), "D4/"):" ":OCONV(TIME(), "MTS")
+         SAGTAGS<-1> = '<Modification_Time>':DT:'<>'
+
+         SAGTAGS<-1> = '</Stored_DisplayProps>'
+         SAGTAGS<-1> = '<Drawing_Object_Entity_Groups>'
+
+         SAGTAGS<-1> = DOBTAGS
+
+         SAGTAGS<-1> = '</Drawing_Object_Entity_Groups>'
+         SAGTAGS<-1> = '</Stored_Display>'
+      NEXT SDGIDX
+
+      SAGTAGS<-1> = '</Stored_Display_Groups>'
+      
+      RETURN
+6000:********************************************************************
+* Read in help text for STANDARD.SELECTION record
+*************************************************************************
+      HLPFLDS = ''                               ;* Help field names
+      HLPTXTS = ''                               ;* Help field text
+
+      HLPPATH = ''                               ;* Use as flag
+
+      TBLDESC = ''                               ;* Text describing table
+
+      HELPFN = DOWNCASE(SSID):".xml"
+
+      HLPREC = ''                                ;* Use as flag
+
+      LOCATE HELPFN IN HLPSRCH BY "AL" SETTING POS THEN
+         HLPPATH = T24HELPDIR:SLASH:HLPPRDS<POS>:SLASH:HLPLIST<POS>
+
+         OPENSEQ HLPPATH TO HELPFP THEN
+            STATUS FSTAT FROM HELPFP THEN
+               FSIZE = FSTAT<6>
+
+               READBLK RAWHLP FROM HELPFP, FSIZE THEN
+                  HLPREC = RAWHLP
+
+                  CONVERT LF:CR TO @AM IN HLPREC
+                  CONVERT "<>" TO @VM:@SVM IN HLPREC
+
+                  GOSUB 6100                     ;* Parse helptext out
+               END ELSE
+                  ERRMSG = "Cannot readblk ":HLPPATH:", ":FSIZE
+                  GOSUB 9980                     ;* Warning
+               END
+            END ELSE
+               ERRMSG = "Cannot stat ":HLPPATH
+               GOSUB 9980                        ;* Warning
+            END
+         END ELSE
+            ERRMSG = "Cannot open ":HLPPATH
+            GOSUB 9980                           ;* Warning
+         END
+      END ELSE
+         IF VERBOSE > 0 THEN
+            ERRMSG = "No help found for ":HELPFN
+            GOSUB 9980                           ;* Warning
+         END
+      END
+
+      RETURN
+6100:********************************************************************
+* We have binary/XML helptext - parse out into something sensible.
+*------------------------------------------------------------------------
+* Given we have identified this helptext XML by product, all the headers,
+* etc are irrelevant, so just throw them away. It may mean there is help
+* that we never see, but that is a problem for T24, not DM.
+*
+* The mismatch between available help and product will be identified in
+* compliance, the next stage of DM.
+*
+* There is a lot of whitespace in the XML descriptions, so maintain flags
+* determine whether we're in whitespace, table desc or field desc.
+*************************************************************************
+      HLPIDXN = 0                                ;* Help field index number
+
+      INFDESC = 0                                ;* We are in <desc></desc>
+      INDPARA = 0                                ;* We are in <p></p>
+
+      MENUIND = 0                                ;* Temenos menu indent
+
+      LOOP
+         GOSUB 6200                              ;* Get next field
+
+         XMLCMD = FIELD(HLPFLD, ' ', 1)
+
+         BEGIN CASE
+            CASE HLPFLD = "desc"                 ;* Flag to signal description
+               INFDESC = 1
+
+               IF XMLTRACE > 1 THEN PRINT "XML: <desc>"
+            CASE HLPFLD = "/desc"                ;* End of description
+               INFDESC = 0                       ;* Exit field description
+
+               IF XMLTRACE > 1 THEN PRINT "XML: </desc>"
+            CASE HLPFLD = "field"
+               HLPIDXN += 1
+
+               GOSUB 6200                        ;* Get next field
+
+               HLPFLDS<HLPIDXN> = HLPFLD         ;* Next field name
+
+               IF XMLTRACE > 0 THEN PRINT "XML: <field>", HLPFLD
+            CASE HLPFLD = "/field"
+               IF XMLTRACE > 0 THEN PRINT "XML: </field>"
+            CASE HLPFLD = "header"
+               IF XMLTRACE > 1 THEN PRINT "XML: <header>"
+            CASE HLPFLD = "/header"
+               IF XMLTRACE > 1 THEN PRINT "XML: </header>"
+            CASE HLPFLD = "menu"
+               MENUIND = 0                       ;* Reset indent
+
+               IF XMLTRACE > 1 THEN PRINT "XML: <menu>"
+            CASE HLPFLD = "/menu"
+               MENUIND = 0                       ;* Reset indent
+
+               IF XMLTRACE > 1 THEN PRINT "XML: </menu>"
+            CASE HLPFLD = "ovimage"
+               GOSUB 6200                        ;* Get next field
+
+               IF XMLTRACE > 1 THEN PRINT "XML: <ovimage>", HLPFLD
+            CASE HLPFLD = "/ovimage"
+               IF XMLTRACE > 1 THEN PRINT "XML: </ovimage>"
+            CASE HLPFLD = "ovdesc"
+               IF XMLTRACE > 1 THEN PRINT "XML: <ovdesc>"
+            CASE HLPFLD = "/ovdesc"
+               IF XMLTRACE > 1 THEN PRINT "XML: </ovdesc>"
+            CASE HLPFLD = "overview"
+               IF XMLTRACE > 1 THEN PRINT "XML: <overview>"
+            CASE HLPFLD = "/overview"
+               IF XMLTRACE > 1 THEN PRINT "XML: </overview>"
+            CASE HLPFLD = "p"                    ;* Paragraph
+               INDPARA = 1                       ;* Enter <p>
+
+               IF XMLTRACE > 2 THEN PRINT "XML: <p> ", INDPARA
+            CASE HLPFLD = "p/"                   ;* Blank paragraph
+               IF INFDESC THEN
+                  HLPTXTS<HLPIDXN, -1> = ''
+               END ELSE
+                  TBLDESC<-1> = ''
+               END
+
+               IF XMLTRACE > 2 THEN PRINT "XML: <p/> ", INDPARA
+            CASE HLPFLD = "/p"                   ;* End of paragraph
+               * End of a text section. Add a linefeed to separate the
+               * paragraphs by one line. This could equally be done at
+               * the text section (CASE 1), below.
+               IF INFDESC THEN
+                  HLPTXTS<HLPIDXN, -1> = ''
+               END ELSE
+                  TBLDESC<-1> = ''
+               END
+
+               INDPARA = 0                       ;* Exit </p>
+
+               IF XMLTRACE > 2 THEN PRINT "XML: </p>", INFDESC
+            CASE HLPFLD = "product"
+               GOSUB 6200                        ;* Next field
+
+               IF XMLTRACE > 1 THEN PRINT "XML: <product>", HLPFLD
+            CASE HLPFLD = "/product"
+               IF XMLTRACE > 1 THEN PRINT "XML: </product>"
+            CASE HLPFLD = "t"
+               MENUIND += MINDINC
+
+               IF XMLTRACE > 1 THEN PRINT "XML: <t>"
+            CASE HLPFLD = "/t"
+               MENUIND -= MINDINC
+
+               IF XMLTRACE > 1 THEN PRINT "XML: </t>"
+            CASE HLPFLD = "table"
+               GOSUB 6200                       ;* Get next field
+
+               IF XMLTRACE > 1 THEN PRINT "XML: <table>", HLPFLD
+            CASE HLPFLD = "/table"
+               IF XMLTRACE > 1 THEN PRINT "XML: </table>"
+            CASE HLPFLD = "title"
+               GOSUB 6200                       ;* Get next field
+
+               HLPNAME = HLPFLD
+
+               IF XMLTRACE > 1 THEN PRINT "XML: <title>", HLPFLD
+            CASE HLPFLD = "/title"
+               IF XMLTRACE > 1 THEN PRINT "XML: </title>"
+
+            CASE XMLCMD = "t24help"
+               * <t24help xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+               IF XMLTRACE > 1 THEN PRINT "XML: <t24help>"
+            CASE HLPFLD = "/t24help"
+               IF XMLTRACE > 1 THEN PRINT "XML: </t24help>"
+            CASE XMLCMD = "?xml"
+               * <?xml version="1.0" encoding="utf-8"?>
+               IF XMLTRACE > 1 THEN PRINT "XML: <":HLPFLD:">"
+            CASE 1
+               * The help text format is inconsistent in the handling of
+               * paragraphs, with the vast majority appearing in <p></p>
+               * marks, but some not. The cause is apparently the conversion
+               * from CHM to XML by an inhouse tool which didn't quite get
+               * it right. As a best guess solution append anything not in
+               * a paragraph, rather than adding a line. In general, stuff
+               * out of paragraph will be on a new line anyway, as the
+               * previous paragraph must have just finished.
+               *
+               IF INDPARA THEN
+                  IF HLPMORE = 2 AND HLPFLD = '' THEN
+                     IF XMLTRACE > 2 THEN PRINT "XML: Ignore EOL."
+                  END ELSE
+                     IF INFDESC THEN
+                        HLPTXTS<HLPIDXN, -1> = SPACE(MENUIND):HLPFLD
+                     END ELSE
+                        TBLDESC<-1> = SPACE(MENUIND):HLPFLD
+                     END
+
+                     IF XMLTRACE > 1 THEN PRINT "XML: Helptext ":HLPMORE, INFDESC, HLPFLD
+                  END
+               END ELSE
+                  WSPACE = HLPFLD
+
+                  CONVERT ' ':TAB TO '' IN WSPACE
+
+                  IF WSPACE # '' THEN
+                     IF INFDESC THEN
+                        HLPTXTS := HLPFLD
+                     END ELSE
+                        TBLDESC := HLPFLD
+                     END
+
+                     IF XMLTRACE > 1 THEN PRINT "XML: ":SSID:" Whitespace '":HLPFLD:"'"
+                  END
+               END
+         END CASE
+      WHILE HLPMORE DO
+      REPEAT
+
+      CHANGE @VM TO CR:LF IN HLPTXTS
+
+*     PRINT "HLPFLDS", HLPFLDS
+*     PRINT "HLPTXTS", HLPTXTS
+
+*PRINT "HLPFLDS", DCOUNT(HLPFLDS, @AM)
+*PRINT "HLPTXTS", DCOUNT(HLPTXTS, @AM)
+
+      RETURN
+6200:********************************************************************
+* Get the next field from help text
+*************************************************************************
+      REMOVE HLPFLD FROM HLPREC SETTING HLPMORE
+
+*     HLPFLD = TRIM(HLPFLD)
+
+      RETURN
+8000:********************************************************************
+* Execute command
+*************************************************************************
+      IF VERBOSE > 0 THEN
+         CRT "Execute: ":CMD, '':
+      END
+
+      EXECUTE CMD CAPTURING CMDOUT RETURNING CMDRTN RTNLIST CMDLST
+
+      IF VERBOSE > 0 THEN
+         CRT " returned ":CMDRTN
+
+         CMDOP = CMDOUT
+         CHANGE @AM TO CR:LF IN CMDOP
+
+         CRT CMDOP
+      END
+
+      RETURN
+8100:*******************************************************************
+* Expand tag/data list to XML
+************************************************************************
+      OUTDATA = ''
+
+      LOOP
+         REMOVE TAG FROM TAGLIST SETTING TAGMORE
+
+         IF TAG[1, 1] # '<' THEN
+            IF TAG # '' THEN
+               OUTDATA<-1> = TAG
+            END
+         END ELSE
+            POS = INDEX(TAG, "<>", 1)
+
+            IF POS THEN                      ;* Need to close tag
+               TAGID = FIELD(FIELD(TAG, "<", 2, HUGE), ">", 1)
+               TAGID = FIELD(TAGID, ' ', 1)
+               TAG = TAG[1, POS]:"/":TAGID:TAG[POS + 1, HUGE]
+
+               OUTDATA<-1> = SPACE(INDENT):TAG
+            END ELSE
+               IF TAG[LEN(TAG) - 1, 1] = '/' THEN    ;* Self contained tag
+                  OUTDATA<-1> = SPACE(INDENT):TAG
+               END ELSE
+                  IF TAG[2, 1] # '/' THEN            ;* Opening tag
+                     OUTDATA<-1> = SPACE(INDENT):TAG
+                     INDENT += 1
+                  END ELSE
+                     INDENT -= 1
+                     OUTDATA<-1> = SPACE(INDENT):TAG
+                  END
+               END
+            END
+         END
+      WHILE TAGMORE DO
+      REPEAT
+
+      GOSUB 9200                          ;* Output tag data
+
+      TAGLIST = ''                        ;* Reset output buffer
+
+      RETURN
+8200:********************************************************************
+* Determine bitmap appropriate for domain type
+*************************************************************************
+      BEGIN CASE
+         CASE DOMBIID = DOM_ROOT
+            BMPID = BMPLIST<BMP_DEFUNKNOWN>
+         CASE DOMBIID = DOM_DEFAULT
+            BMPID = BMPLIST<BMP_DEFUNKNOWN>
+         CASE DOMBIID = DOM_STRING
+            BMPID = BMPLIST<BMP_DEFSTRING>
+         CASE DOMBIID = DOM_NUMBER
+            BMPID = BMPLIST<BMP_DEFNUMBER>
+         CASE DOMBIID = DOM_DATETIME
+            BMPID = BMPLIST<BMP_DEFDATETIME>
+         CASE DOMBIID = DOM_BLOB
+            BMPID = BMPLIST<BMP_DEFBLOB>
+         CASE 1
+            ERRMSG = "Unknown domain built in id '":DOMBIID:"'"
+            GOSUB 9980                             ;* Warning
+
+            BMPID = BMPLIST<BMP_DEFUNKNOWN>
+      END CASE
+
+      RETURN
+8300:********************************************************************
+* Determine the field type from the input validation program & return the
+* appropriate domain id.
+*------------------------------------------------------------------------
+* Note: The T24 field justification has no relationship to the data.
+*************************************************************************
+      LOCATE XIVAL IN SIVAL BY '' SETTING SIPOS THEN
+         DOMIDX = DOM_STRING
+      END ELSE
+         BEGIN CASE
+            CASE XIVAL = 'D'
+               DOMIDX = DOM_DATETIME
+            CASE XIVAL = 'TIME'
+               DOMIDX = DOM_DATETIME
+            CASE XIVAL = 'R'
+               DOMIDX = DOM_NUMBER
+            CASE XIVAL = 'RR'
+               DOMIDX = DOM_NUMBER
+            CASE XIVAL = 'AMT'
+               DOMIDX = DOM_NUMBER
+            CASE XIVAL = 'BMT'
+               DOMIDX = DOM_NUMBER
+            CASE XIVAL = 'LAMT'
+               DOMIDX = DOM_NUMBER
+            CASE XIVAL = 'NOAMT'
+               DOMIDX = DOM_NUMBER
+            CASE XIVAL = 'NOMAMT'
+               DOMIDX = DOM_NUMBER
+            CASE XIVAL = 'PRICE'
+               DOMIDX = DOM_NUMBER
+            CASE XIVAL = 'ANT'
+               DOMIDX = DOM_NUMBER
+            CASE XIVAL = 'CUS'
+               DOMIDX = DOM_NUMBER
+            CASE 1
+               ERRMSG = "Unknown input validation code '":XIVAL:"', ":FIELDNAME
+               GOSUB 9980                   ;* Warning
+
+               DOMIDX = DOM_STRING
+         END CASE
+      END
+
+      IVALID = DOMLIST<DOMIDX>            ;* input validation id
+
+      RETURN
+8400:********************************************************************
+* Convert a 'T24' name of XXX.YYY.ZZZ to XxxYyyZzz.
+*************************************************************************
+      TMPNAME = T24NAME
+
+      CONVERT OLDDLM:NEWDLM TO @AM:@AM IN TMPNAME
+
+      LOGNAME = ''
+      LOOP
+         REMOVE TMP FROM TMPNAME SETTING TMPMORE
+
+         IF TMP # '' THEN
+            LOGNAME := OCONV(TMP, "MCT")
+         END
+      WHILE TMPMORE DO
+      REPEAT
+
+      RETURN
+8500:********************************************************************
+* Read the STANDARD.SELECTION record, with some artificial data changes
+*------------------------------------------------------------------------
+* If no key exists then insert at the end so as not to screw up the
+* relationship of the F() array and SS.
+*************************************************************************
+      FILEOK = 1
+
+      READ SSREC FROM SSFP, SSID THEN
+         USRREC = ''
+
+         IF SSREC<SSL.USR.FIELD.NAME> # '' THEN
+            USRREC<SSL.SYS.FIELD.NAME>  = SSREC<SSL.USR.FIELD.NAME>
+            USRREC<SSL.SYS.TYPE>        = SSREC<SSL.USR.TYPE>
+            USRREC<SSL.SYS.FIELD.NO>    = SSREC<SSL.USR.FIELD.NO>
+            USRREC<SSL.SYS.VAL.PROG>    = SSREC<SSL.USR.VAL.PROG>
+            USRREC<SSL.SYS.CONVERSION>  = SSREC<SSL.USR.CONVERSION>
+            USRREC<SSL.SYS.DISPLAY.FMT> = SSREC<SSL.USR.DISPLAY.FMT>
+            USRREC<SSL.SYS.ALT.INDEX>   = SSREC<SSL.USR.ALT.INDEX>
+            USRREC<SSL.SYS.IDX.FILE>    = SSREC<SSL.USR.IDX.FILE>
+            USRREC<SSL.SYS.INDEX.NULLS> = SSREC<SSL.USR.INDEX.NULLS>
+            USRREC<SSL.SYS.SINGLE.MULT> = SSREC<SSL.USR.SINGLE.MULT>
+            USRREC<SSL.SYS.LANG.FIELD>  = SSREC<SSL.USR.LANG.FIELD>
+            * There is no associated field for SSL.SYS.GENERATED
+            USRREC<SSL.SYS.CNV.TYPE>    = SSREC<SSL.USR.CNV.TYPE>
+            USRREC<SSL.SYS.REL.FILE>    = SSREC<SSL.USR.REL.FILE>
+         END
+
+         SSREC<SS_FIELD_DEF_XID> = ''   ;* Remove possible junk from SS
+         SSREC<SS_FIELD_DEF_PFX> = ''
+         SSREC<SS_FIELD_DEF_HLP> = ''
+         SSREC<SS_FIELD_DEF_DBG> = ''
+
+         GOSUB 8800                     ;* Change some default record info
+      END ELSE
+         ERRMSG = "Cannot read ":SSFN:", ":SSID
+         GOSUB 9980                     ;* Warning
+
+         FILEOK = 0
+         SSREC = ''
+      END
+
+      RETURN
+8600:********************************************************************
+* Call definition subroutine if it exists
+*************************************************************************
+      FLDLIST = ''                          ;* Field names
+      FLDSTAT = ''                          ;* Field status bitmap
+
+      SUBCALL = NOT(NORMALIDX)
+
+      IF SUBCALL THEN
+         LOCATE SSID IN BADCALLS BY '' SETTING POS THEN
+            SUBCALL = 0
+         END ELSE
+            SUBCALL = CALLC JBASESubroutineExist(SSID, '')
+         END
+      END
+
+      IF SUBCALL THEN
+         IF VERBOSE > 0 THEN
+            PRINT "Calling", SSID
+         END
+
+         V$FUNCTION = "AA"              ;* Flag fields reqd
+         Table.name = ''                ;* Force reload of table def.
+
+         CALL @SSID
+
+         GOSUB 8700                     ;* Get MV/SV map
+      END ELSE
+         * If normalised tables, then no subroutine will exist.
+         IF NOT(NORMALIDX) THEN
+            ERRMSG = "Skipping call to '":SSID:"'"
+            GOSUB 9970                  ;* Information message
+         END
+
+         MAT N = ''
+         MAT T = ''
+         MAT F = ''
+      END
+
+      RETURN
+8700:*********************************************************************
+* Get the association map from the F() array
+*-------------------------------------------------------------------------
+* Returns the field list with an associated bitmap list where: 0 In Attr,
+* 1 Start MV, 2 Start SV, 4 In MV, 8 In SV, 16 End of MV, 32 End of SV
+**************************************************************************
+      MATBUILD FARR FROM F
+
+      FIDX = 0
+      LOOP
+         FIDX += 1
+         REMOVE FLDDEF FROM FARR SETTING FMORE
+
+         IF FLDDEF # '' THEN
+            IF FLDDEF[1, 2] = 'XX' THEN     ;* Determine the field name
+               IF FLDDEF[4, 2] = 'XX' OR FLDDEF[4, 2] = 'LL' THEN
+                  FLDNAM = FLDDEF[7, HUGE]    ;* Field name after XX-XX< etc
+               END ELSE
+                  FLDNAM = FLDDEF[4, HUGE]    ;* Field name after XX< etc
+               END
+            END ELSE
+               FLDNAM = FLDDEF                ;* No mv/sv definitions
+            END
+
+            IF FLDNAM[1, 3] = "LL." THEN
+               FLDNAM = FLDNAM[4, HUGE]       ;* CUSTOMER, XX.XX.LL.ADDRESS
+            END
+
+            MVDEF = FLDDEF[1, 3]              ;* The XX? bit
+            BEGIN CASE
+               CASE MVDEF = 'XX<'             ;* Start associated mv
+                  BITMAP  = ADMV + INMV
+               CASE MVDEF = 'XX.'             ;* Unassociated mv
+                  BITMAP  = ADMV + INMV + EXMV
+               CASE MVDEF = 'XX-'             ;* Continue mv
+                  BITMAP  = INMV
+               CASE MVDEF = 'XX>'             ;* End associated mv
+                  BITMAP  = INMV + EXMV
+               CASE 1
+                  BITMAP  = NADA              ;* Neither mv nor sv
+            END CASE
+
+            SVDEF = FLDDEF[4, 3]              ;* The xx-XX? bit
+            BEGIN CASE
+               CASE SVDEF = 'XX<'
+                  BITMAP  = BITOR(BITMAP, ADSV + INSV)
+               CASE SVDEF = 'XX.'
+                  BITMAP  = BITOR(BITMAP, ADSV + INSV + EXSV)
+               CASE SVDEF = 'XX-'
+                  BITMAP  = BITOR(BITMAP, INSV)
+               CASE SVDEF = 'XX>'
+                  BITMAP  = BITOR(BITMAP, INSV + EXSV)
+               CASE 1
+                  NULL                        ;* Not in sv
+            END CASE
+
+*           IF T(FIDX)<3> = "NOINPUT" THEN
+*              BITMAP = NADA
+*           END ELSE
+               LOCATE FLDNAM IN IGNOREFLDS BY "" SETTING POS THEN
+                  BITMAP = NADA                  ;* BOND.LENT.MASTER, XX.OVERRIDE
+               END
+*           END
+
+            FLDLIST<-1> = FLDNAM
+            FLDSTAT<-1> = BITMAP
+         END
+         * An error in THE.TEMPLATE.TESTAPP goes over C$SYSDIM
+      WHILE FMORE AND FIDX < C$SYSDIM DO
+      REPEAT
+
+      RETURN
+8800:**************************************************************
+* Change some defaults of the new SS record
+*******************************************************************
+      PHYATTR = SSID:NEWDLM:"ID"              ;* For sorting
+      CONVERT OLDDLM TO NEWDLM IN PHYATTR
+
+      LOCATE "@ID" IN SSREC<SSL.SYS.FIELD.NAME, 1> BY "" SETTING KEYPOS THEN
+         SSREC<SSL.SYS.FIELD.NAME, KEYPOS> = PHYATTR
+      END ELSE
+         SSREC = INSERT(SSREC, SSL.SYS.FIELD.NAME,    KEYPOS; PHYATTR)
+         SSREC = INSERT(SSREC, SSL.SYS.TYPE,          KEYPOS; "D")
+         SSREC = INSERT(SSREC, SSL.SYS.FIELD.NO,      KEYPOS; "0")
+         SSREC = INSERT(SSREC, SSL.SYS.VAL.PROG,      KEYPOS; "")
+         SSREC = INSERT(SSREC, SSL.SYS.CONVERSION,    KEYPOS; "")
+         SSREC = INSERT(SSREC, SSL.SYS.DISPLAY.FMT,   KEYPOS; "25L")
+         SSREC = INSERT(SSREC, SSL.SYS.ALT.INDEX,     KEYPOS; "")
+         SSREC = INSERT(SSREC, SSL.SYS.IDX.FILE,      KEYPOS; "")
+         SSREC = INSERT(SSREC, SSL.SYS.INDEX.NULLS,   KEYPOS; "")
+         SSREC = INSERT(SSREC, SSL.SYS.SINGLE.MULT,   KEYPOS; "S")
+         SSREC = INSERT(SSREC, SSL.SYS.LANG.FIELD,    KEYPOS; "")
+         SSREC = INSERT(SSREC, SSL.SYS.GENERATED,     KEYPOS; "")
+         SSREC = INSERT(SSREC, SSL.SYS.CNV.TYPE,      KEYPOS; "")
+         SSREC = INSERT(SSREC, SSL.SYS.REL.FILE,      KEYPOS; "")
+
+         SSREC = INSERT(SSREC, SS_FIELD_DEF_XID,      KEYPOS; "")
+         SSREC = INSERT(SSREC, SS_FIELD_DEF_PFX,      KEYPOS; "")
+         SSREC = INSERT(SSREC, SS_FIELD_DEF_HLP,      KEYPOS; "")
+         SSREC = INSERT(SSREC, SS_FIELD_DEF_DBG,      KEYPOS; "")
+ 
+         KEYPOS = DCOUNT(SSREC<SSL.SYS.FIELD.NAME>, @VM)
+
+         GUIDDESC = "Added @ID field."
+         GOSUB 9000; ATTIDS(SSCNT)<-1> = UNIQUEID     ;* Added field needs id
+
+         ERRMSG ="No @ID ":SSID:", ":UNIQUEID:" (generated)."
+         GOSUB 9980                  ;* Warning
+      END
+
+      RETURN
+9000:********************************************************************
+* Allocate the next unique id
+*------------------------------------------------------------------------
+* Erwin's unique id's are seemingly random and not consistent across
+* different models. For readability, we're not using random numbers, but
+* pretty much a sequential count. This may change.
+*
+* Erwin Unique ids are usually hex numbers.
+*************************************************************************
+      UNIQUEID = '{':FMT(UITYPE, "R%8"):"-0000-0000-0000-":FMT(UICOUNT, "R%12"):'}'
+
+      IF TRACESS AND GUIDDESC # '' THEN
+*        CHANGE ", " TO TAB IN GUIDDESC
+         WRITE GUIDDESC ON TRACEFP, "GUID-":FMT(UICOUNT, "R%6")
+         GUIDDESC = ''
+      END
+
+      UICOUNT += 1
+
+      RETURN
+9100:********************************************************************
+* Initialise output files.
+*************************************************************************
+      XMLFN = OUTFN:".XML"
+
+      OPENSEQ XMLFN TO XMLFP ELSE
+         CREATE XMLFP ELSE
+            ERRMSG = "Cannot open/create ":XMLFN
+            GOSUB 9990                        ;* Fatal
+         END
+      END
+
+      WEOFSEQ XMLFP ELSE
+         ERRMSG = "Cannot weofseq ":XMLFN
+         GOSUB 9990                           ;* Fatal
+      END
+
+      TXTFN = OUTFN:".TXT"
+
+      OPENSEQ TXTFN TO TXTFP ELSE
+         CREATE TXTFP ELSE
+            ERRMSG = "Cannot open/create ":TXTFN
+            GOSUB 9990                        ;* Fatal
+         END
+      END
+
+      WEOFSEQ TXTFP ELSE
+         ERRMSG = "Cannot weofseq ":TXTFN
+         GOSUB 9990                           ;* Fatal
+      END
+
+      RETURN
+9200:********************************************************************
+* Write output to XML & text file
+*************************************************************************
+      LOOP
+         REMOVE OUTLIN FROM OUTDATA SETTING OUTMORE
+
+         IF OUTLIN # '' THEN
+            IF FIRST_OUTPUT THEN
+               WRITEBLK TRIMF(OUTLIN):CR:LF ON XMLFP ELSE
+                  ERRMSG = "Cannot write '":OUTLIN:"' to ":XMLFN
+                  GOSUB 9990                   ;* Fatal
+               END
+
+               FIRST_OUTPUT = 0
+            END ELSE
+               WRITEBLK TRIMF(OUTLIN) ON XMLFP ELSE
+                  ERRMSG = "Cannot write '":OUTLIN:"' to ":XMLFN
+                  GOSUB 9990                      ;* Fatal
+               END
+            END
+
+            WRITESEQ OUTLIN ON TXTFP ELSE
+               ERRMSG = "Cannot write '":OUTLIN:"' to ":TXTFN
+               GOSUB 9990                      ;* Fatal
+            END
+         END
+      WHILE OUTMORE DO
+      REPEAT
+
+      OUTDATA = ''                             ;* Reset output buffer
+
+      RETURN
+9300:********************************************************************
+* Close the output files
+*************************************************************************
+      CLOSESEQ XMLFP
+      CLOSESEQ TXTFP
+
+      RETURN
+9400:********************************************************************
+* Convert free text into something Erwin understands
+*************************************************************************
+      CHANGE "&" TO "&amp;"   IN FREETEXT
+      CHANGE "<" TO "&gt;"    IN FREETEXT
+      CHANGE ">" TO "&lt;"    IN FREETEXT
+      CHANGE "'" TO "&apos;"  IN FREETEXT
+      CHANGE '"' TO "&quot;"  IN FREETEXT
+
+      TEMPTEXT = FREETEXT
+      FREETEXT = ''
+      LOOP
+         REMOVE TEMPLINE FROM TEMPTEXT SETTING TEMPMORE
+
+         FREETEXT<-1> = OCONV(TEMPLINE, "MCP")    ;* Drop control chars
+      WHILE TEMPMORE DO
+      REPEAT
+
+      CHANGE @AM TO CR:LF IN FREETEXT
+
+*     CHANGE TAB TO "    " IN FREETEXT
+
+      RETURN
+9500:********************************************************************
+* Display usage
+*************************************************************************
+      PRINT MODULE:" Usage: ":ERRMSG
+      PRINT
+      PRINT "Usage: ":MODULE:" {param=value ...}"
+      PRINT
+      PRINT "Arguments:"
+      PRINT
+      PRINT "author                Author of Erwin document."
+      PRINT "base                  Comma separated list of files as base for DoS."
+      PRINT "degree                Degrees of separation of files."
+      PRINT "delim                 Replacement field separator, default underscore."
+      PRINT "doctitle              Document title, replaces 'Main Subject Area'."
+      PRINT "helpdir               Specify the root of T24 help hierarchy."
+      PRINT "normalise=[base|all]  Normalise data (mv/sv become separate entities)."
+      PRINT "normcol=xxxxxx        Normalised entity RGB colour (atually BGR)."
+      PRINT "onerel                Allow only one relation between entities."
+      PRINT "organisation          Set model organisation (commercial product owner?)"
+      PRINT "outpath               Path to output filename (abc.xml)."
+      PRINT "postfix               Postfix normalised fields with mv/sv."
+      PRINT "product               F.FILE.CONTROL PRODUCT[,SUB.PRODUCT]"
+      PRINT "release               Override release of T24 database release."
+      PRINT "select                Select list name of filenames."
+      PRINT "sortatt               Sort the attributes within entities."
+      PRINT "subtitle              Subitle of document, replaces 'Display1'."
+      PRINT "suppflds              Suppress system fields, e.g. INPUTTER."
+      PRINT "suppdesc              Suppress field description in attribute definition."
+      PRINT "supphelp              Suppress field help text."
+      PRINT "supphist              Suppress artificial history generation."
+      PRINT "suppuamv              Don't normalise unassociated multivalues."
+      PRINT "tracess               Create debugging file ":MODULE:"_TRACE."
+      PRINT "verbose               Verbose output."
+      PRINT "xdegree               Reverse degree of separation."
+      PRINT "xmldebug              Debug XML help processing, 1=debug, 2=verbose."
+
+      STOP                                    ;* STOP! STOP! STOP!
+9970:********************************************************************
+* Message
+*************************************************************************
+      PRINT MODULE:": Message: ":ERRMSG
+
+      RETURN
+9980:********************************************************************
+* Warning
+*************************************************************************
+      PRINT MODULE:": Warning: ":ERRMSG
+
+      RETURN
+9990:********************************************************************
+* Fatal
+*************************************************************************
+      PRINT MODULE:": Fatal: ":ERRMSG
+
+      STOP                                    ;* STOP! STOP! STOP!
+
+      RETURN
+   END
+

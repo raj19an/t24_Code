@@ -1,0 +1,431 @@
+* Version 4 16/05/01  GLOBUS Release No. G12.0.00 29/06/01
+*-----------------------------------------------------------------------------
+* <Rating>149</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE RP.DETERMINE.ACTIVITY
+**********************************************************************
+*
+* This program determines the activities for a REPO contract and
+* populates the ACTIVITY.CODE and ACTIVITY.DATE fields.
+*
+* The activities supported are:
+*    RP-0100    contract initiation
+*    RP-0110    contract amendment
+*    RP-0120    contract reversal
+*    RP-0130    contract maturity
+*    RP-0140    security transfer
+*
+* The security transfer activity will be generated in addition to
+* the other main events when there is security specified on a
+* REPO contract.
+*
+**********************************************************************
+*
+* Modifications
+* =============
+*
+* 03/03/99 - GB9900309
+*            Initial version.
+*
+* 03/09/02 - BG_100001973
+*            Delivery keys disappear after EOD
+*
+* 20/09/02 - EN_10001245
+*            Pregeneration of SEC TFR records based on
+*            DAYS.DELIVERY or DAYS.PRIOR.EVENT of RP-0140
+*
+* 23/09/02 - EN_10001240
+*            Start of day maturity - sar 49d
+*
+* 20/01/02 - BG_100003224
+*            Far leg SCTR to generate immediately for backvalued
+*            contracts and based on settlement days
+*
+* 29/01/03 - BG_100003294
+*            Further bug fixes to the above
+*
+* 31/01/03 - BG_100003342
+*            Open repos - bug fix
+*            Fatals out for Open Repos when DAYS.DELIVERY given
+*
+* 17/02/03 - BG_100003467
+*            REPO/RESO position update
+*
+* 04/04/03 - BG_100003983
+*            The field CONTRACT.STATUS is set to INI, when it should
+*            be FWD.
+*
+* 12/05/03 - CI_10009048
+*            Two conditions of the existing code have been changed
+*            which are relevant to the Far leg of SECURITY.TRANSFER.
+*
+* 20/01/04 - CI_10016679
+*            MT518 not generated for forward REPO contracts. The activity
+*            RP-0100 should be handled for both the contract status INI and FWD
+*            for a forward REPO.
+*
+* 12/08/04 - GLOBUS_BG_100007088
+*            Tidy up.
+*            Date for RP-0130 should be MAT.DATE not R.NEW(RP.MATURITY.DATE), this
+*            will match the date the SECURITY.TRANSFER is generated.
+*
+* 17/09/04 - GLOBUS_CI_10002339
+*            SBL trade capture.
+*            No activities for INTERNAL deals. Tidy up and use CACHE.READ
+*            Recognise prin.increase as a contract amendment.
+*
+* 23/05/06 - GLOBUS_BG_100011308
+*            REPO Parameter records to be read using EB.READ.PARAMETER
+*
+* 05/02/10 - 17249
+*             No Swift MT518 and MT543 generated for principal increase of REPO.
+*
+**********************************************************************
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.REPO
+    $INSERT I_RP.COMMON
+    $INSERT I_F.DATES         ;* BG_100001973 S/E
+    $INSERT I_F.REPO.PARAMETER          ;* EN_10001240 S/E
+    $INSERT I_F.REPO.TYPE     ;* EN_10002339
+
+    EXISTING.ACTIVITIES = R.NEW(RP.ACTIVITY.CODE)
+    MSG.REFERENCE = R.NEW(RP.MSG.REF)
+*
+* Clear out msg fields
+*
+    R.NEW(RP.ACTIVITY.CODE) = ""
+    R.NEW(RP.ACTIVITY.DATE) = ""
+    R.NEW(RP.MAPPING.KEY) = ""
+    R.NEW(RP.MSG.REF) = ""
+
+    IF R.NEW(RP.RT.DEAL.TYPE) NE 'INTERNAL' THEN  ;* EN_10002339 s
+        GOSUB DO.ACTIVITY.CODES
+    END   ;* EN_10002339 e
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+DO.ACTIVITY.CODES:
+
+    FN.REPO.PARAMETER = 'F.REPO.PARAMETER'
+    F.REPO.PARAMETER = ''
+    CALL OPF(FN.REPO.PARAMETER,F.REPO.PARAMETER)
+
+    CALL EB.READ.PARAMETER(FN.REPO.PARAMETER,'N','',R.REPO.PARAMETER,'',F.REPO.PARAMETER,YERR)
+
+    UPDATE.SC.POS.SOD = R.REPO.PARAMETER<RP.PAR.UPDATE.SC.POS.SOD>
+
+    ACTIVITY.CODE = ''
+
+    GOSUB GET.INIT.AND.MAT.DATE         ;* EN_10001245
+*
+* Online for Initiation, Amendment, Security transfer or Reversal
+* EOD for Initiation, Maturity or Security Transfer
+    IF NOT(RUNNING.UNDER.BATCH) THEN    ;* Running Online
+        IF V$FUNCTION EQ "R" THEN
+            ACTIVITY.CODE<1,-1> = "0120"          ;* Contract reversal
+            ACTIVITY.CODE<2,-1> = TODAY
+            IF R.NEW(RP.NEW.SEC.CODE) <> "" THEN
+                ACTIVITY.CODE<1,-1> = "0140"      ;* Sec. Transfer
+                ACTIVITY.CODE<2,-1> = TODAY
+            END
+        END ELSE
+            IF V$FUNCTION MATCHES "I":VM:"C" THEN
+                IF ID.OLD = "" THEN
+                    GOSUB CONTRACT.INITIATION
+                END ELSE
+                    GOSUB CONTRACT.AMENDMENT
+                END
+            END
+        END
+        IF FAR.LEG.SCTR.REQD THEN
+            GOSUB CONTRACT.MATURITY     ;* BG_100003224
+        END
+        *
+    END ELSE        ;* Running Batch
+        *
+        IF R.NEW(RP.CONTRACT.STATUS) MATCHES "FWD":VM:"INI" THEN      ;* CI_10016679
+            * Don't generate same activity if message already produced
+            LOCATE 'RP-0100' IN EXISTING.ACTIVITIES<1,1> SETTING APOS THEN
+                IF MSG.REFERENCE<1,APOS> EQ '' THEN
+                    * BG_100001973 +
+                    * check if value date is after today and next working day...
+                    * EN_10001245 +
+                    IF INIT.DATE LE R.DATES(EB.DAT.PERIOD.END) THEN
+                        GOSUB CONTRACT.INITIATION
+                    END
+                    * EN_10001245 -
+                    * BG_100001973 -
+                END
+            END ELSE
+                * BG_100001973 +
+                * EN_10001245 +
+                IF INIT.DATE LE R.DATES(EB.DAT.PERIOD.END) THEN
+                    GOSUB CONTRACT.INITIATION
+                END
+                * EN_10001245 -
+                * BG_100001973 -
+            END
+            *
+        END         ;* online or batch
+        *
+        * Don't generate same activity if message already produced
+        LOCATE 'RP-0130' IN EXISTING.ACTIVITIES<1,1> SETTING APOS THEN
+            IF MSG.REFERENCE<1,APOS> EQ '' THEN
+                * BG_100001973 +
+                * check if mat date is between today and next working day...
+                * EN_10001245 +
+                IF MAT.DATE LE R.DATES(EB.DAT.PERIOD.END) THEN
+                    GOSUB CONTRACT.MATURITY
+                END
+                * EN_10001245 -
+                * BG_100001973 -
+            END
+        END ELSE
+            * BG_100001973 +
+            * EN_10001245 +
+            IF MAT.DATE LE R.DATES(EB.DAT.PERIOD.END) THEN
+                GOSUB CONTRACT.MATURITY
+            END
+            * EN_10001245 -
+            * BG_100001973 -
+        END
+        *
+    END
+*
+* Add RP- if Activity code determined
+    NO.ACT = DCOUNT(ACTIVITY.CODE<1>,VM)
+    FOR ACT.NO = 1 TO NO.ACT
+        IF ACTIVITY.CODE<1,ACT.NO> THEN
+            ACTIVITY.CODE<1,ACT.NO> = "RP-":ACTIVITY.CODE<1,ACT.NO>
+        END
+    NEXT
+*
+* Finally, populate the activity fields on the REPO contract
+    R.NEW(RP.ACTIVITY.CODE) = ACTIVITY.CODE<1>
+    R.NEW(RP.ACTIVITY.DATE) = ACTIVITY.CODE<2>
+*
+    RETURN
+
+*-----------------------------------------------------------------------------
+CONTRACT.INITIATION:
+*
+    ACTIVITY.CODE<1,-1> = "0100"        ;* Initiation
+    ACTIVITY.CODE<2,-1> = R.NEW(RP.VALUE.DATE)
+    IF R.NEW(RP.NEW.SEC.CODE) <> "" THEN
+        ACTIVITY.CODE<1,-1> = "0140"    ;* Sec. Transfer
+        * EN_10001245 +
+        * populate the 'tfr' date instead of value date...
+        ACTIVITY.CODE<2,-1> = INIT.DATE
+        * EN_10001245 -
+    END
+*
+    RETURN
+
+*-----------------------------------------------------------------------------
+CONTRACT.MATURITY:
+*
+    IF R.NEW(RP.MATURITY.DATE) THEN     ;* BG_100007088
+        IF FAR.LEG.SCTR.REQD THEN       ;* CI_10009048 S-E
+            ACTIVITY.CODE<1,-1> = "0130"          ;* Contract Maturity
+            ACTIVITY.CODE<2,-1> = MAT.DATE        ;* BG_100007088
+        END         ;* BG_100003467
+
+        IF R.NEW(RP.NEW.SEC.CODE) <> "" THEN
+            ACTIVITY.CODE<1,-1> = "0140"          ;* Sec. Transfer
+            * EN_10001245 +
+            * populate the 'tfr' date instead of maturity date...
+            ACTIVITY.CODE<2,-1> = MAT.DATE
+            * EN_10001245 -
+        END
+    END   ;* BG_100007088
+*
+    RETURN
+
+*-----------------------------------------------------------------------------
+CONTRACT.AMENDMENT:
+* check for contract amendment and update ACTIVITY.CODE if change
+* is found
+*
+    GOSUB BUILD.CHANGE.FIELD.LIST
+*
+    BASE.REC = ''
+    MATBUILD BASE.REC FROM R.NEW
+    GOSUB BUILD.CHANGE.FIELD.REC
+    NEW.REC = CHANGE.FIELD.REC
+*
+    BASE.REC = ''
+    MATBUILD BASE.REC FROM R.OLD
+*
+    IF BASE.REC THEN          ;*  not a new entry
+        GOSUB BUILD.CHANGE.FIELD.REC
+        OLD.REC = CHANGE.FIELD.REC
+        *
+        IF NEW.REC <> OLD.REC THEN
+            ACTIVITY.CODE<1,-1> = "0110"          ;* Amendment
+            ACTIVITY.CODE<2,-1> = TODAY
+            GOSUB CHECK.SECURITY.CHANGE
+        END
+    END
+*
+    RETURN
+
+*-----------------------------------------------------------------------------
+BUILD.CHANGE.FIELD.LIST:
+*
+    CHANGE.FIELD.LIST = ''
+*
+* Contract details
+    CHANGE.FIELD.LIST<-1> = RP.TRADE.DATE
+    CHANGE.FIELD.LIST<-1> = RP.VALUE.DATE
+    CHANGE.FIELD.LIST<-1> = RP.MATURITY.DATE
+    CHANGE.FIELD.LIST<-1> = RP.CONDITION
+    CHANGE.FIELD.LIST<-1> = RP.AGREEMENT.TYPE
+*
+* Security info
+    CHANGE.FIELD.LIST<-1> = RP.NEW.SEC.CODE
+    CHANGE.FIELD.LIST<-1> = RP.NEW.NOMINAL
+    CHANGE.FIELD.LIST<-1> = RP.NEW.DEPO
+    CHANGE.FIELD.LIST<-1> = RP.NEW.CU.ACCT.NO
+*
+* Settlement instructions
+    CHANGE.FIELD.LIST<-1> = RP.DRAWDOWN.ACCOUNT
+    CHANGE.FIELD.LIST<-1> = RP.PRIN.LIQ.ACCT
+    CHANGE.FIELD.LIST<-1> = RP.PRIN.BEN.BANK.1
+    CHANGE.FIELD.LIST<-1> = RP.PRIN.BEN.BANK.2
+    CHANGE.FIELD.LIST<-1> = RP.PRIN.ADDRESS
+    CHANGE.FIELD.LIST<-1> = RP.BENEF.PRIN.ACCT
+    CHANGE.FIELD.LIST<-1> = RP.INT.LIQ.ACCT
+    CHANGE.FIELD.LIST<-1> = RP.INT.BEN.BANK.1
+    CHANGE.FIELD.LIST<-1> = RP.INT.BEN.BANK.2
+    CHANGE.FIELD.LIST<-1> = RP.INT.ADDRESS
+    CHANGE.FIELD.LIST<-1> = RP.BEN.INT.ACCT
+* cash info
+
+    CHANGE.FIELD.LIST<-1> = RP.PRIN.INCREASE
+
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+BUILD.CHANGE.FIELD.REC:
+*
+    CHANGE.FIELD.REC = ''
+    NO.OF.FIELDS = DCOUNT(CHANGE.FIELD.LIST, FM)
+*
+    FOR I = 1 TO NO.OF.FIELDS
+        CHANGE.FIELD.REC<I> = BASE.REC<CHANGE.FIELD.LIST<I>>
+    NEXT I
+*
+    RETURN
+
+*-----------------------------------------------------------------------------
+CHECK.SECURITY.CHANGE:
+*
+    NO.OF.SC = DCOUNT(R.NEW(RP.NEW.SEC.CODE), VM)
+*
+    IF R.NEW(RP.NEW.SEC.CODE) = R.NEW(RP.OLD.SEC.CODE) AND R.NEW(RP.NEW.NOMINAL) = R.NEW(RP.OLD.NOMINAL) THEN
+        IF R.NEW(RP.NEW.DEPO) = R.NEW(RP.OLD.DEPO) AND R.NEW(RP.NEW.CU.ACCT.NO) = R.NEW(RP.OLD.CU.ACCT.NO) THEN
+            NO.OF.SC = 0
+        END
+    END
+*
+    IF R.NEW(RP.NEW.SEC.CODE) = R.OLD(RP.OLD.SEC.CODE) AND R.NEW(RP.NEW.NOMINAL) = R.OLD(RP.OLD.NOMINAL) THEN
+        IF R.NEW(RP.NEW.DEPO) = R.OLD(RP.OLD.DEPO) AND R.NEW(RP.NEW.CU.ACCT.NO) = R.OLD(RP.OLD.CU.ACCT.NO) THEN
+            NO.OF.SC = 0
+        END
+    END
+*
+    IF NO.OF.SC LE 0 THEN
+        RETURN
+    END
+*
+    SECURITY.CHANGED = ''
+    OLD.SC.DETAILS = ''
+    ALREADY.THERE = ''        ;* EN_10002339
+*
+* Build the search array of items already there.
+* SEC.CODE*NOMINAL*DEPO*CU.ACCT
+*
+    NO.OF.OLD.SC = DCOUNT(R.OLD(RP.OLD.SEC.CODE), VM)
+    FOR I = 1 TO NO.OF.OLD.SC
+        OLD.SC.DETAILS<I> = R.OLD(RP.OLD.SEC.CODE)<1,I> : '*' : R.OLD(RP.OLD.NOMINAL)<1,I>
+        OLD.SC.DETAILS<I> := '*' : R.OLD(RP.OLD.DEPO)<1,I> : '*' : R.OLD(RP.OLD.CU.ACCT.NO)<1,I>
+    NEXT I
+*
+    FOR I = 1 TO NO.OF.SC
+        SEARCH.BIT = R.NEW(RP.NEW.SEC.CODE)<1,I> : '*' : R.NEW(RP.NEW.NOMINAL)<1,I>
+        SEARCH.BIT := '*' : R.NEW(RP.NEW.DEPO)<1,I> : '*' : R.NEW(RP.NEW.CU.ACCT.NO)<1,I>
+        LOCATE SEARCH.BIT IN OLD.SC.DETAILS<1> SETTING SEC.POS THEN
+            ALREADY.THERE<SEC.POS> = SEC.POS
+        END ELSE
+            SECURITY.CHANGED = 1
+        END
+    NEXT I
+*
+    FOR I = 1 TO NO.OF.OLD.SC
+        IF R.OLD(RP.OLD.SEC.CODE)<1,I> <> '' THEN
+            LOCATE I IN ALREADY.THERE<1> SETTING DONT.POS ELSE
+                SECURITY.CHANGED = 1
+            END
+        END
+    NEXT I
+*
+    IF SECURITY.CHANGED THEN
+        ACTIVITY.CODE<1,-1> = "0140"    ;* Security transfer
+        ACTIVITY.CODE<2,-1> = TODAY
+    END
+*
+    RETURN
+*
+
+* EN_10001245 +
+*-----------------------------------------------------------------------------
+GET.INIT.AND.MAT.DATE:
+* EN_10001240 +
+* if SOD updation is requested, near leg sctr to happen immediately...
+    DAYS.DEL = '' ; DAYS.DEL = R.NEW(RP.DAYS.DELIVERY)      ;* BG_100003983 S-E
+    IF UPDATE.SC.POS.SOD EQ 'YES' THEN
+        INIT.DATE = TODAY
+    END ELSE
+        * EN_10001240 -
+        * Check the date for creating SEC.TFR records
+        * For FWD deals, VALUE.DATE - DAYS.DELIVERY or DAYS.PRIOR EVENT
+        * for RP-0140
+        INIT.DATE = ''
+        YVAL.DATE = R.NEW(RP.VALUE.DATE)
+        CALL RP.CALC.DATE(INIT.DATE,YVAL.DATE,DAYS.DEL)     ;* BG_100003983 S-E
+    END   ;* EN_10001240
+* For maturing deals, MAT.DATE - DAYS.DELIVERY or DAYS.PRIOR EVENT for
+* RP-0140
+    MAT.DATE = ''
+* CI_10009048 S
+* Introducing a FLAG to MATURITY.DATE
+    MD.FLAG = '' ; MD.FLAG = 1
+    YVAL.DATE = R.NEW(RP.MATURITY.DATE):VM:MD.FLAG
+    DAYS.DEL = R.NEW(RP.DAYS.DELIVERY)
+* CI_10009048 E
+
+* BG_100003342 S
+    IF R.NEW(RP.MATURITY.DATE) THEN
+        CALL RP.CALC.DATE(MAT.DATE,YVAL.DATE,DAYS.DEL)      ;* CI_10009048 S-E
+    END
+* BG_100003342 E
+
+* BG_100003224 +
+    FAR.LEG.SCTR.REQD = ''
+    IF R.NEW(RP.MATURITY.DATE) NE 0 THEN
+        IF R.NEW(RP.MATURITY.DATE) LT TODAY THEN
+            FAR.LEG.SCTR.REQD = 1
+        END ELSE
+            IF MAT.DATE LE TODAY THEN
+                FAR.LEG.SCTR.REQD = 1   ;* CI_10009048 S-E(Changed LT to LE)
+            END
+        END
+    END
+* BG_100003224 -
+
+    RETURN
+* EN_10001245 -
+    END

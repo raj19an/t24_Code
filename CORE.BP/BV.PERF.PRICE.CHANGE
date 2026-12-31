@@ -1,0 +1,350 @@
+*-----------------------------------------------------------------------------
+* <Rating>-57</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE BV.PERF.PRICE.CHANGE(BV.PRICE.UPDATE.PRE.WRK.ID)
+*------------------------------------------------------------------------------
+*This is the record routine of BV.PERF.PRICE.CHANGE.
+*SCVEH.ID is am.veh ids
+*                          1.Update flows with new price.
+*                          2.Call BV.RECALC.PERF.DETAIL to recalculate performance.
+*                          3.Update BV.PERF.PRICE.CHANGE.WRK with id as SEC.ACC.MASTER Id.
+*                             If SEP.DEPOSITORY in SC.PARAMETER is set to YES, there may me locking contention on SC.CASH.FLOW.TRANS
+*                             because two agents would try to lock the same record to update value in ref currency position held with
+*                             different depository.
+*                             So, lock SC.CASH.FLOW.TRANS and if error is RECORD LOCKED,
+*                             ignore and return as the other thread would update flows and recalculate the performance for this depository as well.
+*
+*-------------------------------------------------------------------------------
+* 25/02/2002  EN10000333 - Back value Impact on Performance.
+*             Routine to Recalculate performance for all portfolios that
+*             contain's securities which has undergone back value price
+*             change.
+* Author - Asset Management Team - Chennai.
+*
+* 01/07/2002 BG100001510 - Reporting refinements to back-value.
+*
+*            The enhancement was done in order to generate reports
+*            to display how a backvalue transactions impact the
+*            performance of a portfolio.
+*
+* BG_100001881 - 03/09/2002 (HD0202237)
+*             Added a write statement to write the recalculated
+*             REF.CCY.AMT to SC.CASH.FLOW.TRANS record.
+*
+*             Modification is done not to recalculate the
+*             REF.CCY.AMT for the reversed SECURITY.TRANSFER record.
+*             Check is done in SC.CASH.FLOW.TRANS record that the
+*             field REV.DATE holds any value it will skip the
+*             multivalue set and process the next.
+*
+* GLOBUS_EN_10001039 -  10/09/2002 -  MULTI-THREADING
+*             This Batch Job was Multithreaded.
+*
+* CI10004057 -  04/10/2002
+*             The bugfix was done in order to avoid the problems arisisnng
+*              because of the LOCATE BY "AR" statement in Jbase. Hence the
+*              array is sorted and then the date is located within the
+*              sorted array
+*
+* 07/11/2002 - BG_100002127
+*              The ouflow was being updated as a positive quantity.
+*
+*  08 Jan 2003 - EN_10001569
+*             Enhancement for On-Line BV launch
+*
+* 28/09/03 - EN_10001920
+*            Enhancement to reduce the time taken for Backvalue process.
+*
+* 11/11/2003 - CI_10014598
+*              No code changes done under the following CD.
+*
+* 16/04/04 - GLOBUS_BG_100006543
+*
+*  28/05/04 - EN_10002270
+*             This routine has been changed as a part back value file optimisation enhancement
+*             Insert I_F.SC.VALUATION.EXTRACT.HIST is no longer required
+*
+*   03/02/05 - CI10027925
+*
+*             ID structure of BV.ONLINE.CLEAR.WRK changed from SYSTEM
+*             to SYSTEM*session number.
+*
+* 18/05/05  - BG_100008759
+*             Performance revalue for back value flows
+*
+* 02/09/05 - CI10034245
+*
+*            Prevention of Unique constraint error in Oracle.
+*
+*26/03/07 - EN_10003272
+*           Performance Changes - Performance COB routines
+*
+* 13/03/07 - EN_10003244
+*            Online backvalue service
+*
+* 20/03/09 - CI_10061447
+*            Backdated price change does not affect recalculation of performance when ONLINE.BACKVALUE.LAUNCH is launched.
+*
+* 01/04/09 - BG_100023078
+*            Backdated price change does not affect recalculation of performance during COB.
+*
+* 04/07/09 - CI_10064298
+*            Performance not recalculated when REVALUE.FLOW is set to NO
+*
+* 24/08/09 - CI_10065575
+*            Uninitialised variable error
+*
+*
+* 22/11/11 - Defect:304753 Task:312685
+*			 Performance problem in batch EOD.BACKVALUE in job BV.PERF.PRICE.CHANGE because of
+*			 control list based processing and reading the file SC.VEH.SEC.DATE.CON in .SELECT routine,
+*			 So reading of the file SC.VEH.SEC.DATE.CON is moved to process routine.
+*
+*-------------------------------------------------------------------------------
+
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_BV.PERF.PRICE.CHANGE.COMMON
+    $INSERT I_BATCH.FILES
+    $INSERT I_F.SC.CASH.FLOW.TRANS
+    $INSERT I_F.SC.PERF.DETAIL
+    $INSERT I_AM.BACKVALUE.COMMON
+
+**
+**Read BV.PRICE.UDPATE.PRE.WRK with SEC.NO:'.':UPD.DATE and get ID.BVPC,NEW.PRICE.PCCY,START.DATE,END.DATE.
+**
+
+    UPD.DATE = FIELD(BV.PRICE.UPDATE.PRE.WRK.ID,'.',2)
+
+    PROCESS.DATE = UPD.DATE
+    IF PROCESS.DATE LT AM.PAR.REVAL.DATE THEN
+        RETURN
+    END
+    CALL F.READ(FN.SC.VEH.SEC.DATE.CON,BV.PRICE.UPDATE.PRE.WRK.ID,R.SC.VEH.SEC.DATE.CON,F.SC.VEH.SEC.DATE.CON,SC.VEH.CON.ERR)
+
+    IF R.SC.VEH.SEC.DATE.CON THEN
+        GOSUB INITIALISE:         ;*Initialise local variables
+        SC.VEH.COUNT = DCOUNT(R.SC.VEH.SEC.DATE.CON,FM)
+        FOR SC.VEH = 1 TO SC.VEH.COUNT
+            SCVEH.ID = R.SC.VEH.SEC.DATE.CON<SC.VEH>
+            SEC.NO = FIELD(SCVEH.ID,'.',2)
+            PORT.ID = FIELD(SCVEH.ID,'.',1)
+
+            IF OL.BACKVALUATION  THEN ;* BG_100023078 -S/E
+                GOSUB CHECK.PORTFOLIO ;*Check portfolio is selected during launch
+                IF NOT(PROCESS.PORT) THEN
+                    RETURN
+                END
+            END   ;* BG_100023078 -S/E
+
+            **
+            **Then updat eflow
+            **
+            GOSUB UPDATE.FLOWS
+            GOSUB UPDATE.REP.FILE:    ;*Update Reporting file
+        NEXT SC.VEH
+    END
+    RETURN
+
+
+*------------
+UPDATE.FLOWS:
+*------------
+
+**
+**Update BV.ONLINE.CLEAR.WRK by CONCAT.FILE.UPDATE.Read SC.CASH.FLOW.TRANS with id as port.processdate if it is locked tehn some other session
+**is updating the same record.so return.If not update SC.CASH.FLOW.TRANS and SC.PERF.DETAIL with new values using new price
+**
+
+
+    IF RUNNING.UNDER.BATCH THEN
+        SYS.ID = 'SYSTEM*':SESSION.NO   ;*CI10027925 -S/E
+    END
+
+    CALL CONCAT.FILE.UPDATE('F.BV.ONLINE.CLEAR.WRK',SYS.ID,PORT.ID,'I','AR')
+
+    IF REVALUE.FLOW EQ "NO" ELSE
+        GOSUB  REVALUE.FLOWS  ;* Recalculate SC.CASH.FLOW.TRANS - CI_10064298 S/E
+    END
+
+* Recalculation should be done even if SC.CASH.FLOW.TRANS does not exists.     CI_10061447 - S
+
+    CALL BV.RECALC.PERF.DETAIL(PORT.ID,UPD.DATE,UPD.DATE)   ;* CI_10061447 -E
+
+    RETURN
+
+*-----------
+FLOW.CHANGE:
+*-----------
+
+    IF FLOW.CHANGED THEN
+
+        TOT.INFLOW = 0
+        TOT.OUTFLOW = 0
+        CNT1 = 1
+        CFT.REC = REC.STORE.CFT<SC.CFT.TRADE.DATE>
+        LOOP
+            REMOVE CFT.REC.MUL FROM CFT.REC SETTING CFT.POS
+        WHILE CFT.REC.MUL:CFT.POS
+            BEGIN CASE
+                CASE REC.STORE.CFT<SC.CFT.IN.OUT.FLAG,CNT1> EQ 'I' AND REC.STORE.CFT<SC.CFT.FEE.FLOW,CNT1> EQ ''
+                    TOT.INFLOW += REC.STORE.CFT<SC.CFT.REF.CCY.AMT,CNT1>
+                CASE REC.STORE.CFT<SC.CFT.IN.OUT.FLAG,CNT1> EQ 'O' AND REC.STORE.CFT<SC.CFT.FEE.FLOW,CNT1> EQ ''
+                    TOT.OUTFLOW += REC.STORE.CFT<SC.CFT.REF.CCY.AMT,CNT1>
+            END CASE
+            CNT1 += 1
+        REPEAT
+
+        CALL F.WRITE(FN.SC.CASH.FLOW.TRANS,CFT.ID,REC.STORE.CFT)
+
+        PERF.ID = PORT.ID:'.':PROCESS.DATE[1,6]
+        RETRY = 'I'
+        CALL F.READU(FN.SC.PERF.DETAIL,PERF.ID,REC.STORE.PERF,F.SC.PERF.DETAIL,ERR.PERF,RETRY)
+
+        IF NOT(ERR.PERF) THEN
+            DATE.ARRAY = REC.STORE.PERF<SC.PERF.PERF.DATE>
+            LOCATE PROCESS.DATE IN DATE.ARRAY<1,1> SETTING POS THEN
+                REC.STORE.PERF<SC.PERF.IN.FLOW,POS> = TOT.INFLOW
+                REC.STORE.PERF<SC.PERF.OUT.FLOW,POS> = TOT.OUTFLOW
+                CALL F.WRITE(FN.SC.PERF.DETAIL,PERF.ID,REC.STORE.PERF)
+            END ELSE
+                CALL F.RELEASE(FN.SC.PERF.DETAIL,PERF.ID,F.SC.PERF.DETAIL)
+            END
+        END ELSE
+            CALL F.RELEASE(FN.SC.PERF.DETAIL,PERF.ID,F.SC.PERF.DETAIL)
+        END
+    END ELSE
+        CALL F.RELEASE(FN.SC.CASH.FLOW.TRANS,CFT.ID,F.SC.CASH.FLOW.TRANS)
+    END
+
+    RETURN
+*** <region name= UPDATE.REP.FILE>
+UPDATE.REP.FILE:
+*** <desc>Update Reporting file</desc>
+
+    IF ERR.CFT EQ "RECORD LOCKED" THEN
+        RETURN
+    END
+
+    REP.ARR = ''
+    BVPC.ERR = ''
+    WRK.ID = PORT.ID
+    CALL F.READ(FN.BV.PERF.PRICE.CHANGE.WRK,WRK.ID,REP.ARR,F.BV.PERF.PRICE.CHANGE.WRK, BVPC.ERR)
+
+    LOCATE PORT.ID IN REP.ARR<1,1> SETTING YPOS1 THEN
+        LOCATE SEC.NO IN REP.ARR<2,YPOS1,1> SETTING YPOS2 THEN
+            IF NOT(INDEX(REP.ARR<3,YPOS1,YPOS2>,START.DATE,1)) THEN
+                REP.ARR<3,YPOS1,YPOS2> :='*':START.DATE
+                REP.ARR<4,YPOS1,YPOS2> :='*':END.DATE
+                REP.ARR<5,YPOS1,YPOS2> :='*':NEW.PRICE.PCCY
+            END
+        END ELSE
+            REP.ARR<2,YPOS1,-1> = SEC.NO
+            REP.ARR<3,YPOS1,-1> = START.DATE
+            REP.ARR<4,YPOS1,-1> = END.DATE
+            REP.ARR<5,YPOS1,-1> = NEW.PRICE.PCCY
+        END
+    END ELSE
+        REP.ARR<1,-1> = PORT.ID
+        REP.ARR<2,-1,-1> = SEC.NO
+        REP.ARR<3,-1,-1> = START.DATE
+        REP.ARR<4,-1,-1> = UPD.DATE
+        REP.ARR<5,-1,-1> = NEW.PRICE.PCCY
+    END
+
+    CALL F.WRITE(FN.BV.PERF.PRICE.CHANGE.WRK,WRK.ID,REP.ARR)
+
+    RETURN
+*** </region>
+*** <region name= CHECK.PORTFOLIO>
+CHECK.PORTFOLIO:
+*** <desc>Check portfolio is selected during launch
+**</desc>
+
+    PROCESS.PORT = ''
+    LAUNCH.DATE = ''
+    CALL AM.OL.PORT.CHECK(PORT.ID,PROCESS.PORT,LAUNCH.DATE,'','','')  ;* Check whether the portoflio is selected during launch
+
+    IF NOT(PROCESS.PORT) THEN
+        RETURN      ;* Not selected
+    END
+
+    IF LAUNCH.DATE NE 'ALL' THEN        ;* Specific launch date given in OBL
+        LOCATE PC.DATE IN LAUNCH.DATE<1> SETTING FOUND ELSE ;* Price change date not found in launch date.
+            PROCESS.PORT = 0
+        END
+    END
+
+    RETURN
+*** </region>
+*** <region name= INITIALISE>
+INITIALISE:
+*** <desc>Initialise local variables
+**</desc>
+
+    R.BV.PRICE.UPDATE.PRE.WRK = ''
+    ERR.BV.PRICE.UPDATE.PRE.WRK = ''
+    CALL F.READ(FN.BV.PRICE.UPDATE.PRE.WRK,BV.PRICE.UPDATE.PRE.WRK.ID, R.BV.PRICE.UPDATE.PRE.WRK,F.BV.PRICE.UPDATE.PRE.WRK,ERR.BV.PRICE.UPDATE.PRE.WRK)
+
+    ID.BVPC = FIELD(R.BV.PRICE.UPDATE.PRE.WRK,'*',1)
+    PC.DATE = FIELD(R.BV.PRICE.UPDATE.PRE.WRK,'*',2)
+    NEW.PRICE.PCCY = FIELD(R.BV.PRICE.UPDATE.PRE.WRK,'*',3)
+    START.DATE = FIELD(R.BV.PRICE.UPDATE.PRE.WRK,'*',4)
+    END.DATE = FIELD(R.BV.PRICE.UPDATE.PRE.WRK,'*',5)
+
+    ERR.CFT = ''
+
+    RETURN
+*** </region>
+
+*** <region name= REVALUE.FLOWS>
+REVALUE.FLOWS:
+*** <desc>Recalculate SC.CASH.FLOW.TRANS </desc>
+
+    CFT.ID = PORT.ID:'.':PROCESS.DATE
+    RETRY = 'I'
+
+    CALL F.READU(FN.SC.CASH.FLOW.TRANS,CFT.ID,REC.STORE.CFT,F.SC.CASH.FLOW.TRANS,ERR.CFT,RETRY)
+
+* If SEP.DEPOSITORY is set to yes and customer holds positions with different depository,
+* AM.VEH gets updated in different keys for same portfolio in which case two session may try to update
+* same SC.CASH.FLOW.TRANS records.
+
+    IF ERR.CFT EQ "RECORD LOCKED"  THEN
+        CALL F.RELEASE(FN.SC.CASH.FLOW.TRANS,CFT.ID,F.SC.CASH.FLOW.TRANS)
+        RETURN
+    END
+
+    IF NOT(ERR.CFT) THEN
+        SEC.NO.ARRAY = REC.STORE.CFT<SC.CFT.SEC.CODE>
+        FLOW.CHANGED = 0
+        LOOP
+            LOCATE SEC.NO IN SEC.NO.ARRAY<1,1> SETTING POS ELSE
+                POS = 0
+            END
+        WHILE POS NE 0
+            SEC.NO.ARRAY<1,POS> = ''
+            NEW.VALUE = 0
+            TRANS.REF = REC.STORE.CFT<SC.CFT.TRANS.REF,POS>
+            REV.DATE = REC.STORE.CFT<SC.CFT.REV.DATE,POS>
+            IF REV.DATE NE '' THEN
+                CONTINUE
+            END
+            CALL BV.RECALC.SECTSC.PRICE(TRANS.REF,NEW.PRICE.PCCY,NEW.VALUE)
+            IF REC.STORE.CFT<SC.CFT.IN.OUT.FLAG,POS> EQ 'O' THEN
+                NEW.VALUE = NEW.VALUE * -1
+            END
+
+            IF NEW.VALUE NE 0 AND NEW.VALUE NE REC.STORE.CFT<SC.CFT.REF.CCY.AMT,POS> THEN
+                FLOW.CHANGED = 1
+                REC.STORE.CFT<SC.CFT.REF.CCY.AMT,POS> = NEW.VALUE
+            END
+        REPEAT
+        GOSUB FLOW.CHANGE
+    END
+
+    RETURN
+*** </region>
+
+    END
+

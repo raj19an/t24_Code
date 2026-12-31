@@ -1,0 +1,862 @@
+*-----------------------------------------------------------------------------
+* <Rating>2036</Rating>
+*-----------------------------------------------------------------------------
+* Version 7 29/09/00  GLOBUS Release No. G11.0.00 29/06/00
+*
+    SUBROUTINE PROCESS.REVAL.STATIC.CHANGE
+*
+*************************************************************************
+*
+* CHANGE CONTROL
+* ------ -------
+*
+* 18/12/97 - GB9701430
+*            This is a new program that will perform the relevant
+*            processing for any changes to static revaluation
+*            parameter fields. The program will be triggered
+*            off by the existence of a record in the file
+*            REVAL.PARAM.ENT.TODAY
+*
+* 11/03/98 - GB9800235
+*            This program runs before EOD.REVAL.REP and therefore if this
+*            program rolls the frequency for detail reval report forward
+*            the rport would never ever get produced.
+*            Remove the rolling forward process from here
+*            and introduce it into the EOD.REVAL.REP program itself.
+*
+* 04/08/98 - GB9801004
+*            Add Fixed P&L processing for EU
+*
+* 06/12/03 - EN_10002090
+*            Company level parameters in a MB environment.
+*            Used EB.READ.PARAMETER routine to read the REVALUATION.PARAMETER file
+*
+* 24/05/04 - GLOBUS_BG_100006614
+*            Code Review changes to core routines
+*
+* 11/04/07 - CI_10048373
+*            Interest capitalization not happening since department code
+*            being formatted incorrectly and hence when it calls EB.ACCOUNTING
+*            to raise entries it forms a null account number and hence fails
+*            process the respective entry.
+*
+* 24/02/09 - EN_10004003
+*            Selection on POS.TRANSACTION file changed to DAS.
+*
+*  26/03/09 - BG_100022964
+*             The TODATE.LCY.AMT(s) (P&L todate) will be used to instead of
+*             OLD.LCY.AMOUNT to calculate the P&L for today.
+*             There is a sign difference and the wrong PL.CATEGORY is used.
+*             Raise the entry in the Original currency
+*
+* 05/05/09 - EN_10004082
+*            FX NET revaluation and NPV
+*
+* 21/10/11 - Defect - 292435 / Task - 296000
+*            If the entry is formed with NULL value in amount field, system throws
+*            fatal error in EOD.ACCOUNT.VERIFY routine. To avoid this if amount is NULL,
+*            entry is not formed.
+*
+*************************************************************************
+*
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.REVALUATION.PARAMETER
+    $INSERT I_F.ACCOUNT.CLASS
+    $INSERT I_F.POS.TRANSACTION
+    $INSERT I_F.FOREX
+    $INSERT I_F.DEALER.DESK
+    $INSERT I_F.ACCOUNT
+    $INSERT I_F.CURRENCY
+    $INSERT I_F.USER
+    $INSERT I_F.DEPT.ACCT.OFFICER
+    $INSERT I_DAS.COMMON
+    $INSERT I_DAS.POS.TRANSACTION
+    $INSERT I_F.STMT.ENTRY
+*
+***************************************************************************
+* MAIN PROCESSING
+***************************************************************************
+*
+    GOSUB INITIALISATION
+*
+** Look for a record in the REVAL.PARAM.ENT.TODAY file. If found then set
+** the local variable that identify what all changes have occured.
+*
+    GOSUB CHECK.REVAL.PARAM.ENT.TODAY
+*
+** Now depending on the changes call local sub-routines
+*
+    IF BOOKING.CHANGED OR ANY.CATEG.CHANGED OR FIX.CATEG.CHANGED THEN
+        GOSUB CHANGE.PROCESSING
+    END
+
+*
+** If any entries need to be raised call EB.ACOUNTING
+*
+    GOSUB CALL.ACCOUNTING
+*
+** Delete the reval param ent today record
+*
+    GOSUB DELETE.REVAL.PARAM.ENT.TODAY
+
+    RETURN
+*
+*--------------------------------------------------------------
+*
+INITIALISATION:
+*-------------
+*
+* OPEN FILES
+*
+    F.REVALUATION.PARAMETER = ""
+    CALL OPF("F.REVALUATION.PARAMETER",F.REVALUATION.PARAMETER)
+
+    F.REVAL.PARAM.ENT.TODAY = ""
+    CALL OPF("F.REVAL.PARAM.ENT.TODAY",F.REVAL.PARAM.ENT.TODAY)
+
+    FN.DEPT.ACCT.OFFICER = "F.DEPT.ACCT.OFFICER"
+    F.DEPT.ACCT.OFFICER = ""
+    CALL OPF(FN.DEPT.ACCT.OFFICER,F.DEPT.ACCT.OFFICER)
+
+    F.POS.TRANSACTION = ""
+    F.POS.TXN.NAME = "F.POS.TRANSACTION"
+    CALL OPF(F.POS.TXN.NAME,F.POS.TRANSACTION)
+
+    FN.DEALER.DESK = "F.DEALER.DESK"
+    F.DEALER.DESK = ""
+    CALL OPF(FN.DEALER.DESK,F.DEALER.DESK)
+
+    YF.FOREX = "F.FOREX"
+    F.FOREX = ""
+    CALL OPF(YF.FOREX,F.FOREX)
+*
+    FN.FOREX$HIS = "F.FOREX$HIS"
+    F.FOREX$HIS = ""
+    CALL OPF(FN.FOREX$HIS,F.FOREX$HIS)
+*
+    FN.ACCOUNT = "F.ACCOUNT"
+    F.ACCOUNT = ""
+    CALL OPF(FN.ACCOUNT,F.ACCOUNT)
+*
+    ACCRUAL.FORMAT=''
+    CALL F.READ("F.CURRENCY",LCCY,R.CURRENCY,F.CURRENCY,ER)
+    IF NOT(ER) THEN
+        ACCRUAL.FORMAT = R.CURRENCY<EB.CUR.NO.OF.DECIMALS>
+    END
+    ACCRUAL.FORMAT = 'MD':ACCRUAL.FORMAT
+*
+    STD.ENTRY = ""
+    ENTRY.CNT = ''  ;* Used to decide when to call accounting
+    V = FX.AUDIT.DATE.TIME
+    MAT R.NEW = ''
+*
+    RETURN
+*
+*-------------------------------------------------------------------
+*
+CHECK.REVAL.PARAM.ENT.TODAY:
+*--------------------------
+
+    BOOKING.CHANGED = ""
+    ANY.CATEG.CHANGED = ""
+    FIX.CATEG.CHANGED = ""
+    LOSS.CATEG.CHANGED = ""
+    FIX.LOSS.CATEG.CHANGED = ""
+    PRFT.CATEG.CHANGED = ""
+    FIX.PRFT.CATEG.CHANGED = ""
+    LOSS.INT.CATEG.CHANGED = ""
+    FIX.LOSS.INT.CATEG.CHANGED = ""
+    PRFT.INT.CATEG.CHANGED = ""
+    FIX.PRFT.INT.CATEG.CHANGED = ""
+    LOSS.PROD.CATEG.CHANGED = ""
+    PRFT.PROD.CATEG.CHANGED = ""
+
+    GOSUB READ.REVAL.PARAM.ENT.TODAY
+
+    IF READ.ERR THEN
+        RETURN
+    END
+*
+** Record was found therefore start to determine what
+** did change
+*
+    GOSUB READ.REVALUATION.PARAMETER
+
+    IF READ.ERR THEN
+        RETURN
+    END
+
+*
+** Check whether spot reval booking changed
+*
+    IF R.REVALUATION.PARAMETER<REVAL.P.SPOT.REVAL.BOOKING> # R.REVAL.PARAM.ENT.TODAY<REVAL.P.SPOT.REVAL.BOOKING> THEN
+        BOOKING.CHANGED = 1
+    END
+*
+** Check whether forward reval booking changed
+*
+    IF R.REVALUATION.PARAMETER<REVAL.P.FWD.REVAL.BOOKING> # R.REVAL.PARAM.ENT.TODAY<REVAL.P.FWD.REVAL.BOOKING> THEN
+        BOOKING.CHANGED = 1
+    END
+
+    NO.OF.APPLICS = DCOUNT(R.REVALUATION.PARAMETER<REVAL.P.APPLIC.ID>,VM)
+
+    FOR I = 1 TO NO.OF.APPLICS
+
+        LOCATE R.REVALUATION.PARAMETER<REVAL.P.APPLIC.ID,I> IN R.REVAL.PARAM.ENT.TODAY<REVAL.P.APPLIC.ID,1> SETTING APPLIC.POSN ELSE
+            APPLIC.POSN = ""
+        END
+
+        IF APPLIC.POSN THEN
+            GOSUB CHECK.CATEG.CHANGE
+        END ELSE
+            LOSS.CATEG.CHANGED<-1> = R.REVALUATION.PARAMETER<REVAL.P.APPLIC.ID,I>
+            FIX.LOSS.CATEG.CHANGED<-1> = R.REVALUATION.PARAMETER<REVAL.P.APPLIC.ID,I>
+            PRFT.CATEG.CHANGED<-1> = R.REVALUATION.PARAMETER<REVAL.P.APPLIC.ID,I>
+            FIX.PRFT.CATEG.CHANGED<-1> = R.REVALUATION.PARAMETER<REVAL.P.APPLIC.ID,I>
+            LOSS.INT.CATEG.CHANGED<-1> = R.REVALUATION.PARAMETER<REVAL.P.APPLIC.ID,I>
+            FIX.LOSS.INT.CATEG.CHANGED<-1> = R.REVALUATION.PARAMETER<REVAL.P.APPLIC.ID,I>
+            PRFT.INT.CATEG.CHANGED<-1> = R.REVALUATION.PARAMETER<REVAL.P.APPLIC.ID,I>
+            FIX.PRFT.INT.CATEG.CHANGED<-1> = R.REVALUATION.PARAMETER<REVAL.P.APPLIC.ID,I>
+            LOSS.PROD.CATEG.CHANGED<-1> = R.REVALUATION.PARAMETER<REVAL.P.APPLIC.ID,I>
+            PRFT.PROD.CATEG.CHANGED<-1> = R.REVALUATION.PARAMETER<REVAL.P.APPLIC.ID,I>
+        END
+    NEXT I
+
+    IF LOSS.CATEG.CHANGED OR PRFT.CATEG.CHANGED OR LOSS.INT.CATEG.CHANGED OR PRFT.INT.CATEG.CHANGED OR LOSS.PROD.CATEG.CHANGED OR PRFT.PROD.CATEG.CHANGED THEN
+        ANY.CATEG.CHANGED = 1
+    END
+*
+    IF FIX.LOSS.CATEG.CHANGED OR FIX.PRFT.CATEG.CHANGED OR FIX.LOSS.INT.CATEG.CHANGED OR FIX.PRFT.INT.CATEG.CHANGED THEN
+        FIX.CATEG.CHANGED = 1
+    END
+
+    RETURN
+*
+*-----------------------------------------------------------------------
+*
+CHANGE.PROCESSING:
+*================
+*
+* Routine to deal with booking when switched on or off.
+* All revaluation to date must be reversed if switching of or reinstated
+* if switching on.
+* Details are held on the POS.TRANSACTION file, so select this and
+* process.
+*
+    THE.LIST = dasPosTransaction$SORTED
+    THE.ARGS = ''
+    TABLE.SUFFIX = ''
+    CALL DAS('POS.TRANSACTION',THE.LIST,THE.ARGS,TABLE.SUFFIX)
+    IF THE.LIST THEN
+        POS.TRN.ID.LIST=THE.LIST
+    END
+*
+    LOOP
+        REMOVE POS.TRN.ID FROM POS.TRN.ID.LIST SETTING POS
+    WHILE POS.TRN.ID:POS
+*
+** Is this a forex record or not
+*
+        FOREX.ENTRY = 0
+        IF POS.TRN.ID[1,2] = "FX" THEN
+            FOREX.ENTRY = 1
+        END
+
+*
+* Read the POS.TRN.TRANSCATION record.
+*
+        ON.FILE = 1
+        R.POS.TRANSACTION = ""
+        ETEXT = ""
+        GOSUB READ.POS.TRANSACTION
+        IF ON.FILE THEN
+*
+            IF FOREX.ENTRY THEN
+*
+* Get the department code from the FX record
+*
+                D.DESK = "" ; FX.ID = POS.TRN.ID[1,12]
+                R.FOREX.REC = ""
+                SUB.TYPE = ""
+                CALL F.READ(YF.FOREX,FX.ID,R.FOREX.REC,F.FOREX,Y.ER)
+                IF NOT(Y.ER) THEN
+                    D.DESK = R.FOREX.REC<FX.DEALER.DESK>
+                    SUB.TYPE = R.FOREX.REC<FX.DEAL.SUB.TYPE>
+                END ELSE
+                    Y.FX.TEMP.REC = ""
+* Now locate and read the last history record
+*
+                    CALL EB.READ.HISTORY.REC(F.FOREX$HIS,FX.ID,Y.FX.TEMP.REC,YERROR)
+*
+* Forex record may have gone to history
+*
+                    Y.ER = ""
+                    R.FXHIS.REC = ""
+                    CALL F.READ(FN.FOREX$HIS,FX.ID,R.FXHIS.REC,F.FOREX$HIS,Y.ER)
+                    IF NOT(Y.ER) THEN
+                        D.DESK = R.FXHIS.REC<FX.DEALER.DESK>
+                        SUB.TYPE = R.FXHIS.REC<FX.DEAL.SUB.TYPE>
+                    END
+                END
+            END ELSE
+                D.DESK = "00"
+            END     ;* IF FOREX
+
+            DEPT = ""
+            IF D.DESK THEN
+                GOSUB READ.DEALER.DESK
+            END
+            IF LEN(DEPT) GT 4 THEN
+                R.DEPT.ACCT.OFFICER = ""
+                CALL F.READ(FN.DEPT.ACCT.OFFICER,DEPT,R.DEPT.ACCT.OFFICER,F.DEPT.ACCT.OFFICER,ERR)
+                DEPT = R.DEPT.ACCT.OFFICER<EB.DAO.DEPARTMENT>
+            END
+            DEPT = FMT(DEPT,"4'0'R")
+            IF R.POS.TRANSACTION<POS.TXN.LAST.REVAL.DATE> NE "" THEN
+                BEGIN CASE
+                CASE BOOKING.CHANGED AND NOT(R.POS.TRANSACTION<POS.TXN.PL.REALISE.DATE>)
+                    IF R.POS.TRANSACTION<POS.TXN.REVAL.TYPE> NE "RB" THEN
+*
+* Spot revaluation
+*
+                        IF R.REVAL.PARAM.ENT.TODAY<REVAL.P.SPOT.REVAL.BOOKING> THEN
+                            IF R.REVAL.PARAM.ENT.TODAY<REVAL.P.SPOT.REVAL.BOOKING> = "YES" THEN
+                                SWITCH.ON = 1
+                            END ELSE
+                                SWITCH.ON = 0
+                            END
+                            GOSUB SET.AMOUNTS
+                            GOSUB POST.BOOKING.ENTRIES
+                            IF SUB.TYPE = "IN" THEN
+                                GOSUB INTERNAL.REVAL
+                            END
+                        END
+                    END ELSE
+*
+* Forward revaluation rebate method
+*
+                        IF R.REVAL.PARAM.ENT.TODAY<REVAL.P.FWD.REVAL.BOOKING> THEN
+                            SWITCH.ON = 1
+                        END ELSE
+                            SWITCH.ON = 0
+                        END
+                        GOSUB SET.AMOUNTS
+                        GOSUB POST.BOOKING.ENTRIES
+                        IF SUB.TYPE = "IN" THEN
+                            GOSUB INTERNAL.REVAL
+                        END
+                    END
+*
+                CASE ANY.CATEG.CHANGED AND NOT(R.POS.TRANSACTION<POS.TXN.PL.REALISE.DATE>)
+                    IF R.POS.TRANSACTION<POS.TXN.REVAL.TYPE> = "RB" THEN
+                        IF R.REVAL.PARAM.ENT.TODAY<REVAL.P.FWD.REVAL.BOOKING> = "YES" THEN          ;* Only if we bother booking
+                            NARRATIVE1 = "CHANGE OF CATEGORY CODE/S"
+                            GOSUB SET.AMOUNTS
+                            GOSUB RAISE.REVERSAL.ENTRY
+                            GOSUB RAISE.NEW.ENTRY
+                        END
+                    END ELSE  ;* See if we book spot deals
+                        IF R.REVAL.PARAM.ENT.TODAY<REVAL.P.SPOT.REVAL.BOOKING> = "YES" THEN
+                            NARRATIVE1 = "CHANGE OF CATEGORY CODE/S"
+                            GOSUB SET.AMOUNTS
+                            GOSUB RAISE.REVERSAL.ENTRY
+                            GOSUB RAISE.NEW.ENTRY
+                        END
+                    END
+*
+                CASE FIX.CATEG.CHANGED AND R.POS.TRANSACTION<POS.TXN.PL.REALISE.DATE>     ;* Changed realised PL code
+                    NARRATIVE1 = "CHANGE OF FIXED CATEGORY CODE/S"
+                    GOSUB SET.AMOUNTS
+                    GOSUB RAISE.REVERSAL.ENTRY
+                    GOSUB RAISE.NEW.ENTRY
+*
+                END CASE
+*
+            END
+*
+** Call accounting every 100 entries
+*
+            IF ENTRY.CNT GT 100 THEN
+                GOSUB CALL.ACCOUNTING
+            END
+*
+        END ELSE
+            ROUTINE="EOD.CHANGE.REVAL.PARAMS" ; FNAME="POS.TRN.TRANSACTION" ; V$KEY=POS.TRN.ID
+            EXCEP.ERROR="POS.TRN.TRANSACTION RECORD NOT FOUND FOR ":POS.TRN.ID
+            CALL EXCEPTION.LOG("S","FX","EOD.CHANGE.REVAL.PARAMS",ROUTINE,920,"",
+            FNAME,V$KEY,"",EXCEP.ERROR,DEPT)
+            ETEXT=""
+        END
+    REPEAT
+    RETURN
+*
+*-------------------------------------------------------------------------
+*
+DETERMINE.STATIC.INFO:
+*--------------------
+*
+** Determine the Application and sub type for FX deals
+*
+    SEARCH.APPL = R.POS.TRANSACTION<POS.TXN.REVAL.SYS.ID>[1,2]
+    IF SEARCH.APPL = 'FX' THEN
+        IF R.POS.TRANSACTION<POS.TXN.REVAL.TYPE> THEN
+            IF R.POS.TRANSACTION<POS.TXN.REVAL.TYPE> NE 'RB' THEN
+                SEARCH.APPL = "FX.SP"
+            END ELSE
+                SEARCH.APPL = "FX.RB"
+            END
+        END
+    END
+*
+
+    BEGIN CASE
+
+    CASE REVERSING
+
+        IF R.REVAL.PARAM.ENT.TODAY THEN
+            LOCATE SEARCH.APPL IN R.REVAL.PARAM.ENT.TODAY<REVAL.P.APPLIC.ID,1> SETTING APPLIC.POSN ELSE
+                APPLIC.POSN = ""
+            END
+            IF APPLIC.POSN = "" THEN
+                LOCATE "ALL" IN R.REVAL.PARAM.ENT.TODAY<REVAL.P.APPLIC.ID,1> SETTING APPLIC.POSN ELSE
+                    APPLIC.POSN = ""
+                END
+            END
+
+            IF R.POS.TRANSACTION<POS.TXN.PL.REALISE.DATE> THEN        ;* P&L is realised used fixed codes
+                PROFIT.CATEGORY = R.REVAL.PARAM.ENT.TODAY<REVAL.P.PRFT.FIX.CAT,APPLIC.POSN>
+                LOSS.CATEGORY = R.REVAL.PARAM.ENT.TODAY<REVAL.P.LOSS.FIX.CAT,APPLIC.POSN>
+                PROFIT.INT.CATEGORY = R.REVAL.PARAM.ENT.TODAY<REVAL.P.PRFT.FIX.INT.CT,APPLIC.POSN>
+                LOSS.INT.CATEGORY = R.REVAL.PARAM.ENT.TODAY<REVAL.P.LOSS.FIX.INT.CT,APPLIC.POSN>
+            END ELSE
+                PROFIT.CATEGORY = R.REVAL.PARAM.ENT.TODAY<REVAL.P.PRFT.CATEG,APPLIC.POSN>
+                LOSS.CATEGORY = R.REVAL.PARAM.ENT.TODAY<REVAL.P.LOSS.CATEG,APPLIC.POSN>
+                PROFIT.INT.CATEGORY = R.REVAL.PARAM.ENT.TODAY<REVAL.P.PRFT.INT.CATEG,APPLIC.POSN>
+                LOSS.INT.CATEGORY = R.REVAL.PARAM.ENT.TODAY<REVAL.P.LOSS.INT.CATEG,APPLIC.POSN>
+            END
+*
+            PROFIT.PROD.CATEGORY = R.REVAL.PARAM.ENT.TODAY<REVAL.P.PRFT.PROD.CATEG,APPLIC.POSN>
+            LOSS.PROD.CATEGORY = R.REVAL.PARAM.ENT.TODAY<REVAL.P.LOSS.PROD.CATEG,APPLIC.POSN>
+            PROFIT.DB.TXN.CODE = R.REVAL.PARAM.ENT.TODAY<REVAL.P.PRFT.DB.TXN.CD,APPLIC.POSN>
+            PROFIT.CR.TXN.CODE = R.REVAL.PARAM.ENT.TODAY<REVAL.P.PRFT.CR.TXN.CD,APPLIC.POSN>
+            LOSS.DB.TXN.CODE = R.REVAL.PARAM.ENT.TODAY<REVAL.P.LOSS.DB.TXN.CD,APPLIC.POSN>
+            LOSS.CR.TXN.CODE = R.REVAL.PARAM.ENT.TODAY<REVAL.P.LOSS.CR.TXN.CD,APPLIC.POSN>
+*
+        END ELSE
+            LOCATE SEARCH.APPL IN R.REVALUATION.PARAMETER<REVAL.P.APPLIC.ID,1> SETTING APPLIC.POSN ELSE
+                APPLIC.POSN = ""
+            END
+            IF APPLIC.POSN = "" THEN
+                LOCATE "ALL" IN R.REVALUATION.PARAMETER<REVAL.P.APPLIC.ID,1> SETTING APPLIC.POSN ELSE
+                    APPLIC.POSN = ""
+                END
+            END
+
+            IF R.POS.TRANSACTION<POS.TXN.PL.REALISE.DATE> THEN        ;* P&L is realised used fixed codes
+                PROFIT.CATEGORY = R.REVALUATION.PARAMETER<REVAL.P.PRFT.FIX.CAT,APPLIC.POSN>
+                LOSS.CATEGORY = R.REVALUATION.PARAMETER<REVAL.P.LOSS.FIX.CAT,APPLIC.POSN>
+                PROFIT.INT.CATEGORY = R.REVALUATION.PARAMETER<REVAL.P.PRFT.FIX.INT.CT,APPLIC.POSN>
+                LOSS.INT.CATEGORY = R.REVALUATION.PARAMETER<REVAL.P.LOSS.FIX.INT.CT,APPLIC.POSN>
+            END ELSE
+                PROFIT.CATEGORY = R.REVALUATION.PARAMETER<REVAL.P.PRFT.CATEG,APPLIC.POSN>
+                LOSS.CATEGORY = R.REVALUATION.PARAMETER<REVAL.P.LOSS.CATEG,APPLIC.POSN>
+                PROFIT.INT.CATEGORY = R.REVALUATION.PARAMETER<REVAL.P.PRFT.INT.CATEG,APPLIC.POSN>
+                LOSS.INT.CATEGORY = R.REVALUATION.PARAMETER<REVAL.P.LOSS.INT.CATEG,APPLIC.POSN>
+            END
+*
+            PROFIT.PROD.CATEGORY = R.REVALUATION.PARAMETER<REVAL.P.PRFT.PROD.CATEG,APPLIC.POSN>
+            LOSS.PROD.CATEGORY = R.REVALUATION.PARAMETER<REVAL.P.LOSS.PROD.CATEG,APPLIC.POSN>
+            PROFIT.DB.TXN.CODE = R.REVALUATION.PARAMETER<REVAL.P.PRFT.DB.TXN.CD,APPLIC.POSN>
+            PROFIT.CR.TXN.CODE = R.REVALUATION.PARAMETER<REVAL.P.PRFT.CR.TXN.CD,APPLIC.POSN>
+            LOSS.DB.TXN.CODE = R.REVALUATION.PARAMETER<REVAL.P.LOSS.DB.TXN.CD,APPLIC.POSN>
+            LOSS.CR.TXN.CODE = R.REVALUATION.PARAMETER<REVAL.P.LOSS.CR.TXN.CD,APPLIC.POSN>
+        END
+*
+    CASE OTHERWISE
+        LOCATE SEARCH.APPL IN R.REVALUATION.PARAMETER<REVAL.P.APPLIC.ID,1> SETTING APPLIC.ID ELSE
+            APPLIC.ID = ""
+        END
+        IF APPLIC.ID = "" THEN
+            LOCATE "ALL" IN R.REVALUATION.PARAMETER<REVAL.P.APPLIC.ID,1> SETTING APPLIC.ID ELSE
+                APPLIC.ID = ""
+            END
+        END
+
+        IF R.POS.TRANSACTION<POS.TXN.PL.REALISE.DATE> THEN  ;* P&L is realised used fixed codes
+            PROFIT.CATEGORY = R.REVALUATION.PARAMETER<REVAL.P.PRFT.FIX.CAT,APPLIC.POSN>
+            LOSS.CATEGORY = R.REVALUATION.PARAMETER<REVAL.P.LOSS.FIX.CAT,APPLIC.POSN>
+            PROFIT.INT.CATEGORY = R.REVALUATION.PARAMETER<REVAL.P.PRFT.FIX.INT.CT,APPLIC.POSN>
+            LOSS.INT.CATEGORY = R.REVALUATION.PARAMETER<REVAL.P.LOSS.FIX.INT.CT,APPLIC.POSN>
+        END ELSE
+            PROFIT.CATEGORY = R.REVALUATION.PARAMETER<REVAL.P.PRFT.CATEG,APPLIC.POSN>
+            LOSS.CATEGORY = R.REVALUATION.PARAMETER<REVAL.P.LOSS.CATEG,APPLIC.POSN>
+            PROFIT.INT.CATEGORY = R.REVALUATION.PARAMETER<REVAL.P.PRFT.INT.CATEG,APPLIC.POSN>
+            LOSS.INT.CATEGORY = R.REVALUATION.PARAMETER<REVAL.P.LOSS.INT.CATEG,APPLIC.POSN>
+        END
+*
+        PROFIT.PROD.CATEGORY = R.REVALUATION.PARAMETER<REVAL.P.PRFT.PROD.CATEG,APPLIC.POSN>
+        LOSS.PROD.CATEGORY = R.REVALUATION.PARAMETER<REVAL.P.LOSS.PROD.CATEG,APPLIC.POSN>
+        PROFIT.DB.TXN.CODE = R.REVALUATION.PARAMETER<REVAL.P.PRFT.DB.TXN.CD,APPLIC.POSN>
+        PROFIT.CR.TXN.CODE = R.REVALUATION.PARAMETER<REVAL.P.PRFT.CR.TXN.CD,APPLIC.POSN>
+        LOSS.DB.TXN.CODE = R.REVALUATION.PARAMETER<REVAL.P.LOSS.DB.TXN.CD,APPLIC.POSN>
+        LOSS.CR.TXN.CODE = R.REVALUATION.PARAMETER<REVAL.P.LOSS.CR.TXN.CD,APPLIC.POSN>
+    END CASE
+
+    IF P.OR.L = "P" THEN
+        CATEGORY = PROFIT.CATEGORY
+        PRODUCT.CATEGORY = PROFIT.PROD.CATEGORY
+        INT.CATEGORY = PROFIT.INT.CATEGORY
+        DB.TXN.CODE = PROFIT.DB.TXN.CODE
+        CR.TXN.CODE = PROFIT.CR.TXN.CODE
+    END ELSE
+        CATEGORY = LOSS.CATEGORY
+        PRODUCT.CATEGORY = LOSS.PROD.CATEGORY
+        INT.CATEGORY = LOSS.INT.CATEGORY
+        DB.TXN.CODE = LOSS.DB.TXN.CODE
+        CR.TXN.CODE = LOSS.CR.TXN.CODE
+    END
+
+    RETURN
+*
+*------------------------------------------------------------------------
+*
+SET.BOOKING.ENTRY:
+*================
+*
+    IF AMOUNT THEN
+
+        A.ENTRY = ""
+        REFERENCE = POS.TRN.ID[1,12]
+        A.ENTRY<1,AC.STE.COMPANY.CODE>=ID.COMPANY
+        A.ENTRY<1,AC.STE.CURRENCY>=CURRENCY
+        A.ENTRY<1,AC.STE.OUR.REFERENCE>=REFERENCE ; A.ENTRY<1,AC.STE.TRANS.REFERENCE>=REFERENCE
+        IF ACCT.ID THEN
+            ACCOUNT.OFFICER=''
+            R.ACCOUNT = ""
+            CALL F.READ(FN.ACCOUNT,ACCT.ID,R.ACCOUNT,F.ACCOUNT,YER)
+            IF NOT(YER) THEN
+                ACCOUNT.OFFICER = R.ACCOUNT<AC.ACCOUNT.OFFICER>
+            END
+            PL.CATEGORY=''
+            ENTRY.VALUE.DATE=TODAY
+        END ELSE
+            ACCOUNT.NUMBER=''
+            ACCOUNT.OFFICER=''
+            PL.CATEGORY=CATEGORY
+            ENTRY.VALUE.DATE=''
+        END
+        IF AMOUNT < 0 THEN
+            TRANSACTION.CODE=DB.TXN.CODE
+        END ELSE
+            TRANSACTION.CODE=CR.TXN.CODE
+        END
+        IF ACCOUNT.OFFICER='' THEN
+            ACCOUNT.OFFICER=DEPT+0
+        END
+
+        NARRATIVE=R.POS.TRANSACTION<POS.TXN.REVAL.SYS.ID>:' - ':R.POS.TRANSACTION<POS.TXN.REVAL.TYPE>:'REVAL - ':CURRENCY
+
+        A.ENTRY<1,AC.STE.ACCOUNT.NUMBER>=ACCT.ID
+        A.ENTRY<1,AC.STE.AMOUNT.LCY>=OCONV(ICONV(AMOUNT,ACCRUAL.FORMAT),ACCRUAL.FORMAT)
+        IF FCY.AMOUNT THEN
+            A.ENTRY<1,AC.STE.AMOUNT.FCY>=OCONV(ICONV(FCY.AMOUNT,ACCRUAL.FORMAT),ACCRUAL.FORMAT)
+        END
+        A.ENTRY<1,AC.STE.TRANSACTION.CODE>=TRANSACTION.CODE
+        A.ENTRY<1,AC.STE.NARRATIVE,1>=NARRATIVE
+        A.ENTRY<1,AC.STE.NARRATIVE,2> = NARRATIVE1
+        A.ENTRY<1,AC.STE.PL.CATEGORY>=PL.CATEGORY
+        A.ENTRY<1,AC.STE.ACCOUNT.OFFICER>=ACCOUNT.OFFICER
+        A.ENTRY<1,AC.STE.PRODUCT.CATEGORY>=PRODUCT.CATEGORY
+        A.ENTRY<1,AC.STE.VALUE.DATE>=ENTRY.VALUE.DATE
+        A.ENTRY<1,AC.STE.DEPARTMENT.CODE> = R.USER<EB.USE.DEPARTMENT.CODE>
+        A.ENTRY<1,AC.STE.SYSTEM.ID> = R.POS.TRANSACTION<POS.TXN.REVAL.SYS.ID>
+        A.ENTRY<1,AC.STE.BOOKING.DATE>=TODAY
+        ENTRY.CNT += 1
+        STD.ENTRY<-1>=A.ENTRY
+    END
+    RETURN
+*
+*-----------------------------------------------------------------------
+*
+SET.AMOUNTS:
+*==========
+*
+    IF R.POS.TRANSACTION<POS.TXN.IFRS.REVALUE> EQ '' THEN
+        AMT1 = R.POS.TRANSACTION<POS.TXN.TODATE.LCY.AMT.1>  ;* Get the unrealised P&L
+        FCY.AMT1 = R.POS.TRANSACTION<POS.TXN.EXCHPL.POSTED.1>
+        AMT2 = R.POS.TRANSACTION<POS.TXN.TODATE.LCY.AMT.2>
+        FCY.AMT2 = R.POS.TRANSACTION<POS.TXN.EXCHPL.POSTED.2>
+        IF SUB.TYPE = "IN" THEN
+            AMT1 = AMT1 * -1
+            FCY.AMT1 = FCY.AMT1 *-1
+            AMT2 = AMT2 * -1
+            FCY.AMT2 = FCY.AMT2 * -1
+        END
+    END ELSE
+        IF R.POS.TRANSACTION<POS.TXN.IFRS.DEAL.NPV.LCY> THEN
+            AMT1 = R.POS.TRANSACTION<POS.TXN.IFRS.DEAL.NPV.LCY>
+        END ELSE
+            AMT1 = R.POS.TRANSACTION<POS.TXN.IFRS.DEAL.PL.LCY>
+        END
+        IF SUB.TYPE = "IN" THEN
+            AMT1 = AMT1 * -1
+        END
+        AMT2 = 0
+        FCY.AMT1 = 0
+        FCY.AMT2 = 0
+    END
+    RETURN
+*
+*------------------------------------------------------------------------
+*
+POST.BOOKING.ENTRIES:
+*===================
+*
+* Posts entries for switching on/off of reval booking
+*
+    NARRATIVE1 = "CHANGE OF REVAL BOOKING"
+    IF SWITCH.ON THEN
+
+        GOSUB RAISE.NEW.ENTRY
+*
+    END ELSE
+        GOSUB RAISE.REVERSAL.ENTRY
+
+*
+    END
+
+    RETURN
+*
+*-----------------------------------------------------------------------
+*
+RAISE.NEW.ENTRY:
+*--------------
+
+    REVERSING = ""
+    IF AMT1 < 0 THEN
+        P.OR.L = "L"
+    END ELSE
+        P.OR.L = "P"
+    END
+    GOSUB DETERMINE.STATIC.INFO
+
+    CURRENCY = LCCY
+    AMOUNT = AMT1 *-1
+    FCY.AMOUNT = ''
+    ACCT.ID = LCCY:INT.CATEGORY:DEPT
+    GOSUB SET.BOOKING.ENTRY
+    CURRENCY = R.POS.TRANSACTION<POS.TXN.CURRENCY.1>
+    FCY.AMOUNT = FCY.AMT1
+    AMOUNT = AMT1
+    ACCT.ID = ""
+    GOSUB SET.BOOKING.ENTRY
+
+    REVERSING = ""
+    IF AMT2 < 0 THEN
+        P.OR.L = "L"
+    END ELSE
+        P.OR.L = "P"
+    END
+    GOSUB DETERMINE.STATIC.INFO
+
+    CURRENCY = LCCY
+    AMOUNT = AMT2 * -1
+    FCY.AMOUNT = ''
+    ACCT.ID = LCCY:INT.CATEGORY:DEPT
+    GOSUB SET.BOOKING.ENTRY
+    CURRENCY = R.POS.TRANSACTION<POS.TXN.CURRENCY.2>
+    AMOUNT = AMT2
+    FCY.AMOUNT = FCY.AMT2
+    ACCT.ID = ""
+    GOSUB SET.BOOKING.ENTRY
+    RETURN
+*
+*------------------------------------------------------------------------
+*
+RAISE.REVERSAL.ENTRY:
+*-------------------
+
+    REVERSING = 1
+    IF AMT1 < 0 THEN
+        P.OR.L = "L"
+    END ELSE
+        P.OR.L = "P"
+    END
+    GOSUB DETERMINE.STATIC.INFO
+
+    CURRENCY = LCCY
+    AMOUNT = AMT1
+    FCY.AMOUNT = ''
+    ACCT.ID = LCCY:INT.CATEGORY:DEPT
+    GOSUB SET.BOOKING.ENTRY
+    CURRENCY = R.POS.TRANSACTION<POS.TXN.CURRENCY.1>
+    AMOUNT = AMT1 * -1
+    FCY.AMOUNT = FCY.AMT1*-1
+    ACCT.ID = ""
+    GOSUB SET.BOOKING.ENTRY
+
+    REVERSING = 1
+    IF AMT2 < 0 THEN
+        P.OR.L = "L"
+    END ELSE
+        P.OR.L = "P"
+    END
+    GOSUB DETERMINE.STATIC.INFO
+
+    CURRENCY = LCCY
+    AMOUNT = AMT2
+    FCY.AMOUNT = ''
+    ACCT.ID = LCCY:INT.CATEGORY:DEPT
+    GOSUB SET.BOOKING.ENTRY
+    CURRENCY = R.POS.TRANSACTION<POS.TXN.CURRENCY.2>
+    AMOUNT = AMT2 * -1
+    FCY.AMOUNT = FCY.AMT2 * -1
+    ACCT.ID = ""
+    GOSUB SET.BOOKING.ENTRY
+    RETURN
+*
+*------------------------------------------------------------------------
+*
+INTERNAL.REVAL:
+*=============
+*
+    D.DESK = R.POS.TRANSACTION<POS.TXN.DEALER.DESK>
+    DEPT = ""
+    GOSUB READ.DEALER.DESK
+    DEPT = FMT(DEPT,"4'0'R")
+    ETEXT = ""
+    AMT1 = AMT1 * -1
+    FCY.AMT1 = FCY.AMT1 * -1
+    AMT2 = AMT2 * -1
+    FCY.AMT2 = FCY.AMT2 * -1
+    GOSUB POST.BOOKING.ENTRIES
+    RETURN
+*
+*------------------------------------------------------------------------
+*
+READ.DEALER.DESK:
+*===============
+*
+    R.DEALER.REC = ""
+    CALL F.READ(FN.DEALER.DESK,D.DESK,R.DEALER.REC,F.DEALER.DESK,YERR)
+    IF NOT(YERR) THEN
+        DEPT = R.DEALER.REC<FX.DD.DEPT>
+    END
+    RETURN
+*
+*---------------------------------------------------------------------------
+*
+READ.REVALUATION.PARAMETER:
+*-------------------------
+
+    READ.ERR = ""
+    Y.REVAL.PARAM.ID = ''; R.REVALUATION.PARAMETER = ''
+    CALL EB.READ.PARAMETER("F.REVALUATION.PARAMETER",'N','',R.REVALUATION.PARAMETER,Y.REVAL.PARAM.ID,F.REVALUATION.PARAMETER,READ.ERR)
+    RETURN
+*
+*------------------------------------------------------------------------
+*
+READ.REVAL.PARAM.ENT.TODAY:
+*-------------------------
+
+    READ.ERR = ""
+    R.REVAL.PARAM.ENT.TODAY = ""
+    CALL F.READ("F.REVAL.PARAM.ENT.TODAY",
+    ID.COMPANY,
+    R.REVAL.PARAM.ENT.TODAY,
+    F.REVAL.PARAM.ENT.TODAY,
+    READ.ERR)
+
+    RETURN
+*
+*------------------------------------------------------------------------
+*
+READ.POS.TRANSACTION:
+*--------------------
+
+    READ.ERR = ""
+    CALL F.READ("F.POS.TRANSACTION",
+    POS.TRN.ID,
+    R.POS.TRANSACTION,
+    F.POS.TRANSACTION,
+    READ.ERR)
+
+    IF READ.ERR THEN
+        ON.FILE = 0
+    END
+
+    RETURN
+*
+*-----------------------------------------------------------------------
+*
+DELETE.REVAL.PARAM.ENT.TODAY:
+*---------------------------
+
+    CALL F.DELETE("F.REVAL.PARAM.ENT.TODAY",ID.COMPANY)
+
+    RETURN
+*
+*-----------------------------------------------------------------------
+CALL.ACCOUNTING:
+*===============
+*
+    IF STD.ENTRY THEN
+        CALL EB.ACCOUNTING("RV","SAO",STD.ENTRY,"")
+    END
+    STD.ENTRY = ''
+    ENTRY.CNT = ''
+*
+    RETURN
+*
+*------------------------------------------------------------------------
+CHECK.CATEG.CHANGE:
+*=================
+*
+    IF R.REVALUATION.PARAMETER<REVAL.P.LOSS.CATEG,I> # R.REVAL.PARAM.ENT.TODAY<REVAL.P.LOSS.CATEG,APPLIC.POSN> THEN
+        LOSS.CATEG.CHANGED<-1> = R.REVALUATION.PARAMETER<REVAL.P.APPLIC.ID,I>
+    END
+
+    IF R.REVALUATION.PARAMETER<REVAL.P.LOSS.FIX.CAT,I> # R.REVAL.PARAM.ENT.TODAY<REVAL.P.LOSS.FIX.CAT,APPLIC.POSN> THEN
+        FIX.LOSS.CATEG.CHANGED<-1> = R.REVALUATION.PARAMETER<REVAL.P.APPLIC.ID,I>
+    END
+
+    IF R.REVALUATION.PARAMETER<REVAL.P.PRFT.CATEG,I> # R.REVAL.PARAM.ENT.TODAY<REVAL.P.PRFT.CATEG,APPLIC.POSN> THEN
+        PRFT.CATEG.CHANGED<-1> = R.REVALUATION.PARAMETER<REVAL.P.APPLIC.ID,I>
+    END
+
+    IF R.REVALUATION.PARAMETER<REVAL.P.PRFT.FIX.CAT,I> # R.REVAL.PARAM.ENT.TODAY<REVAL.P.PRFT.FIX.CAT,APPLIC.POSN> THEN
+        FIX.PRFT.CATEG.CHANGED<-1> = R.REVALUATION.PARAMETER<REVAL.P.APPLIC.ID,I>
+    END
+
+    IF R.REVALUATION.PARAMETER<REVAL.P.LOSS.INT.CATEG,I> # R.REVAL.PARAM.ENT.TODAY<REVAL.P.LOSS.INT.CATEG,APPLIC.POSN> THEN
+        LOSS.INT.CATEG.CHANGED<-1> = R.REVALUATION.PARAMETER<REVAL.P.APPLIC.ID,I>
+    END
+
+    IF R.REVALUATION.PARAMETER<REVAL.P.LOSS.FIX.INT.CT,I> # R.REVAL.PARAM.ENT.TODAY<REVAL.P.LOSS.FIX.INT.CT,APPLIC.POSN> THEN
+        FIX.LOSS.INT.CATEG.CHANGED<-1> = R.REVALUATION.PARAMETER<REVAL.P.APPLIC.ID,I>
+    END
+
+    IF R.REVALUATION.PARAMETER<REVAL.P.PRFT.INT.CATEG,I> # R.REVAL.PARAM.ENT.TODAY<REVAL.P.PRFT.INT.CATEG,APPLIC.POSN> THEN
+        PRFT.INT.CATEG.CHANGED<-1> = R.REVALUATION.PARAMETER<REVAL.P.APPLIC.ID,I>
+    END
+
+    IF R.REVALUATION.PARAMETER<REVAL.P.PRFT.FIX.INT.CT,I> # R.REVAL.PARAM.ENT.TODAY<REVAL.P.PRFT.FIX.INT.CT,APPLIC.POSN> THEN
+        FIX.PRFT.INT.CATEG.CHANGED<-1> = R.REVALUATION.PARAMETER<REVAL.P.APPLIC.ID,I>
+    END
+
+    IF R.REVALUATION.PARAMETER<REVAL.P.LOSS.PROD.CATEG,I> # R.REVAL.PARAM.ENT.TODAY<REVAL.P.LOSS.PROD.CATEG,APPLIC.POSN> THEN
+        LOSS.PROD.CATEG.CHANGED<-1> = R.REVALUATION.PARAMETER<REVAL.P.APPLIC.ID,I>
+    END
+
+    IF R.REVALUATION.PARAMETER<REVAL.P.PRFT.PROD.CATEG,I> # R.REVAL.PARAM.ENT.TODAY<REVAL.P.PRFT.PROD.CATEG,APPLIC.POSN> THEN
+        PRFT.PROD.CATEG.CHANGED<-1> = R.REVALUATION.PARAMETER<REVAL.P.APPLIC.ID,I>
+    END
+*
+    RETURN
+*
+*------------------------------------------------------------------------
+*
+END
+

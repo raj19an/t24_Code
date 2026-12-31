@@ -1,0 +1,278 @@
+*-----------------------------------------------------------------------------
+* <Rating>-78</Rating>
+*-----------------------------------------------------------------------------
+* Version 9 22/06/01  GLOBUS Release No. G12.0.00 29/06/01
+*-
+
+    SUBROUTINE MG.UPDATE.LIMITS(OLD.LIMIT.DATA,NEW.LIMIT.DATA,LIMIT.FUNC, YAPP.FILE)
+
+* This routine is called by all mortgage rotutines whenever an update
+* to limits is required. This will in turn interface with the limits
+* module via the common EBS routine LD.LIMIT.CHECK
+*
+*  INPUT
+*  -----
+*  OLD.LIMIT.DATA :  This is a dynamic array containing the data relevent
+*                    to the limits module from the previous NAU record.
+*                    This array* customer.number, limit.reference,
+*                    Maturity date, outstanding prin, and currency.
+*
+*  NEW.LIMIT.DATA:   This is a second dynamic array of the same format as
+*                    old.limit.data but containing data from the new
+*                    version of the contract being updated.
+*
+*  LIMIT.FUNCTION:   This parameter describes the function that is being
+*                    performed and controls the way in which limts will
+*                    be updated. The possible values for this parameter
+*                    are INPUT, CHANGE, REVERSE and REPAY.
+*  YAPP.FILE:        Contains the name of the application file which is
+*                    to be updated with any overrides rasied. Can be
+*                    either MORTAGE or PAYMENT.
+
+*
+* 11/09/09 - EN_10002000
+*            Change in customer in MG
+*
+*
+* 21/10/03 - BG_100005443
+*            Changes done in the MG CUSTOMER Enhancement.
+*
+* 23/02/05 - CI_10027641
+*            Do not update limit for zero repayment.
+*
+* 06/08/05 - CI_10033153
+*            Old Limit amount may be greated than new limit amount while
+*            operation change in the PAYMENT.
+*
+* 18/11/05 - EN_10002701
+*            Changes for interest smoothing.
+*
+* 22/05/08 - BG_100018533
+*            Reduced the compiler rating
+*
+* 05/06/08 - CI_10055712
+*            MG Principal Increase with OFS.POST.MESSAGE Fails
+*            system fatals out.
+*
+* 11/11/08 - CI_10058815
+*            When MG contract is input during COB in a 'NS' installed area,
+*            MG.BALANCES record is not updated correctly.
+*
+* 17/08/10 - Task 76263
+*            Change the reads to Customer to use the Customer
+*            Service api calls
+*
+***********************************************************************
+
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.MG.MORTGAGE
+    $INSERT I_F.MG.PARAMETER
+    $INSERT I_F.MG.BALANCES
+    $INSERT I_F.MG.PAYMENT
+    $INSERT I_F.MG.ADVICES
+    $INSERT I_F.MG.SCHEDULES
+    $INSERT I_F.MG.PAYMENT.CONTROL
+    $INSERT I_MG.COMMON
+    $INSERT I_F.SPF ;* CI_10055712 S/E
+    $INSERT I_CustomerService_Parent    
+
+    LIM.CUSTOMER = ''         ;* BG_100005443 +/-
+    CONT.ID = CONTRACT$ID     ;*CI_10058811-S
+    NS.CONTRACT = ''
+    CALL NS.CONTRACT.CHECK(CONT.ID,NS.CONTRACT)   ;*CI_10058811-E
+* Before calling LIMIT.CHECK the R.NEW record must be set up so that
+* any overrides raised will be entered on the contract.
+
+    BEGIN CASE
+    CASE YAPP.FILE = "MORTGAGE"
+        MAT R.NEW = MAT R$MORTGAGE
+    CASE YAPP.FILE = "PAYMENT"
+        MAT R.NEW = MAT R$PAYMENT
+    CASE 1
+        MAT R.NEW = MAT R$MORTGAGE
+    END CASE
+
+    GOSUB INIT.LIMIT.PARAMETER
+    BEGIN CASE
+    CASE LIMIT.FUNC = "INPUT"
+        LIM.CUSTOMER = NEW.LIMIT.DATA<1>          ;* BG_100005443 +/-
+        GOSUB PROCESS.INPUT
+        GOSUB CALL.LIMIT.CHECK
+    CASE LIMIT.FUNC = "REVERSE"
+        GOSUB PROCESS.REVERSAL
+        GOSUB CALL.LIMIT.CHECK
+    CASE LIMIT.FUNC = "CHANGE"
+        GOSUB PROCESS.REVERSAL
+        GOSUB CALL.LIMIT.CHECK
+        LIM.CUSTOMER = NEW.LIMIT.DATA<1>          ;* BG_100005443 +/-
+        GOSUB PROCESS.INPUT
+        GOSUB CALL.LIMIT.CHECK
+    CASE LIMIT.FUNC = "REPAY"
+* CI_10033153
+* Don't compare old limit amount and new limit amount while call
+* from MG.PAYMENT with operation change
+        AMT.CHECK = 1
+        IF YAPP.FILE EQ "PAYMENT" THEN
+            IF R.NEW.LAST(MG.PAY.TRANSACTION.TYPE) EQ "CLOSURE" AND R.NEW(MG.PAY.TRANSACTION.TYPE) NE "CLOSURE" THEN
+                AMT.CHECK = ''
+            END     ;* BG_100018533 S/E
+        END
+* CI_10033153
+        GOSUB PROCESS.REPAYMENT
+        IF PTXN.AMT THEN      ;* CI_10027641 S/E ; * Do not call limit for zero amount
+            GOSUB CALL.LIMIT.CHECK
+        END         ;* CI_10027641 S/E
+    CASE LIMIT.FUNC = "CUSCHANGE"       ;* EN_2000 +
+        IF R.NEW(MG.LIMIT.REF) NE R.OLD(MG.LIMIT.REF) THEN  ;* BG_100005443 +
+            GOSUB PROCESS.REVERSAL
+            GOSUB CALL.LIMIT.CHECK
+            LIM.CUSTOMER = OLD.LIMIT.DATA<1>
+            GOSUB PROCESS.INPUT
+            GOSUB CALL.LIMIT.CHECK
+        END         ;* BG_100005443 -
+        GOSUB PROCESS.CUSCHANGE
+        GOSUB CALL.LIMIT.CHECK
+        LIM.CUSTOMER = NEW.LIMIT.DATA<1>          ;* BG_100005443 +/-
+        GOSUB PROCESS.INPUT
+        GOSUB CALL.LIMIT.CHECK          ;* EN_2000 -
+    END CASE
+
+
+    BEGIN CASE
+    CASE YAPP.FILE = "MORTGAGE"
+        MAT R$MORTGAGE = MAT R.NEW
+    CASE YAPP.FILE = "PAYMENT"
+        MAT R$PAYMENT = MAT R.NEW
+    CASE 1
+        MAT R$MORTGAGE = MAT R.NEW
+    END CASE
+
+    RETURN
+
+
+INIT.LIMIT.PARAMETER:
+*====================
+
+* Some of the parameters are common for all type of processing being
+* performed
+
+    PTXN.REF = CONTRACT$ID
+    IF YAPP.FILE = "MORTGAGE" THEN
+        OVE.CNT = COUNT(R.NEW(MG.OVERRIDE),VM) + (R.NEW(MG.OVERRIDE) NE "")
+    END ELSE
+        OVE.CNT = COUNT(R.NEW(MG.PAY.OVERRIDE),VM) + (R.NEW(MG.PAY.OVERRIDE) NE "")
+    END
+    IF OVE.CNT THEN
+        PCURR.NO = OVE.CNT + 1
+    END ELSE
+        PCURR.NO = 0
+    END
+    IF R.SPF.SYSTEM<SPF.OP.MODE> EQ "B" AND NOT(NS.CONTRACT) THEN     ;*CI_10055712 S/E ;*CI_10058811-S/E
+        PCALL.TIME = "U"
+    END ELSE
+        PCALL.TIME = ""
+    END
+
+    RETURN
+
+
+PROCESS.INPUT:
+*=============
+
+* This routine will be performed, if the contract is new one or if there
+* is a change in the contract
+
+*      PCUST.NO = NEW.LIMIT.DATA<1>
+    PCUST.NO = LIM.CUSTOMER   ;* BG_100005443 +/-
+    PREF.NO = FIELD(NEW.LIMIT.DATA<2>,".",1,1)
+    PSER.NO = FIELD(NEW.LIMIT.DATA<2>,".",2,1)
+    PTXN.DATE = NEW.LIMIT.DATA<3>
+    PTXN.AMT = NEW.LIMIT.DATA<4> * (-1)
+    PTXN.CCY = NEW.LIMIT.DATA<5>
+    PCALL.ID = "VAL"
+
+    RETURN
+
+
+PROCESS.REVERSAL:
+*===============
+
+* This routine will be called when the contract is being reversed
+* or a change to and existing contract.
+
+    PCUST.NO = OLD.LIMIT.DATA<1>
+    PREF.NO = FIELD(OLD.LIMIT.DATA<2>,".",1,1)
+    PSER.NO = FIELD(OLD.LIMIT.DATA<2>,".",2,1)
+    PTXN.DATE = OLD.LIMIT.DATA<3>
+    PTXN.AMT = OLD.LIMIT.DATA<4> * (-1)
+    PTXN.CCY = OLD.LIMIT.DATA<5>
+    PCALL.ID = "DEL"
+
+    RETURN
+
+
+PROCESS.REPAYMENT:
+*=================
+
+* This routine will be performed whenever the principal amount on a
+* contract is being reduced by either normal repayment or an early
+* redemption
+
+    PCUST.NO = NEW.LIMIT.DATA<1>
+    PREF.NO = FIELD(NEW.LIMIT.DATA<2>,".",1,1)
+    PSER.NO = FIELD(NEW.LIMIT.DATA<2>,".",2,1)
+    PTXN.DATE = NEW.LIMIT.DATA<3>
+    PTXN.AMT = OLD.LIMIT.DATA<4> - NEW.LIMIT.DATA<4>
+    PTXN.CCY = NEW.LIMIT.DATA<5>
+    IF PTXN.AMT LT 0 AND AMT.CHECK = 1 THEN       ;* CI_10033153
+        NO.ERR = 0  ;*EN_10002701 -S
+        IF R$BALANCES(MG.BAL.DEAL.PRIN) THEN
+            NO.DEAL.PR = DCOUNT(R$BALANCES(MG.BAL.DEAL.PRIN),VM)
+            IF (PTXN.AMT * -1) EQ R$BALANCES(MG.BAL.DEAL.PRIN)<1,NO.DEAL.PR> THEN
+                NO.ERR = 1
+            END
+        END
+        IF NOT(NO.ERR) THEN   ;*EN_10002701 -E
+            TEXT = "NEW LIMIT AMT GREATER THAN OLD.LIMIT AMOUNT"
+            CALL FATAL.ERROR("MG.UPDATE.LIMITS")
+        END         ;*EN_10002701 -S/E
+    END
+    PCALL.ID = "VAL"
+
+    RETURN
+
+PROCESS.CUSCHANGE:  * EN_2000 +
+*=================
+
+* This para. is called whenever there is a change in customer and
+* this section will actuate the limit for the OLD customer.
+
+    PCUST.NO = OLD.LIMIT.DATA<1>
+    PREF.NO = FIELD(NEW.LIMIT.DATA<2>,".",1,1)
+    PSER.NO = FIELD(NEW.LIMIT.DATA<2>,".",2,1)
+    PTXN.DATE = NEW.LIMIT.DATA<3>
+    PTXN.AMT = NEW.LIMIT.DATA<4>
+    PTXN.CCY = NEW.LIMIT.DATA<5>
+    PCALL.ID = "VAL"
+
+    RETURN          ;* EN_2000 -
+
+CALL.LIMIT.CHECK:
+*================
+
+* Get the liability number from the contract record.
+
+    customerKey  =  PCUST.NO
+    customerParent  = ''
+    CALL CustomerService.getParent(customerKey, customerParent)
+    PLIAB.NO = customerParent<Parent.customerLiability>
+    ETEXT = ''
+    PRETURN.CODE = ""
+    CALL LIMIT.CHECK(PLIAB.NO, PCUST.NO, PREF.NO, PSER.NO, PTXN.REF, PTXN.DATE, PTXN.CCY, PTXN.AMT, "", "", "", "", "", "", PCURR.NO, "", PCALL.TIME, PCALL.ID, PRETURN.CODE)
+
+    RETURN
+
+
+******
+END

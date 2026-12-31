@@ -1,0 +1,438 @@
+*-----------------------------------------------------------------------------
+* <Rating>261</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE AZ.BUILD.AUTO.SCHEDULES(ACC.ID,R.AZ.ACCOUNT,R.AZ.PROD.PARA,PROCESS.DATE,R.AZ.SCH,STAGE,RESERVED.3,RESERVED.2,RESERVED.1)
+*------------------------------------------------------------------------------------
+*This is a new routine, which is part of an enhancement done to update the R schedules
+*in AZ.SCHEDULES for Credit Card type of loans on the BASIC.RATE change dates to make the
+*system to use the latest rate for interest calculations.This routine builds the schedules
+*record for Credit Card type of loans when BI key is defined in AZ.PRODUCT.PARAMETER
+*PARAMETERS:
+*-----------
+* ACC.ID          : AZ.ACCOUNT id
+* R.AZ.ACCOUNT    : AZ.ACCOUNT record
+* R.AZ.PROD.PARA  : AZ.PRODUCT.PARAMETER record
+* PROCESS.DATE    : Date from which the schedules has to be build
+* R.AZ.SCH        : AZ.SCHEDULES record(INCOMING:Old record.OUTGOING:Newly built record)
+* STAGE           : VAL / AUT
+*------------------------------------------------------------------------------------
+* 22/06/06 - CI_10042051
+*            For every rate change, EB.CALC.INTEREST.RATE is called to arrive at the effective rate
+*
+* 01/07/06 - CI_10042312
+*            Basic rate change on today was not considered for an existing contract. Changes are made
+*            to build schedule for today if there is any BI change even if there exists a schedule for
+*            today.
+*
+* 17/07/06 - CI_10042645
+*            Changes are made to get the BI rate change dates only between PROCESS DATE and
+*            REPAY DATE so as to avoid the schedule rebuilding for PROCESS DATE during COB.
+*
+* 11/01/07 - CI_10046600
+*            ADI for the BI change which is inserted in Repay date and effective on a date which is less than next
+*            working day is not updated. Changes are made to update ADI whenever there is a rate change.
+*
+* 22/07/10 - 69763
+*            When the Actual Repay Date is greater than the LAST.I.DATE in CARD.ISSUE, then the
+*            interest has to be calculated from the Actual Repayment Date instead of LAST.I.DATE for
+*            subsequent repayments.
+*
+* 01/07/11 - Task: 236757
+*            Defect: 235781 & Ref: PACS00082867
+*            Interest rate should not update negative value.
+*
+*------------------------------------------------------------------------------------
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.ACCOUNT
+    $INSERT I_F.AZ.ACCOUNT
+    $INSERT I_F.AZ.PRODUCT.PARAMETER
+    $INSERT I_F.AZ.SCHEDULES
+    $INSERT I_F.CARD.ISSUE
+
+    GOSUB INITIALISE
+    GOSUB OPEN.FILES
+    GOSUB PROCESS.PARA
+
+    RETURN
+
+*---------
+INITIALISE:
+*---------
+
+    EQU TRUE TO 1, FALSE TO 0
+    AZ.SLS.INPUTTER = AZ.SLS.RESERVED.1
+    AZ.PREV.SCH = ''
+    AZ.PREV.SCH = R.AZ.SCH
+    AZ.NEW.SCH = ''
+    LAST.DATE = ''
+    ACCR.INT = 0
+    DATE.POS = 1
+    LAST.I.DATE = ''
+    LAST.ACCR.INT = 0
+    LAST.DAY.COMPUTE = FALSE
+    LAST.CIGEN.DATE = ''
+    TYPE.CI.AMT = 0
+    TYPE.CC.AMT = ''          ;*CI_10042645 - S/E
+    TYPE.R = FALSE
+    R.CHANGE = FALSE
+    APP.ERR = ''
+    SCHED.DATES.ALL = ''
+    SCHED.DATE = ''
+    SCHEDULE.DETAILS = ''
+    R.ACCOUNT = ''
+    AZ.MAIN.ACC = ''
+    INT.AMT = 0
+    AMOUNT = 0
+    INT.BASIS = ''
+    INTEREST.RATES = ''
+    INTEREST.DATES = ''
+    INT.FIXED.RATE = ''
+    PENAL.RATE = R.AZ.ACCOUNT<AZ.PENAL.RATE>
+    IF PENAL.RATE EQ '' THEN  ;*CI_10046600 - S
+        PENAL.RATE = 0
+    END   ;*CI_10046600 - E
+    RATE.PERIOD = FALSE
+    FIXED.DATE = ''
+    Y.INT.RATE = ''
+    Y.DATES.CNT = 0
+    Y.ACCR.CNT = ''
+    Y.CI.POS = ''
+    Y.CIGEN.CNT = ''
+    Y.APPLY.DATE = ''
+    Y.SCH.DATE.POS = ''
+    FLOAT.CCY = R.AZ.ACCOUNT<AZ.CURRENCY>
+    RATE.KEY = R.AZ.PROD.PARA<AZ.APP.RATE.KEY>
+    RATE.OPERAND = R.AZ.PROD.PARA<AZ.APP.RATE.OPERAND>
+    RATE.SPREAD = R.AZ.PROD.PARA<AZ.APP.RATE.SPREAD>
+    RATE.PERCENT = R.AZ.PROD.PARA<AZ.APP.RATE.PERCENT>
+    IF RATE.PERCENT AND RATE.PERCENT NE 100 THEN
+        INT.FIXED.RATE = R.AZ.PROD.PARA<AZ.APP.INT.FIXED.RATE>
+    END ELSE
+        INT.FIXED.RATE = ''
+    END
+
+    LAST.CAP.DATE = ''
+    ACTUAL.REPAY.DATE = ''
+
+    RETURN
+
+*---------
+OPEN.FILES:
+*---------
+    FN.ACCOUNT = 'F.ACCOUNT'
+    FV.ACCOUNT = ''
+    CALL OPF(FN.ACCOUNT,FV.ACCOUNT)
+
+    RETURN
+
+*-----------
+PROCESS.PARA:
+*-----------
+* Get the already processed schedules from AZ.PREV.SCH to AZ.NEW.SCH
+    GOSUB GET.PAST.SCHEDULES
+* Build the dates and corresponding rates array in INTEREST.DATES and INTEREST.RATES
+    GOSUB BUILD.SCHED.DATES
+* Build the date wise schedule details for TYPE.I and R.CHANGE
+    GOSUB BUILD.SCHEDULE.DETAILS
+* Build schedules for each day. Calculate interest.
+    GOSUB SCH.FOR.DATE
+
+    IF STAGE[1,1] = 'A' THEN
+        CALL AZ.UPDATE.INTEREST.KEY(ACC.ID,AZ.NEW.SCH,R.AZ.ACCOUNT<AZ.ALL.IN.ONE.PRODUCT>,'',PENAL.RATE)
+        GOSUB UPDATE.ACI
+    END
+*Return the newly built schedule
+    R.AZ.SCH = AZ.NEW.SCH
+
+    RETURN
+
+*-----------------
+GET.PAST.SCHEDULES:
+*-----------------
+    IF AZ.PREV.SCH THEN
+        ALL.DATES = RAISE(AZ.PREV.SCH<AZ.SLS.DATE>)
+        Y.DATES.CNT = DCOUNT(ALL.DATES,FM)
+* On repay date, remove the processed R schedules and copy the value date schedule
+        IF AZ.PREV.SCH<AZ.SLS.DATE,Y.DATES.CNT> LE PROCESS.DATE THEN
+            Y.SCH.CNT = 1
+            FOR Y.FIELD.CNT = 1 TO AZ.SLS.INPUTTER
+                AZ.NEW.SCH<Y.FIELD.CNT,Y.SCH.CNT> = AZ.PREV.SCH<Y.FIELD.CNT,Y.SCH.CNT>
+            NEXT Y.FIELD.CNT
+            DATE.POS += 1
+            LAST.I.DATE = PROCESS.DATE
+            IF AZ.PREV.SCH<AZ.SLS.TYPE.CC,Y.DATES.CNT> OR AZ.PREV.SCH<AZ.SLS.TYPE.CI,Y.DATES.CNT> THEN
+                Y.SCH.CNT += 1
+                FOR Y.FIELD.CNT = 1 TO AZ.SLS.INPUTTER
+                    AZ.NEW.SCH<Y.FIELD.CNT,Y.SCH.CNT> = AZ.PREV.SCH<Y.FIELD.CNT,Y.DATES.CNT>
+                NEXT Y.FIELD.CNT
+                DATE.POS += 1
+            END
+            RETURN
+        END
+
+        LOCATE PROCESS.DATE IN ALL.DATES<1> BY 'AR' SETTING DATE.POS ELSE
+            DATE.POS -= 1
+        END
+
+        FOR Y.DATE.CNT = 1 TO DATE.POS
+            FOR Y.FIELD.CNT = 1 TO AZ.SLS.INPUTTER
+                AZ.NEW.SCH<Y.FIELD.CNT,Y.DATE.CNT> = AZ.PREV.SCH<Y.FIELD.CNT,Y.DATE.CNT>
+            NEXT Y.FIELD.CNT
+        NEXT Y.DATE.CNT
+
+        LAST.I.DATE = ALL.DATES<DATE.POS>
+        LAST.ACCR.INT = AZ.NEW.SCH<AZ.SLS.ACCR.INT,DATE.POS>
+        DATE.POS += 1
+
+        AZ.NEW.SCH<AZ.SLS.CURRENCY> = AZ.PREV.SCH<AZ.SLS.CURRENCY>
+        AZ.NEW.SCH<AZ.SLS.VALUE.DATE> = AZ.PREV.SCH<AZ.SLS.VALUE.DATE>
+        AZ.NEW.SCH<AZ.SLS.NEW.AMOUNT> = AZ.PREV.SCH<AZ.SLS.NEW.AMOUNT>
+        AZ.NEW.SCH<AZ.SLS.INTEREST.KEY> = AZ.PREV.SCH<AZ.SLS.INTEREST.KEY>
+        TYPE.CC.AMT = AZ.PREV.SCH<AZ.SLS.TYPE.CC,Y.DATES.CNT>         ;*CI_10042645 - S/E
+    END
+
+    IF NOT(LAST.I.DATE) THEN
+        LAST.I.DATE = PROCESS.DATE
+    END
+
+    RETURN
+
+*----------------
+BUILD.SCHED.DATES:
+*----------------
+    CALL F.READ(FN.ACCOUNT,ACC.ID,R.ACCOUNT,FV.ACCOUNT,AC.ERR)
+    AZ.MAIN.ACC = R.ACCOUNT<AC.MASTER.ACCOUNT>
+    LAST.CAP.DATE = R.ACCOUNT<AC.CAP.DATE.DR.INT,1>
+
+*Get the card repayment date into LAST.DATE
+    CALL AZ.GET.CARD.REPAYMENT.DATE(AZ.MAIN.ACC,R.CARD.ISSUE)
+    LAST.DATE = R.CARD.ISSUE<CARD.IS.REPAY.DATE>[1,8]
+
+    LAST.REPAY.DATE = R.CARD.ISSUE<CARD.IS.LST.REPAY.DATE>[1,8]
+
+    IF LAST.CAP.DATE THEN
+        CALL CDT('',LAST.CAP.DATE,'+01C')
+        ACTUAL.REPAY.DATE = LAST.CAP.DATE
+    END ELSE
+        ACTUAL.REPAY.DATE = LAST.REPAY.DATE       ;* If last cap date not found, then take last.repay.date from CARD.ISSUE
+    END
+
+    IF NOT(AZ.MAIN.ACC) THEN
+        AZ.MAIN.ACC = ACC.ID
+    END
+
+* If there is no schedule between last repay date and today, then LAST.I.DATE is taken from last repay date
+    IF ACTUAL.REPAY.DATE AND ACTUAL.REPAY.DATE GT LAST.I.DATE THEN
+        LAST.I.DATE = ACTUAL.REPAY.DATE
+    END   ;*CI_10042312 - E
+
+    CALL EB.GET.FLOATING.RATE.CHANGES(FLOAT.CCY,RATE.KEY,PROCESS.DATE,FLOAT.DATES,FLOAT.RATES)
+    LOCATE PROCESS.DATE IN FLOAT.DATES<1,1> SETTING Y.BI.TODAY ELSE
+        Y.BI.TODAY = FALSE
+    END
+
+    IF NOT(AZ.PREV.SCH) THEN
+        CALL EB.CALC.INTEREST.RATE("LOAN","",R.AZ.ACCOUNT<AZ.CURRENCY>,'','',RATE.KEY,RATE.SPREAD,RATE.OPERAND,RATE.PERCENT,INT.FIXED.RATE,PROCESS.DATE,'',Y.INT.RATE)
+        IF Y.INT.RATE AND Y.INT.RATE LT 0 THEN
+            Y.INT.RATE = 0
+        END
+        INTEREST.DATES<-1> = PROCESS.DATE
+        INTEREST.RATES<-1> = Y.INT.RATE
+    END ELSE        ;*CI_10042312 - S
+* If there is any BI change for today after a drawdown is made on today, during COB schedule should be rebuilt for today again
+        IF AZ.NEW.SCH<AZ.SLS.DATE,DATE.POS - 1> EQ PROCESS.DATE AND Y.BI.TODAY THEN
+            DATE.POS -= 1
+        END
+        Y.BI.TODAY = FALSE
+    END   ;*CI_10042312 - E
+
+    Y.FLOAT.CNT = DCOUNT(FLOAT.DATES,VM)
+    FOR Y.DATE.CNT = Y.FLOAT.CNT TO 1 STEP -1
+* Get the rate change dates between process date and repay date ;*CI_10042645 - S
+        IF FLOAT.DATES<1,Y.DATE.CNT> LE LAST.DATE AND FLOAT.DATES<1,Y.DATE.CNT> GE PROCESS.DATE THEN          ;*CI_10042645 - E
+            IF Y.BI.TODAY THEN
+                Y.BI.TODAY = FALSE
+                CONTINUE
+            END
+            INTEREST.DATES<-1> = FLOAT.DATES<1,Y.DATE.CNT>
+            INTEREST.RATES<-1> = FLOAT.RATES<1,Y.DATE.CNT>
+        END
+    NEXT Y.DATE.CNT
+
+    RETURN
+
+*---------------------
+BUILD.SCHEDULE.DETAILS:
+*---------------------
+    LOOP
+        REMOVE SCHED.DATE FROM INTEREST.DATES SETTING Y.DATE.DLIM
+    WHILE SCHED.DATE:Y.DATE.DLIM
+* On all rate change dates, update the TYPE.R and ACCR.INT fields
+        LOCATE SCHED.DATE IN SCHED.DATES.ALL<1> BY 'AR' SETTING Y.SCH.DATE.POS ELSE
+            INS SCHED.DATE BEFORE SCHED.DATES.ALL<Y.SCH.DATE.POS>
+            INS '' BEFORE SCHEDULE.DETAILS<Y.SCH.DATE.POS>
+            INS '' BEFORE SCHEDULE.DETAILS<Y.SCH.DATE.POS,AZ.SLS.INPUTTER>
+        END
+        SCHEDULE.DETAILS<Y.SCH.DATE.POS,AZ.SLS.DATE> = SCHED.DATE
+        SCHEDULE.DETAILS<Y.SCH.DATE.POS,AZ.SLS.TYPE.R> = 'Y'
+        SCHEDULE.DETAILS<Y.SCH.DATE.POS,AZ.SLS.TYPE.I> = 'R'
+    REPEAT
+* On repay date, update the ACCR.INT field
+    LOCATE LAST.DATE IN SCHED.DATES.ALL<1> BY 'AR' SETTING Y.END.DATE.POS ELSE
+        INS LAST.DATE BEFORE SCHED.DATES.ALL<Y.END.DATE.POS>
+        INS '' BEFORE SCHEDULE.DETAILS<Y.END.DATE.POS>
+        INS '' BEFORE SCHEDULE.DETAILS<Y.END.DATE.POS,AZ.SLS.INPUTTER>
+    END
+    SCHEDULE.DETAILS<Y.END.DATE.POS,AZ.SLS.DATE> = LAST.DATE
+    SCHEDULE.DETAILS<Y.END.DATE.POS,AZ.SLS.TYPE.I> = 'R'
+
+    RETURN
+
+*-----------
+SCH.FOR.DATE:
+*-----------
+    IDX = 1
+    SCH.NO = DATE.POS
+    LOOP
+        SCHED.REC = SCHEDULE.DETAILS<IDX>
+    WHILE SCHED.REC
+        SCH.DATE = SCHED.REC<1,AZ.SLS.DATE>
+        GOSUB INIT.SCH.VARS
+        IF SCH.DATE LT PROCESS.DATE AND PROCESS.DATE THEN
+            IDX += 1
+            CONTINUE
+        END
+
+        AZ.NEW.SCH<AZ.SLS.DATE,SCH.NO> = SCH.DATE
+
+        TYPE.R = INDEX(SCHED.REC<1,AZ.SLS.TYPE.R>,'Y',1)
+        R.CHANGE = INDEX(SCHED.REC<1,AZ.SLS.TYPE.I>,'R',1)
+
+        IF TYPE.R THEN
+* Effective interest rate is calculated with RATE.SPREAD, FIXED.RATE, etc.,    ;*CI_10042051 - S/E
+            GOSUB GET.SCH.EFF.RATE
+            INTEREST.RATES<IDX> = INTEREST.RATE
+            AZ.NEW.SCH<AZ.SLS.INT.KEY,SCH.NO,1> = RATE.KEY
+            AZ.NEW.SCH<AZ.SLS.INT.OPERND,SCH.NO,1> = RATE.OPERAND
+            AZ.NEW.SCH<AZ.SLS.INT.SPREAD,SCH.NO,1> = RATE.SPREAD
+            AZ.NEW.SCH<AZ.SLS.INT.PERCENT,SCH.NO,1> = RATE.PERCENT
+            AZ.NEW.SCH<AZ.SLS.FIXED.RATE,SCH.NO,1> = INT.FIXED.RATE   ;*CI_10042051 - S/E
+            AZ.NEW.SCH<AZ.SLS.TYPE.R,SCH.NO> = INTEREST.RATE
+            AZ.NEW.SCH<AZ.SLS.AZ.INT.RATE,SCH.NO> = INTEREST.RATE
+            AZ.NEW.SCH<AZ.SLS.APPLY.DATE,SCH.NO> = Y.APPLY.DATE
+            GOSUB POPULATE.ADI          ;*CI_10046600 - S/E
+        END
+
+        IF R.CHANGE THEN
+            IF LAST.I.DATE NE '' AND LAST.I.DATE LT SCH.DATE THEN
+                GOSUB GET.INTEREST.AMT
+                ACCR.INT = INT.AMT
+            END
+
+            IF ACCR.INT THEN
+                AZ.NEW.SCH<AZ.SLS.ACCR.INT,SCH.NO> = ACCR.INT
+            END
+
+            LAST.I.DATE = SCH.DATE
+            INT.AMT = 0
+            LAST.ACCR.INT = ACCR.INT
+            ACCR.INT = 0
+        END
+
+        IF SCH.DATE EQ LAST.DATE THEN
+* On repay date, the TYPE.CI has to be updated
+            Y.CIGEN.CNT = DCOUNT(AZ.NEW.SCH<AZ.SLS.LAST.CIGEN.DATE>,VM)
+* If there is a TYPE.CI in AZ.PREV.SCH, update the TYPE.CI for today with the ACCR.INT from LAST.CIGEN.DATE
+* to Next repay date. Otherwise, add all the ACCR.INT amount and update TYPE.CI
+            IF Y.CIGEN.CNT THEN
+                LAST.CIGEN.DATE = AZ.NEW.SCH<AZ.SLS.LAST.CIGEN.DATE,Y.CIGEN.CNT>
+                LOCATE LAST.CIGEN.DATE IN AZ.NEW.SCH<AZ.SLS.LAST.CIGEN.DATE,1> BY 'AR' SETTING Y.CI.POS THEN
+                    Y.CI.POS += 1
+                    FOR Y.ACCR.CNT = Y.CI.POS TO SCH.NO
+                        TYPE.CI.AMT += AZ.NEW.SCH<AZ.SLS.ACCR.INT,Y.ACCR.CNT>
+                    NEXT
+                    AZ.NEW.SCH<AZ.SLS.TYPE.CI,SCH.NO> = TYPE.CI.AMT
+                END
+            END ELSE
+                AZ.NEW.SCH<AZ.SLS.TYPE.CI,SCH.NO> = SUM(AZ.NEW.SCH<AZ.SLS.ACCR.INT>)
+            END
+            AZ.NEW.SCH<AZ.SLS.TYPE.CC,SCH.NO> = TYPE.CC.AMT ;*CI_10042645 - S/E
+            AZ.NEW.SCH<AZ.SLS.LAST.CIGEN.DATE,SCH.NO> = TODAY
+        END
+
+        IDX += 1
+        SCH.NO += 1
+    REPEAT
+
+    AZ.NEW.SCH<AZ.SLS.CURRENCY> = R.AZ.ACCOUNT<AZ.CURRENCY>
+
+    RETURN
+
+*---------
+UPDATE.ADI:
+*---------
+
+    CALL AZ.UPDATE.ADI(ACC.ID,YADI.DATE,AZ.NEW.SCH,PENAL.RATE)        ;*CI_10046600 - S/E
+
+    RETURN
+
+*---------
+UPDATE.ACI:
+*---------
+
+    CALL AZ.UPDATE.ACI(ACC.ID,PROCESS.DATE,'')
+
+    RETURN
+
+*-------------
+INIT.SCH.VARS:
+*-------------
+    TYPE.R = FALSE
+    R.CHANGE = FALSE
+    INTEREST.RATE = ''
+    Y.APPLY.DATE = SCH.DATE:'*':'R'
+
+    RETURN
+
+*---------------
+GET.SCH.EFF.RATE:
+*---------------
+    CALL EB.CALC.INTEREST.RATE("LOAN","",R.AZ.ACCOUNT<AZ.CURRENCY>,'','',RATE.KEY,RATE.SPREAD,RATE.OPERAND,RATE.PERCENT,INT.FIXED.RATE,SCH.DATE,'',Y.INT.RATE)
+    IF Y.INT.RATE AND Y.INT.RATE LT 0 THEN
+        Y.INT.RATE = 0
+    END
+    INTEREST.RATE = Y.INT.RATE
+
+    RETURN
+
+*---------------
+GET.INTEREST.AMT:
+*---------------
+    CALC.START.DATE = LAST.I.DATE
+    AMOUNT = R.AZ.ACCOUNT<AZ.PRINCIPAL>
+    CALC.END.DATE = SCH.DATE
+    INT.BASIS = R.AZ.PROD.PARA<AZ.APP.INT.BASIS>[1,1]
+    Y.INT.RATE = ''
+    Y.INT.RATE = INTEREST.RATES<IDX - 1>
+    IF Y.INT.RATE EQ '' THEN
+        CALL EB.CALC.INTEREST.RATE("LOAN","",R.AZ.ACCOUNT<AZ.CURRENCY>,'','',RATE.KEY,RATE.SPREAD,RATE.OPERAND,RATE.PERCENT,INT.FIXED.RATE,CALC.START.DATE,'',Y.INT.RATE)
+        IF Y.INT.RATE AND Y.INT.RATE LT 0 THEN
+            Y.INT.RATE = 0
+        END
+    END
+    CALL AZ.INTEREST.CALC(CALC.START.DATE,CALC.END.DATE,Y.INT.RATE,AMOUNT,INT.BASIS,AZ$REGION,R.AZ.ACCOUNT<AZ.CURRENCY>,LAST.DAY.COMPUTE,INT.AMT,"",RESERVED.3,RESERVED.2,RESERVED.1)
+
+    RETURN
+
+*----------- ;*CI_10046600 - S
+POPULATE.ADI:
+*-----------
+    IF STAGE[1,1] = 'A' THEN
+        YADI.DATE = SCH.DATE
+        GOSUB UPDATE.ADI
+    END
+    RETURN          ;*CI_10046600 - E
+END
+*------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+

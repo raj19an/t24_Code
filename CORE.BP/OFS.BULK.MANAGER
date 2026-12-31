@@ -1,0 +1,1487 @@
+*-----------------------------------------------------------------------------
+* <Rating>3439</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE OFS.BULK.MANAGER(theRequests, theResponses, requestCommitted)
+*
+* Routine to bulk multiple OFS messages into a single database transaction.
+* Called from tSS, we issue a trans start and trans end around the requests
+* by making a call to EB.TRANS, which has been modified to include the notion of
+* the level of transaction that we are in.
+* @link EB.TRANS
+* @param theRequests a list of OFS requests to process. May contain a single item.
+* @return theResponses the OFS responses
+* @return requestCommitted - set to true if an update takes place
+*
+*-----------------------------------------------------------------------------
+* Modification History
+*
+* 15/05/07 - EN_10003253   (SAR-2006-09-07-0001 & SAR-2006-09-07-0003)
+*            Changes for AA Front-end.
+*
+* 01/06/07 - GLOBUS_BG_100014016
+*            Only set the source and syntax types if in Bulk mode.
+*            Add the current valid token to the response if all requests
+*            were successful.
+*            If we are in Bulk mode and there were any Id errors, then
+*            display these against the main application screen by
+*            adding a request to the queue.
+*
+* 25/06/07 - GLOBUS_BG_100014409
+*            Removed lines extracting the userInfo from requests as this is
+*            no longer required and corrupted Browser XML requests containing
+*            comma characters.
+*
+* 21/06/07 - EN_10003372
+*            Check to see if there is already a TRANSACTION in progress (in the
+*            case where we are called in the COB so that there is no need to
+*            do the TRANS.START and return an indicator to show if the transaction
+*            was committed or not
+*
+* 09/07/07 - GLOBUS_BG_100014559   (TTS0754079)
+*            Moved code from OFS.SESSION.MANAGER for processing of
+*            OFS$NEXT.COMMAND as the next command must now be run outside
+*            of the current transaction to ensure that the previous command is
+*            committed successfully.
+*            Added cTxn_PersistCommons to determine if any commons should be
+*            persisted from previous transaction.
+*
+* 17/07/07 - GLOBUS_BG_100014620
+*            Added new commons cTxn_FirstRequest and cTxn_NoOfAuthorisers
+*            which are used by OFS.REQUEST.MANAGER when overriding the
+*            number of authorisers with the number set on the first request.
+*
+* 20/07/07 - GLOBUS_BG_100014680
+*            Added new common cTxn_FirstRequestType which holds the type of
+*            the first request in the queue.  This is used when determining
+*            what to do with Vanilla OFS requests that contain overrides or
+*            warnings.
+*            Initialise OFS$OVERRIDES and OFS$WARNINGS which will hold all
+*            of the overrides/warnings - this has been removed from
+*            OFS.SESSION.MANAGER.
+*
+* 28/07/07 - EN_10003420
+*            For vanilla OFS messages don't perform a TRANS.END if there
+*            are no successful updates
+*
+* 30/07/07 - GLOBUS_BG_100014770
+*            Do not start or end a transaction for enquiries as it is not needed.
+*
+* 30/07/07 - GLOBUS_BG_100014771
+*            Check whether to run in Bulk Mode by calling OFS.BULK.CHECK.
+*
+* 31/07/07 - GLOBUS_BG_100014774
+*            If there is a NEXT.VERSION and JOURNAL.BYPASS is set, then run the second
+*            version inside the same transaction boundary - change for LD schedules
+*
+* 01/08/07 - GLOBUS_BG_100014790
+*            Initialise common variables on exit
+*
+* 01/08/07 - GLOBUS_BG_100014791 & BG_100014792
+*            Only run finalise for bulk requests, otherwise multiple enquiries
+*            cause SECURITY.VIOLATION errors due to empty token being returned
+*            in the repsonse.
+*            Missing RETURN at the end of runNextVersion is causing havoc with OFS.CALL
+*            BULK.MANAGER need to initialise multiRequest too.
+*
+* 10/08/07 - GLOBUS_BG_100014883
+*            Moved the setting of cTxn_CommitRequests in to OFS.REQUEST.MANAGER
+*            as otherwise it doesn't get updated when applications call
+*            OFS.GLOBUS.MANAGER to process requests.
+*            When checking for a successful request allow cTxn_SuccessfulCommits
+*            to be greater than cTxn_CommitRequests as otherise applications
+*            that make repested calls to JOURNAL.UPDATE will be rolled back.
+*            Perist theRequestToken so that when performing next tasks we have
+*            a valid token to use for switching user it the next task fails.
+*            Added use of cTxn_RunningInBulk.
+*
+* 15/08/07 - GLOBUS_BG_100014919
+*            Persist the values of the commmon variables for transaction
+*            management when running next versions within the same
+*            transaction.
+*
+* 30/01/08 - CI_10053502(TTS0800181)
+*            Unable to authorise a LD with schedule defined if we clear the cache in this routine.
+*            CLEAR.CACHE need to be called in OBM instead of OPM.
+*
+* 01/02/08 - GLOBUS_BG_100016938
+*            Removed redundant call to the PRO subroutine.
+*
+* 04/02/08 - CI_10053563
+*            Call to Input Routine attached in OFS.SOURCE is done in OFS.BULK.MANAGER
+*            Ref: HD0801163
+*
+* 12/05/08 - EN_10003651
+*            Improved Browser Tokens
+*
+* 03/06/08 - EN_10003700(SAR-2008-03-04-0018)
+*            Simulation Engine - Core changes
+*
+* 06/06/08 - BG_100018686
+*            When AUTH.RTN that calls EB.SET.NEXT.TASK is attached to a Arrangement activity version record,
+*            then next task is not run.
+*            - OFS$NEXT.COMMAND need to be stored in local variable and retrieved back in runAnyNextVersions para
+*            Ref: TTS0801871
+*
+* 24/06/08 - BG_100018918
+*            The commit button is not greyed out in AA.ARRANGEMENT.ACTIVITY when launching a new record via another
+*            Version that has an AUTH RTN that calls EB.SET.NEXT.TASK.
+*            Ref:TTS0801873
+*
+* 15/07/08 - CI_10056709
+*            In-routines must be executed before adding theRequests to request_queue
+*            CSS Ref : HD0816947
+*
+* 18/07/08 - BG_100019218
+*            Unwanted global releases need to be removed.
+*            Lock releases should be handled in OFS.BULK.MANAGER
+*            REF:TTS0800521
+*
+* 23/07/08 - CI_10056892
+*            Out Message Routine to be fired only once per bulk transaction
+*
+* 05/08/08 - BG_100019462
+*            Changes left out in CI_10056892
+*
+* 19/08/08 - CI_10057380
+*            OFS.MESSAGE.SERVICE fatals out in JOURNAL.UPDATE.JBASE.
+*
+* 29/07/08 - EN_10003777
+*            SAR Ref : SAR-2007-07-06-0001
+*            Replace Clear Text Password in OFS messages with encrypted text
+*
+* 17/09/08 - BG_100019975
+*            Persist commons when JOURNAL.BYPASS is set
+*            REF:TTS0803082
+*
+* 23/09/08 - CI_10057884
+*            The common varible PW$ACTIVITY.TXN.ID is cleared here
+*
+* 05/03/09 - GLOBUS_CI_10061119
+*            Persist commons when cTxn_BulkIdErrors is set.
+*            HD Ref: HD0902791
+*
+* 09/03/09 - BG_100022546
+*            Changes to support JCA environment
+*            TTS Ref : TTS0906321
+*
+* 17/04/09 - BG_100022684
+*            OFS.REQUEST.DETAIL not written correctly for some AA applications.
+*            Ref:TTS0906523
+*
+* 30/03/09 - BG_100023017
+*            "Accept Overrides" button is left on the screen while inputting SY contracts
+*            REF:TTS0803833
+*
+* 15/04/09 - CI_10062208
+*            To set the value of <pwprocessid> in case it is lost in a failed transaction.
+*            CSS Ref : HD0905653
+*
+* 15/05/09 - EN_10004055
+*            Clear the saved cache variable SAVE.FWT,SAVE.FWC and SAVE.FWF
+*            Clear all the transaction cache before and after the SEAT OFF
+*            Ref: SAR-2009-04-07-0003
+*
+* 15/07/09 - BG_100024502
+*            For Cob jobs that uses OBM , the records are not created properly
+*            as the cache is cleared here in OBM.If the write cache is set, the
+*            cache shouldn't be cleared as the records would be flushed into the disk
+*            from the cache by BJC.
+*
+* 02/07/09 - EN_10004184
+*            Event evaluation and updating event log
+*            Ref:SAR-2008-10-17-0004
+*
+* 21/08/09 - CI_10065462
+*            When processing bulk requests,if some requests has failed with WRITE.CACHE enabled,
+*            clear the cache variables.Otherwise the records are flushed into the disk from the
+*            cache in BATCH.JOB.CONTROL.
+*
+* 10/09/09 - EN_10004322
+*            Neo changes - for neo we do not build a response token when processing a message.
+*            As a result bulk requests (i.e. AA) fail. The response token is not actually needed
+*            now that a token is no longer allocated for each request, however the code was never
+*            removed when the token processing was tidied up. As as short term fix the response token
+*            is removed for neo requests, this needs to be removed completely at a later date.
+*
+* 14/09/09 - BG_100065191
+*            Need to store the IP address and Hostname as part of the audit field.
+*
+* 18/09/09 - EN_10004348
+*            Allow successful message to be returned to New 2009 UI
+*
+* 26/10/09 - BG_100025545
+*            Insert I_IO.EQUATE.ADDITIONAL is removed since it is added in the insert I_IO.EQUATE
+*
+* 30/10/09 - EN_10004461
+*            Response time for OLTP.
+*
+* 01/12/09 - BG_100025901
+*            Update the information about running processes for online
+*
+* 01/12/09 - BG_100025820
+*            Cache maintanence with TAFC functions.
+*            Call TEC to present all buckets of Cache
+*            REF:SAR-2009-11-20-0006
+*
+* 08/12/09 - BG_100026074(TTS0910965)
+*            Commit should not happen at the validation mode of the transaction
+*
+* 09/12/09 - BG_100026048
+*            Additional changes to Cache Maintanence with TAFC changes
+*             REF:SAR-2009-11-20-0006
+*
+* 21/12/09 - CI_10068333
+*            When an online AA request is processed in such a way that the first request alone
+*            calls JOURNAL.UPDATE.JBASE with the function I and the rest of the requests has S function
+*            and does not call JOURNL.UPDATE.JBASE ,the records are not flushed into the disk from the
+*            cache as we flush the records into disk in JUC only for the last request.
+*            So flush the pending updates into the disk for a successful transaction by calling JUJ.
+*
+* 28/06/10 - Task 62301
+*            Initialise das common variable "dasMode" before processing the request
+*            Defect: 60440
+*
+* 01/07/10 - Task - 63961 (Defect : 59955)
+*			 Flush the OGM transaction data into the desk when it is a success transaction
+*
+* 06/09/10 - Task : 77849(En : 77846)
+*            Processing local OFS messages as OFS bulk requests
+*
+* 13/10/10 - Task 97441
+*            Handle Bulk responses properly for Neo
+*
+* 17/08/10 - Task - 77796 (Enhancement : 64459)
+*            T-VERIFY -  Compatible  for AA transactions
+*            Clear the tv common variable tvRecordSuccess if the transaction has failed.
+*
+* 04/10/10 - Task - 74889(En :70192)
+*            AA jobs to use caching facilities for improving the performance.
+*            Enable WRITE.CACHE for all jobs processed via OFS.BULK.MANAGER in the bulk mode if it has not been already set.
+*
+* 20/10/10 - Task 100230
+*            Generate overrides for AA in Neo at this level for Bulk Transactions
+*
+* 22/10/10 - Task--100787 Defect.No:86977
+*            The locks are released properly while processing an application via standard mode(.NBK) is set
+*            in PGM.FILE.
+*
+* 06/01/11 - Task 126582 Defect : 121407
+*            OFS$PREVIOUS.APP.VERSION variable will be assigned, which will hold the previous version name.
+*
+* 11/01/11 - Enhancement - 89701
+*            If tvXmlMode is enabled then invoke the xml process rouines to process the tv xml request.
+*
+* 15/02/11 - Task 154639 Defect-154635
+*            If there is error in the response formation then no need to proceed further.
+*
+* 10/05/11 - Task 207027  Defect-66551
+*            Reset the Common Variable 'cTxn_NumberOfTransactions' even for standard process so as to Execute
+*            all OFS Messsags.
+*
+* 22/06/11 - Task 231851  Defect-231455
+*            Changes made to assign value to theResponses when there is error in request.
+*
+* 22/07/11 - Task 248265  Defect-231455
+*            Changes made to assign value to theResponses was removed.
+*
+* 22/08/11 - Task 264135 Defect-255743
+*            Common variable TODAY holds the incorrect date(only after COB) when the transaction is processed
+*            through tSS instance running by 24X7 interface.
+*
+* 12/09/11 - 275251: T24 - Bulk responses not correctly formatted for Neo
+*
+* 07/10/11 - 288448: T24 - Bulk response should return errors generated by OFS
+*
+* 11/10/11 - 290144: T24 - Messages are not being displayed in Neo
+*
+*
+* 12/10/11 - Defect 274226 / TASK 287235
+*            Common variable TODAY holds the incorrect date (only after date cycled during COB) when the transaction is processed
+*            through ONLINE & tSS instance running by 24X7 interface.
+*            (above Fix From Task 264135 Defect-255743 was changed)
+*
+* 27/05/11 - Task :209217
+*            Override Class Approval handling in Bulk transaction
+*
+*
+* 15/11/11 - Task - 303359, Enhancement - 239100
+*           For Next version setup, XML request being updated during TV-Replay
+*
+* 25/11/11 - Task:78345::Enhancement:63734
+*            Set the Common Variable to hold the Channel Supplied in XML Message.
+*
+* 12/12/11 - Task:322537,Defect:321456
+*             When the request is processed via tSS with OFS.SOURCE ATTRIBUTES is set to "BULK.TRACE" then
+*             the request hangs in windows platform.
+* 
+* 10/12/2011 - Defect:263079 / Task:322233
+*            Usage of the insert I_OFS.LOCAL.PROCESS.COMMON is replaced with I_GTS.COMMON.
+*
+* 14/12/2011 - Defect:319610 / Task:324129
+*			 The DATES record can be read only if ID.COMPANY is present.
+*
+* 29/12/2011 - Defect:331402/Task:331406
+*                 Variable 'OfsRequest' is initialized.
+*
+* 15/12/11 - Defect : 278583 / Task :321341
+*            Status of PW.ACTIVITY is not updated as complete for AA.ARRANGEMENT.ACTIVITY 
+*            when commiting the record after the override is raised.
+*
+* 4/01/2012  - Defect:333985 / Task:334035
+*              When the txn is subject to be placed in IHLD according to GTS.COTNROL values, the
+*			   overrides from child are not updated in Parent. 							
+*
+* 8/12/2011 - Defect:319072 / Task:320992
+*			 To log user activity details for online transaction request via 
+*            browser,ARC-IB and ARC-MOBILE.            
+*
+*-----------------------------------------------------------------------------
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_EB.TRANS.COMMON
+    $INSERT I_GTS.COMMON
+    $INSERT I_F.OFS.SOURCE
+    $INSERT I_BROWSER.TAGS
+    $INSERT I_XML.EQUATE
+    $INSERT I_F.VERSION       
+    $INSERT I_PW.COMMON
+    $INSERT I_F.SPF
+    $INSERT I_IO.EQUATE
+    $INSERT I_TEC.COMMON
+    $INSERT I_PresentationServicesCommon
+    $INSERT I_TSS.COMMON      ;* to store the common variable IP and HOSTNAME
+    $INSERT I_STATIC.CACHE.COMMON
+    $INSERT I_DAS.COMMON
+    $INSERT I_TV.COMMON   ;* TV process
+    $INSERT I_TV.XML.COMMON ;*for TV XML process
+    $INSERT I_TSA.COMMON
+    $INSERT I_F.TSA.STATUS
+    $INSERT I_F.DATES
+    $INSERT I_EB.EXTERNAL.COMMON
+
+*-----------------------------------------------------------------------------
+
+    GOSUB initialiseOnce      ;* To initialise only once at the entry
+
+    IF SEAT.DET<8> THEN  	;*If there is error in request then no need to continue
+        RETURN
+    END
+
+    GOSUB clearPwCommon
+
+    GOSUB mainProcess
+
+    GOSUB ReportCacheDetails  ;*Inform Tec to analyse cache details
+
+    GOSUB resetAtEnd
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+mainProcess:
+
+* One request or many
+    GOSUB init
+
+* Run the request in bulk mode ?
+    IF cTxn_RunningInBulkMode THEN      ;* GLOBUS_BG_100014771 S
+        GOSUB bulkProcess
+    END ELSE
+        GOSUB standardProcess
+    END
+*
+    CALL SERVICE.HEARTBEAT    ;* Update the information about running processes to TSA.STATUS
+*
+    GOSUB callOutRoutine      ;*Out routine is called
+
+    RETURN
+*
+*-----------------------------------------------------------------------------
+*
+init:
+
+* EB.TRANS.COMMON varaibles.-------------------------------------------------
+    cTxn_MultiRequests = '';
+    cTxn_NumberOfTransactions = 0;
+    cTxn_isBulkTxnFailure = 0;
+    cTxn_FirstRequest = 1;    ;* GLOBUS_BG_100014620
+    cTxn_FirstRequestType = '';         ;* GLOBUS_BG_100014680
+    cTxn_NoOfAuthorisers = '';          ;* GLOBUS_BG_100014620
+    cTxn_RunningInBulkMode = '';        ;* GLOBUS_BG_100014883
+
+    cTxn_ParentDetails = '';*Holds the Parent application details in Bulk transaction
+
+
+    OFS$OVERRIDES = '';     
+	IF NOT(cTxn_HoldEnabled) THEN ;* Don't clear overrides while resubmitting ofs multi request if hold enabled
+    	OFS$BULK.OVERRIDES = ''  ;* To hold the Override Text,Class and Approval status of the Child transaction in a Bulk process
+  	END
+    OFS$NEW.OVERRIDES = ''
+    OFS$STORED.OVERRIDES = ''
+    OFS$WARNINGS = '';
+    OFS$NEW.WARNINGS = ''
+    OFS$STORED.WARNINGS = ''  ;* GLOBUS_BG_100014680 E
+    afterImages=''
+    OFS$SIMULATION.MODE=0
+    OFS$SIMULATION.REFERENCE=''
+    TEC$EVENT.ID = ''         ;*initialise the common
+    TEC$EVENT.HOLD.ID = ''
+    dasMode = dasReturnResults   ;* initialise das common before processing request
+
+* the TODAY variable should get re-loaded for every request other than COB processing.
+    IF NOT(RUNNING.UNDER.BATCH AND R.TSA.STATUS<TS.TSS.CURRENT.SERVICE>[1,3] ='COB') AND ID.COMPANY THEN ;* If not COB and ID.COMPANY is set
+        F.DATES=""
+        CALL OPF("F.DATES",F.DATES)     ;* open the file
+        MATREAD R.DATES FROM F.DATES,ID.COMPANY ELSE   ;*read DATE record
+        TEXT = "UNABLE TO READ DATES RECORD &":FM:ID.COMPANY
+        CALL FATAL.ERROR("OFS.BULK.MANAGER") ;* FATAL out while the Date record is nor read
+    END
+    TODAY = R.DATES(EB.DAT.TODAY)   ;* load current date
+    END
+* Some commons we need to persist in case we have to process some more requests
+* after completing the existing queue (e.g. an application request after Id errors).
+    IF NOT(persistCommons) THEN         ;* GLOBUS_BG_100014016 S
+        cTxn_CommitRequests = 0;        ;* GLOBUS_BG_100014919 S
+        cTxn_SuccessfulCommits = 0;
+        IF  RUNNING.UNDER.BATCH AND SYSTEM(47)   ELSE       ;* transaction has already been started, probably by BJC
+            cTxn_TransactionLevel = 0;  ;* GLOBUS_BG_100014919 E
+        END
+        cTxn_RequestQueue = '';
+        cTxn_BulkIdErrors = '';
+        theRequestToken = ""; ;* GLOBUS_BG_100014883
+    END   ;* GLOBUS_BG_100014016 E
+
+*--------------------------------------------------------------------------
+
+    theResponses = "";
+    failedTxn = 0;
+    theRequestType = "";
+    theApplication = "";      ;* GLOBUS_BG_100014016
+    theVersion = "";          ;* GLOBUS_BG_100014016
+    isEnquiry = ''; ;* GLOBUS_BG_100014770
+    bulkMode = '';  ;* GLOBUS_BG_100014771
+    writePresent = ''         ;* variable to indicate if some write is present in the cache
+
+* If the incoming message is encripted, we need to decrypt before processing
+*
+    IF OFS$SOURCE.REC<OFS.SRC.OFS.MESSAGE.DECRYPT> = "YES" AND theRequests # '' AND OFS$SOURCE.REC<OFS.SRC.DECRYPT.KEY> NE "" THEN          ;* There is an encrypted incooming message
+        CALL OFS.Decrypt.Message(theRequests)     ;* Call the routine that decrypts the encrypted message
+    END
+
+*Call Input Routine if any
+* Execute in-routine before adding to the queue
+
+    IF OFS$SOURCE.REC<OFS.SRC.IN.MSG.RTN> # '' THEN
+        IN.MSG.PROG = OFS$SOURCE.REC<OFS.SRC.IN.MSG.RTN>
+        CALL @IN.MSG.PROG(theRequests)
+    END
+
+* Change '</request><request>' to FMs
+    CHANGE cTxn_REQUEST_TAG_C : cTxn_REQUEST_TAG TO FM IN theRequests
+
+* Remove '<requests><request>'
+    CHANGE cTxn_REQUESTS_TAG : cTxn_REQUEST_TAG TO '' IN theRequests
+
+* Remove '</request></requests>'
+    CHANGE cTxn_REQUEST_TAG_C : cTxn_REQUESTS_TAG_C TO '' IN theRequests
+
+*Get number of requests that came in.
+    noOfRequests = DCOUNT(theRequests, FM)
+
+* Add each request to the transaction queue.
+    FOR i = 1 TO noOfRequests
+        CALL txnAdd( theRequests<i> );
+    NEXT i
+
+* Check if we have more then one request in the queue.
+* If so we have a bulk transaction so set the flag.
+    IF cTxn_NumberOfTransactions > 1 THEN
+        * Set multi transaction flag
+        cTxn_MultiRequests = 1
+    END
+    CALL EB.GET.REQUEST.TYPE( theRequests<1>, cTxn_FirstRequestType ) ;* GLOBUS_BG_100014771 S
+    IF cTxn_FirstRequestType EQ 'OFS' AND NOT(txnResubmit) THEN ;*Identify the request is not from Browser
+        OfsRequest = 1 ;*Set it as the OFS Request
+        SaveParentRequest = theRequests ;*Save the initial request
+    END
+
+* Run in bulk mode ?
+    CALL OFS.BULK.CHECK( theRequests<1>, cTxn_RunningInBulkMode )     ;* GLOBUS_BG_100014771 E, GLOBUS_BG_100014883
+
+** Validation and Simulation Modes are based on the arguments supplied
+** for the first request
+*
+    simulationMode = (FIELD(theRequests,2,1)["/",3,1] = "SIMULATE")
+    validationMode = (FIELD(theRequests,2,1)["/",3,1] = "VALIDATE")
+
+    theResponseToken = ''
+    LOCATE "BULK.TRACE" IN OFS$SOURCE.REC<OFS.SRC.ATTRIBUTES,1> SETTING TRACE THEN
+        traceId = "./OBM_":OFS$SOURCE.ID:"_":SYSTEM(101)
+        OPENSEQ traceId TO traceFile ELSE
+            CREATE traceFile ELSE ;*If the file doesn’t exits the OPENSEQ moved to CREATE phase,where it should be CREATE on file var
+            TRACE = ''
+        END
+    END
+    END ELSE
+    TRACE = ''
+    END
+*
+    SAVE.FWT = ''   ;* Clear the saved cache variables
+    MAT SAVE.FWC = ''
+    MAT SAVE.FWF = '    '     ;*  Space important four spaces
+    WRITE.CACHE.ENABLED = 0   ;* indicates whether WRITE.CACHE has been enabled here
+*
+    RETURN
+*
+*-----------------------------------------------------------------------------
+*                                                     ;* GLOBUS_BG_100014771 S
+bulkProcess:
+* Run requests in bulk mode
+
+* Call EB.TRANS to start it
+    GOSUB txnStart
+    GOSUB CHECK.WRITE.CACHE   ;* check whether WRITE.CACHE has been enabled for jobs. If not set, enable it.
+
+* Process the requests that are waiting in the queue.
+
+    TEC.KEY = RND(1000)
+    CALL TEC.START.TIMER(TEC.KEY,"OLTP")          ;* response times of OLTP
+
+    GOSUB processRequests
+
+    CALL TEC.STOP.TIMER(TEC.KEY,"OLTP",OFS$SOURCE.ID)
+
+* The commit the transaction
+    GOSUB txnEnd
+    GOSUB RESET.WRITE.CACHE   ;* reset the WRITE.CACHE variable if it has enabled here in OBM.
+* Finalise the response
+    GOSUB finalise  ;* GLOBUS_BG_100014791
+
+    RETURN
+*
+*-----------------------------------------------------------------------------
+*
+standardProcess:
+* Run requests in standard (old) mode
+
+    CALL OFS.PROCESS.MANAGER( theRequests<1>, theResponses )
+
+ 	IF OFS$BROWSER OR EB.EXTERNAL$USER.ID THEN ;* If browser/ARC-IB/ARC-MOBILE
+     	IF APPLICATION NE 'ENQUIRY.SELECT' AND cTxn_ParentDetails AND OFS$OPERATION EQ 'PROCESS' THEN ;* If not enquiry request and txn details loaded in common
+         	REQUEST.TYPE = 'APPLICATION.REQUEST' ;* To identify application request
+         	CALL EB.RECORD.USER.ACTIVITY(REQUEST.TYPE,'','','','') ;* Logs txn details
+     	END
+ 	END
+ 
+    IF NOT(RUNNING.UNDER.BATCH) THEN ;*for online sessions
+        RELEASE ;*Tidy up and locks left as no locks should be left behind
+    END
+
+    cTxn_NumberOfTransactions = 0  ;* reset the variable cTxn_NumberOfTransactions to execute the sequence of OFS Request without adding into the QUEUE.
+    RETURN
+*                                                     ;* GLOBUS_BG_100014771 E
+*-----------------------------------------------------------------------------
+*
+processRequests:
+
+    cTxn_FirstRequest = 1     ;* Set to true initially.       ;* GLOBUS_BG_100014620
+    tokenSequenceNumber = 1   ;* EN_10003651 - Need this for bulk requests
+    NEXT.TASK = ""  ;* Initialise next task variable
+
+    LOOP
+        * Get the next request available.
+        theRequest = cTxn_RequestQueue<1>
+        * Delete this request from the queue as we are just about processed it.
+        DEL cTxn_RequestQueue<1>
+    WHILE theRequest
+        theResponse = ''
+        CALL EB.GET.REQUEST.TYPE( theRequest, theRequestType )
+
+        * If we are the first iteration then get the bulk request type.
+        IF cTxn_FirstRequest THEN       ;* GLOBUS_BG_100014620
+            cTxn_FirstRequestType = theRequestType          ;* GLOBUS_BG_100014680
+        END
+        TEC$EVENT.ID = ''     ;*to be cleared in case of multiple request
+        TEC$EVENT.HOLD.ID = ''
+        * Process this request. Call to OFS.PROCESS.MANAGER
+        GOSUB processRequest
+
+        * Decide what to do based on the response.
+        IF c$iAmNeo THEN
+            theResponseToken = theRequestToken
+        END ELSE
+            GOSUB checkResponse
+        END
+
+        * Save the application and version of the first request in case we have Id errors on sub-requests
+        IF cTxn_FirstRequest THEN       ;* GLOBUS_BG_100014016 S, GLOBUS_BG_100014620
+            theApplication = APPLICATION
+            theVersion = PGM.VERSION
+            cTxn_FirstRequest = 0       ;* GLOBUS_BG_100014620
+        END         ;* GLOBUS_BG_100014016 E
+
+        * Add response to bulk-response.
+        theResponses<-1> = theResponse
+
+        IF OfsRequest AND txnResubmit AND cTxn_HoldEnabled THEN ;* When parent request via OFS is resubmitted & forced to IHLD status (definitely not a browser request)
+        	GOSUB UPDATE.BULK.OVERRIDES ;* Update all overrides into Parent record
+            cTxn_RequestQueue = '';*No need to process any other child txns further. Clear the bulk queue
+            EXIT ;* Time to get out of the loop
+        END
+
+        tokenSequenceNumber += 1        ;* EN_10003651 S E
+        GOSUB checkNextTask   ;*Check if there are any next task defined
+
+        IF NOT(cTxn_RequestQueue) THEN  ;* if we are at the end of the core message processing
+            GOSUB AddLocalMessages
+        END
+        IF (cTxn_MultiRequests AND NOT(cTxn_RequestQueue)) THEN  ; * Last Request in Bulk txn
+            GOSUB CheckBulkOverrides ;*Check whether Overrides are not yet approved in Bulk txn
+        END
+
+    REPEAT
+
+    theResponseToken = FIELD(theResponseToken,"_",1)        ;* EN_10003651 S E
+
+* Check if there are any NEXT.VERSION's defined
+    IF JOURNAL.BYPASS THEN    ;* BG_100014774 S
+        GOSUB runAnyNextVersions
+    END   ;* BG_100014774 E
+
+    RETURN
+*
+*-----------------------------------------------------------------------------
+*
+processRequest:
+*
+** Process a request.  If this is a Browser request and we have already run
+** one, then put the new token in to the request before we send it for
+** processing
+*
+
+* Save the first request token (if Browser) in case we need to rollback
+* and create a new one later
+    IF theRequestType = 'XML' AND theRequestToken = '' THEN
+        CALL OS.GET.TAG.VALUE( theRequest, C$TOKEN.TAG, theRequestToken )
+    END
+
+* EN_10003651 S
+* Before adding the current token, append a sequence number to identify multiple requests.
+* this is due to us now using one token.
+
+    IF cTxn_MultiRequests AND theResponseToken THEN
+        * take off current sequence number and add new one
+        theResponseToken = FIELD(theResponseToken, "_",1)
+        theResponseToken = theResponseToken :"_":tokenSequenceNumber
+    END
+* EN_10003651 E
+
+* Add the current token to the this request
+    IF theRequestType = 'XML' AND theResponseToken THEN
+        CALL OS.SET.TAG.VALUE( theRequest, C$TOKEN.TAG, theResponseToken )
+    END
+
+* Only change syntax and source type if we are a bulk transaction.
+    IF cTxn_MultiRequests THEN          ;* GLOBUS_BG_100014016 S
+        * Set the syntax type for this request. 'XML' or 'OFS'
+        OFS$SOURCE.REC<OFS.SRC.SYNTAX.TYPE> = theRequestType;
+
+        * For OFS message set the source type
+        IF theRequestType = "OFS" THEN
+            OFS$SOURCE.REC<OFS.SRC.SOURCE.TYPE> = "GLOBUS"
+        END
+    END   ;* GLOBUS_BG_100014016 E
+
+* Call OFS
+    IF TRACE THEN
+        WRITESEQ "REQUEST>":theRequest TO traceFile ELSE NULL
+        WRITESEQ "APPLICATION>":APPLICATION TO traceFile ELSE NULL
+    END
+
+    CALL OFS.PROCESS.MANAGER(theRequest, theResponse)
+
+    IF TRACE THEN
+        WRITESEQ "RESPONSE>":theResponse TO traceFile ELSE NULL
+        WRITESEQ "APPLICATION>":APPLICATION TO traceFile ELSE NULL
+    END
+
+    RETURN
+*
+*-----------------------------------------------------------------------------
+*
+finalise:
+*
+** Add end tags for multiple responses and update tokens so that the final
+** valid token is on the responses
+*
+* Finalise the message differently depending on syntax type.
+    IF cTxn_FirstRequestType = "OFS" THEN         ;* GLOBUS_BG_100014680
+        GOSUB finaliseOfsMessage
+    END ELSE
+        GOSUB finaliseXmlMessage
+    END
+
+* Run any NEXT.VERSIONs defined for the application
+    GOSUB runAnyNextVersions  ;* BG_100014774 S/E
+*
+** Reset the number of transactions count on the way out as OFS.CALL.BULK.MAAGER
+** gets a problem
+*
+    cTxn_NumberOfTransactions = 0
+    cTxn_MultiRequests = ""
+
+    RETURN
+*
+*-----------------------------------------------------------------------------
+*
+finaliseOfsMessage:
+
+* Are we a bulk response.
+    IF cTxn_MultiRequests THEN
+
+        * Add '<requests><request>'
+        theResponses = cTxn_REQUESTS_TAG : cTxn_REQUEST_TAG : theResponses
+
+        * Change FM's to'</request><request>'
+        CHANGE FM TO cTxn_REQUEST_TAG_C : cTxn_REQUEST_TAG IN theResponses
+
+        * Add '</request></requests>'
+        theResponses := cTxn_REQUEST_TAG_C  : cTxn_REQUESTS_TAG_C
+
+    END
+
+* Do nothing for a single OFS response.
+
+    RETURN
+*
+*-----------------------------------------------------------------------------
+*
+finaliseXmlMessage:
+
+    errorNeoXml = ''
+    myResponse = "";
+    IF failedTxn THEN         ;* Txn failed so set the old token, and tag up all the responses
+        theRequestToken = FIELD(theRequestToken,":",1)      ;* remove sequence number otherwise it gets sent back! EN_10003651 S
+        theResponseToken = theRequestToken        ;* set back old token on txn failed        EN_10003651 E
+    END
+    IF cTxn_MultiRequests THEN
+        * If there were Id errors then display them against the main application.
+        IF ( cTxn_BulkIdErrors ) THEN   ;* GLOBUS_BG_100014016 S
+
+            GOSUB processBulkIdErrors
+
+        END ELSE    ;* GLOBUS_BG_100014016 E
+
+            IF ( cTxn_SuccessfulCommits > 0 AND cTxn_SuccessfulCommits >= cTxn_CommitRequests ) AND NOT(cTxn_isBulkTxnFailure) THEN         ;*cTxn_SuccessfulCommits may increamented more than one time for some Application,So it could have tha value more than cTxn_CommitRequests.
+                * All successful, so just return the first Txn Complete message
+                theResponse = theResponses<1>
+                CALL OS.GET.TAG.VALUE( theResponse, C$RESP.XML.TAG, myResponse )
+
+                * All successful, so add the last valid response token in to the success response
+                IF theResponseToken THEN          ;* GLOBUS_BG_100014016 S
+                    CALL OS.SET.TAG.VALUE( myResponse, C$TOKEN.TAG, theResponseToken )
+                END ;* GLOBUS_BG_100014016 E
+
+                IF c$iAmNeo THEN        ;* EN_10004348/S
+                    theResponses = cNeo_RESPONSES_TAG : myResponse : cNeo_RESPONSES_TAG_C          ;* Tags are differennt for Neo
+                END ELSE
+                    theResponses = myResponse
+                END ;* EN_10004348/E
+
+            END ELSE
+                * There was some sort of a failure.
+                * Go through each of the responses.
+
+                LOOP
+                    theResponse = theResponses<1>
+                    DEL theResponses<1>
+                WHILE theResponse
+                    browserXml = ''
+                    myResponse = ''
+                    neoError = ''
+                    * Check if this response is a browser xml response. Not OFS.
+                    CALL OS.GET.TAG.VALUE( theResponse, C$SESSION.RESPONSE.TAG, browserXml )
+                    * Only do this for browser.
+
+                    IF browserXml OR c$iAmNeo THEN
+                        * Browser response
+                        IF failedTxn THEN
+                            * Get the failed xml.
+                            CALL OS.GET.TAG.VALUE( theResponse, C$FAIL.XML.TAG, myResponse )
+                            IF myResponse = '' THEN
+                                * we did not get any errors from OFS$STATUS so...
+                                * try to get any errors generated from contract.bulkResponse
+                                CALL OS.GET.TAG.VALUE( theResponse, '<neoBulkOfsError>', neoError )
+                            END
+                            CALL OS.GET.TAG.VALUE(myResponse, C$PROCESS.NAME.TAG,PW.ACTIVITY.ID)    ;* Get the tag value of <pwprocessid>
+                            IF PW.ACTIVITY.ID = '' AND PW$ACTIVITY.TXN.ID THEN  ;* If <pwprocessid> does not have value.
+                                RESP = myResponse ;* Get the response
+                                CALL OS.SET.TAG.VALUE( RESP, C$PROCESS.NAME.TAG,PW$ACTIVITY.TXN.ID) ;* Set the value of <pwprocessid> from the common PW$ACTIVITY.TXN.ID
+                                myResponse = RESP ;* Replace the value of response after setting <pwprocessid>
+                            END
+                            IF neoError THEN
+                                errorNeoXml := neoError
+                            END
+                        END ELSE
+                            * Get the successful xml.
+                            CALL OS.GET.TAG.VALUE( theResponse, C$RESP.XML.TAG, myResponse )
+                        END
+
+                        * Update the token value as the transaction could have been rolled back
+                        * so we need to get the previous token.
+                        IF theResponseToken THEN
+                            CALL OS.SET.TAG.VALUE( myResponse, C$TOKEN.TAG, theResponseToken )
+                        END
+                        *
+                        theResponse = myResponse
+                    END
+
+                    * Only tag up a response if there is something in it.
+                    IF theResponse THEN
+                        IF c$iAmNeo THEN          ;* No responses tags required for neo
+                            myResponses := theResponse
+                        END ELSE
+                            myResponses := cTxn_RESPONSE_TAG : theResponse : cTxn_RESPONSE_TAG_C
+                        END
+                    END
+
+                REPEAT
+                IF c$iAmNeo THEN
+                    IF OFS$OPERATION NE 'VALIDATE' THEN
+                        CALL Contract.getOverridesAndWarnings(OVERRIDE.XML)
+                        * manually add in overrides here for bulk because they can also generated by ofs messages
+                        * AFTER going through each contract in NEO
+                        start = INDEX(myResponses,"</contract-model>",1)
+                        myResponses = myResponses[1,start + 16] : OVERRIDE.XML : errorNeoXml : myResponses[start + 17,LEN(myResponses)]
+                    END
+                    myResponses = cNeo_RESPONSES_TAG : myResponses : cNeo_RESPONSES_TAG_C
+                END ELSE
+                    myResponses = cTxn_RESPONSES_TAG : myResponses : cTxn_RESPONSES_TAG_C
+                END
+
+                theResponses = myResponses
+            END
+        END
+
+    END ELSE
+        * Single browser response so update the token in case the transaction rolled back.
+        CALL OS.SET.TAG.VALUE( theResponses, C$TOKEN.TAG, theResponseToken )
+    END
+
+    RETURN
+*
+*-----------------------------------------------------------------------------
+*
+txnStart:
+* todo handle returnMsg
+
+    BEGIN CASE
+
+        CASE isEnquiry  ;* GLOBUS_BG_100014770
+            * Don't use txns for enquiries
+
+        CASE OTHERWISE
+
+            IF simulationMode THEN
+                ASSIGN 7 TO SYSTEM(1039)    ;* Tell system to store images
+            END ELSE
+                ASSIGN 0 TO SYSTEM(1039)
+            END
+
+            returnMsg = ''
+            CALL EB.TRANS('START', returnMsg)
+
+    END CASE
+
+    RETURN
+*
+*-----------------------------------------------------------------------------
+*
+txnEnd:
+* todo handle returnMsg
+
+    returnMsg = ''
+    failedTxn = 0
+    requestCommitted = 0
+
+    BEGIN CASE
+
+            * Single Enquiry requests are not in a transaction
+        CASE isEnquiry
+            * Ignore it
+
+            * Validation mode or bulk transaction failed at some point, so rollback
+        CASE OFS$OPERATION="VALIDATE" OR cTxn_isBulkTxnFailure  ;*if validation is performed don't update anything in disk
+            CALL EB.TRANS("ABORT", returnMsg)
+            failedTxn = 1
+
+            * No count is equal but no update so clear the txn
+        CASE cTxn_SuccessfulCommits = cTxn_CommitRequests AND NOT(cTxn_SuccessfulCommits) AND cTxn_FirstRequestType = "OFS"
+            CALL EB.TRANS("ABORT", returnMsg)
+            failedTxn = 1
+
+        CASE cTxn_SuccessfulCommits >= cTxn_CommitRequests AND OFS$SIMULATION.MODE
+            * A successful simulation request. We are not bothered about simulation that failed.
+            * SYSTEM(1039) will contain the after images in the following format. So take that image and rollback the transaction.
+            * <1,x> = File ;*The physical file name that was updated
+            * <2,x,y> = Operation for record in file WRITE or DELETE
+            * <3,x,y> = Record Ids for the file ;*The keys in the file that was affected.
+            * <4,x,y> = after images - lowered thrice ;*The images updated.
+            *
+            afterImages = SYSTEM(1039)      ;*Take the after images
+            *
+            CALL EB.TRANS("ABORT", returnMsg)         ;*Rollback am not interested in any simulation upadates
+            ASSIGN 0 TO SYSTEM(1039)        ;* Switch off image store as it's a performance overhead
+            *
+
+            CALL EB.TRANS("START", returnMsg)
+            CALL LOAD.SIMULATION.UPDATES(afterImages) ;* store the images
+            CALL EB.TRANS("END", returnMsg)
+            requestCommitted = 1  ;* the simulation was a success
+
+            * All requests successful and there have been some commits           ;* GLOBUS_BG_100014883 S
+        CASE cTxn_SuccessfulCommits > cTxn_CommitRequests
+            GOSUB checkPendingUpdates       ;* check if there are any updates pending to be written to the disk
+            CALL EB.TRANS('END', returnMsg)
+            requestCommitted = 1  ;* GLOBUS_BG_100014883 E
+
+            * All requests successful and there have been some commits
+        CASE cTxn_SuccessfulCommits = cTxn_CommitRequests
+            GOSUB checkPendingUpdates       ;* check if there are any updates pending to be written to the disk
+            CALL EB.TRANS('END', returnMsg)
+            requestCommitted = 1
+
+            * Transaction or lock failure, so rollback
+        CASE NOT(OFS$SIMULATION.MODE)       ;* (simulationMode variable replaced with OFS$SIMULATION.MODE)
+            CALL EB.TRANS("ABORT", returnMsg)
+            failedTxn = 1
+
+            * In Simulation Mode,if there are some requests that failed
+        CASE OTHERWISE
+            CALL EB.TRANS("ABORT", returnMsg)
+            ASSIGN 0 TO SYSTEM(1039)        ;* Switch off image store as it's a performance overhead
+            failedTxn = 1
+    END CASE
+*
+    IF tvMode THEN    ;*  if tvMode
+        IF requestCommitted ELSE    ;* if failed transaction
+            tvRecordSuccess = ''   ;* clear the tvRecordSuccess common variable
+        END
+    END
+*
+  	IF requestCommitted AND (OFS$BROWSER OR EB.EXTERNAL$USER.ID) THEN ;* If successful commit and request via browser/ARC-IB/ARC-MOBILE
+    	IF cTxn_ParentDetails<1> AND APPLICATION NE 'ENQUIRY.SELECT' AND OFS$OPERATION EQ 'PROCESS' THEN ;* If not enquiry request
+           REQUEST.TYPE = 'APPLICATION.REQUEST' ;*To identify application request
+           CALL EB.RECORD.USER.ACTIVITY(REQUEST.TYPE,'','','','') ;* Logs txn details 
+      	END
+  	END
+
+* The clearing of PW$ACTIVITY.TXN.ID in JUJ is restricted for multi request and cleared here with below conditions.
+
+	IF requestCommitted AND NOT(PW$FOLLOW.ON.ACT) THEN ;* The request is committed successfuly and there is no follow on activity
+		PW$ACTIVITY.TXN.ID = '' ;* clear it
+	END
+	
+* If the transaction has failed with WRITE.CACHE enabled, clear the cache variables
+* Otherwise the records are flushed into the disk from the cache in BATCH.JOB.CONTROL
+* even after the transaction abort here.
+*
+    IF failedTxn AND WRITE.CACHE THEN   ;*  WRITE.CACHE and transaction has failed
+        CALL CLEAR.CACHE      ;* clear the cache
+    END
+
+
+    IF NOT(RUNNING.UNDER.BATCH) THEN
+        RELEASE     ;*Tidy up any locks left as no locks should be left behind
+    END
+
+    RETURN
+*
+*-----------------------------------------------------------------------------
+checkResponse:
+*
+** Sort out tokens
+*
+
+* Get the response token - we need the last one to add to Browser bulk responses
+    GOSUB getResponseToken
+
+    RETURN
+*
+*-----------------------------------------------------------------------------
+getResponseToken:
+*
+** Extracts the token from the response (for Browser requests only)
+** We want the last one for a bulk Browser responses
+*
+    IF theRequestType = 'XML' THEN
+        CALL OS.GET.TAG.VALUE( theResponse, C$TOKEN.TAG, theResponseToken )
+    END
+
+    RETURN
+*
+*-----------------------------------------------------------------------------
+processBulkIdErrors:
+*                                                     ;* GLOBUS_BG_100014016 S
+** If there were Id errors then display them against the main application but re-running the application
+** with the common cTxn_BulkIdErrors set.
+** OS.NEW.DEAL will pick up these errors and build the application screen XML.
+** The current set of responses can be thrown away as they are not needed.
+
+    theCommand = theApplication : theVersion
+    GOSUB processNewCommand
+
+    RETURN
+
+*
+*-----------------------------------------------------------------------------
+processNewCommand:
+*
+** Add a new command to the queue ensuring the previous ones are discarded
+
+    messageSyntax = "XML"
+    processType = "APPEND"
+    theTitle = ""
+
+* Add the application call to the queue
+    CALL OFS.BULK.QUEUE.MANAGER( messageSyntax, processType, theCommand, theTitle )
+
+* Make sure the new request on the qeue has the new token in it
+    CALL OS.SET.TAG.VALUE( cTxn_RequestQueue, C$TOKEN.TAG, theResponseToken )
+
+* Delete the old requests so they are not re-added to the queue
+    theRequests = ""
+
+* Get the next request available so that cTxn_NoOfTransactions gets incremented correctly
+    theRequests = cTxn_RequestQueue<1>
+
+* Delete this request from the queue as we are just about processed it.
+    DEL cTxn_RequestQueue<1>
+
+* Persist some of the commons for this next application request
+    IF JOURNAL.BYPASS OR ( cTxn_BulkIdErrors ) THEN         ;* Persist commons when either JOURNAL.BYPASS or cTxn_BulkIdErrors is set
+        persistCommons = 1
+    END
+
+* Run the application
+    GOSUB mainProcess
+
+    RETURN          ;* GLOBUS_BG_100014016 E
+
+*
+*-----------------------------------------------------------------------------
+runAnyNextVersions:
+*
+* Check for and run any NEXT.VERSION defined for the application or set in EB.SET.NEXT.TASK
+* This gosub created for BG_100014774
+
+* If a next command has been specified (e.g. use of NEXT.VERSION), then add
+* the new command to the transaction queue ensuring that the session commons
+* are persisted as they may be needed by this new request.
+* Next command will only be set in a non-bulk request environment, as AA does
+* not allow this setting on VERSION.
+
+    OFS$NEXT.COMMAND = NEXT.TASK        ;* Set the value from variable
+    IF OFS$NEXT.COMMAND THEN  ;* We must run a new application
+        OFS$PREVIOUS.APP.VERSION = APPLICATION:PGM.VERSION  ;* Need to print deal for previous application.
+        IF (R.VERSION(EB.VER.D.SLIP.TRIGGER) = "OL") AND (OFS$PRINTER.LOCATION = "LOCAL") THEN      ;* GLOBUS_BG_100013395 S
+            OFS$DEAL.SLIP.PRINTING = "1"          ;* We need to remember that we had a deal slip to print
+        END         ;* GLOBUS_BG_100013395 E
+
+        * Build the XML for the new command and add it to the transaction queue
+        cTxn_PersistSessionCommons = 1
+        theCommand = OFS$NEXT.COMMAND
+        IF tvMode EQ "CTFR" AND OFS$BROWSER THEN
+            IF ID.NEW THEN ;* For browser transaction we need to get the common variable values from the locking file
+                CALL TV.GET.CORE.UPDATES("WRITE.FIELD.DETAILS",'') ;*  get the common variable values tvFieldCheck and tvSplField Check values
+            END
+
+            CALL TV.CHECK.RECORD.SUCCESS(tvRecordStatus)
+            IF APPLICATION EQ 'ENQUIRY.SELECT' THEN
+                tvTransStartTime = 'dummy'
+                tvRecordStatus = 'true'
+            END
+            IF (tvRecordStatus = 'true') THEN     ;* to indicate, JOURNAL.UPDATE.JBASE is triggered
+                CALL TV.TRANS.STORE.PROCESS       ;* store the record .
+                CALL TV.USER.INDEX.UPDATE('PROCESSED',ORD.RECORD.ID)  ;* to store user details
+                CALL TV.TRANS.COMMON.RESET        ;* reset the common variables define in I_TV.COMMON
+            END
+        END
+        GOSUB processNewCommand
+
+        * Clear the OFS$NEXT.COMMAND so it doesn't get run again in the finalise
+        OFS$NEXT.COMMAND = ""
+    END
+*
+    RETURN
+*
+*-----------------------------------------------------------------------------
+callOutRoutine:
+*
+    IF OFS$SOURCE.REC<OFS.SRC.OUT.MSG.RTN> # '' THEN
+        OUT.MSG.PROG = OFS$SOURCE.REC<OFS.SRC.OUT.MSG.RTN>
+        CALL @OUT.MSG.PROG(theResponses)
+    END
+
+    RETURN
+*-----------------------------------------------------------------------------
+
+*** <region name= checkNextTask>
+checkNextTask:
+*** <desc>Check if there are any next task defined  </desc>
+*
+* Whenever OFS$NEXT.COMMAND is set,it is not picked until all the multiple records are processed for applications
+* like AA.ARRANGEMENT.ACTIVITY. Variable is lost when next record is picked.
+* To solve this problem,OFS$NEXT.COMMAND value need to be stored and retrieved while running next versions
+
+    IF OFS$NEXT.COMMAND AND tvMode NE 'CR' THEN   ;*Don't invoke the Next command during TV-Replay, Since OFS doesn't support Next Version But it might be captured in the log
+        NEXT.TASK = OFS$NEXT.COMMAND    ;* Store it in a  variable
+    END
+
+    RETURN
+*** </region>
+*-------------------------------------------------------------------------------
+*** <region name = clearPwCommon>
+clearPwCommon:
+* clear the PW common variables
+
+    PW$FOLLOW.ON.ACT = ''     ;* common variable that is set when there is a follow on activity
+
+    IF NOT(RUNNING.UNDER.BATCH) THEN    ;*dont reset during service
+        PW$ACTIVITY.TXN.ID = ''         ;* common variable that denotes the transaction ref id for an activity
+    END
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+****<region name = initialiseOnce>
+initialiseOnce:
+
+    persistCommons = ''       ;* Persistence of transaction commons (OFS.BULK.MANAGER)
+    cTxn_PersistSessionCommons = ''     ;* Persistence of session commons (OFS.SESSION.MANAGER)
+    OFS.SOURCE.ID.BACKUP = OFS$SOURCE.ID          ;*save the ofs source id and record
+    OFS.SOURCE.REC.BACKUP = OFS$SOURCE.REC
+    CLIENT.IP = ''  ;* initialise to hold the response of CLIENT.IP
+    TSS$CLIENTIP = ''         ;* initialise to hold the IP address -> client IP addess
+    TSS$HOST.NAME = ''        ;* initialise to hold the HOSTNAME -> client MACHINE NAME
+    TSS$CHANNEL = '' ;* intialise to hold the Channel supplied in XML message
+    IF TSS$INIT.CALL EQ 'TSS' THEN      ;* if Request come from tSS or JCA
+        CALL EB.GET.CLIENT.IP(theRequests,CLIENT.IP)        ;* to pass request to get the client ip and hostname
+        IF CLIENT.IP THEN     ;* if data present in CLIENT.IP then parse it
+            TSS$CLIENTIP = CLIENT.IP<1> ;* store CLIENT.IP in common varibale
+            TSS$HOST.NAME = CLIENT.IP<2>          ;* store HOST.NAME in common variable
+            TSS$CHANNEL = CLIENT.IP<3>  ;* store CHANNEL in common variable
+        END
+    END
+    GOSUB SEAT.ON
+
+    OFS$LOCAL.QUEUE.PROCESS = ''        ;* we might set this as soon as we start processing the local messages
+    CALL ofs.initLocalRequest ;* initialise the local txn queue
+    txnResubmit = 0       ;*Indicate the message already resubmitted
+    OfsRequest = 0        ;* Flag to indentify OFS request
+    cTxn_OverrideUnApproved = 0;*flag will be set if any of the Override doesn't approved in a bulk transaction
+    cTxn_HoldEnabled = 0;*flag will be set if any of the child transaction put on HOLD during bulk transaction
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+****<region name = SEAT.ON>
+SEAT.ON:
+*Turn on the SEAT - extract the SEAT id from the message
+
+    SEAT.DET = ''
+    REQUEST= theRequests      ;* get the incoming request
+
+    GOSUB TV.XML.ON ;* tvXmlMode is set then switchon tvXml process
+    CALL SEAT.FORMAT.RESPONSE(REQUEST,'',SEAT.DET)
+
+    IF SEAT.DET<8> THEN  	;*If there is error in request then no need to continue
+        RETURN
+    END
+
+    CALL T.SEAT('ON','')      ;* Turn it on (T.SEAT will decide if the SPF
+    theRequests = REQUEST
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+****<region name = SEAT.OFF>
+SEAT.OFF:
+* Turn off the SEAT
+* application,version/function/Process/SeatID/SeatScriptID,user/ID/company
+
+
+    RESP = theResponses       ;* get the response
+    GOSUB TV.XML.OFF ;* Invoke the response processing for TV XML
+    CALL SEAT.FORMAT.RESPONSE(REQUEST,RESP,SEAT.DET)        ;* To update SEAT.DET from RESPONSE
+    CALL T.SEAT('OFF',SEAT.DET)         ;* Stop SEAT and record results
+
+    RETURN
+*-----------------------------------------------------------------------------
+****<region name = TV.XML.ON>
+TV.XML.ON:
+*Turn on the TV.XML.PROCSS - extract the REQUEST from the xml message
+
+    isTvXmlRequest = 0          ;* identify whether the request is a TV XML request
+
+    IF tvXmlMode  AND theRequests[1,14] = 'TV.XML.REQUEST' THEN        ;* do it only when TV XML is installed
+        isTvXmlRequest = 1      ;* TV xml request
+        CALL TV.Xml.Analyzer('ON',REQUEST,'')        ;* Form the array from the XML Request
+        theRequests = REQUEST ;* Assign the request back
+    END
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+****<region name = TV.XML.OFF>
+TV.XML.OFF:
+* Build the tv xml response
+
+    IF isTvXmlRequest THEN      ;* do it only when for xml request
+        CALL TV.Xml.Analyzer('PROCESS',RESP,requestCommitted)  ;*Validate the test condition for TV XML request.
+        CALL TV.Xml.Analyzer('OFF',RESP,requestCommitted)      ;*Build the response for TV XML Request.
+        theResponses = RESP ;*Assign the response value
+    END
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+****<region name = SEAT.OFF>
+resetAtEnd:
+****<region name =resetAtEnd>
+
+* Don't clear the cache if WRITE.CACHE is set as the records would be flushed into the disk
+* by BJC.
+
+    IF NOT(WRITE.CACHE) THEN  ;* if WRITE.CACHE is not set
+        CALL CLEAR.CACHE      ;* Clear all the transaction cache before calling SEAT OFF
+    END
+
+    GOSUB SEAT.OFF  ;* To close SEAT operations
+
+    IF NOT(WRITE.CACHE) THEN  ;* if WRITE.CACHE is not set
+        CALL CLEAR.CACHE      ;* Clear all the transaction cache before returning back finally
+    END
+
+    OFS$SOURCE.ID = OFS.SOURCE.ID.BACKUP          ;*restore the source id and record
+    OFS$SOURCE.REC = OFS.SOURCE.REC.BACKUP
+*
+    OFS$PARENT.ID = '' ; * Clear out parent id information
+    OFS$LOCAL.QUEUE.PROCESS = ''      ; *  Clear out the local queue process flag
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+checkPendingUpdates:
+* check if there are any updates pending to be written to the disk
+*
+* When an online AA request is processed in such a way that the first request alone calls JOURNAL.UPDATE.JBASE
+* with the function I and the rest of the requests has S function and does not call JOURNL.UPDATE.JBASE ,
+* the records are not flushed into the disk from the cache as we flush the records into disk
+* in JUC only for the last request.
+* So ,now flush the pending updates into the disk for a successful transaction by calling JUJ.
+
+* For COB processing ,BATCH.JOB.CONTROL would anyhow flush the records into the disk if anything is present.
+*
+* When JUJ is called, the cTxn_SuccessfulCommits would be incremented.When any next version is attached with
+* JOURNAL.BYPASS set ,the next version would run within the same transaction boundary.So decrement cTxn_SuccessfulCommits.
+* AA doesnt't allow the next version to be used.But there may be a future enhancement???
+*
+* WRITE.CACHE has been enabled here in OBM for those jobs for which it has not been set already.So,the records has to
+* flushed here in OBM for these jobs by calling JOURNAL.UPDATE.JBASE.
+    IF WRITE.CACHE.ENABLED THEN         ;* write cache enabled here in OBM
+        RUNNING.UNDER.BATCH = 0         ;* set RUB to 0 so JOURNAL.UPDATE.JBASE would flush the records.
+    END
+
+    IF NOT(RUNNING.UNDER.BATCH) THEN   ;* online request;
+        IF cTxn_MultiRequests OR OFS$OGM.MAINTAIN.CACHE OR WRITE.CACHE.ENABLED THEN ;*  multi request or OGM maintain cache or WRITE.CAHCE enablled here in OBM.
+            CALL CHECK.CACHE.WRITE(writePresent)      ;* check if some WRITE is present
+            IF cTxn_SuccessfulCommits AND writePresent THEN     ;* with a sucessful commit and if some WRITE is present in the transaction cache to be flushed
+                CALL JOURNAL.UPDATE(ID.NEW) ;* flush it into the disk
+                IF OFS$OPERATION = 'PROCESS' THEN     ;* incase if there any next versions attached
+                    cTxn_SuccessfulCommits -= 1       ;* decrement it to be on the safer side
+                END
+            END
+        END
+    END
+
+    IF WRITE.CACHE.ENABLED THEN         ;* write cache enabled here in OBM
+        RUNNING.UNDER.BATCH = 1         ;* reset RUB
+    END
+
+*
+    RETURN
+*-----------------------------------------------------------------------------
+*** <region name= ReportCacheDetails>
+ReportCacheDetails:
+*** <desc>Inform Tec to analyse Cache size,Miss and Hit  </desc>
+
+    CACHE.KEY = C$T24.SESSION.NO        ;* Tec Key
+    CACHE.DETAIL = "SelectCache"        ;* Details of bucket SelectCache
+    CALL TEC.RECORD.ACTIVITY("CACHE.STATS",CACHE.KEY,CACHE.DETAIL,1)  ;* Analyse Cache details of Select Cache
+
+
+    CACHE.KEY = C$T24.SESSION.NO        ;* Tec Key
+    CACHE.DETAIL = "StaticCache"        ;* Details of bucket StaticCache
+    CALL TEC.RECORD.ACTIVITY("CACHE.STATS",CACHE.KEY,CACHE.DETAIL,1)  ;* Analyse Cache details of Static Cache
+
+    CACHE.KEY = C$T24.SESSION.NO        ;* Tec Key
+    CACHE.DETAIL = "CacheMiss"          ;* CacheMiss details
+    CALL TEC.RECORD.ACTIVITY("CACHE.MISS",CACHE.KEY,CACHE.DETAIL,CACHE.STATS<1>)          ;* Analyse Cache Miss
+
+
+    CACHE.KEY = C$T24.SESSION.NO        ;* Tec Key
+    CACHE.DETAIL = "CacheHit" ;* CacheHit details
+    CALL TEC.RECORD.ACTIVITY("CACHE.HIT",CACHE.KEY,CACHE.DETAIL,CACHE.STATS<3>) ;* Analyse Cache Hit
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= AddLocalMessages>
+AddLocalMessages:
+*** <desc>AddLocalMessages</desc>
+    Exists =''      ;* initialise here
+    CALL ofs.localRequestExists(Exists) ;* will get back whether the local queue is empty or not
+
+    IF NOT(Exists) THEN       ;* if no messages pending in the local Queue then exit here-itself
+        RETURN
+    END
+
+    addLocalMsg = ''          ;* flag to determine whether we need to add local messages to core queue
+
+    IF NOT(OFS$LOCAL.QUEUE.PROCESS) THEN          ;* if we are going to add messages to the Core queue(from Local) for the first time alone
+
+        BEGIN CASE
+                * Enquiry request
+            CASE isEnquiry
+                addLocalMsg = ''
+                * Ignore it
+                * bulk transaction failed at some point, so rollback
+            CASE cTxn_isBulkTxnFailure      ;*if validation is performed don't update anything in disk
+                addLocalMsg = ''
+                * No count is equal but no update so clear the txn
+            CASE cTxn_SuccessfulCommits = cTxn_CommitRequests AND NOT(cTxn_SuccessfulCommits) AND cTxn_FirstRequestType = "OFS"
+                addLocalMsg = ''
+            CASE cTxn_SuccessfulCommits >= cTxn_CommitRequests AND OFS$SIMULATION.MODE
+                addLocalMsg = 1   ;* the simulation was a success
+                * All requests successful and there have been some commits
+            CASE cTxn_SuccessfulCommits > cTxn_CommitRequests
+                addLocalMsg = 1
+                * All requests successful and there have been some commits
+            CASE cTxn_SuccessfulCommits = cTxn_CommitRequests
+                addLocalMsg = 1   ;* flag as succesful txn
+                * Transaction or lock failure, so rollback
+            CASE NOT(OFS$SIMULATION.MODE)   ;* if not Simulation mode but still here then flag failure
+                addLocalMsg = ''
+            CASE OTHERWISE        ;* if not met any of the conditions before
+                addLocalMsg = ''
+        END CASE
+    END ELSE
+        CALL ofs.isTxnSuccessful(addLocalMsg)     ;* if we have already added local messages and doing it again then check for lesser conditions
+    END
+
+    IF addLocalMsg THEN       ;* if there are no errors so far then
+        OFS$LOCAL.QUEUE.PROCESS = 1 ; * Set the local queue process flag
+        CALL ofs.incorporateLocalRequest          ;* add the local messages to the Core queue
+    END
+*
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= CHECK.WRITE.CACHE>
+CHECK.WRITE.CACHE:
+*** <desc> Enable WRITE.CACHE for all jobs processed via OFS.BULK.MANAGER in the bulk mode if it has not been already set. </desc>
+* This would help the jobs to use WRITE CACHE and reduce I/O.(AA jobs -AA.SERVICE.PROCESS)
+
+    IF RUNNING.UNDER.BATCH AND NOT(WRITE.CACHE) THEN        ;* job without WRITE.CACHE enabled
+        SAVE.CACHE.OFF = CACHE.OFF      ;* save the CACHE.OFF
+        CACHE.OFF = 0         ;* turn the cache on
+        WRITE.CACHE =1        ;* turn on the WRITE.CACHE as well.
+        WRITE.CACHE.ENABLED = 1         ;* write cache has been enabled here in OBM
+    END
+
+    RETURN
+
+*** </region>
+
+*** <region name= RESET.WRITE.CACHE>
+RESET.WRITE.CACHE:
+*** <desc> Reset write cache if it has been set here in OBM. </desc>
+    IF WRITE.CACHE.ENABLED THEN         ;* WRITE.CACHE enabled
+        CACHE.OFF  = SAVE.CACHE.OFF     ;* restore the CACHE.OFF variable
+        WRITE.CACHE = 0       ;* reset WRITE.CACHE
+    END
+
+    RETURN
+
+*** </region>
+*** <region name= CheckBulkOverrides>
+CheckBulkOverrides:
+*** <desc>Check if any of the Override doesn't approved in a Bulk transaction </desc>
+
+    BEGIN CASE
+        CASE OfsRequest AND txnResubmit ; * OFS request is successfully resubmitted.  Just update all overrides in parent & get out
+            GOSUB UPDATE.BULK.OVERRIDES ; * Update all overrides into Parent record
+
+        CASE OfsRequest AND cTxn_HoldEnabled EQ '2' ; * Don't resubmit OFS request during errors, when GTSCONTROL is set to 2
+            NULL ; * Nothing more to process
+
+        CASE OfsRequest AND (cTxn_OverrideUnApproved OR cTxn_HoldEnabled)  ; * Need to resubmit OFS txn when there are Unapproved overrides or when GTS.CONTROL is set
+            GOSUB OFS.BULK.RESUBMISSION ; *Resubmit parent OFS request
+            txnResubmit = 1  ; * process to be resubmitted
+
+        CASE OTHERWISE   ; * All other successful bulk requests.  Update all overrides in parent.
+            GOSUB UPDATE.BULK.OVERRIDES ; * Update all overrides into Parent record
+
+    END CASE
+    RETURN
+*** </region>
+
+
+*-----------------------------------------------------------------------------
+
+*** <region name= UPDATE.BULK.OVERRIDES>
+UPDATE.BULK.OVERRIDES:
+*** <desc> Update all overrides into Parent record so that the Overrides Approval would be handled at parent level without checking the Child transaction </desc>
+    IF OFS$BULK.OVERRIDES AND cTxn_ParentDetails<3> THEN ;*When bulk overrides and Parent file name availabe for update
+        fnParent = cTxn_ParentDetails<3> ;*Parent Application name
+        fParent = '' ;*File path
+        parentId = cTxn_ParentDetails<2> ;*Parent record id
+        CALL OPF(fnParent,fParent) ;*Opent the file
+        CALL F.READ(fnParent,parentId,ParentRec,fParent,Err);*Read the parent record
+        IF NOT(Err) THEN ;*Record present
+            OverridePos = cTxn_ParentDetails<4> ;*Override field Position
+            ParentRec<OverridePos> = OFS$BULK.OVERRIDES ;*Update the Child Override details with approval status
+            CALL F.WRITE(fnParent,parentId,ParentRec);*Write the record
+        END
+    END
+    RETURN
+*** </region>
+
+
+*-----------------------------------------------------------------------------
+
+*** <region name= OFS.BULK.RESUBMISSION>
+OFS.BULK.RESUBMISSION:
+*** <desc> resubmit OFS txn when OVERRIDE.CLASS/DISPO not yet approved </desc>
+    Save.cTxn_TransactionLevel = cTxn_TransactionLevel ;*Save the transaction management level for the ofs message passed through service
+    CALL LOG.WRITE('','','',2) ;*Clear the previous log write updates
+    CALL CLEAR.CACHE ;*Clear the previous cache
+    CALL EB.TRANS("ABORT", returnMsg) ;*Abort the transaction
+    theResponses = '' ;*Clear the previous response
+    theRequest = SaveParentRequest        ;*Restore the Parent Request
+    saveHoldMsg = cTxn_ParentDetails<6>;*Hold Message should be saved before clearing cTxn_ParentDetails
+    GOSUB init        ;*Initialize bulk commons
+    OFS$PARENT.ID = '' ; * Clear out parent id information
+    IF cTxn_HoldEnabled THEN ;*Holding the transaction has to take preference
+        cTxn_ParentDetails<6> = saveHoldMsg ;*Re-Assign the Hold message
+        cTxn_OverrideUnApproved = 0
+    END
+    CALL EB.TRANS("START",returnMsg) ;*Start the transaction Management
+    IF RUNNING.UNDER.BATCH THEN;*During service/COB
+        cTxn_TransactionLevel = Save.cTxn_TransactionLevel ;*Restore the txn mgnt level
+    END
+    RETURN
+*** </region>
+
+    END
+

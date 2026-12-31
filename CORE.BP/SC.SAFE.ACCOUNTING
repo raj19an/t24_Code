@@ -1,0 +1,552 @@
+* Version 2 22/05/01  GLOBUS Release No. G12.0.00 29/06/01
+*-----------------------------------------------------------------------------
+* <Rating>-319</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE SC.SAFE.ACCOUNTING(R.CALL.DATA,ENTRIES,R.SAM,CHG.AMT,CCY.MKT,NARR)
+***********************************************************************
+*
+* This will be a new program used to generate the accrual entries
+* required for the safe keep & advisory charges.
+*-----------------------------------------------------------------------------
+*** <region name= MODIFICATION.HISTORY>
+*** <desc>Modification history </desc>
+*
+* 03/11/99 - GB9901400
+*            New program
+*
+* 12/08/03 - CI_10011716
+*            Changes made so that amoutns are posted in their
+*            respective account currency.
+*
+* 04/05/04 - GLOBUS_EN_10002210
+*            Change perform.accrual field from YES_NO to MONTHLY_NO
+*
+* 31/07/06 - BG_100011786
+*            SAFECUSTODY.VALUES file to be read with EB.READ.PARAMETER
+*
+* 21/08/07 - GLOBUS_EN_10003490  dadkinson@temenos.com
+*            Add support for DAILY accrual; Raise Fwd entries which
+*            core accounting will use to deduce the accrual.
+*
+* 24/09/07 - GLOBUS_BG_100015261  dadkinson@temenos.com
+*            F entries will typically be negative values
+*
+* 15/10/07 - GLOBUS_BG_100015356  dadkinson@temenos.com
+*            Raise a separate F entry for Depository charges in Daily accrual
+*
+* 05/11/07 - GLOBUS_EN_10003555 - dadkinson@temenos.com
+*            Unassigned variable fix
+*
+* 21/01/08 - GLOBUS_BG_100016682 - dgearing@temenos.com
+*            additional parameters passed through r.call.data
+*
+* 28/01/08 - GLOBUS_BG_100016788 - dgearing@temenos.com
+*            to avoid core rounding off unrounding accrual data multiply
+*            the lccy value before passing to exchrate and divide on the way
+*            back to retain some (not all) of the decimal places.
+*            additional exchange rate passed from posting process to use when
+*            calculating fcy accrual data.
+*
+* 05/02/08 - GLOBUS_BG_100016957 - dgearing@temenos.com
+*            inconsistency with accrual data meant that realisation didn't
+*            happen properly.
+*            amount fcy not signed properly on daily accrual.
+*            Remove addition of 1 day to the 'accrue to date' - this is no longer
+*            necessary with the revised accounting mechanism, where the amount
+*            to accrue is passed.
+*            Don't build FCY amount if no amounts passed, as this indicates a
+*            call from the posting routines (in which case the compound XRATE
+*            is already known)
+*            Accrual start date set incorrectly when same month closure is found
+*
+* 21/02/08 - CI_10053257
+*            System posted fees entry with incorrect Product category
+*
+* 29/02/08 - GLOBUS_BG_100017299 - dgearing@temenos.com
+*            problem when closure occurs after posting on daily accruals with
+*            early show fee.
+*
+* 13/03/08 - BG_100017694 - dadkinson@temenos.com
+*            Change of exchange rate handling where charge account is not local ccy
+*
+* 22/04/08 - GLOBUS_CI_10054890 - dadkinson@temenos.com
+*            Daily Accrual charge period commences on SAM
+*            Start plus one day.
+*
+* 01/05/08 - GLOBUS_CI_10055079 - dadkinson@temenos.com
+*            Incorrect duplication of accrual keys and F entries
+*
+* 12/09/08 - GLOBUS_BG_100019933 - dadkinson@temenos.com
+*            TTS0803403
+*            STMT.ENTRY>AMOUNT.LCY is unrounded on fee accrual F entry
+*
+* 18/02/09 - GLOBUS_BG_100022015 - dadkinson@temenos.com
+*            TTS0905727
+*            Persist F entries for closed portfolios beyond the
+*            closure date (Daily Accrual only).
+*
+* 14/07/09 - GLOBUS_BG_100024491 - cgraf@temenos.com
+*            Add sub division code onto accrual account numbers for multibook
+*
+* 24/07/09 - GLOBUS_CI_10064765
+*            POSITION record not updated due to difference in fees accruals
+*
+* 02/12/09 - 8932: EB.EOD.ERROR in DAY06 COB in EOD.RE.REVALUATION.POST in R09
+*            dadkinson@temenos.com
+*
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= INSERTS>
+*** <desc>Inserts </desc>
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.STMT.ENTRY
+    $INSERT I_F.SEC.ACC.MASTER
+    $INSERT I_F.USER
+    $INSERT I_F.SAFECUSTODY.VALUES
+    $INSERT I_F.ACCOUNT       ;* EN_10003490 S/E
+    $INSERT I_BATCH.FILES     ;* BG_100017299
+    $INSERT I_F.COMPANY
+*** </region>
+
+    GOSUB INITIALISE
+
+    IF R.SCV<SC.SCV.PERFORM.ACCRUAL,POS> EQ "MONTHLY" OR ( R.SCV<SC.SCV.PERFORM.ACCRUAL,POS> EQ "DAILY" AND DAILY.PROCESSING ) THEN         ;* EN_10002210 S  EN_10003490 S/E
+        GOSUB RAISE.ACCRUAL.ENTRIES
+    END   ;* EN_10002210 e
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+*** <region name= INITIALISE>
+*** <desc>Initialisation </desc>
+INITIALISE:
+
+    FATAL.INFO = '' ;* EN_10003555 S/E
+
+    CHARGE.TYPE = R.CALL.DATA<1>        ;* EN_10003490 S
+    K.FT.COMMISSION.TYPE = R.CALL.DATA<2>
+* The following variable is used to exit the program during BackValue
+* and calls other than SC.CALC.SAFE.FEES.ACCRUAL & SC.CALC.ADV.FEES.ACCRUAL
+* where the client has specified DAILY accrual in SCV>PERFORM.ACCRUAL
+    DAILY.PROCESSING = R.CALL.DATA<3>
+    IF DAILY.PROCESSING = '' THEN
+        DAILY.PROCESSING = @FALSE
+    END
+    YC1 = R.CALL.DATA<4>
+    YC2 = R.CALL.DATA<5>      ;* EN_10003490 E
+    DAILY.ACCRUAL.AMOUNT = R.CALL.DATA<6>         ;* BG_100016682 s
+    DAILY.ACCRUAL.DATES = R.CALL.DATA<7>
+    DAILY.ACCRUAL.CHG.AMOUNTS = R.CALL.DATA<8>
+    DAILY.ACCRUAL.MONTH.END.DATES = R.CALL.DATA<9>          ;* BG_100016682 e
+
+    ENTRIES = ""
+    F.SAFE.VALS = ''
+    CALL OPF('F.SAFECUSTODY.VALUES',F.SAFE.VALS)
+
+    R.SCV = '' ; ER = ''
+    CALL EB.READ.PARAMETER('F.SAFECUSTODY.VALUES','N','',R.SCV,'',F.SAFE.VALS,ER)
+    IF ER NE '' THEN
+        FATAL.INFO<3> = ID.COMPANY
+        FATAL.INFO<4> = "RECORD '":ID.COMPANY:"' NOT FOUND IN F.SAFECUSTODY.VALUES"
+        GOSUB FATAL.END
+    END
+
+    BEGIN CASE      ;* BG_100015356 S
+    CASE CHARGE.TYPE = 'DP'
+        MASTER.CHARGE.TYPE = 'SC'
+        CHARGE.AMOUNT.LIST = R.CALL.DATA<11>      ;* BG_100016682
+        CHARGE.AMOUNT.LIST.FCY = R.CALL.DATA<13>  ;* BG_100017694
+    CASE CHARGE.TYPE = 'SC'
+        MASTER.CHARGE.TYPE = 'SC'
+        CHARGE.AMOUNT.LIST = R.CALL.DATA<10>      ;* BG_100016682
+        CHARGE.AMOUNT.LIST.FCY = R.CALL.DATA<12>  ;* BG_100017694
+    CASE CHARGE.TYPE = 'IC'
+        MASTER.CHARGE.TYPE = 'IC'
+        CHARGE.AMOUNT.LIST = R.CALL.DATA<10>      ;* BG_100016682
+        CHARGE.AMOUNT.LIST.FCY = R.CALL.DATA<12>  ;* BG_100017694
+    CASE OTHERWISE
+        MASTER.CHARGE.TYPE = ''
+        CHARGE.AMOUNT.LIST = ''         ;* BG_100016682
+        CHARGE.AMOUNT.LIST.FCY = ''     ;* BG_100017694
+    END CASE        ;* BG_100015356 S
+
+    SUB.PROCESS = R.CALL.DATA<14>       ;* CI_10055079 S
+    PASSED.CHARGE.ACC.NO = R.CALL.DATA<15>        ;* CI_10055079 E
+
+    LOCATE MASTER.CHARGE.TYPE IN R.SCV<SC.SCV.CHARGE.TYPE,1> SETTING POS ELSE
+        FATAL.INFO<3> = MASTER.CHARGE.TYPE
+        FATAL.INFO<4> = "SAFECUSTODY VALUES NOT SET UP WITH CHARGE TYPE ":MASTER.CHARGE.TYPE
+        GOSUB FATAL.END
+    END
+
+    BEGIN CASE      ;* BG_100015356 S
+    CASE CHARGE.TYPE = 'DP'
+        DAILY.ACCRUAL.CATEGORY = R.SCV<SC.SCV.DEP.CHG.CATEG.CODE>
+    CASE CHARGE.TYPE = 'SC'
+        DAILY.ACCRUAL.CATEGORY = R.SCV<SC.SCV.CR.CATEG.CODE,POS>
+    CASE CHARGE.TYPE = 'IC'
+        DAILY.ACCRUAL.CATEGORY = R.SCV<SC.SCV.CR.CATEG.CODE,POS>
+    CASE OTHERWISE
+        DAILY.ACCRUAL.CATEGORY = ''
+    END CASE        ;* BG_100015356 S
+
+    IF R.SCV<SC.SCV.PERFORM.ACCRUAL,POS> = 'DAILY' THEN     ;* EN_10003490 S
+        DAILY.ACCRUAL = @TRUE
+        FN.ACCOUNT = 'F.ACCOUNT'
+        F.ACCOUNT = ''
+        CALL OPF(FN.ACCOUNT,F.ACCOUNT)  ;* Needed to retrieve account category
+    END ELSE
+        DAILY.ACCRUAL = @FALSE
+    END   ;* EN_10003490 E
+
+* Get initial default accrual category code
+    ACCRUAL.CATEG = R.SCV<SC.SCV.ACCRUAL.CATEG,POS>         ;* GB9901400
+    YREGION = ''    ;* BG_100017694
+
+    INT.ROUND.UP = R.SCV<SC.SCV.INT.ROUND.UP,POS> ;* BG_100019933 S/E
+
+    RETURN
+
+*** </region>
+
+*-----------------------------------------------------------------------------
+*** <region name= RAISE.ACCRUAL.ENTRIES>
+*** <desc>Raise accrual entries </desc>
+RAISE.ACCRUAL.ENTRIES:
+
+    ENTRIES = ""
+    BEGIN CASE
+    CASE MASTER.CHARGE.TYPE = "IC"      ;* BG_100015356 S/E
+        SAM.FLD = SC.SAM.ADVISORY.ACCR.ACCT
+
+    CASE MASTER.CHARGE.TYPE = "SC"      ;* BG_100015356 S/E
+        SAM.FLD = SC.SAM.SAFEKEEP.ACCR.ACCT
+
+    END CASE
+    IF R.SAM<SAM.FLD> = "" AND ACCRUAL.CATEG THEN
+        R.SAM<SAM.FLD> = LCCY:ACCRUAL.CATEG:"0001"
+        IF C$MULTI.BOOK THEN
+            R.SAM<SAM.FLD> :=  R.COMPANY(EB.COM.SUB.DIVISION.CODE)
+        END
+    END
+    IF R.SAM<SAM.FLD> = "" THEN
+        RETURN
+    END
+
+* Now P&L side
+    IF NOT(DAILY.ACCRUAL) THEN          ;* EN_10003490 S
+        GOSUB BUILD.BASE.ENTRY
+        ACC.NO = ""
+        TXN.CODE = R.SCV<SC.SCV.CREDIT.TXN.CODE,POS>
+        CATEGORY = R.SCV<SC.SCV.CR.CATEG.CODE,POS>
+        IF NOT(R.SCV<SC.SCV.PRODUCT.CATEGORY>) THEN
+            PRD.CAT = "22000"
+        END ELSE
+            PRD.CAT = R.SCV<SC.SCV.PRODUCT.CATEGORY>
+        END
+        GOSUB ADD.TO.BASE.ENTRY
+    END   ;* EN_10003490 E
+
+* Now raise the accrual for this cycle
+    CHG.AMT = -CHG.AMT        ;* BG_100015261 Required for daily accrual F entries too
+    IF DAILY.ACCRUAL THEN     ;* EN_10003490 S
+
+        ROUND.AMT = CHG.AMT   ;* BG_100019933 S
+        GOSUB ROUNDING
+        CHG.AMT = ROUND.AMT   ;* BG_100019933 E
+
+        IF PASSED.CHARGE.ACC.NO NE '' THEN        ;* CI_10055079 S
+            ACC.NO = PASSED.CHARGE.ACC.NO
+        END ELSE
+            ACC.NO = R.SAM<SC.SAM.SAFEKEEP.CHRG.ACC>        ;* Raising an F entry relating to the customer's account
+        END         ;* CI_10055079 E
+        F.CCY = R.SAM<SC.SAM.SAFEKEEP.CCY>
+        R.ACCOUNT = ''
+        AC.ERR = ''
+        CALL F.READ('F.ACCOUNT',ACC.NO,R.ACCOUNT,F.ACCOUNT,AC.ERR)
+        PRD.CAT = R.ACCOUNT<AC.CATEGORY>
+    END ELSE
+        IF MASTER.CHARGE.TYPE = "IC" THEN         ;* BG_100015356 S/E
+            ACC.NO = R.SAM<SC.SAM.ADVISORY.ACCR.ACCT>
+        END ELSE
+            ACC.NO = R.SAM<SC.SAM.SAFEKEEP.ACCR.ACCT>
+        END
+        PRD.CAT = ACC.NO[4,5]
+*CI_10011716
+        F.CCY = ACC.NO[1,3]
+*CI_10011716
+    END   ;* EN_10003490 E
+
+    TXN.CODE = R.SCV<SC.SCV.DEBIT.TXN.CODE,POS>
+    CATEGORY = ""
+
+    GOSUB BUILD.BASE.ENTRY
+    GOSUB ADD.TO.BASE.ENTRY
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+*** <region name= BUILD.BASE.ENTRY>
+*** <desc>Build base accounting entry </desc>
+BUILD.BASE.ENTRY:
+
+    ENTRY = ""
+    ENTRY<AC.STE.COMPANY.CODE> = ID.COMPANY
+    ENTRY<AC.STE.ACCOUNT.OFFICER> = R.SAM<SC.SAM.ACCOUNT.OFFICER>
+
+    IF DAILY.ACCRUAL THEN
+* Persist F entry beyond closure date. This is only implemented for closed
+* portfolios to minimise impact. As a consequence, if fees for closed portfolios
+* are not posted, the F entry will persist beyond the end of the charge period.
+* But F entries for non-closed portfolios will be removed at the end of the charge
+* period if the fees are not posted.
+        IF R.SAM<SC.SAM.CLOSURE.DATE> NE '' THEN
+            IF YC2 = '' OR YC2 GT R.SAM<SC.SAM.CLOSURE.DATE> THEN
+                YC2 = R.SAM<SC.SAM.CLOSURE.DATE>
+            END
+            IF YC2 = R.SAM<SC.SAM.CLOSURE.DATE> THEN
+                ENTRY<AC.STE.CYCLE.FORWARD> = 'Y'
+            END
+        END
+        ENTRY<AC.STE.VALUE.DATE> = YC2
+        ENTRY<AC.STE.OUR.REFERENCE> = ACC.NO
+        ENTRY<AC.STE.TRANS.REFERENCE> = ACC.NO
+    END ELSE
+        ENTRY<AC.STE.VALUE.DATE> = TODAY
+        ENTRY<AC.STE.OUR.REFERENCE> = ID.NEW
+        ENTRY<AC.STE.TRANS.REFERENCE> = ID.NEW
+    END
+
+    ENTRY<AC.STE.CUSTOMER.ID> = FIELD(ID.NEW,"-",1)
+    ENTRY<AC.STE.BOOKING.DATE> = TODAY
+    ENTRY<AC.STE.DEPARTMENT.CODE> = R.USER<EB.USE.DEPARTMENT.CODE>
+    ENTRY<AC.STE.EXPOSURE.DATE> = TODAY
+
+    IF MASTER.CHARGE.TYPE = "IC" THEN   ;* BG_100015356 S/E
+        ENTRY<AC.STE.SYSTEM.ID> = "SCAD"
+    END ELSE
+        ENTRY<AC.STE.SYSTEM.ID> = "SCSC"
+    END
+
+    RETURN
+*** </region>
+
+*------------------------------------------------------------------------
+*** <region name= ADD.TO.BASE.ENTRY>
+*** <desc>Add to base accounting entry </desc>
+ADD.TO.BASE.ENTRY:
+
+    ENTRY<AC.STE.ACCOUNT.NUMBER> = ACC.NO
+    ENTRY<AC.STE.NARRATIVE> = NARR
+    ENTRY<AC.STE.TRANSACTION.CODE> = TXN.CODE
+    ENTRY<AC.STE.PL.CATEGORY> = CATEGORY
+    ENTRY<AC.STE.CURRENCY.MARKET> = CCY.MKT
+    ENTRY<AC.STE.AMOUNT.LCY> = CHG.AMT
+    ENTRY<AC.STE.PRODUCT.CATEGORY> = PRD.CAT
+*CI_10011716
+    IF DAILY.ACCRUAL THEN     ;* EN_10003490 S
+        ENTRY<AC.STE.CURRENCY> = R.SAM<SC.SAM.SAFEKEEP.CCY>
+    END ELSE
+        IF NOT(ACC.NO) THEN
+           ENTRY<AC.STE.CURRENCY> = LCCY
+        END ELSE
+           ENTRY<AC.STE.CURRENCY> = ACC.NO[1,3]
+        END
+    END   ;* EN_10003490 E
+
+    IF CATEGORY = '' AND F.CCY NE LCCY THEN
+        FCY.AMT = ''
+        ETEXT = ''
+        CALL EXCHRATE('1',LCCY,CHG.AMT,F.CCY,FCY.AMT,'','','','',RET.CODE)
+        ENTRY<AC.STE.AMOUNT.FCY> = FCY.AMT
+    END
+*CI_10011716
+    IF DAILY.ACCRUAL THEN     ;* EN_10003490 S
+        GOSUB APPEND.ACCRUAL.DATA       ;* Append daily accrual data to the Fwd entry record
+    END   ;* EN_10003490 E
+
+    ENTRY = LOWER(ENTRY)
+    ENTRIES<-1> = ENTRY
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+*** <region name= APPEND.ACCRUAL.DATA>
+APPEND.ACCRUAL.DATA:
+*** <desc>Append daily accrual data to the Fwd entry record</desc>
+* EN_10003490  New routine
+
+    R.ACCRUAL = ''
+    R.ACCRUAL<1> = K.FT.COMMISSION.TYPE
+    R.ACCRUAL<2> = ID.NEW:'.':CHARGE.TYPE         ;* Charge No (appends SC, IC or DP)
+    IF CONTROL.LIST<1,1> NE 'CLOSED' THEN         ;* BG_100017299 s
+        IF SUB.PROCESS = 'OPEN' THEN    ;* CI_10055079 S
+            GOSUB CHECK.ACCRUAL.START.DATE        ;*Check accrual start date is correct ; * BG_100016957
+        END ELSE
+            IF CHARGE.TYPE = 'IC' THEN
+                ACCRUAL.START.DATE = R.SAM<SC.SAM.ADV.LAST.ACCR.DTE>
+            END ELSE
+                ACCRUAL.START.DATE = R.SAM<SC.SAM.SAFE.LAST.ACCR.DTE>
+            END
+        END         ;* CI_10055079 E
+    END ELSE
+        ACCRUAL.START.DATE = YC1
+    END   ;* BG_100017299 e
+    R.ACCRUAL<3> = ACCRUAL.START.DATE   ;* BG_100016788 e
+* the date used in the accrual data must be consistent with the
+* SAM record, if it's not then the realisation process will fail
+* to link the post and the f entry together
+    IF CHARGE.TYPE = 'IC' THEN          ;* BG_100016957 s
+        R.SAM<SC.SAM.ADV.LAST.ACCR.DTE> = ACCRUAL.START.DATE
+    END ELSE
+        R.SAM<SC.SAM.SAFE.LAST.ACCR.DTE> = ACCRUAL.START.DATE
+    END   ;* BG_100016957 e
+* must write out the above change, for accrual this is belt and
+* braces as it does it, but for real processing the write is
+* already done so would be lost
+    K.SCAC = ID.NEW ;* BG_100016957
+    CALL F.WRITE('F.SEC.ACC.MASTER',K.SCAC,R.SAM) ;* BG_100016957
+    ACCRUE.TO.DATE = YC2      ;* BG_100015261 S
+    R.ACCRUAL<4> = ACCRUE.TO.DATE       ;* BG_100015261 E
+    R.ACCRUAL<5>  = 'D'       ;* Daily
+    R.ACCRUAL<6>  = 'ACCRUE'  ;* Accrual
+    R.ACCRUAL<12> = DAILY.ACCRUAL.CATEGORY
+* new variables passed in by the daily accrual routines,
+* this will be a sub-valued list of amounts that need
+* to be accrued in relation to the close of business
+* being run or as a result of the fee being posted where
+* the fee has been amended by the account officer
+* associated with a list of dates on which the amounts
+* apply, this is for split month end or amendments
+    R.ACCRUAL<15> = DAILY.ACCRUAL.DATES
+    R.ACCRUAL<17> = DAILY.ACCRUAL.AMOUNT          ;* BG_100016682 s
+    R.ACCRUAL<18> = DAILY.ACCRUAL.CHG.AMOUNTS     ;* BG_100016682 e
+
+* for daily accruals the fcy equivalent is a sum of the monthly amounts
+* converted to fcy using the month end exchange rate not todays exchange rate
+* so we overwrite the
+    IF CATEGORY = '' AND F.CCY NE LCCY THEN       ;* BG_100016682 s
+        IF CHARGE.AMOUNT.LIST NE '' THEN          ;* BG_100016957 S
+            GOSUB BUILD.DAILY.FCY.TOTAL ;* Build fcy amount based on month end amounts
+        END         ;* BG_100016957 E
+        GOSUB BUILD.DAILY.ACCRUAL.AMOUNT.FCY      ;* build fcy equivalent of DAILY.ACCRUAL.AMOUNT
+    END   ;* BG_100016682 e
+
+    ENTRY<AC.STE.ACCRUAL.DATA> = LOWER(R.ACCRUAL)
+
+    RETURN
+*** </region>
+
+*------------------------------------------------------------------------
+*** <region name= FATAL.END>
+*** <desc>Fatal error </desc>
+FATAL.END:
+
+    FATAL.INFO<1> = 'SC.SAFE.ACCOUNTING'
+    FATAL.INFO<2> = 'SC'
+    FATAL.INFO<5> = 'NO'
+    FATAL.INFO<6> = '401'
+
+    CALL FATAL.ERROR(FATAL.INFO)
+
+    FATAL.INFO = ''
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+*** <region name= BUILD.DAILY.FCY.TOTAL>
+BUILD.DAILY.FCY.TOTAL:
+*** <desc>Build fcy amount based on month end amounts </desc>
+
+    FCY.TOTAL = SUM(CHARGE.AMOUNT.LIST.FCY)       ;* BG_100017694
+* swap the sign as it's a customer debit
+    ENTRY<AC.STE.AMOUNT.FCY> = FCY.TOTAL * -1     ;* BG_100016957
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+*** <region name= BUILD.DAILY.ACCRUAL.AMOUNT.FCY>
+*** <desc>Calculate the fcy daily accrual amounts from the lccy values using month end rates </desc>
+BUILD.DAILY.ACCRUAL.AMOUNT.FCY:
+* build fcy equivalent of DAILY.ACCRUAL.AMOUNT
+
+    NO.AMOUNTS = DCOUNT(DAILY.ACCRUAL.AMOUNT,VM)
+    FOR AMT.CNT = 1 TO NO.AMOUNTS
+        YAMT = DAILY.ACCRUAL.AMOUNT<1,AMT.CNT> * 10000      ;* BG_100016788
+        YAMT.DATE = DAILY.ACCRUAL.DATES<1,AMT.CNT>[1,6]
+* use the exchange rate from the previous month end
+        XRATE = ''  ;* BG_100017694 S/E
+        FINDSTR YAMT.DATE IN DAILY.ACCRUAL.MONTH.END.DATES,1 SETTING YAM,YVM ELSE
+            YAM = 0
+        END
+        CHG.DATE = ''         ;* BG_100016788
+        IF YAM THEN ;* BG_100016788
+* set the charge date as the date of the previous month end
+            CHG.DATE = DAILY.ACCRUAL.MONTH.END.DATES<1,YVM>[1,6]:'01' ;* BG_100017694
+            CALL CDT(YREGION,CHG.DATE,'-1C')      ;* BG_100017694
+        END
+        IF CHG.DATE NE '' THEN
+            LCCY.TO.PASS = LCCY:VM:CHG.DATE
+        END ELSE
+            LCCY.TO.PASS = LCCY
+        END
+        FCY.AMT = ''
+        CALL EXCHRATE('1',LCCY.TO.PASS,YAMT,F.CCY,FCY.AMT,'',XRATE,'','',RET.CODE)
+        R.ACCRUAL<16,AMT.CNT> = FCY.AMT / 10000   ;* BG_100016788
+    NEXT AMT.CNT
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+*** <region name= CHECK.ACCRUAL.START.DATE>
+CHECK.ACCRUAL.START.DATE:
+*** <desc>Check accrual start date is correct </desc>
+* new subroutine, BG_100016957
+* accrual starts from the 1st day of the month we have extracts for
+
+    ACCRUAL.START.DATE = DAILY.ACCRUAL.MONTH.END.DATES<1,1>[1,6]:'01' ;* BG_100016788 s
+    EFFECTIVE.SAM.START = R.SAM<SC.SAM.START.DATE>          ;* CI_10054890 S
+    CALL CDT('',EFFECTIVE.SAM.START,'+01C')
+    IF EFFECTIVE.SAM.START GT ACCRUAL.START.DATE THEN       ;* CI_10054890 S/E
+* But for new portfolios the accrual start is the start of the current
+* month
+        IF DAILY.ACCRUAL.MONTH.END.DATES<1,2> NE '' THEN
+            ACCRUAL.START.DATE = DAILY.ACCRUAL.MONTH.END.DATES<1,2>[1,6]:'01'
+        END ELSE
+* same month closure.... do nothing....
+* keep what sc.daily.accrual.init set.
+            IF CHARGE.TYPE = 'IC' THEN  ;* BG_100016957 s
+                ACCRUAL.START.DATE = R.SAM<SC.SAM.ADV.LAST.ACCR.DTE>
+            END ELSE
+                ACCRUAL.START.DATE = R.SAM<SC.SAM.SAFE.LAST.ACCR.DTE>
+            END     ;* BG_100016957 e
+        END
+    END
+
+    RETURN
+*** </region>
+
+*---------------------------------------------------------------
+*** <region name= ROUNDING>
+*** <desc>Rounding </desc>
+ROUNDING:
+* BG_100019933 New Routine
+
+    CALL EB.ROUND.AMOUNT(LCCY,ROUND.AMT,2,'')
+    IF INT.ROUND.UP = 'Y' AND FIELD(ROUND.AMT,'.',2) THEN
+        INT.AMT = FIELD(ROUND.AMT,'.',1)
+        ROUND.AMT = INT.AMT + 1
+    END
+
+    RETURN
+
+*** </region>
+
+END
+

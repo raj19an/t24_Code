@@ -1,0 +1,415 @@
+*
+*-----------------------------------------------------------------------------
+* <Rating>587</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE AVAIL.LOCKED.CHECK(ACCOUNT,LOCKED.WITH.LIMIT,AF.DATE, AVAIL.DATE,AVAIL.BAL,LOCKED.DATE,LOCKED.AMOUNT,CASH.POOL,OD.AMT,MAT YR.ACC.REC, OVER.MSG)
+*
+************************************************************************************
+*
+*   Subroutine to raise an override if available balance is less than the
+*   locked amount
+*
+************************************************************************************
+*                                                                                  *
+*  Modifications :                                                                 *
+*                                                                                  *
+* 17/10/02 - BG_100002327                                                          *
+*            Available locked overdraft was missing                                *
+*
+*  14/11/05 - BG_100009690
+*             Tidy up available funds override processing
+*
+*  20/06/06 - EN_10002965
+*             Modified so as only to raise an override if the available balance
+*             is less than the overdraft amount used for overdraft checking.
+*
+* 17/07/06 - BG_100011658
+*            Bug fixes and code improvements as a result of code review.
+*
+*
+* 14/08/06 - CI_10043323
+*            Check the OD amount against available balance only if the OD amount is
+*            passed to raise available locked overdraft
+*
+* 10/07/09 - EN_10004199
+*            Locked with Limit checking.
+*            Add extra argument LOCKED.WITH.LIMIT to indicate if Limit
+*            should be included in the locked amount checking. This indicator
+*            should be set by the calling routine.
+*            Add extra argument MAT YR.ACC.REC to put the currency in Override message
+*            Different Override Id used if called from AF.LOCKED.EVENTS,although the
+*            message content is the same, this is to allow the User to have
+*            different content in the Override message.
+* 30/07/09 - BG_100024695
+*            Add  Balance and Currency to AVAIL.POOL.LOCKED.OVERDRAFT to make
+*            Override consistent.
+* 17/08/09 - BG_100024900
+*            For Locked amount checking to pass the shortfall from Working Balance
+*            onto the future cash flows and not the Actual Balance.
+* 26/08/09 - BG_100025004
+*            If lock amount checking is using Limit, then if Limit is expired use Limit available if > 0.
+*            If Limit expired, raise override to show Limit is expired before the last Available date.
+*
+* 16/09/10 - Task 84417 // DEFECT 82923
+*            Add LIMIT.ADM.EXTN.DATE as an argument to AC.GET.ONLINE.LIMIT routine.
+*
+* 06/06/11 - ENHANCEMENT 182577 - Task 191523
+*    Moving Balances from ACCOUNT to ECB
+*    Moving Cashflow Management Fields to ECB
+*
+
+***********************************************************************************
+*
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.ACCOUNT
+    $INSERT I_F.ACCOUNT.PARAMETER       ;* BG_100002327
+    $INSERT I_F.DATES         ;* BG_100002327
+*
+***********************************************************************************
+*
+*   I/O Parameters
+*   Input  Param
+*   ============
+*   Param                      Desc
+*   ACCOUNT                    The Account record
+*   AF.DATE                    The date of the transaction
+*   LOCKED.WITH.LIMIT          To indicate of Limit is used for Locked amount checking
+*   AVAIL.DATE                 The available date ladder after the transaction
+*   AVAIL.BAL                  The available balance ladder after the transaction
+*   LOCKED.DATE                The locked date ladder
+*   LOCKED.AMOUNT              The locked balance ladder
+*   CASH.POOL                  Indicator on if called from AVAIL.CASH.POOL.ACCUM processing
+*                              cash pooling check
+*   OD.AMT                     The overdraft amount used for overdraft checking
+*
+*
+*   Output Param
+*   ============
+*   Param                       Desc
+*   OVER.MSG                    The override message
+**********************************************************************************
+*
+
+    GOSUB INITIALISE
+    GOSUB BUILD.BAL.ARRAY     ;* BG_100002327
+    GOSUB CHECK.AVAIL.BAL
+
+    RETURN
+*
+**********************************************************************************
+INITIALISE:
+*==========
+*
+* BG_10002965 S
+    IF OD.AMT = "" THEN
+        OD.AMT = 0
+    END
+* BG_10002965 E
+    WORST.BAL = ""
+    MSG = ""
+    OVER.MSG = ""
+    OPEN.BALANCE = 0
+    OPEN.BALANCE = AVAIL.BAL<2> ;* openAvailableBal is passed from calling routine
+
+*Initialise temporary array
+    DATE.ARRAY = ""
+    LOCKED.BAL.ARRAY = ""
+    AVAIL.BAL.ARRAY = ""
+* Set array to locked amount ladder
+    DATE.ARRAY = LOCKED.DATE
+    LOCKED.BAL.ARRAY = LOCKED.AMOUNT
+
+* Introduce a first date and opening balance to the available funds ladder
+
+    AVAILABLE.DATE = AVAIL.DATE
+    AVAILABLE.BAL = AVAIL.BAL
+    DATE.OPEN=TODAY
+
+    CALL CDT("",DATE.OPEN,"-1C")        ;*For opening balances...
+
+* Create a ladder for yesterday with opening balance
+
+    LOCATE DATE.OPEN IN AVAILABLE.DATE<1,1> BY 'AL' SETTING POS ELSE
+        AVAILABLE.DATE = INSERT(AVAILABLE.DATE,0,POS,0,DATE.OPEN)
+        AVAILABLE.BAL = INSERT(AVAILABLE.BAL,0,POS,0,OPEN.BALANCE)
+    END
+
+    MAX.AVAIL.DATE = MAXIMUM(AVAILABLE.DATE)
+* Check transaction date
+* If backdated transaction start checking from today
+    IF AF.DATE < TODAY THEN
+        TRAN.DATE = TODAY
+    END ELSE
+        TRAN.DATE = AF.DATE
+    END
+
+
+
+* Check maximum days for locked amount check
+
+    CASH.FLOW.DAYS = R.ACCOUNT.PARAMETER<AC.PAR.CASH.FLOW.DAYS>
+
+    IF NOT(CASH.FLOW.DAYS) THEN
+        CASH.FLOW.DAYS = 10
+    END
+    WINDOW.END = TODAY
+    CALL CDT('',WINDOW.END,'+':CASH.FLOW.DAYS:'C')          ;* End of new window
+
+* If maximum avail.date is less than window end date then check until window end date
+    IF MAX.AVAIL.DATE < WINDOW.END THEN
+        END.CHECK.DATE = WINDOW.END
+    END ELSE
+        END.CHECK.DATE = MAX.AVAIL.DATE
+    END
+
+    LIMIT.AMT = ''
+    WORST.LCK.DATE = ''
+    WORST.LCK.SHTFLL = OD.AMT<1>
+    WORST.LCK.DATE = OD.AMT<2>
+    IF WORST.LCK.SHTFLL = '' THEN
+        WORST.LCK.SHTFLL = 0
+    END
+    RETURN
+
+**********************************************************************************
+BUILD.BAL.ARRAY:
+
+* Building array with Date, locked amount and available balance
+
+* Build with locked amount first
+    NO.OF.LOCK.DATES = DCOUNT(LOCKED.DATE,@VM)
+
+    FOR LCK = 1 TO NO.OF.LOCK.DATES
+
+        LOCATE LOCKED.DATE<1,LCK> IN DATE.ARRAY<1,1> BY 'AL' SETTING LCK.POS THEN
+            AVAIL.BAL.ARRAY<1,LCK> = ""
+        END ELSE
+            DATE.ARRAY = INSERT(DATE.ARRAY,0,LCK.POS,0,LOCKED.DATE<1,LCK>)
+            LOCKED.BAL.ARRAY = INSERT(LOCKED.BAL.ARRAY,0,LCK.POS,0,LOCKED.AMOUNT<1,LCK>)
+            AVAIL.BAL.ARRAY = INSERT(AVAIL.BAL.ARRAY,0,LCK.POS,0,0)
+        END
+    NEXT LCK
+
+
+* Now build with Available Balance
+    NO.AV.DATES = DCOUNT(AVAILABLE.DATE,@VM)
+    START.DATE = AVAILABLE.DATE<1,1>
+    PREV.BAL = AVAILABLE.BAL<1,1>
+    FOR I = 1 TO NO.AV.DATES
+
+        LOCATE AVAILABLE.DATE<1,I> IN DATE.ARRAY<1,1> BY 'AL' SETTING AVAIL.POS THEN
+            AVAIL.BAL.ARRAY<1,AVAIL.POS> = AVAILABLE.BAL<1,I>
+        END ELSE
+            IF AVAIL.POS > 1 THEN
+                DATE.ARRAY = INSERT(DATE.ARRAY,0,AVAIL.POS,0,AVAILABLE.DATE<1,I>)
+                LOCKED.BAL.ARRAY = INSERT(LOCKED.BAL.ARRAY,0,AVAIL.POS,0,LOCKED.BAL.ARRAY<1,AVAIL.POS-1>)
+                AVAIL.BAL.ARRAY = INSERT(AVAIL.BAL.ARRAY,0,AVAIL.POS,0,AVAILABLE.BAL<1,I>)
+            END ELSE
+                DATE.ARRAY = INSERT(DATE.ARRAY,0,AVAIL.POS,0,AVAILABLE.DATE<1,I>)
+                LOCKED.BAL.ARRAY = INSERT(LOCKED.BAL.ARRAY,0,AVAIL.POS,0,0)
+                AVAIL.BAL.ARRAY = INSERT(AVAIL.BAL.ARRAY,0,AVAIL.POS,0,AVAILABLE.BAL<1,I>)
+            END
+
+        END
+
+        END.DATE = AVAILABLE.DATE<1,I>
+
+        IF(END.DATE - START.DATE) > 1 THEN
+
+        LOCATE START.DATE IN DATE.ARRAY<1,1> BY 'AL' SETTING PREV.POS ELSE
+            NULL
+        END
+
+        DAY.CNT = PREV.POS
+        LOOP
+            DAY.CNT += 1
+
+        UNTIL DATE.ARRAY<1,DAY.CNT> = END.DATE
+            IF NOT (AVAIL.BAL.ARRAY<1,DAY.CNT>) THEN
+                AVAIL.BAL.ARRAY<1,DAY.CNT> = PREV.BAL
+            END
+
+        REPEAT
+
+    END
+*
+    PREV.BAL=AVAILABLE.BAL<1,I>
+    START.DATE=AVAILABLE.DATE<1,I>
+
+    NEXT I
+* Now that the available balances have been included populate the rest with available balance
+    DATE.COUNT = DCOUNT(DATE.ARRAY,@VM)
+    LOCATE MAX.AVAIL.DATE IN DATE.ARRAY<1,1> BY 'AL' SETTING MAX.POS ELSE
+        NULL
+    END
+    IF DATE.COUNT > MAX.POS THEN
+        FOR J = MAX.POS+1 TO DATE.COUNT
+            AVAIL.BAL.ARRAY<1,J> = AVAIL.BAL.ARRAY<1,J-1>
+        NEXT J
+    END
+
+
+*
+    RETURN
+*
+**********************************************************************************
+CHECK.AVAIL.BAL:
+*===============
+*
+
+    LIMIT.AMT = ''
+    LIMIT.EXPIRY = ''
+    LIMIT.ADM.EXTN.DATE = ''
+    IF LOCKED.WITH.LIMIT THEN
+        CALL AC.GET.ONLINE.LIMIT(ACCOUNT, MAT YR.ACC.REC ,TRAN.DATE,LIMIT.AMT,LIMIT.EXPIRY,LIMIT.ADM.EXTN.DATE)
+    END
+
+    LOCATE TRAN.DATE IN DATE.ARRAY<1,1> BY 'AL' SETTING CHECK.POS ELSE
+        NULL
+    END
+    YPREV.SHORTFALL = 0
+
+    CHK = CHECK.POS
+    LIMIT.EXPIRING =  ''
+    LOOP
+    UNTIL DATE.ARRAY<1,CHK> > END.CHECK.DATE OR DATE.ARRAY<1,CHK> = ""
+        CHECK.BAL = ''
+        CHECK.BAL = AVAIL.BAL.ARRAY<1,CHK>
+
+        BEGIN CASE
+            CASE LOCKED.WITH.LIMIT
+                IF LIMIT.AMT AND LIMIT.EXPIRY GE DATE.ARRAY<1,CHK> THEN
+                    CHECK.BAL += LIMIT.AMT
+                END ELSE
+                    IF LIMIT.EXPIRY > TODAY THEN
+                        LIMIT.EXPIRING = 1  ;* keep the date in case limit expiring within the ladder
+                    END
+                    IF LIMIT.AMT THEN
+                        IF LIMIT.AMT < 0 THEN
+                            CHECK.BAL += LIMIT.AMT
+                        END
+                    END
+                END
+
+            CASE OTHERWISE
+
+        END CASE
+
+        * The logic is as follows, if Worst locked date & Shortfall on Working is passed, then
+        * if Available date is less that Worst locked date, raise override from there is a
+        * shortfall on Available funds and locked amount.
+        * If the Avaiable date is greater or equal to the worst locked date, then raise and override
+        * if shortfall is greater than the worst shortfall on Working Balance.
+
+        IF CHECK.BAL < LOCKED.BAL.ARRAY<1,CHK> AND LOCKED.BAL.ARRAY<1,CHK> <> 0 THEN
+            YAVAIL.SHORTFALL = CHECK.BAL - LOCKED.BAL.ARRAY<1,CHK>
+            IF DATE.ARRAY<1,CHK> < WORST.LCK.DATE THEN
+                IF YAVAIL.SHORTFALL GE YPREV.SHORTFALL  THEN          ;* it is not worse that  check on Working Balance
+                    CHK += 1
+                    CONTINUE
+                END ELSE
+                    GOSUB RAISE.OVERRIDE
+                END
+                IF YAVAIL.SHORTFALL < YPREV.SHORTFALL THEN
+                    YPREV.SHORTFALL = YAVAIL.SHORTFALL
+                END
+            END ELSE
+                IF YAVAIL.SHORTFALL GE WORST.LCK.SHTFLL  THEN
+                    CHK += 1
+                    CONTINUE
+                END ELSE
+                    GOSUB RAISE.OVERRIDE
+                END
+            END
+            IF YAVAIL.SHORTFALL < WORST.LCK.SHTFLL THEN
+                WORST.LCK.SHTFLL = YAVAIL.SHORTFALL
+            END
+        END
+        CHK += 1
+    REPEAT
+    EXP.MSG = ''
+    TMP.MSG = ''
+    IF LIMIT.EXPIRING THEN
+        EXP.MSG = 'AVAIL.LIMIT.LOCKED.EXPIRING'
+        DTE= LIMIT.EXPIRY
+        DTE=DTE[7,2]:'/':DTE[5,2]:'/':DTE[3,2]
+        EXP.MSG := VM:DTE
+        IF OVER.MSG THEN
+            TMP.MSG:= EXP.MSG:FM:OVER.MSG         ;* Show the Expired Limit first
+            OVER.MSG = TMP.MSG
+        END ELSE
+            OVER.MSG = EXP.MSG
+        END
+    END
+    RETURN
+************************************************************************************
+RAISE.OVERRIDE:
+*==============
+    IF CASH.POOL THEN
+        GOSUB PROCESS.POOL.OVERRIDE
+    END ELSE
+        GOSUB PROCESS.OVERRIDE
+    END
+    RETURN
+***********************************************************************************
+PROCESS.OVERRIDE:
+*================
+    MSG = ""
+
+    BEGIN CASE
+
+        CASE  APPLICATION EQ 'AC.LOCKED.EVENTS'       ;* Special Override if raised from AC.LOCKED.EVENTS
+
+            IF LOCKED.WITH.LIMIT THEN
+                MSG = "AVAIL.LOCKED.LIMIT.OVERDRAFT"  ;* This new override may be changed by the User
+
+            END ELSE
+                MSG = "AVAILABLE.LOCKED.OVERDRAFT"
+            END
+
+        CASE OTHERWISE
+            IF LOCKED.WITH.LIMIT AND LIMIT.AMT THEN
+                MSG = "LIMIT.AVAIL.LT.LOCKED"         ;*If raised from transaction input then use Limt Available override
+            END ELSE
+                MSG = "AVAILABLE.LOCKED.OVERDRAFT"
+            END
+    END CASE
+    DTE= DATE.ARRAY<1,CHK>
+    DTE=DTE[7,2]:'/':DTE[5,2]:'/':DTE[3,2]
+    MSG := VM:DTE:SM:ACCOUNT
+    MSG := SM:YR.ACC.REC(AC.CURRENCY):SM:CHECK.BAL:SM:LOCKED.BAL.ARRAY<1,CHK>
+
+    IF OVER.MSG THEN
+        OVER.MSG:= FM:MSG
+    END ELSE
+        OVER.MSG = MSG
+    END
+
+    RETURN
+
+***********************************************************************************
+PROCESS.POOL.OVERRIDE:
+*================
+    MSG = ""
+    MSG = "AVAIL.POOL.LOCKED.OVERDRAFT"
+    DTE= DATE.ARRAY<1,CHK>
+    DTE=DTE[7,2]:'/':DTE[5,2]:'/':DTE[3,2]
+
+    MSG := VM:DTE:SM:YR.ACC.REC(AC.CURRENCY):SM:CHECK.BAL:SM:CASH.POOL
+    MSG := SM:ACCOUNT:SM:LOCKED.BAL.ARRAY<1,CHK>
+    IF OVER.MSG THEN
+        OVER.MSG:= FM:MSG
+    END ELSE
+        OVER.MSG = MSG
+    END
+*****************
+
+
+    RETURN
+***********************************************************************************
+
+*
+    END
+*
+

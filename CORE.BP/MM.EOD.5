@@ -1,0 +1,1049 @@
+*-----------------------------------------------------------------------------
+* <Rating>-354</Rating>
+*-----------------------------------------------------------------------------
+* Version 28 29/05/01  GLOBUS Release No. G12.0.00 29/06/01
+* Version 9.1.0A released on 29/09/89
+*
+*************************************************************************
+*
+    SUBROUTINE MM.EOD.5(CONTRACT.ID)
+*
+*************************************************************************
+*
+* This routine will close all contracts whose maturity dates have
+* passed 'n' days ago.'n' days being the post maturity date field on
+* install conditions.
+* This routine is called by MM.END.OF.DAY.5 for working days only.
+*
+* If the number of different files processed is changed, then take
+* care to keep the F.FILENAME type arrays in step.
+*                   M.Yoxall 17.9.85
+*
+! 28.10.94 - GB9401189
+!            Set the SYSTEM.ID to either 'MM' or 'MMI' when raising
+!            the entries so that the CRF can pisk up the correct
+!            correct Currency from CONSOL.ENTRY. This has to be done
+!            since we could different currencies for Interest and
+!            Principal (ZAR/ZAL).
+!            Principal (ZAR/ZAL).
+*
+* 20/03/96 - GB9600334
+*            Do not write to history if PD statusis not CUR, null or WOF
+*
+* 05/06/98 - GB9800629
+*            Year 2000 changes - Extend LMM.SCHEDULES.PAST.HIST keys for
+*                                century compliance
+*
+* 22/05/02 - EN10000750
+*            Multithreading the routine
+*
+* 14/06/02 - BG_100001379
+*           Initialise varible in Record rtn
+*
+* 21/04/05 - CI_10029467
+*            MM Back-date maturity-MM moved to history-New ACCBAL
+*            with only key fields
+*
+* 03/04/07 - BG_100013512
+*            Rating reduction
+*
+* 06/07/07 - CI_10050213
+*            For contracts that matured online, remove the record in link file
+*            when moving from LIVE to History.
+*
+* 19/09/08 - BG_100020044
+*            Rating Reduction
+*
+* 29/04/09 - EN_10004064
+*            Moving Link file update from Application process to Core.
+*            Update STATIC.CHANGE.TODAY with txn.code as 'STA'
+*
+* 12/04/10 - Defect-35209 / Task-39663
+*            READ changed to F.READ
+*
+*************************************************************************
+*
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+*
+    $INSERT I_F.DATES
+    $INSERT I_F.COMPANY
+    $INSERT I_F.ACCOUNT
+    $INSERT I_F.LMM.SCHEDULES
+    $INSERT I_F.MM.MONEY.MARKET
+    $INSERT I_F.LMM.HISTORY.LIST
+    $INSERT I_F.MM.PAYMENT.ENTRY
+    $INSERT I_F.MM.RECEIPT.ENTRY
+    $INSERT I_F.LMM.INSTALL.CONDS
+    $INSERT I_F.LMM.SCHEDULE.DATES
+    $INSERT I_F.LMM.SCHEDULES.PAST
+    $INSERT I_F.LMM.ACCOUNT.BALANCES
+    $INSERT I_F.STMT.ENTRY
+    $INSERT I_MM.EOD.5.COMMON
+    $INSERT I_F.STATIC.CHANGE.TODAY
+    $INSERT I_F.EB.CONTRACT.BALANCES
+*
+*************************************************************************
+**** Multi thread changes ******
+*
+    GOSUB INITIALISE          ;* BG_100001379 S/E
+    NEXT.CONTRACT = CONTRACT.ID
+    V$ERROR = FALSE
+    IF NEXT.CONTRACT[1,2] = "MM" THEN
+        V = MM.AUDIT.DATE.TIME
+        GOSUB CHECK.STATUS
+        IF V$ERROR OR NOT.LIQ THEN
+            RETURN
+        END
+        ID.LIST = NEXT.CONTRACT:"00"
+        GOSUB CHECK.ACCBAL
+        IF V$ERROR OR SIG.ACCBAL.PRIN OR SIG.ACCBAL.INT THEN
+            RETURN
+        END
+        GOSUB CHECK.SCHEDULES
+        IF V$ERROR OR NOT.ALL.DEAD THEN
+            RETURN
+        END
+        GOSUB CHECK.FOR.NAU.RECS
+        IF V$ERROR OR NAU.RECS THEN
+            RETURN
+        END
+        GOSUB CLOSE.CONTRACT
+    END
+    RETURN
+*************************************************************************
+INITIALISE:
+*
+    ACCBAL.ERROR = FALSE ; ALREADY.OPEN = FALSE ; OPEN.ALREADY = FALSE
+    V$ERROR = FALSE ; EOD.APPLICATION = "MM"
+    EOD.ROUTINE = "MM.EOD.5.MATURITY"
+    ERROR.MODULE = EOD.ROUTINE ; ERROR.CODE = ""
+    ERROR.VALUE = "" ; DONE.MM.CATS = FALSE ; DAYS.POST = 0
+    ABORT.JOB = FALSE ; ACCOUNTING.REC = ""
+
+    FN.EB.CONTRACT.BALANCES = 'F.EB.CONTRACT.BALANCES'
+    F.EB.CONTRACT.BALANCES = ''
+    CALL OPF(FN.EB.CONTRACT.BALANCES,F.EB.CONTRACT.BALANCES)
+*
+    RETURN
+*
+CLOSE.CONTRACT:
+*
+* Close contract.  1) Pass P & L entries for insignificant amounts.
+*                  2) Make entry in exception log to this effect.
+*                  3) Write contract to history along with all
+* other associated records ( accbal,schedules etc.. ) .
+*
+    GOSUB PASS.PAL.ENTRIES
+
+    IF V$ERROR OR ACCBAL.PRIN.TOT OR ACCBAL.INT.TOT THEN
+        RETURN
+    END
+
+    GOSUB WRITE.TO.HISTORY
+    GOSUB WRITE.HISTORY.LIST
+    GOSUB UPDATE.MM.CONCATS
+    IF MAT.ONLINE = 1 THEN
+        GOSUB REMOVE.LINK.FILE
+    END
+
+    RETURN
+*
+*************************************************************************
+*
+UPDATE.MM.CONCATS:
+*
+* Update MM concatfiles.
+*
+    IF NEXT.CONTRACT[1,2] # "MM" THEN
+        RETURN
+    END
+    IF NOT(DONE.MM.CATS) THEN
+        DONE.MM.CATS = TRUE
+        F.BROKER = ""
+        F.BROKER.FILE = "F.MM.BROKER.UNCONF"
+        CALL OPF(F.BROKER.FILE,F.BROKER)
+        F.CPARTY = ""
+        F.CPARTY.FILE = "F.MM.CPARTY.UNCONF"
+        CALL OPF(F.CPARTY.FILE,F.CPARTY)
+        F.FID = ""
+        F.FID.FILE = "F.MM.FID.BANK"
+        CALL OPF(F.FID.FILE,F.FID)
+    END
+
+* Fid bank
+
+    FILE.NAME = F.FID.FILE
+    ITEM.NAME = R.NEW.CONTRACT(MM.FIDUCIARY.BANK)
+    ON.FILE = TRUE
+* Conversion of READ to F.READ S
+    FID.BANK.ERR = ''
+    CALL F.READ(F.FID.FILE,ITEM.NAME,R.FID,F.FID,FID.BANK.ERR)
+    IF FID.BANK.ERR THEN
+* Conversion of READ to F.READ E
+        ON.FILE = FALSE
+    END
+    IF ON.FILE THEN
+        LOCATE NEXT.CONTRACT IN R.FID<1> SETTING POS ELSE
+            POS = ""
+        END
+        IF POS THEN
+            R.FID = DELETE(R.FID,POS,0,0)
+            IF R.FID THEN
+                WRITE R.FID TO F.FID,ITEM.NAME
+            END ELSE
+                DELETE F.FID,ITEM.NAME
+            END
+        END
+    END
+
+* Broker unconf
+
+    FILE.NAME = F.BROKER.FILE
+    ITEM.NAME = R.NEW.CONTRACT(MM.BROKER.CODE)
+    ON.FILE = TRUE
+* Conversion of READ to F.READ S
+    BROKER.ERR = ''
+    CALL F.READ(F.BROKER.FILE,ITEM.NAME,R.BROKER,F.BROKER,BROKER.ERR)
+    IF BROKER.ERR THEN
+* Conversion of READ to F.READ E
+        ON.FILE = FALSE
+    END
+    IF ON.FILE THEN
+        BROKER.COPY = R.BROKER
+        CONVERT VM TO FM IN R.BROKER
+        LOCATE NEXT.CONTRACT IN R.BROKER<1> SETTING POS ELSE
+            POS = ""
+        END
+        IF POS THEN
+            R.BROKER = BROKER.COPY
+            POS = INT(POS/6+1)
+            R.BROKER = DELETE(R.BROKER,POS,0,0)
+            IF R.BROKER THEN
+                WRITE R.BROKER TO F.BROKER,ITEM.NAME
+            END ELSE
+                DELETE F.BROKER,ITEM.NAME
+            END
+        END
+    END
+
+* Cparty unconf
+
+    FILE.NAME = F.CPARTY.FILE
+    ITEM.NAME = R.NEW.CONTRACT(MM.CUSTOMER.ID)
+    ON.FILE = TRUE
+* Conversion of READ to F.READ S
+    CPARTY.ERR = ''
+    CALL F.READ(F.CPARTY.FILE,ITEM.NAME,R.CPARTY,F.CPARTY,CPARTY.ERR)
+    IF CPARTY.ERR THEN
+* Conversion of READ to F.READ E
+        ON.FILE = FALSE
+    END
+    IF ON.FILE THEN
+        CPARTY.COPY = R.CPARTY
+        CONVERT VM TO FM IN R.CPARTY
+        LOCATE NEXT.CONTRACT IN R.CPARTY<1> SETTING POS ELSE
+            POS = ""
+        END
+        IF POS THEN
+            R.CPARTY = CPARTY.COPY
+            POS = INT(POS/6+1)
+            R.CPARTY = DELETE(R.CPARTY,POS,0,0)
+            IF R.CPARTY THEN
+                WRITE R.CPARTY TO F.CPARTY,ITEM.NAME
+            END ELSE
+                DELETE F.CPARTY,ITEM.NAME
+            END
+        END
+    END
+
+    RETURN
+*
+*************************************************************************
+*
+WRITE.HISTORY.LIST:
+*
+* Write history list.
+*
+    HISTORY.LIST = "F.LMM.HISTORY.LIST"
+    F.HISTORY = ""
+    CALL OPF(HISTORY.LIST,F.HISTORY)
+*
+    K.HIST.LIST = NEXT.CONTRACT[1,12]:R.DATES(EB.DAT.TODAY)
+*
+* Conversion of READ to F.READ S
+    HIST.ERR = ''
+    RETRY = ''
+    CALL F.READU(HISTORY.LIST,K.HIST.LIST,R.HISTORY,F.HISTORY,HIST.ERR,RETRY)
+    IF HIST.ERR THEN
+* Conversion of READ to F.READ E
+        NULL
+    END
+*
+    IF NOT(R.HISTORY) THEN
+        NEXT.MULTI.POSN = 1
+    END ELSE
+        NEXT.MULTI.POSN = COUNT(R.HISTORY<LD26.SEQUENCE.NO>,CHARX(253))+2
+    END
+*
+    R.HISTORY<LD26.SEQUENCE.NO,NEXT.MULTI.POSN> = "00"
+    R.HISTORY<LD26.CUSTOMER.CODE,NEXT.MULTI.POSN> = R.NEW.CONTRACT(MM.CUSTOMER.ID)
+    R.HISTORY<LD26.VALUE.DATE,NEXT.MULTI.POSN> = R.NEW.CONTRACT(MM.MATURITY.DATE)
+    R.HISTORY<LD26.ACTION.CODE,NEXT.MULTI.POSN> = R.NEW.CONTRACT(MM.CATEGORY)[3,3] : "010"
+    R.HISTORY<LD26.CURRENCY.CODE,NEXT.MULTI.POSN> = R.NEW.CONTRACT(MM.CURRENCY)
+    R.HISTORY<LD26.AMOUNT,NEXT.MULTI.POSN> = R.NEW.CONTRACT(MM.PRINCIPAL)
+    R.HISTORY<LD26.INTEREST.RATE,NEXT.MULTI.POSN> = ""
+    R.HISTORY<LD26.ADVICE.CODE,NEXT.MULTI.POSN> = ""
+    R.HISTORY<LD26.ALONE.MERGE,NEXT.MULTI.POSN> = ""
+    R.HISTORY<LD26.STATUS,NEXT.MULTI.POSN> = ""
+    R.HISTORY<LD26.AUTHOR,NEXT.MULTI.POSN> = R.NEW.CONTRACT(MM.AUTHORISER)
+    R.HISTORY<LD26.CURRENT.NO,NEXT.MULTI.POSN> = R.NEW.CONTRACT(CURR.NOS(4))
+    R.HISTORY<LD26.FILE.NAME,NEXT.MULTI.POSN> = FN.MM.MONEY.MARKET
+    R.HISTORY<LD26.FILE.KEY,NEXT.MULTI.POSN> = NEXT.CONTRACT[1,12]
+    WRITE R.HISTORY TO F.HISTORY,K.HIST.LIST
+
+    RETURN
+*
+*************************************************************************
+*
+WRITE.TO.HISTORY:
+*
+* Write to history.
+*
+    GOSUB OPEN.ALL.LIVE.FILES:
+    GOSUB GET.IDS.TO.LIVE.FILES:
+    GOSUB DO.THE.WRITE:
+
+    RETURN
+*
+*************************************************************************
+*
+UPDATE.SCHEDULES.PAST.FILE:
+*
+    DELETE F.FILES.LIVE(I),ID.NEW
+    MATWRITE R.NEW TO FV.LMM.SCHEDULES.PAST.HIST,ID.NEW
+*
+    RETURN
+*
+*************************************************************************
+*
+UPDATE.ACCOUNT.BALANCES.FILE:
+*
+* F.LMM.ACCOUNT.BALANCES does not have an $nau file, therefore the
+* routine WRITE.TO.HISTORY cant be used because it will reverse the
+* record as part of its writing to history procedure.
+*
+    R.NEW(LD27.RECORD.STATUS) = "MAT"
+    MATWRITE R.NEW TO FV.LMM.ACCOUNT.BALANCES.HIST,ID.NEW
+    DELETE F.FILES.LIVE(I),ID.NEW
+*
+    RETURN
+*
+*************************************************************************
+*
+DO.THE.WRITE:
+*
+* Write live record to history deleting live record.
+*
+    FOR I = 1 TO NUM.OF.LIVE -1
+        NUM.OF.IDS = COUNT(F.FILENAMES.LIVE(I),VM)+1
+        FOR J = 2 TO NUM.OF.IDS
+            ON.FILE = TRUE
+            ID.NEW = F.FILENAMES.LIVE(I)<1,J>
+            IF ID.NEW THEN
+                FULL.NAME.NEW = F.FILENAMES.LIVE(I)<1,1>
+                NAME.NEW = FIELD(FULL.NAME.NEW,".",2,99)
+                GOSUB READ.LIVE.FILES
+                GOSUB PROCESS.ACCBAL.OR.SCHEDULES
+            END
+        NEXT J
+    NEXT I
+
+* Schedule dates has no $NAU or $HIS therefore delete live manually
+
+    I = 7
+    NUM.OF.IDS = COUNT(F.FILENAMES.LIVE(I),VM)+1
+    FOR J = 2 TO NUM.OF.IDS
+        ERROR.KEY = F.FILENAMES.LIVE(I)<1,J>
+        IF ERROR.KEY THEN
+            DELETE F.FILES.LIVE(I),ERROR.KEY
+            IF J=2 THEN
+                ERROR.TYPE = "U"
+                ERROR.CODE = 240
+                ERROR.VALUE = "Contract closed"
+                ERROR.FILE = F.FILENAMES.LIVE(I)<1,1>
+                ERROR.MESSAGE = "WARNING - Record deleted"
+                ERROR.CURR.NO = ""
+            END
+            GOSUB EOD.ERROR:
+        END
+    NEXT J
+
+    RETURN
+*
+*************************************************************************
+*
+GET.IDS.TO.LIVE.FILES:
+*
+* Get all ids to read the live files with. Some of which have already
+* been set up by subroutine 12500.
+*
+* Schedules
+    F.FILENAMES.LIVE(1)<1,2> = SCHED.ID.LIST
+* Payment entry
+    F.FILENAMES.LIVE(2)<1,2> = ID.LIST
+* Receipt entry
+    F.FILENAMES.LIVE(3)<1,2> = ID.LIST
+* Money market
+    F.FILENAMES.LIVE(4)<1,2> = F.FILENAMES$NAU(4)<1,2>
+* Accbal
+    F.FILENAMES.LIVE(5)<1,2> = ID.LIST
+* Schedules past
+    F.FILENAMES.LIVE(6)<1,2> = SCHED.ID.LIST
+* Schedule dates
+    F.FILENAMES.LIVE(7)<1,2> = ID.LIST
+
+    RETURN
+*
+*************************************************************************
+*
+OPEN.ALL.LIVE.FILES:
+*
+* Open all live files.
+*
+    IF OPEN.ALREADY THEN
+        RETURN
+    END
+    OPEN.ALREADY = TRUE
+    F.FILENAMES.LIVE(1) = "F.LMM.SCHEDULES"
+    F.FILENAMES.LIVE(2) = "F.MM.PAYMENT.ENTRY"
+    F.FILENAMES.LIVE(3) = "F.MM.RECEIPT.ENTRY"
+    F.FILENAMES.LIVE(4) = "F.MM.MONEY.MARKET"
+    F.FILENAMES.LIVE(5) = "F.LMM.ACCOUNT.BALANCES"
+    F.FILENAMES.LIVE(6) = "F.LMM.SCHEDULES.PAST"
+    F.FILENAMES.LIVE(7) = "F.LMM.SCHEDULE.DATES"
+    NUM.OF.LIVE = 7
+    FOR I = 1 TO NUM.OF.LIVE
+        CALL OPF(F.FILENAMES.LIVE(I),F.FILES.LIVE(I))
+    NEXT I
+    CURR.NOS(5) = LD27.CURR.NO
+    CURR.NOS(6) = LD28.CURR.NO
+    CURR.NOS(7) = 499         ;* N/A
+
+    RETURN
+*
+*************************************************************************
+*
+PASS.PAL.ENTRIES:
+*
+* Send P & L entries for the insignificant amount to accounting.
+*
+    ACCREC.SETUP=FALSE
+    IF R.NEW(MM.CURRENCY) = R.NEW(MM.INT.CCY) THEN
+        AMOUNT = ACCBAL.PRIN.TOT + ACCBAL.INT.TOT
+        IF AMOUNT = "" OR AMOUNT = 0 THEN
+            NULL    ;* No P & L to send
+        END ELSE
+            ACCREC=""
+            CCY.TO.USE = R.NEW(MM.CURRENCY)
+            MKT.TO.USE = DEAL.CCY.MKT
+            YSYS.ID = 'MM'
+            GOSUB DO.IT
+            ACCREC.SETUP=TRUE
+        END
+    END ELSE
+        AMOUNT = ACCBAL.PRIN.TOT
+        IF AMOUNT = "" OR AMOUNT = 0 THEN
+            NULL    ;* No P & L to send
+        END ELSE
+            ACCREC=""
+            CCY.TO.USE = R.NEW(MM.CURRENCY)
+            MKT.TO.USE = DEAL.CCY.MKT
+            YSYS.ID = 'MM'
+            GOSUB DO.IT
+            ACCREC.SETUP=TRUE
+        END
+*
+        AMOUNT = ACCBAL.INT.TOT
+        IF AMOUNT = "" OR AMOUNT = 0 THEN
+            NULL    ;* No P & L to send
+        END ELSE
+            ACCREC=""
+            CCY.TO.USE = R.NEW(MM.INT.CCY)
+            MKT.TO.USE = INT.CCY.MKT
+            YSYS.ID = 'MMI'
+            GOSUB DO.IT
+            ACCREC.SETUP=TRUE
+        END
+    END
+*
+    IF ACCREC.SETUP AND NOT(V$ERROR) THEN
+        GOSUB SET.UP.R.OLD
+*
+        CALL EB.ACCOUNTING("MM", UPDATE.MODE, ACCOUNTING.REC,'')
+*
+        MAT R.CONTRACT = ''
+        MAT R.CONTRACT = MAT R.NEW
+        CALL MM.AUTH.RECORD.WRITE(FILE.STORE,MAT R.CONTRACT)
+    END
+
+    RETURN
+*
+*************************************************************************
+*
+DO.IT:
+*
+    IF LOCAL.CCY # CCY.TO.USE THEN
+        GOSUB GET.XRATE
+        IF V$ERROR THEN
+            RETURN
+        END
+        ACCREC<AC.STE.AMOUNT.LCY> = BUY.AMT
+        ACCREC<AC.STE.AMOUNT.FCY> = AMOUNT
+        ACCREC<AC.STE.EXCHANGE.RATE> = XRATE
+    END ELSE
+        ACCREC<AC.STE.AMOUNT.LCY> = AMOUNT
+        ACCREC<AC.STE.AMOUNT.FCY> = ""
+        ACCREC<AC.STE.EXCHANGE.RATE> = ""
+    END
+*
+    ACCREC<AC.STE.COMPANY.CODE> = ID.COMPANY
+    ACCREC<AC.STE.TRANSACTION.CODE> = "441"
+    ACCREC<AC.STE.THEIR.REFERENCE> = R.NEW(MM.CUSTOMER.REF)
+    ACCREC<AC.STE.PL.CATEGORY> = R.INSTALL<LD30.PL.DEBIT.WRITE.OFF>
+    ACCREC<AC.STE.CUSTOMER.ID> = R.NEW(MM.CUSTOMER.ID)
+    ACCREC<AC.STE.ACCOUNT.OFFICER> = R.NEW(MM.MIS.ACCT.OFFICER)
+    ACCREC<AC.STE.PRODUCT.CATEGORY> = R.NEW(MM.CATEGORY)
+    ACCREC<AC.STE.VALUE.DATE> = R.NEW(MM.VALUE.DATE)
+    ACCREC<AC.STE.CURRENCY> = CCY.TO.USE
+    ACCREC<AC.STE.NEGOTIATED.REF.NUM> = R.NEW(MM.NEG.REF.NUMBER)
+    ACCREC<AC.STE.POSITION.TYPE> = R.NEW(MM.POSITION.TYPE)
+    ACCREC<AC.STE.OUR.REFERENCE> = ID.LIST[1,12]
+    ACCREC<AC.STE.CURRENCY.MARKET> = MKT.TO.USE
+    ACCREC<AC.STE.DEPARTMENT.CODE> = R.NEW(MM.DEPT.CODE)
+    ACCREC<AC.STE.TRANS.REFERENCE> = ID.LIST[1,12]:";":(R.NEW(MM.CURR.NO)+1)
+    ACCREC<AC.STE.SYSTEM.ID> = YSYS.ID
+    ACCREC<AC.STE.BOOKING.DATE> = R.DATES(EB.DAT.TODAY)
+*
+    CONVERT FM TO VM IN ACCREC
+    ACCOUNTING.REC<-1>=ACCREC
+
+    RETURN
+*
+*************************************************************************
+*
+SET.UP.R.OLD:
+*
+* If accounting has been called before for this contract then an
+* entry in the STMT field will be present.This value will be
+* overwritten by this call to accounting therefore write this rec
+* to history afterwards.
+*
+    FILE.STORE=""
+    FILE.STORE<1,1>="F.MM.MONEY.MARKET"
+    FILE.STORE<1,2>="F.MM.MONEY.MARKET$NAU"
+    FILE.STORE<1,3>="F.MM.MONEY.MARKET$HIS"
+    MAT R.OLD=MAT R.NEW
+    R.NEW(MM.OVERRIDE) = ""
+    OVERS = COUNT(R.NEW(MM.OVERRIDE),VM)+(R.NEW(MM.OVERRIDE) NE "")
+    ID.NEW=NEXT.CONTRACT[1,12]
+
+    RETURN
+*
+*************************************************************************
+*
+GET.XRATE:
+*
+* Get xrate between local & contract ccy.
+*
+    XRATE = "" ; DIFF = "" ; LCY.AMT = "" ; RET.CODE = "" ; BASE = ""
+    CCY.MKT = DEAL.CCY.MKT ;
+    BUY.CCY = LOCAL.CCY
+    BUY.AMT = ""
+    SELL.CCY = CCY.TO.USE
+    SELL.AMT = AMOUNT
+*
+    CALL EXCHRATE(CCY.MKT,
+    BUY.CCY,
+    BUY.AMT,
+    SELL.CCY,
+    SELL.AMT,
+    BASE,
+    XRATE,
+    DIFF,
+    LCY.AMT,
+    RET.CODE)
+*
+    IF NUM(RET.CODE) THEN
+        ERROR.FILE = FN.MM.MONEY.MARKET
+        ERROR.KEY = NEXT.CONTRACT
+        ERROR.MESSAGE = ETEXT
+        GOSUB CALL.FATAL.ERROR:
+    END
+
+    RETURN
+*
+*************************************************************************
+*
+READ.CONTRACT:
+*
+* Read contract record from relavent file (mm or ld) .
+*
+* Conversion of MATREAD to F.MATREAD S
+    MM.ERR = ''
+    CALL F.MATREAD (FN.MM.MONEY.MARKET,NEXT.CONTRACT,MAT R.NEW,MM.SIZE,FV.MM.MONEY.MARKET,MM.ERR)
+    IF MM.ERR THEN
+* Conversion of MATREAD to F.MATREAD E
+        MAT R.NEW = ''
+        ERROR.FILE = FN.MM.MONEY.MARKET
+        ERROR.KEY = NEXT.CONTRACT
+        ERROR.MESSAGE = "FATAL - cant read ":ERROR.FILE:" with ":ERROR.KEY
+        GOSUB CALL.FATAL.ERROR:
+    END
+    ID.NEW = NEXT.CONTRACT
+    MAT R.NEW.CONTRACT = MAT R.NEW
+    CATEGORY = R.NEW.CONTRACT(MM.CATEGORY)
+    MAT.ONLINE = (R.NEW(MM.MATURED.ONLINE) = "YES")
+
+    R.EB.CONTRACT.BALANCES = ''
+    YERR = ''
+    CALL F.READ(FN.EB.CONTRACT.BALANCES,CONTRACT.ID,R.EB.CONTRACT.BALANCES,F.EB.CONTRACT.BALANCES,YERR)
+    OLD.CONSOL.KEY = R.EB.CONTRACT.BALANCES<ECB.CONSOL.KEY>
+    RETURN
+*
+*************************************************************************
+*
+CHECK.FOR.NAU.RECS:
+*
+* Check if any of the files opened in sub 12750 have $NAU recs.
+*
+    NAU.RECS = FALSE
+    GOSUB OPEN.FILES.TO.CHECK:
+    GOSUB SET.UP.IDS.TO.BE.CHECKED:
+    FOR I = 1 TO NUM.OF.NAU UNTIL NAU.RECS
+        NUM.OF.IDS = COUNT(F.FILENAMES$NAU(I),VM)+1
+        FOR J = 2 TO NUM.OF.IDS UNTIL NAU.RECS
+            ON.FILE = TRUE
+* Conversion of READV to F.READV S
+            FIELDS.ERR = ''
+            NO.OF.FLD = ''
+            CALL F.READV (F.FILENAMES$NAU(I),F.FILENAMES$NAU(I)<1,J>,R.CURR.NO,NO.OF.FLD,F.FILES$NAU(I),FIELDS.ERR)
+            IF FIELDS.ERR THEN
+* Conversion of READV to F.READV E
+                ON.FILE = FALSE
+            END
+            IF ON.FILE THEN
+                ERROR.FILE = F.FILENAMES$NAU(I)<1,1>
+                ERROR.KEY = F.FILENAMES$NAU(I)<1,J>
+                ERROR.MESSAGE = "WARNING - rec still on $NAU file"
+                ERROR.TYPE = "U"
+                ERROR.CURR.NO = R.CURR.NO
+                ERROR.CODE = 230
+                GOSUB EOD.ERROR:
+                NAU.RECS = TRUE
+            END
+        NEXT J
+    NEXT I
+
+    RETURN
+*
+*************************************************************************
+*
+SET.UP.IDS.TO.BE.CHECKED:
+*
+* Set up ids of nau files to be checked. Note there could be several **
+* schedule recs derived from 1 contract ( different dates ) .       ***
+*
+* Schedules
+    F.FILENAMES$NAU(1)<1,2> =SCHED.ID.LIST
+* Payment entry
+    F.FILENAMES$NAU(2)<1,2> = ID.LIST
+* Receipt entry
+    F.FILENAMES$NAU(3)<1,2> = ID.LIST
+* Money market
+    F.FILENAMES$NAU(4)<1,2> = NEXT.CONTRACT
+*
+    RETURN
+*
+*************************************************************************
+*
+OPEN.FILES.TO.CHECK:
+*
+* Open all nau files to be checked.
+*
+    IF ALREADY.OPEN THEN
+        RETURN
+    END
+    ALREADY.OPEN = TRUE
+    F.FILENAMES$NAU(1) = "F.LMM.SCHEDULES$NAU"
+    F.FILENAMES$NAU(2) = "F.MM.PAYMENT.ENTRY$NAU"
+    F.FILENAMES$NAU(3) = "F.MM.RECEIPT.ENTRY$NAU"
+    F.FILENAMES$NAU(4) = "F.MM.MONEY.MARKET$NAU"
+    NUM.OF.NAU = 4
+    FOR I = 1 TO NUM.OF.NAU
+        CALL OPF(F.FILENAMES$NAU(I),F.FILES$NAU(I))
+    NEXT I
+    CURR.NOS(1) = LD9.CURR.NO
+    CURR.NOS(2) = MM.PA.CURR.NO
+    CURR.NOS(3) = MM.RE.CURR.NO
+    CURR.NOS(4) = MM.CURR.NO
+
+    RETURN
+*
+*************************************************************************
+*
+CHECK.SCHEDULES:
+*
+* Check that all schedules are dead 'D' status.
+* For each record on the schedule dates file ( there will be 1 per
+* contract + 1 for for each participant ) check all scheds are dead
+* and if so formulate a list of keys to be used on F.LMM.SCHEDULES.
+*
+    NOT.ALL.DEAD = FALSE
+    SCHED.ID.LIST=""
+    NEXT.ID=ID.LIST
+    GOSUB READ.SCHEDULES:
+    IF NOT(V$ERROR) THEN
+        IF R.SCHEDULE.DATES THEN
+            R.SCHEDULE.DATES.SAVE = R.SCHEDULE.DATES
+            CONVERT VM TO FM IN R.SCHEDULE.DATES
+            LOCATE "A" IN R.SCHEDULE.DATES<1> SETTING NOT.ALL.DEAD ELSE
+                NOT.ALL.DEAD = FALSE
+            END
+            GOSUB PROCESS.NOT.ALL.DEAD
+        END
+    END
+
+    RETURN
+*
+*************************************************************************
+*
+READ.SCHEDULES:
+*
+* Read schedule dates file to see if there are any alive schedules.
+*
+* Conversion of READ to F.READ S
+    LMM.SCHED.DATE.ERR = ''
+    CALL F.READ(FN.LMM.SCHEDULE.DATES,NEXT.ID,R.SCHEDULE.DATES,FV.LMM.SCHEDULE.DATES,LMM.SCHED.DATE.ERR)
+    IF LMM.SCHED.DATE.ERR THEN
+* Conversion of READ to F.READ E
+* Some contracts may not have any schedules
+    END
+
+    RETURN
+*
+*************************************************************************
+*
+CHECK.ACCBAL:
+*
+* Check if any of the highlighted accbal fields still have values.
+* If so then check if the value is significant or not.
+* Check this for all participants ( if any ).
+*
+    ACCBAL.PRIN.TOT = ''
+    ACCBAL.INT.TOT = ''
+    SIG.ACCBAL.PRIN = FALSE
+    SIG.ACCBAL.INT = FALSE
+    V$ERROR = FALSE
+    NEXT.ID=ID.LIST
+    GOSUB READ.ACCBAL:
+    IF NOT(V$ERROR) THEN
+        ACCBAL.VALUE.TOTAL.PRIN = 0
+        ACCBAL.VALUE.TOTAL.INT = 0
+*
+        FOR NEXT.FIELD = 1 TO 3
+            ACCBAL.VALUE = R.ACCBAL<ACCBAL.CHECK<NEXT.FIELD>>
+            ACCBAL.VALUE = ACCBAL.VALUE<1,COUNT(ACCBAL.VALUE,VM)+1>
+            IF ACCBAL.VALUE # 0 AND ACCBAL.VALUE # "" THEN
+                GOSUB CHECK.SIG.AMT.FOR.PRIN
+            END
+        NEXT NEXT.FIELD
+*
+        FOR NEXT.FIELD = 4 TO 14
+            ACCBAL.VALUE = R.ACCBAL<ACCBAL.CHECK<NEXT.FIELD>>
+            ACCBAL.VALUE = ACCBAL.VALUE<1,COUNT(ACCBAL.VALUE,VM)+1>
+            IF ACCBAL.VALUE # 0 AND ACCBAL.VALUE # "" THEN
+                ACCBAL.VALUE.TOTAL.INT = ACCBAL.VALUE.TOTAL.INT+ACCBAL.VALUE
+                GOSUB CHECK.SIG.AMT.FOR.INT
+            END
+        NEXT NEXT.FIELD
+*
+        IF SIG.ACCBAL.PRIN THEN
+            ERROR.CODE = 230
+            ERROR.TYPE = "U"
+            ERROR.FILE = FN.LMM.ACCOUNT.BALANCES
+            ERROR.KEY = NEXT.ID
+            ERROR.MESSAGE = "WARNING - significant amount found"
+            ERROR.CURR.NO = R.ACCBAL<LD27.CURR.NO>
+            GOSUB EOD.ERROR:
+        END ELSE
+            ACCBAL.PRIN.TOT = ACCBAL.VALUE.TOTAL.PRIN
+        END
+*
+        IF SIG.ACCBAL.INT THEN
+            ERROR.CODE = 230
+            ERROR.TYPE = "U"
+            ERROR.FILE = FN.LMM.ACCOUNT.BALANCES
+            ERROR.KEY = NEXT.ID
+            ERROR.MESSAGE = "WARNING - significant amount found"
+            ERROR.CURR.NO = R.ACCBAL<LD27.CURR.NO>
+            GOSUB EOD.ERROR:
+        END ELSE
+            ACCBAL.INT.TOT = ACCBAL.VALUE.TOTAL.INT
+        END
+
+    END
+
+    RETURN
+*
+*************************************************************************
+*
+READ.ACCBAL:
+*
+* Read accbal rec to check if all fields are 0 or "".
+*
+* Conversion of READ to F.READ S
+    LMM.ACCT.BAL.ERR = ''
+    CALL F.READ(FN.LMM.ACCOUNT.BALANCES,NEXT.ID,R.ACCBAL,FV.LMM.ACCOUNT.BALANCES,LMM.ACCT.BAL.ERR)
+    IF LMM.ACCT.BAL.ERR THEN
+* Conversion of READ to F.READ E
+        ERROR.FILE = FN.LMM.ACCOUNT.BALANCES
+        ERROR.KEY =NEXT.ID
+        ERROR.MESSAGE = "FATAL - cant read ":ERROR.FILE:" with ":ERROR.KEY
+        GOSUB CALL.FATAL.ERROR:
+    END
+
+    RETURN
+*
+*************************************************************************
+*
+CHECK.STATUS:
+*
+* Record status on contract must be LIQ.
+*
+    NOT.LIQ = FALSE
+    GOSUB READ.CONTRACT:
+    GOSUB GET.DEAL.CCY.MKT ;
+    IF V$ERROR THEN
+        RETURN
+    END
+    IF R.NEW(MM.STATUS) # "LIQ" THEN
+        NOT.LIQ = TRUE
+        ERROR.FILE = FN.MM.MONEY.MARKET
+        ERROR.KEY = NEXT.CONTRACT
+        ERROR.MESSAGE = "WARNING - contract status not LIQ"
+        ERROR.TYPE = "U"
+        ERROR.CURR.NO = R.NEW(MM.CURR.NO)
+        ERROR.CODE = 230
+        GOSUB EOD.ERROR:
+    END
+*
+** Do not write to history if OVERDUE.STATUS is not CUR, WOF or null
+*
+    IF NOT (R.NEW(MM.OVERDUE.STATUS) MATCHES "":VM:"CUR":VM:"WOF") THEN
+        NOT.LIQ = TRUE
+    END
+
+    RETURN
+*
+*************************************************************************
+*
+*************************************************************************
+*
+EOD.ERROR:
+*
+* Log all eod errors to file.
+*
+    ERROR.OFFICER.DEPT = ""
+*
+    CALL MM.GET.OFFICER.DEPT(NEXT.CONTRACT,ERROR.OFFICER.DEPT)
+*
+    CALL EXCEPTION.LOG(ERROR.TYPE,
+    EOD.APPLICATION,
+    EOD.ROUTINE,
+    ERROR.MODULE,
+    ERROR.CODE,
+    ERROR.VALUE,
+    ERROR.FILE,
+    ERROR.KEY,
+    ERROR.CURR.NO,
+    ERROR.MESSAGE,
+    ERROR.OFFICER.DEPT)
+*
+    V$ERROR = TRUE
+*
+    ERROR.VALUE = ""
+
+    RETURN
+*
+*************************************************************************
+*
+GET.DEAL.CCY.MKT:
+*
+* GET CCY MKT FOR DEAL MOVEMENT, AS IT IS THE ONLY MOVEMENT IN THIS
+* PROG.    CHANDRASHEKAR B.S.   12/01/1989.
+*
+    CALL.TYPE = 1 ;
+    MVMT.ID = '' ;
+    FND.CCY.MKT = '' ;
+    TXN.CCY.MKT = '' ;
+    RETURN.CODE = '' ;
+    ERROR.MESSAGE = '' ;
+
+    CALL FIND.CCY.MKT('MM',CALL.TYPE,MVMT.ID,FND.CCY.MKT,
+    TXN.CCY.MKT,RETURN.CODE,ERROR.MESSAGE) ;
+    IF RETURN.CODE > 0 THEN
+        TEXT = ERROR.MESSAGE ;
+        CALL FATAL.ERROR("MM.EOD.5.MATURITY") ;
+    END
+
+    CALL.TYPE = 4 ;
+    MVMT.ID = 'DEAL' ;
+    FND.CCY.MKT = '' ;
+    TXN.CCY.MKT = R.NEW(MM.CURRENCY.MARKET) ;
+    RETURN.CODE = '' ;
+    ERROR.MESSAGE = '' ;
+
+    CALL FIND.CCY.MKT('MM',CALL.TYPE,MVMT.ID,FND.CCY.MKT,
+    TXN.CCY.MKT,RETURN.CODE,ERROR.MESSAGE) ;
+    IF RETURN.CODE > 0 THEN
+        TEXT = ERROR.MESSAGE ;
+        CALL FATAL.ERROR("MM.EOD.5.MATURITY") ;
+    END ELSE
+        DEAL.CCY.MKT = FND.CCY.MKT ;
+    END
+
+    CALL.TYPE = 4 ;
+    MVMT.ID = 'INTEREST' ;
+    FND.CCY.MKT = '' ;
+    TXN.CCY.MKT = R.NEW(MM.INT.CCY.MKT) ;
+    RETURN.CODE = '' ;
+    ERROR.MESSAGE = '' ;
+
+    CALL FIND.CCY.MKT('MM',CALL.TYPE,MVMT.ID,FND.CCY.MKT,
+    TXN.CCY.MKT,RETURN.CODE,ERROR.MESSAGE) ;
+    IF RETURN.CODE > 0 THEN
+        TEXT = ERROR.MESSAGE ;
+        CALL FATAL.ERROR("MM.EOD.5.MATURITY") ;
+    END ELSE
+        INT.CCY.MKT = FND.CCY.MKT ;
+    END
+
+    RETURN
+*
+*************************************************************************
+*
+REMOVE.LINK.FILE:
+* For contracts where matured online is set to Yes, Check whether there is LMM.HISTORY.TODAY
+* present, if so then delete the record also remove the CONTRACT.ID from the LINK file.(RE.CONSOL.MM)
+* Need to remove both the CONSOL keys for interest as well as principal.
+* This is particularly for contracts that matured today and also moves to history today.
+*
+
+    YHIS.EXIST = 0
+* Conversion of READ to F.READ S
+    LMM.HIST.TODAY.ERR = ''
+    CALL F.READ(FN.LMM.HISTORY.TODAY,CONTRACT.ID,R.HIST.TODAY,FV.LMM.HISTORY.TODAY,LMM.HIST.TODAY.ERR)
+    IF NOT(LMM.HIST.TODAY.ERR) THEN
+* Conversion of READ to F.READ E
+        YHIS.EXIST = 1
+    END
+
+    IF YHIS.EXIST THEN
+        IF OLD.CONSOL.KEY  THEN
+            R.STATIC=''
+            R.STATIC<RE.SCT.SYSTEM.ID> = 'MM':'*':'STA'     ;*SYSTEM.ID
+            R.STATIC<RE.SCT.TXN.REF> = CONTRACT.ID          ;*trasaction reference
+            R.STATIC<RE.SCT.PRODUCT> = 'MM'       ;*Product
+            R.STATIC<RE.SCT.CRF.TXN.CODE> = 'STA' ;*TXN.CODE for removing the key from link file
+            NEW.CONSOL.KEY = ''
+            CALL UPDATE.STATIC.CHANGE.TODAY(CONTRACT.ID, OLD.CONSOL.KEY, NEW.CONSOL.KEY, R.STATIC)
+        END
+        CALL F.DELETE(FN.LMM.HISTORY.TODAY, CONTRACT.ID)    ;* CI_10029467 S/E
+
+    END
+
+
+    RETURN
+*
+*************************************************************************
+*
+CALL.FATAL.ERROR:
+*
+    TEXT = ERROR.MESSAGE
+    CALL FATAL.ERROR ("MM.EOD.5.MATURITY")
+
+    RETURN
+*
+*************************************************************************
+
+READ.LIVE.FILES:
+
+* Conversion of MATREAD to F.MATREAD S
+    FILES.ERR = ''
+    CALL F.MATREAD (F.FILENAMES.LIVE(I),ID.NEW,MAT R.NEW,SIZE,F.FILES.LIVE(I),FILES.ERR)
+    IF FILES.ERR THEN
+* Conversion of MATREAD to F.MATREAD E
+        ON.FILE = FALSE ; MAT R.NEW = ''
+    END
+    RETURN
+
+*********************************************************************************
+PROCESS.NOT.ALL.DEAD:
+
+    IF NOT.ALL.DEAD THEN
+        ERROR.CODE = 230
+        ERROR.TYPE = "U"
+        ERROR.FILE = FN.LMM.SCHEDULE.DATES
+        ERROR.KEY = NEXT.ID
+        ERROR.MESSAGE = "WARNING - not all schedules are dead"
+        ERROR.CURR.NO = R.NEW(MM.CURR.NO)
+        GOSUB EOD.ERROR:
+    END ELSE
+        NUM.OF.DATES=COUNT(R.SCHEDULE.DATES.SAVE,FM)+1
+        FOR NEXT.DATE = 1 TO NUM.OF.DATES
+            SCHED.DATE=NEXT.CONTRACT
+            SCHED.DATE:=R.SCHEDULE.DATES.SAVE<NEXT.DATE,1>
+            SCHED.DATE:=NEXT.ID[13,2]
+            SCHED.ID.LIST<1,-1>=SCHED.DATE
+        NEXT NEXT.DATE
+    END
+    RETURN
+
+***************************************************************************
+PROCESS.ACCBAL.OR.SCHEDULES:
+
+    IF ON.FILE THEN
+        BEGIN CASE
+        CASE NAME.NEW = "LMM.ACCOUNT.BALANCES"
+            GOSUB UPDATE.ACCOUNT.BALANCES.FILE:
+        CASE NAME.NEW = "LMM.SCHEDULES.PAST" ;
+            GOSUB UPDATE.SCHEDULES.PAST.FILE:
+        CASE 1
+            SAVE.NAME.NEW = NAME.NEW
+            CALL MM.WRITE.TO.HISTORY(NAME.NEW)
+            NAME.NEW = SAVE.NAME.NEW
+        END CASE
+    END
+    RETURN
+*******************************************************************************
+CHECK.SIG.AMT.FOR.PRIN:
+
+    ACCBAL.VALUE.TOTAL.PRIN = ACCBAL.VALUE.TOTAL.PRIN+ACCBAL.VALUE
+    IF ABS(ACCBAL.VALUE.TOTAL.PRIN) > SIG.AMT THEN
+        SIG.ACCBAL.PRIN = TRUE
+        NEXT.FIELD = 3        ;* Exit loop
+        ERROR.VALUE = "Sig amt > = ":ACCBAL.VALUE.TOTAL.PRIN
+    END
+    RETURN
+
+*********************************************************************************
+CHECK.SIG.AMT.FOR.INT:
+
+    IF ABS(ACCBAL.VALUE.TOTAL.INT) > SIG.AMT THEN
+        SIG.ACCBAL.INT = TRUE
+        NEXT.FIELD = 14       ;* Exit loop
+        ERROR.VALUE = "Sig amt > = ":ACCBAL.VALUE.TOTAL.INT
+    END
+    RETURN
+END

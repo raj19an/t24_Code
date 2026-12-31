@@ -1,0 +1,458 @@
+*-----------------------------------------------------------------------------
+* <Rating>927</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE DE.DISP.TIMECHECK(HOLD.KEY)
+***********************************************************************************
+*
+* 05/08/05 - EN_10002607
+*            New Subroutine to emulate the function of DE.MM.TIMECHECK as
+*            a SERVICE. This is the multi-threaded record routine.
+*
+* 16/08/05- CI_10034736
+*             Problem in DE.MM.TIME.CHECK phantom
+*
+* 19/09/05 - CI_10034782
+*             Not required to do READU on the Carrier priority file.
+*
+* 22/11/05 - BG_100009717
+*            DE.DISP.TIMECHECK service releases the HOLD messages from F.DE.O.HOLD.KEY queue
+*            but doesn't update the activation file for the Formatting Service to
+*            take it up further for formatting
+*
+* 23/11/05 - BG_100009734
+*            DE.DISP.TIMECHECK doesn't wait or hold the messages till the time
+*            specified in DE.DISP.CONTROL using the option HOLD HH:MM or WAIT HH:MM in
+*            STATUS field without any DATE specified.  This is due to the fix done
+*            in CI_10031012.  So, reverting the fix now.
+*
+* 03/09/07 - BG_100014234
+*            Routine DE.REMOVE.TELEX.KEYWORDS made obsolete.So call made to this routine
+*            is removed.
+*
+* 04/10/08 - EN_10003848
+*            Check out the blackout periods for the SMS Carrier  before releasing the message.
+*            Ref:SAR-2008-05-02-0005
+*
+* 15/09/10 - 42147: Amend Infrastructure routines to use the Customer Service API's
+*
+*
+* 10/05/11 - Task - 163742, SI - 149434
+*            Replacement of print phantom DE.O.CC.PRINT to service.
+*            Changing the the file and ID format of F.DE.O.PRI.<FORM.TYPE> to
+*            a unique file F.DE.O.PRI.FORMS with unique ID as delivery id concatenated
+*            with form type and printer id to ehance the performance.
+*
+***********************************************************************************
+
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.DE.HEADER
+    $INSERT I_F.DE.PARM
+    $INSERT I_F.DE.O.HOLD.KEY
+    $INSERT I_TIMECHECK.COMMON
+    $INSERT I_F.DE.CARRIER
+    $INSERT I_F.DE.ADDRESS
+    $INSERT I_CustomerService_AddressIDDetails
+    $INSERT I_CustomerService_SMSDetails
+
+    GOSUB INITIALISE
+    GOSUB PROCESS.HOLD.TIMES
+
+    RETURN
+*
+************************************************************************
+INITIALISE:
+************************************************************************
+
+    KEY.TO.B.UPDATED = ''
+    CARRIER.TO.B.UPDATED = ''
+
+    RETURN
+
+************************************************************************
+PROCESS.HOLD.TIMES:
+************************************************************************
+
+* Read DE.O.HOLD.KEY
+    ERR1 = ''
+    CALL F.READ(FN.DE.O.HOLD.KEY,HOLD.KEY,R.HOLD.KEY,F.DE.O.HOLD.KEY,ERR1)
+    IF R.HOLD.KEY = '' THEN
+        RETURN
+    END
+
+* Get HOLD.DATE and HOLD.TIME
+    HOLD.TIME = R.HOLD.KEY<DE.HKEY.TIME>
+    HOLD.DATE = R.HOLD.KEY<DE.HKEY.DATE>
+
+    IF HOLD.TIME THEN
+        HOLD.TIME = ICONV(HOLD.TIME,'MT')
+        IF STATUS() THEN RETURN
+    END
+
+    IF NOT(HOLD.DATE) THEN
+        HOLD.DATE = TODAY
+    END
+
+* Check if the HOLD time has crossed
+
+    IF (HOLD.DATE LT TODAY) OR (HOLD.TIME NE '' AND HOLD.TIME <= TIME() AND HOLD.DATE LE TODAY) THEN
+* Yes, message can be released..
+        HDR.KEY = FIELD(HOLD.KEY,'.',1)
+        MSG.NO = FIELD(HOLD.KEY,'.',2)
+        ERR1 = ''
+
+* Read DE.O.HEADER and get the Carrier
+        CALL F.MATREAD('F.DE.O.HEADER', HDR.KEY,MAT R.HEAD,DE.HDR.DIM+9, F.DE.O.HEADER,ERR1)
+
+        IF ERR1 THEN
+            RETURN
+        END
+
+        CARRIER.ID = FIELD(R.HEAD(DE.HDR.CARRIER.ADDRESS.NO)<1,MSG.NO>,'.',1)
+        ADDR.NO= FIELD(R.HEAD(DE.HDR.CARRIER.ADDRESS.NO)<1,MSG.NO>,'.',2)
+* Read DE.CARRIER record and get ADDRESS, FORMAT.MODULE defined
+        CALL F.READ(FN.DE.CARRIER.TABLE, CARRIER.ID, R.DE.CARRIER.TABLE, F.DE.CARRIER.TABLE, ERR)
+
+        CARR.ADDR = R.DE.CARRIER.TABLE<DE.CARR.ADDRESS>
+        CARR.FMT = R.DE.CARRIER.TABLE<DE.CARR.FORMAT.MODULE>
+
+        BEGIN CASE
+        CASE CARR.ADDR = 'PRINT'
+* For PRINT carrier...
+* Update activation file / F.DE.O.PRI file and delete DE.O.HOLD.KEY file entry
+            GOSUB UPDATE.PRINT.CARRIER
+            GOSUB DELETE.HOLD.KEY.FILE
+
+        CASE CARR.ADDR = 'SMS'
+* For SMS carrier...
+* Check out other Blackout periods before releasing the message as such.
+
+            PUT.MSG.INTO.HOLD = ''
+            GOSUB CHECKOUT.OTHER.BLACKOUT.PERIODS
+
+            IF PUT.MSG.INTO.HOLD = '1' THEN
+* Message put into Hold again, update F.DE.O.HOLD.KEY
+                GOSUB UPDATE.HOLD.KEY.FILE
+            END ELSE
+* Message is being released, update activation file and delete DE.O.HOLD.KEY file entry
+                GOSUB UPDATE.OTHER.CARRIERS
+                GOSUB DELETE.HOLD.KEY.FILE
+            END
+
+        CASE OTHERWISE
+* For other carriers...
+* Update activation file and delete DE.O.HOLD.KEY file entry
+            GOSUB UPDATE.OTHER.CARRIERS
+            GOSUB DELETE.HOLD.KEY.FILE
+
+        END CASE
+
+
+    END
+
+    RETURN
+*
+************************************************************************
+UPDATE.PRINT.CARRIER:
+************************************************************************
+*
+* Add key to appropiate print file, picking up details from the hold
+* record
+*
+    F.DE.O.PRI.CC = ''
+    PRTY.ID  = R.HEAD(DE.HDR.MSG.PRIORITY)<1,MSG.NO>
+
+    FORM.TYPE = R.HEAD(DE.HDR.FORM.TYPE)<1,MSG.NO>
+    IF (R.HEAD(DE.HDR.MSG.DISP)<1, MSG.NO> = '') OR (R.HEAD(DE.HDR.MSG.DISP)<1, MSG.NO> = 'UNFORMATTED') OR (FORM.TYPE = '') THEN
+* Message not yet formatted
+* Update activation file (F.PRINT.OUT.LIST)
+
+        KEY.TO.B.UPDATED = HDR.KEY:'.':MSG.NO
+        CARRIER.TO.B.UPDATED = 'PRINT'
+        GOSUB UPDATE.ACTIVATION.FILE
+
+    END ELSE
+
+* Message formatted
+        FN.DE.O.PRI.CC = 'F.DE.O.PRI.FORMS'
+        CALL OPF(FN.DE.O.PRI.CC ,F.DE.O.PRI.CC)
+* READU might be required for locks to take effect.
+        ERR1 = '' ; ERR2 = ''
+
+        CALL F.READ(FN.DE.O.PRI.CC,'HOLD',R.HOLD.PRINT,F.DE.O.PRI.CC,ERR2)
+
+        LOCATE HOLD.KEY IN R.HOLD.PRINT<2,1> SETTING OLD.POS ELSE OLD.POS = 0
+        IF OLD.POS THEN
+            PRINT.KEY = R.HOLD.PRINT<1,OLD.POS>
+            PRINTER.ID = R.HOLD.PRINT<3,OLD.POS>
+        END ELSE
+*
+* This should never happen, id will always be on the hold record
+*
+            PRINT.KEY = ''
+            PRINTER.ID = ''
+        END
+
+        CARRIER.QUEUE<1> = PRINT.KEY
+        DE.O.PRI.FORMS.ID = HOLD.KEY:'-':R.HEAD(DE.HDR.FORM.TYPE)<1,MSG.NO>:'-':PRINTER.ID
+
+        CALL F.WRITE(FN.DE.O.PRI.CC,DE.O.PRI.FORMS.ID,CARRIER.QUEUE)
+*
+* Remove key from hold record on print file
+*
+        IF OLD.POS THEN
+            R.HOLD.PRINT = DELETE(R.HOLD.PRINT,1,OLD.POS,0)
+            R.HOLD.PRINT = DELETE(R.HOLD.PRINT,2,OLD.POS,0)
+            R.HOLD.PRINT = DELETE(R.HOLD.PRINT,3,OLD.POS,0)
+        END
+
+        CALL F.WRITE(FN.DE.O.PRI.CC,'HOLD',R.HOLD.PRINT)
+    END
+
+
+    R.HEAD(DE.HDR.MSG.STATUS)<1,MSG.NO> = ''
+    CALL F.MATWRITE('F.DE.O.HEADER', HDR.KEY,MAT R.HEAD,DE.HDR.DIM+9)
+
+    RETURN
+*
+************************************************************************
+UPDATE.OTHER.CARRIERS:
+************************************************************************
+*
+* Add message key to appropiate carrier file
+*
+    TEST.KEY.REQ = R.HEAD(DE.HDR.TEST.KEY.REQ)
+    IF CARRIER.ID = 'TELEXF' OR CARRIER.ID = 'TELEXP' THEN CARRIER.ID = 'TELEX'
+    BEGIN CASE
+
+    CASE BATCHING.REQ = 1 AND CARRIER.ID = 'TELEX' AND R.HEAD(DE.HDR.MSG.PRIORITY)<1,MSG.NO> = 'N'
+
+
+* Can a batch group for this message type be found on BATCH.CONCAT
+
+        ERR1 = ''
+        CALL F.READ('F.DE.BATCH.CONCAT',R.HEAD(DE.HDR.MESSAGE.TYPE),BATCH.GROUP,F.DE.BATCH.CONCAT,ERR1)
+
+        IF ERR1 = '' THEN
+
+* Build batch record key
+* Key is TO.ADDRESS . CURRENCY . VALUE DATE . TEST KEY REQ . BATCH GROUP
+
+            BATCH.REC.KEY = R.HEAD(DE.HDR.TO.ADDRESS)<1,MSG.NO> : "." : R.HEAD(DE.HDR.CURRENCY) : "." : R.HEAD(DE.HDR.VALUE.DATE) : "." : R.HEAD(DE.HDR.TEST.KEY.REQ) : "." : BATCH.GROUP<1>
+
+* Does batch record exist in F.DE.O.TELEX.BATCH
+* If not then create a new batch record with key of BATCH.REC.KEY
+
+            ERR1 = ''
+            CALL F.READU('F.DE.O.TELEX.BATCH',BATCH.REC.KEY,BATCH.REC.CONTENTS,F.DE.O.TELEX.BATCH,ERR1,'')
+
+            IF ERR1 <> ''  THEN
+                ERR1 = ''
+                CALL F.READU('F.DE.O.TELEX.BATCH',"NEXT.BATCH",NEXT.BATCH.NUM,F.DE.O.TELEX.BATCH,ERR1,'')
+                IF ERR1 <> '' THEN NEXT.BATCH.NUM = 1
+
+                BATCH.REC.CONTENTS<1> = NEXT.BATCH.NUM
+                NEXT.BATCH.NUM += 1
+                IF NEXT.BATCH.NUM > 99999 THEN NEXT.BATCH.NUM = 1
+                CALL F.WRITE('F.DE.O.TELEX.BATCH',"NEXT.BATCH",NEXT.BATCH.NUM)
+            END
+
+* Add the message delivery reference to the batch record
+* setting the complete flag if batch record contains 9 id's
+
+            COMPLETE = 0
+            NUM.IDS = COUNT(BATCH.REC.CONTENTS<2>,VM) + (BATCH.REC.CONTENTS<2> NE "")
+            IF NUM.IDS >= 9 THEN COMPLETE = 1
+            BATCH.REC.CONTENTS<2,-1> = HOLD.KEY
+            CALL F.WRITE('F.DE.O.TELEX.BATCH',BATCH.REC.KEY,BATCH.REC.CONTENTS)
+
+* Update header disposition to BATCHING and remove hold status
+* Also add telex.batch.no into header
+
+            R.HEAD(DE.HDR.MSG.DISP)<1,MSG.NO> = "BATCHING"
+            R.HEAD(DE.HDR.MSG.STATUS)<1,MSG.NO> = ""
+            R.HEAD(DE.HDR.TELEX.BATCH.NO)<1,MSG.NO> = BATCH.REC.CONTENTS<1>
+            CALL F.MATWRITE('F.DE.O.HEADER', HDR.KEY,MAT R.HEAD,DE.HDR.DIM+9)
+
+* If batch is complete (contains 10 records) then release it
+
+            ERR.MSG = ''
+            SCREEN = 1
+            IF COMPLETE THEN CALL DE.COMPLETE.BATCH(BATCH.REC.KEY,ERR.MSG,SCREEN)
+        END
+
+*
+* If a testkey is required update the disposition to "ATK" and add the
+* message key to the testkey file. If however the message already has a
+* testkey input check the parameter file to see if authorisation is
+* required and if so the message should pass through to formatted.
+*
+    CASE CARRIER.ID = 'TELEX' AND R.HEAD(DE.HDR.TEST.KEY.REQ) = 'Y' AND R.HEAD(DE.HDR.TEST.KEY.INP)<1,MSG.NO> = ''
+
+        GOSUB ADD.KEY.TO.TESTKEY.FILE
+
+    CASE CARRIER.ID = 'TELEX' AND R.HEAD(DE.HDR.TEST.KEY.REQ) = 'Y' AND R.HEAD(DE.HDR.TEST.KEY.INP)<1,MSG.NO> <> '' AND R.PARM(DE.PAR.AUTHORISE.TEST.KEYS) = 'Y' AND R.HEAD(DE.HDR.TEST.KEY.AUTH)<1,MSG.NO> = ''
+
+        GOSUB ADD.KEY.TO.TESTKEY.FILE
+
+    CASE OTHERWISE
+
+* Msg unformatted
+* Update activation file
+        IF (R.HEAD(DE.HDR.MSG.DISP)<1, MSG.NO> = '') OR (R.HEAD(DE.HDR.MSG.DISP)<1, MSG.NO> = 'UNFORMATTED') THEN
+
+            KEY.TO.B.UPDATED = HDR.KEY:'.':MSG.NO
+            CARRIER.TO.B.UPDATED = CARRIER.ID
+            GOSUB UPDATE.ACTIVATION.FILE
+
+        END ELSE
+* Msg formatted
+
+            F.DE.O.PRI.CC = ''
+            FN.DE.O.PRI.CC = 'F.DE.O.PRI.':CARRIER.ID
+            CALL OPF(FN.DE.O.PRI.CC ,F.DE.O.PRI.CC)
+*
+            PRI.CODE = R.HEAD(DE.HDR.MSG.PRIORITY)<1,MSG.NO>
+            IF CARRIER.ID = 'EUCLID' THEN
+                TMP.PRI.CODE = PRI.CODE
+                PRI.CODE = R.HEAD(DE.HDR.AC.NO.):'.':TMP.PRI.CODE
+            END
+*
+* Before placing the key in the carrier queue we must remove any telex
+* formatting keywords which may be present. So if the carrier is telex
+* then call DE.REMOVE.TELEX.KEYWORDS passing message key.
+*
+
+* Don't do a READU just write to the carrier priority file.
+
+            CARRIER.QUEUE=''
+            TEMP.PRI.CODE=PRI.CODE:"-":HDR.KEY:'.':MSG.NO
+            CALL F.WRITE(FN.DE.O.PRI.CC,TEMP.PRI.CODE,CARRIER.QUEUE)
+
+        END
+
+        IF CARRIER.ID = 'EUCLID' THEN
+            PRI.CODE = TMP.PRI.CODE
+        END
+        R.HEAD(DE.HDR.MSG.STATUS)<1,MSG.NO> = ''
+        CALL F.MATWRITE('F.DE.O.HEADER', HDR.KEY,MAT R.HEAD,DE.HDR.DIM+9)
+
+    END CASE
+
+    RETURN
+*
+************************************************************************
+ADD.KEY.TO.TESTKEY.FILE:
+************************************************************************
+    PRTY.KEY = R.HEAD(DE.HDR.MSG.PRIORITY)<1,MSG.NO>
+    CALL F.READU('F.DE.O.TESTKEY',PRTY.KEY,R.PRTY,F.DE.O.TESTKEY,ERR1,'')
+
+    R.PRTY<1,-1> = HDR.KEY:'.':MSG.NO
+    R.PRTY<2,-1> = ""
+    R.PRTY<3,-1> = 0
+*
+* Before writing key to testkey file remove any telex formatting keywords
+* which may be in the message.
+*
+    CALL F.WRITE('F.DE.O.TESTKEY',PRTY.KEY, R.PRTY )
+    R.HEAD(DE.HDR.MSG.DISP)<1,MSG.NO> = "ATK"
+    R.HEAD(DE.HDR.MSG.STATUS)<1,MSG.NO> = ""
+
+    CALL F.MATWRITE('F.DE.O.HEADER', HDR.KEY,MAT R.HEAD,DE.HDR.DIM+9)
+    RETURN
+*
+
+************************************************************************
+UPDATE.ACTIVATION.FILE:
+************************************************************************
+* Message will still be unformatted only.  So, update the deliv ref in
+* carrier activation file ie., in F.<carrier>.OUT.LIST by calling SERVICE.CONTROL
+
+
+    DELIV.KEY = KEY.TO.B.UPDATED
+    CC = CARRIER.TO.B.UPDATED
+
+    SERVICE.ID = ''
+    SERVICE.ID<1> = CC:".OUT" ;* Batch/Service name of the Formatting Service for each carrier
+    SERVICE.ID<2> = "DE.OUTWARD"        ;* Common job name of the Formatting Service
+    SERVICE.ID<3> = DELIV.KEY ;* ID of the Activation file is the same delivery ref
+
+    CALL SERVICE.CONTROL(SERVICE.ID, '', DELIV.KEY)
+
+    IF ETEXT THEN
+* Write into REPAIR Q
+        R.HEAD(DE.HDR.ERROR.CODE) = 'ERROR - ':ETEXT
+        R.HEAD(DE.HDR.DISPOSITION) = 'REPAIR'
+        CALL DE.UPDATE.O.REPAIR(DELIV.KEY,'')
+    END
+
+    RETURN
+
+
+CHECKOUT.OTHER.BLACKOUT.PERIODS:
+********************************
+
+* Get Customer no.
+    IF FIELD(R.HEAD(DE.HDR.COPY.NO)<1,MSG.NO>,'-',2) THEN
+        CUST.ID = FIELD(R.HEAD(DE.HDR.COPY.NO)<1,MSG.NO>,'-',2)
+    END ELSE
+        CUST.ID = R.HEAD(DE.HDR.CUSTOMER.NO)
+    END
+
+* Read DE.ADDRESS id
+    R.ADDR = ''
+    keyDetails = ''
+    keyDetails<AddressIDDetails.customerKey> = CUST.ID
+    keyDetails<AddressIDDetails.preferredLang> = LNGG
+    keyDetails<AddressIDDetails.companyCode> = R.HEAD(DE.HDR.CUS.COMPANY)
+    keyDetails<AddressIDDetails.addressNumber> = 1
+    customerSMSDetails = ''
+    CALL CustomerService.getSMSDetails(keyDetails, customerSMSDetails)
+    IF ETEXT = '' THEN
+        R.ADDR<DE.ADD.BLACKOUT.START> = customerSMSDetails<SMSDetails.blackoutStartList>
+        R.ADDR<DE.ADD.BLACKOUT.END> = customerSMSDetails<SMSDetails.blackoutEndList>
+    END ELSE        ;* Error processing
+        ETEXT = ''
+    END
+
+* Check out all blackout periods
+    IF R.ADDR<DE.ADD.BLACKOUT.START> NE '' THEN
+
+        HOLD.END.TIME = ''
+        CALL DE.CHECK.SMS.BLACKOUT.PERIOD(R.ADDR, PUT.MSG.INTO.HOLD, HOLD.END.TIME)
+
+        IF PUT.MSG.INTO.HOLD = '1' THEN
+* Update DE.O.HEADER with HOLD status and END.TIME
+            R.HEAD(DE.HDR.MSG.STATUS)<1,MSG.NO> = "HOLD ":HOLD.END.TIME         ;* Update the end time
+            CALL F.MATWRITE('F.DE.O.HEADER', HDR.KEY,MAT R.HEAD,DE.HDR.DIM+9)
+        END
+
+    END
+
+    RETURN
+
+UPDATE.HOLD.KEY.FILE:
+*********************
+* Update DE.O.HOLD.KEY with the new HOLD details
+
+    R.HOLD.KEY = ''
+
+    NEW.HOLD.STATUS = R.HEAD(DE.HDR.MSG.STATUS)<1,MSG.NO>
+
+    R.HOLD.KEY<DE.HKEY.STATUS> = NEW.HOLD.STATUS
+    R.HOLD.KEY<DE.HKEY.DATE> = TODAY
+    R.HOLD.KEY<DE.HKEY.TIME> = NEW.HOLD.STATUS[6,5]
+
+    CALL F.WRITE(FN.DE.O.HOLD.KEY, HOLD.KEY, R.HOLD.KEY)
+
+    RETURN
+
+DELETE.HOLD.KEY.FILE:
+*********************
+* Delete the current DE.O.HOLD.KEY file entry
+    CALL F.DELETE(FN.DE.O.HOLD.KEY, HOLD.KEY)
+
+    RETURN
+
+END
+

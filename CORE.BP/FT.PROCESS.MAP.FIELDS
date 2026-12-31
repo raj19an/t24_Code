@@ -1,0 +1,253 @@
+*-----------------------------------------------------------------------------
+* <Rating>-128</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE FT.PROCESS.MAP.FIELDS(PRE.FLAG)
+*-----------------------------------------------------------------------------
+*Routine to map fields from FT.BULK.ITEM, FT.BULK.MASTER and FT.BULK.UPDATE.TYPE
+*to FT record to be created for payment processing.This can be achived by calling
+*EB.MAPPING with required parameters.With the array from EB.MAPPING ,
+*FT record is generated through OFS by calling OFS.CALL.BULK.MANAGER
+*
+*To transfer funds from Active account to
+*Wash account (when SINGLE.MULTI in FT.BULK.MASTER is set SINGLE),
+*FT.PROCESS.BULK.PAYMENT.PRE will invoke this routine.
+*To transfer funds from Active/Wash account to Passive account
+*FT.PROCESS.BULK.PAYMENT will invoke this routine.
+*
+*-----------------------------------------------------------------------------
+*Modifications:
+*--------------
+*15/10/09 - EN_10004391
+*           New routine to create FT
+*
+* 03/12/09 - BG_100025999
+*            New field is introduced in FT.BULK.UPDATE.TYPE to hold FT version
+*            record name. This has to be used in this routine.
+*
+* 02/03/10 - Task: 18196(Change set - coding 2). Defect - 13934.
+*            FT Bulk Upload Changes.
+*            Update the DEBIT.AMOUNT in FT based on the type od FT.BULK.MASTER.
+*            Hence DEBIT.AMOUNT is removed from the EB.FORMAT.ENTRY record
+*            "FT.BULK.MASTER.SINGLE.TO.FT".
+*
+*-----------------------------------------------------------------------------
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.FUNDS.TRANSFER
+    $INSERT I_F.FT.BULK.MASTER
+    $INSERT I_F.FT.BULK.ITEM
+    $INSERT I_F.FT.BULK.UPDATE.TYPE
+    $INSERT I_FT.PROCESS.BULK.PAYMENT.COMMON
+    $INSERT I_FT.BULK.MASTER.COMMON
+
+    GOSUB INITIALISE
+    GOSUB PROCESS
+
+    RETURN
+*-----------------------------------------------------------------------------
+INITIALISE:
+*---------
+
+    R.FULL.REC = ''
+    R.SOURCE.REC = ''
+    CALL.INFO = ''
+    APPLICATION = "FUNDS.TRANSFER"
+
+*PRE.FLAG is set only in FT.PROCESS.BULK.PAYMENT.PRE
+    IF PRE.FLAG<2> THEN
+        SINGLE.MULTI = PRE.FLAG<2>
+        PRE.FLAG = PRE.FLAG<1>
+    END
+
+    GOSUB DECIDE.EB.MAPPING.ID
+
+    RETURN
+*-----------------------------------------------------------------------------
+DECIDE.EB.MAPPING.ID:
+*-------------------
+
+    IF PRE.FLAG THEN
+        *Separate EB.MAPPING.SOURCE for raising FT between Active account and Wash account
+        EB.MAPPING.ID = "FT.BULK.MASTER.SINGLE.TO.FT"
+    END ELSE
+        CALL F.READ(FN.FT.BULK.ITEM,I.ID,R.ITEM,F.FT.BULK.ITEM,ER)
+        IF R.ITEM<FT.BLK.IT.REQUEST.TYPE> THEN
+            EB.MAPPING.ID = "FT.BULK.TO.FUNDS.TRANSFER"
+        END ELSE
+            EB.MAPPING.ID = "FT.BULK.TO.FUNDS.TRANSFER.EXT"
+        END
+    END
+
+    RETURN
+*-----------------------------------------------------------------------------
+PROCESS:
+*-------
+
+    CALL EB.MAPPING("FIELD",EB.MAPPING.ID,R.SOURCE,ERR)
+
+    IF NOT(PRE.FLAG) THEN
+        GOSUB GET.TXN.TYPE
+    END
+
+*If the FT.BULK.MASTER has SINGLE.MULTI set to SINGLE, then FT is raised between
+*Wash account and Passive account
+
+    IF SINGLE.MULTI = "SINGLE" AND NOT(PRE.FLAG) THEN
+        R.SOURCE<FT.DEBIT.ACCT.NO> = R.MASTER<FT.BLK.MAS.WASH.ACCOUNT>
+    END
+*
+* If it is for PRE process then to raise FT between WASH and ACTIVE update the
+* DEBIT.AMOUNT in FT based on the type of MASTER whether it is UPLOADED or MANUALLY 
+* inputted one.
+*
+    IF PRE.FLAG THEN
+        IF R.MASTER<FT.BLK.MAS.UPLOAD.REFERENCE> THEN
+            R.SOURCE<FT.DEBIT.AMOUNT> = R.MASTER<FT.BLK.MAS.TOT.VALUE.UPLOADED>
+        END ELSE
+            R.SOURCE<FT.DEBIT.AMOUNT> = R.MASTER<FT.BLK.MAS.VALUE.MANUAL.ITEMS>
+        END
+    END
+    GOSUB UPDATE.REF
+
+    R.FULL.REC<-1> = LOWER(R.SOURCE)
+    PR.COUNT = DCOUNT(R.SOURCE, FM)
+    FOR FLD.POS = 1 TO FT.AUDIT.DATE.TIME
+        FOR PR = 1 TO PR.COUNT
+            TEMP.REC = RAISE(R.FULL.REC<PR>)
+            R.SOURCE.REC<FLD.POS> := TEMP.REC<FLD.POS>
+        NEXT PR
+    NEXT FLD.POS
+
+    GOSUB CREATE.FT
+
+    RETURN
+*-----------------------------------------------------------------------------
+UPDATE.REF:
+*---------
+*In FT INWARD.PAY.TYPE field is updated with Master/Item id, prefixed with term
+*'FTBULK-'
+    BEGIN CASE
+
+        CASE PRE.FLAG
+            R.SOURCE<FT.INWARD.PAY.TYPE> = 'FTBULK-':MAS.ID
+        CASE NOT(PRE.FLAG)
+            R.SOURCE<FT.INWARD.PAY.TYPE> = 'FTBULK-':I.ID
+    END CASE
+
+    RETURN
+*-----------------------------------------------------------------------------
+CREATE.FT:
+*---------
+
+    VERSION.ID = R.UPDATE.TYPE<FT.BLK.TYP.VERSION>
+    
+* The formed record is converted into OFS readable format in OFS.BUILD.RECORD.
+* BR.PROCESS - inorder to populate the NOINPUT field INWARD.PAY.TYPE.
+
+    CALL OFS.BUILD.RECORD(APPLICATION,"I","BR.PROCESS",VERSION.ID,"","0",'',R.SOURCE.REC,OFSREC)
+
+    FT.ERR = ''
+    CALL.INFO<1> = "FT.BULK.PROCESS"
+    CALL OFS.CALL.BULK.MANAGER(CALL.INFO,OFSREC,OFS.RESPONSE,FT.ERR)
+
+    GOSUB CHECK.FOR.FT.ERROR
+
+*FT.ID is retrieved and stored in corresponding FT.BULK.ITEM, only if FT is successful
+    IF NOT(PRE.FLAG) AND FT.ERR THEN
+        FT.ID = FIELD(OFS.RESPONSE,'/',1)
+        GOSUB CHANGE.ITEM.STATUS
+    END
+
+    RETURN
+*-----------------------------------------------------------------------------
+CHECK.FOR.FT.ERROR:
+*-----------------
+
+*If Success or failure indicator in OFS response contains other than 1, then
+*FT is not successful. Hence corresponding Master(if the FT raised to transfer
+*funds from Active account to Wash account) or Item (if the FT raised to transfer
+*funds from Active/Wash account to Passive account) is set as ERROR and OFS.RESPONSE
+*is updated in ERROR.DETAILS
+
+    SUCCESS.OR.FAILURE.IND = FIELD(OFS.RESPONSE,'/',3)
+    SUCCESS.OR.FAILURE.IND = FIELD(SUCCESS.OR.FAILURE.IND,',',1)
+
+    IF SUCCESS.OR.FAILURE.IND NE 1 THEN
+        FT.ERR = 0
+    END
+
+    IF FT.ERR EQ 0 THEN
+        BEGIN CASE
+            CASE PRE.FLAG
+                R.MASTER<FT.BLK.MAS.STATUS> = 'ERROR'
+                R.MASTER<FT.BLK.MAS.ERROR.DETAILS> = OFS.RESPONSE
+                GOSUB WRITE.MASTER.REC
+            CASE OTHERWISE
+                R.ITEM<FT.BLK.IT.STATUS> = 'ERROR'
+                R.ITEM<FT.BLK.IT.ERROR.DETAILS> = OFS.RESPONSE
+                GOSUB WRITE.ITEM.REC
+        END CASE
+    END
+
+    RETURN
+*-----------------------------------------------------------------------------
+CHANGE.ITEM.STATUS:
+*------------------
+
+    R.ITEM<FT.BLK.IT.STATUS> = 'PROCESSED'
+    R.ITEM<FT.BLK.IT.PAYMENT.ID> = FT.ID
+
+    GOSUB WRITE.ITEM.REC
+
+    RETURN
+*-----------------------------------------------------------------------------
+WRITE.MASTER.REC:
+*---------------
+
+    CALL F.WRITE(FN.FT.BULK.MASTER,MAS.ID,R.MASTER)
+    RETURN
+*-----------------------------------------------------------------------------
+WRITE.ITEM.REC:
+*--------------
+
+    CALL F.WRITE(FN.FT.BULK.ITEM,I.ID,R.ITEM)
+    RETURN
+*-----------------------------------------------------------------------------
+GET.TXN.TYPE:
+*-----------
+
+*If TRANSACTION.TYPE is given in ITEM record then it is taken. Else Master is read for UPDATE.TYPE ID
+*and appropriate TRANSACTION.TYPE is retrieved. REQUEST.TYPE field in ITEM record is set only when it
+*T24 account.
+*
+    IF R.ITEM<FT.BLK.IT.TRANSACTION.TYPE> THEN
+        R.SOURCE<FT.TRANSACTION.TYPE> = R.ITEM<FT.BLK.IT.TRANSACTION.TYPE>
+    END ELSE
+        GOSUB GET.TXN.TYPE.FRM.MASTER
+    END
+
+    RETURN
+*-----------------------------------------------------------------------------
+GET.TXN.TYPE.FRM.MASTER:
+*-----------------------
+
+    BEGIN CASE
+
+        CASE SINGLE.MULTI = 'SINGLE' AND R.ITEM<FT.BLK.IT.REQUEST.TYPE>
+            R.SOURCE<FT.TRANSACTION.TYPE> = R.UPDATE.TYPE<FT.BLK.TYP.WASH.PASSIVE.INT>
+
+        CASE SINGLE.MULTI = 'SINGLE' AND NOT(R.ITEM<FT.BLK.IT.REQUEST.TYPE>)
+            R.SOURCE<FT.TRANSACTION.TYPE> = R.UPDATE.TYPE<FT.BLK.TYP.WASH.PASSIVE.EXT>
+            R.SOURCE<FT.EXPOSURE.DATE> = "" ;* For external a/c clear the EXPOSURE.DATE as FT will not allow.
+            
+        CASE SINGLE.MULTI = 'MULTI' AND R.ITEM<FT.BLK.IT.REQUEST.TYPE>
+            R.SOURCE<FT.TRANSACTION.TYPE> = R.UPDATE.TYPE<FT.BLK.TYP.ACTIVE.PASSIVE.INT>
+
+        CASE SINGLE.MULTI = 'MULTI' AND NOT(R.ITEM<FT.BLK.IT.REQUEST.TYPE>)
+            R.SOURCE<FT.TRANSACTION.TYPE> = R.UPDATE.TYPE<FT.BLK.TYP.ACTIVE.PASSIVE.EXT>
+            R.SOURCE<FT.EXPOSURE.DATE> = "" ;* For external a/c clear the EXPOSURE.DATE as FT will not allow.
+    END CASE
+
+    RETURN
+*-----------------------------------------------------------------------------
+    END

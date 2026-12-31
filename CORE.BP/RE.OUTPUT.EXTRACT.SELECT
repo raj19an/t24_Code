@@ -1,0 +1,272 @@
+*-----------------------------------------------------------------------------
+* <Rating>-33</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE RE.OUTPUT.EXTRACT.SELECT
+*
+** Routine to output to extract files from the CRB base
+** Replaces old single thread RE.RETURN.EXTRACT processing
+*
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_RE.OUTPUT.EXTRACT.COMMON
+    $INSERT I_BATCH.FILES
+    $INSERT I_F.RE.RETURN.EXTRACT
+    $INSERT I_F.RE.EXTRACT.PARAMS
+    $INSERT I_F.RE.STAT.LINE.CONT
+    $INSERT I_F.COMPANY
+    $INSERT I_F.COMPANY.CHECK
+*
+*------------------------------------------------------------------------
+* Modification log:
+*------------------
+* 09/09/05 - EN_10002664
+*            Restrucure of reporting pgms to consistantly use RE.RETURN.EXTRACT
+*
+* 10/04/09 - CI_10062062
+*            When report is printed simultaneously, performance problem arises
+*            because of processing all records in CRF report file instead of
+*            processing only those records that belong to that report. The filter
+*            routine is added to improve the performance.
+*
+* 09/07/2010 - DEFECT 68070 / TASK 61229
+*              Performance changes - removed read for SLC record.
+*
+* 03/09/2010 - RTC 21926 (Option included to generate CRB flat files at
+*                         FIN level and as CSV files for DW Export)
+*
+* 17/02/11 - Defect 153954
+*			 When LINE.NO.ST and LINE.NO.END fields are defined in RE.RETURN.EXTRACT application,
+*			 then flat CRF file should be build only for the range of lines for the specified reports.
+*			 But all the lines are updated in the flat CRF file.
+*			 From which the details are read and displayed in CRB report.
+*
+* 16/09/11 - Task 277748
+*            For performance changes, PREPARE file  and rebuild DICT are combine into one CONTROL.LIST
+*-------------------------------------------------------------------------
+*
+
+    GOSUB INITIALISE
+*
+    IF NOT(CONTROL.LIST) THEN
+        GOSUB BUILD.CONTROL.LIST
+    END
+*
+    CHECK.CONTROL.ITEM = CONTROL.LIST<1,1>["-",1,1]         ;* Action
+    REX.ID = CONTROL.LIST<1,1>["-",2,1] ;* Report Name
+
+    CUR.SERVICE.MNE = FIELD(PROCESS.NAME,'/',1)
+    GOSUB GET.RE.EXTRACT.PARAMS
+
+    IF REP.REC<RE.EXP.CRB.FILE.LEVEL> = 'FIN' AND R.COMPANY(EB.COM.MNEMONIC) NE R.COMPANY(EB.COM.FINANCIAL.MNE) THEN
+        CONTROL.LIST = '' ;* no need to update control list here
+        RETURN      ;* return if crb file level is fin and the service is started at FRP level
+    END
+
+    GOSUB GET.RE.RETURN.EXTRACT         ;* Check the extract return record
+
+    BEGIN CASE
+        CASE REP.NAME EQ ''
+            NULL        ;* Do nothing
+        CASE CHECK.CONTROL.ITEM = "REQUEST" ;* Add the online request to the control list
+            REX.LIST = REX.ID
+            GOSUB BUILD.CONTROL.LIST
+        CASE CHECK.CONTROL.ITEM = "PREPARE"
+            GOSUB SELECT.REPORT
+        CASE CHECK.CONTROL.ITEM = "SLC"
+            GOSUB SELECT.SLC
+        CASE CHECK.CONTROL.ITEM = "TOTAL"
+            GOSUB SELECT.REPORT
+        CASE 1          ;* Select extract work for both split CAL and contract
+            GOSUB SELECT.EXTRACT.WORK
+    END CASE
+*
+    RETURN
+*
+*------------------------------------------------------------------
+INITIALISE:
+*==========
+** Details of reports to be produced are contained in the BATCH data
+** When run as part of COB or if launched from RE.RETURN.EXTRACT
+** online we'll supply the id in a message in the format REQUEST-ID
+** which we'll find in the CONTROL.LIST
+*
+    F.RE.RETURN.EXTRACT = ''
+    CALL OPF("F.RE.RETURN.EXTRACT", F.RE.RETURN.EXTRACT)
+*
+    F.RE.EXTRACT.PARAMS = ''
+    CALL OPF("F.RE.EXTRACT.PARAMS", F.RE.EXTRACT.PARAMS)
+*
+    REP.NAME = ''   ;* Report name
+    REX.ID = ''     ;* Will contain id if requested online
+    REX.LIST = BATCH.DETAILS<3,1>       ;* Keys to RE.EXTRACT.PARAMS
+    REPORT.LIST.FULL = FIELDS(REX.LIST,".",1,1)   ;* Drop the sub report names
+*
+    F.COMPANY.CHECK = ''
+    CALL OPF('F.COMPANY.CHECK',F.COMPANY.CHECK)
+*
+    RETURN
+*
+*------------------------------------------------------------------
+BUILD.CONTROL.LIST:
+*==================
+** Processing needs to be split into several passes throught the data
+** to effectively multi-thread. We need to make one pass through
+** per report since online additional reports may be added while we
+** are still running and we must process in the correct sequence
+*
+    LOOP
+        REMOVE REX.ID FROM REX.LIST SETTING YD
+    WHILE REX.ID:YD
+        GOSUB GET.RE.RETURN.EXTRACT     ;* Check the extract return record
+        GOSUB GET.RE.EXTRACT.PARAMS     ;* Check the extract param record
+        IF REP.NAME THEN
+            CONTROL.LIST<-1> = "PREPARE-":REX.ID  ;* Create or clear extract file
+            CONTROL.LIST<-1> = "SLC-":REX.ID      ;* Extract detail from RE.STAT.LINE.CONT - write extract or work record
+            CONTROL.LIST<-1> = "CONSOL-":REX.ID   ;* Process CAL/CPL records
+            CONTROL.LIST<-1> = "CONTRACT-":REX.ID ;* Process contract level records
+            IF REP.REC<RE.EXP.CRB.REPORT> AND REP.REC<RE.EXP.CRB.FILE.LEVEL> NE 'FIN' THEN
+                CONTROL.LIST<-1> = "TOTAL-":REX.ID:"-":ID.COMPANY     ;* Process TOTAL
+            END
+
+            IF REP.REC<RE.EXP.CRB.REPORT> AND REP.REC<RE.EXP.CRB.FILE.LEVEL> = 'FIN' THEN
+                GOSUB PROCESS.FIN.LEVEL.EXTRACT
+
+            END
+
+        END
+    REPEAT
+*
+    RETURN
+*
+*---------------------------------------------------------------------
+
+PROCESS.FIN.LEVEL.EXTRACT:
+*=========================
+*
+    REC.COMPANY.CHECK = ''
+    CALL F.READ('F.COMPANY.CHECK','FIN.FILE',REC.COMPANY.CHECK,F.COMPANY.CHECK,'')
+    LOCATE ID.COMPANY IN REC.COMPANY.CHECK<EB.COC.COMPANY.CODE,1> SETTING COM.POS THEN
+        CONTROL.LIST<-1> = "TOTAL-":REX.ID:"-":ID.COMPANY
+        FOR branchCnt = 1 TO DCOUNT(REC.COMPANY.CHECK<EB.COC.USING.COM,COM.POS>,@SM)
+            CONTROL.LIST<-1> = "TOTAL-":REX.ID:"-":REC.COMPANY.CHECK<EB.COC.USING.COM,COM.POS,branchCnt>
+        NEXT branchCnt
+    END
+
+    RETURN
+*---------------------------------------------------------------------
+GET.RE.RETURN.EXTRACT:
+*=====================
+*
+    REX.REC = ''
+    CALL F.READ("F.RE.RETURN.EXTRACT", REX.ID, REX.REC, F.RE.RETURN.EXTRACT, "")
+    REP.NAME = REX.REC<RE.RTE.REPORT.NAME>
+* Get the ranges if specified.
+    START.RANGE = REX.REC<RE.RTE.LINE.NO.ST>
+    END.RANGE = REX.REC<RE.RTE.LINE.NO.END>
+    IF END.RANGE = '' THEN
+        END.RANGE = 9999
+    END
+*
+    RETURN
+*
+*---------------------------------------------------------------------
+GET.RE.EXTRACT.PARAMS:
+*====================
+    REP.REC = ''
+    CALL CACHE.READ("F.RE.EXTRACT.PARAMS", REX.ID, REP.REC, "")
+    RETURN
+*
+*---------------------------------------------------------------------
+SELECT.REPORT:
+*=============
+** Build the list of reports directly from the BATCH DATA information
+** This needs to read RE.EXTRACT.PARAMS and extract the report names
+** from this. Report Names can be extended names (ie. appended '.'xxx)
+*
+    REPORT.LIST = REP.NAME
+    CALL BATCH.BUILD.LIST("",REPORT.LIST)
+*
+    RETURN
+*
+*--------------------------------------------------------------------
+SELECT.SLC:
+*==========
+** Select Stat line cont for the required reports
+** Select the whole file and match to avoid complex selection
+*
+    SLC.LIST = ''
+    EOL = ''
+    ERR.FLAG = ''
+    GOSUB BUILD.HASH.INFO     ;*Build hash information for CRB extract, if CSV.FILE.FORMAT is set to Y
+
+    IF ERR.FLAG THEN
+        RETURN
+    END
+
+    SSELECT F.RE.STAT.LINE.CONT
+    LOOP
+        READNEXT SLC.ID ELSE
+            EOL = 1
+        END
+    UNTIL EOL
+
+        *       SLC.ID[".",1,1] = Only Basic Report name    ;    SLC.ID[".",3,1]  = Company Code in a multibook setup.
+        IF SLC.ID[".",1,1] NE REP.NAME[".",1,1] THEN
+            CONTINUE
+        END
+
+        BEGIN CASE
+            CASE REP.REC<RE.EXP.CRB.FILE.LEVEL> EQ 'FIN'
+                *--         don.t filter the SLC.IDs based on company code as this is going to run at FIN level.
+                IF START.RANGE  OR END.RANGE THEN
+                    IF SLC.ID[".",2,1] GE START.RANGE AND SLC.ID[".",2,1] LE END.RANGE THEN
+                        SLC.LIST<-1> = REP.NAME:"*":SLC.ID
+                    END
+                END ELSE		;* Pickup all the lines
+                    SLC.LIST<-1> = REP.NAME:"*":SLC.ID      ;* Full report id plus line number
+                END
+
+            CASE 1
+                *--         Default case, i.e., running at FRP level, so do filter only for current branch/lead company
+                IF (SLC.ID[".",3,1] EQ '' OR SLC.ID[".",3,1] = ID.COMPANY) THEN     ;* Process for correct report and company
+                    IF START.RANGE  OR END.RANGE THEN
+                        IF SLC.ID[".",2,1] GE START.RANGE AND SLC.ID[".",2,1] LE END.RANGE THEN
+                            SLC.LIST<-1> = REP.NAME:"*":SLC.ID
+                        END
+                    END ELSE
+                        SLC.LIST<-1> = REP.NAME:"*":SLC.ID      ;* Full report id plus line number
+                    END
+                END
+        END CASE
+    REPEAT
+
+    IF SLC.LIST THEN
+        CALL BATCH.BUILD.LIST("",SLC.LIST)
+    END
+*
+    RETURN
+*
+*---------------------------------------------------------------------
+BUILD.HASH.INFO:
+*================
+    IF REP.REC<RE.EXP.CSV.FILE.FORMAT> NE 'Y' THEN
+        RETURN
+    END
+
+    CALL DW.CRB.BUILD.HASH.INFO(REP.NAME,ERR.FLAG)
+    RETURN
+*
+*---------------------------------------------------------------------
+SELECT.EXTRACT.WORK:
+*===================
+** Select the RE.RETURN.EXTRACT.WORK file. This will contain records to
+**  either for large SLC records or large numbers of contracts
+*
+    SEL.CRITERIA = ''
+    SEL.CRITERIA<2> = "F.RE.OUTPUT.EXTRACT.WORK"
+    CALL BATCH.BUILD.LIST(SEL.CRITERIA, "")
+*
+    RETURN
+***********************************************************************
+    END
+

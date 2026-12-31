@@ -1,0 +1,714 @@
+*-----------------------------------------------------------------------------
+* <Rating>616</Rating>
+*-----------------------------------------------------------------------------
+* Version 11 14/07/00  GLOBUS Release No. G11.0.00 29/06/00
+*
+*************************************************************************
+*
+    SUBROUTINE REVALUATION.AL.FWD(ID)
+*
+*************************************************************************
+*
+* This program revalues all forward currency asset and liability position
+* records.  It creates a categ entry for any profit/loss made and a
+* stmt entry to balance this.  The account for the stmt entry is
+* obtained from the account class record with id equal to 'EXCHALFWD'.
+* A running total of fwd revaluation posted is kept on the position
+* record.  Any position records that have a 'fwd revaluation posted'
+* figure on them and are now in date (ie. no longer forward), then
+* this figure is backed out from the categ and stmt accounts.
+*
+* MODE   - INPUT  '' Standard call to EB.ACCOUNTING
+*                 true Set to UPDATE.ACTIVITY&#27;
+*
+* 29/04/98 - GB9800425
+*            This routine doesn't take local ccy adjustments into account
+*
+* 06/05/98 - GB9800449
+*            The program never manages to read the revaluation parameter
+*            for forward AL.
+*
+* 11/05/98 - GB9800475
+*            The program treats the field TXN.REF.NO as a multi valued
+*            field rather than a sub valued field.
+*
+* 13/05/98 - GB9800486
+*            Allow the routine to be called from the EURO comnversion
+*            In this situation the accounting must update CRB and ACCT
+*            ACTIVITY immediately so we need a flag to indicate this
+*
+* 09/08/02 - EN_10000990
+*            Multi-Threading of REVALUATION.AL.FWD
+*            This is the MAIN routine of the Multi-Threaded job
+*         This is called in SYSTEM.END.OF.DAY3
+* 04/03/2003 - CI_10007170
+*              Local currency is worgly reported in categ.entries
+*              entries are not raised properly for I.O and adj posting
+*              styles
+*
+* 10/07/2003 - EN_10001870
+*              Ignore unauth or future positions
+*
+* 22/12/2003 - EN_10002090
+*              Changes for MultiBook Enchancement.
+* 05/02/2003 - BG_100006157
+*             Bug fix for crash due to ARRAY_SUBS
+*09/02/2004 - CI_10017184
+*             RevalReport not generated properly due to EB.TRANS(Transaction.mgmt)
+* 17/03/2004 - CI_10018166
+*               Bug fix for COB crash in REVALUATION.AL.FWD -
+*               changes made to process next record in a multibook environment,if 'REST' is not found
+*               in REVALUATION.PARAMETER for the current record.
+*
+* 18/05/05 - CI_10030275
+*            For Multi Book The Id Has Been Changed Where Company Code
+*            Has Been Added. Earlier Company Code Was Not Part Of The Id.
+*            Since Company Code Has Been Added The Length Of The Id Became
+*            17.
+*
+* 17/09/07 - CI_10051409
+*            Stack full in REVALUATION.AL.FWD.
+*            
+*************************************************************************
+*
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.CURRENCY
+    $INSERT I_F.DATES
+    $INSERT I_F.DEALER.DESK
+    $INSERT I_F.REVALUATION.PARAMETER
+    $INSERT I_F.POS.TRANSACTION
+    $INSERT I_F.POSITION
+    $INSERT I_F.REVAL.REPORT
+    $INSERT I_F.STMT.ENTRY
+    $INSERT I_REVALUATION.AL.FWD.COMMON
+*
+*************************************************************************
+*
+* CHANGE CONTROL
+* ------ -------
+*
+* 10/12/97 - GB9701430
+*            Changes to enhance revaluation
+*
+*************************************************************************
+*
+*
+* Main Process
+*
+    GOSUB INITIALISE
+*
+* Clear the F.REVAL.REPORT file.
+*
+
+    R.REVALUATION.AL.FWD.WRK = ''
+    ERR = ''
+    CALL F.READ(FN.REVALUATION.AL.FWD.WRK, ID, POS.LIST.IDS, FV.REVALUATION.AL.FWD.WRK, ERR)
+    POS.LIST.IDS = RAISE(POS.LIST.IDS)
+    CTR = DCOUNT(POS.LIST.IDS,@FM)
+    GRP.ID = ID
+    FOR I =1 TO CTR
+        ID = POS.LIST.IDS<I>
+        R.POSITION = ''
+        ERR = ''
+        RETRY = ''
+        CALL F.READU(FN.POSITION, ID, POS.REC, F.POSITION, ERR, RETRY)
+        IF ERR THEN
+            E = '& MISSING FROM &':FM:ID:VM:FN.POSITION
+            GOTO FATAL.ERROR
+        END
+        GOSUB PROCESS
+         IF DONT.BOTHER THEN ;* CI_10018166 S
+            CALL F.RELEASE(FN.POSITION, ID, F.POSITION)
+            CONTINUE
+         END                 ;* CI_10018166 E
+        IF POS.REC<CCY.POS.FWD.REVAL.POSTED> EQ 0 THEN
+            POS.REC<CCY.POS.FWD.REVAL.POSTED> = ''
+        END
+        CALL F.WRITE(FN.POSITION, ID, POS.REC)
+
+    NEXT I
+*
+    GOSUB FLUSH.OUT.ENTRIES
+    CALL F.WRITE('F.GENERATE.ENTRY.WRK',GRP.ID,MULTI.STMT)
+    GOSUB WRITE.REPORT
+*
+    BATCH.DETAILS<1> = 2
+*
+    RETURN
+*
+*************************************************************************
+*
+INITIALISE:
+*
+*
+* Define variables
+* 
+*TRANSACTION array has been redimensioned with the last field of pos.transaction
+    DIM REP.REC(7), YR.ACCOUNT(80), TRANSACTION(POS.TXN.SD.LCY.AMOUNT.2)
+    POS.REC = '' ; MAT REP.REC = '' ; MAT YR.ACCOUNT = '' ; MAT TRANSACTION = ''
+*
+*   Setup next working day
+    DONT.BOTHER = ''      ;* EN_10002090 S/E
+    EQUATE DEPARTMENT.CODE TO ACCOUNT.OFFICER
+
+    ETEXT = ''
+    MULTI.STMT = ''
+    MKT.TYP.DSK.CCY = ''
+    POST.PROFIT = ''
+    OLD.POST.PROFIT = ''      ;* GB0001806
+    POST.REV = ''
+    REP.KEY = ''
+    REP.LOCKED = @FALSE
+    NXT.WORKING.DAY = ''
+    CALL FX.CHK.SPLIT.NXT.WRK.DAY(NXT.WORKING.DAY)
+    JDATE = R.DATES(EB.DAT.JULIAN.DATE)[3,5]
+    RETURN
+*
+*************************************************************************
+*
+PROCESS:
+*
+    VAL.DATE = ID[21,8]
+    COMPANY.CODE = ID[1,9]
+*
+*EN_10002090 /S
+* Get the forward revaluation parameters from the REVALUATION.PARAMETER file
+* Read has been moved to record routine
+    Y.REVAL.PARAM.ID = COMPANY.CODE
+    Y.ERR = ''
+    REVAL.PARAM.REC = ''
+    CALL EB.READ.PARAMETER(FN.REVALUATION.PARAMETER,'N','',REVAL.PARAM.REC,Y.REVAL.PARAM.ID,F.REVALUATION.PARAMETER,Y.ERR)
+    IF Y.ERR THEN
+        E ='RE.RTN.REVALUATION.PARAMETER.MISS':FM:FN.REVALUATION.PARAMETER
+        GOTO FATAL.ERROR
+    END ELSE
+        GOSUB GET.REVAL.RECORDS
+         IF DONT.BOTHER THEN ;* CI_10018166 S
+            RETURN
+         END                 ;* CI_10018166 E
+    END
+*EN_10002090 /E
+    IF ID[1,11]:ID[15,3]:'.':VAL.DATE NE REP.KEY THEN
+        GOSUB WRITE.REPORT
+        REP.KEY = ID[1,11]:ID[15,3]:'.':VAL.DATE:"-AL.FWD"  ;*CI_10017184 S/E
+        MAT REP.REC = ""
+        SIZE = 7
+        ERR = ''
+        RETRY = ''
+        CALL F.MATREADU(FN.REVAL.REPORT, REP.KEY, MAT REP.REC, SIZE, F.REVAL.REPORT, ERR, RETRY)
+        REP.LOCKED = @TRUE
+        IF ERR THEN
+            MAT REP.REC = 0
+        END
+    END
+
+    MKT.TYP.DSK.CCY = GRP.ID[10,8]
+    IF VAL.DATE GE NXT.WORKING.DAY THEN
+        GOSUB ACCUMULATE.PROFIT.LOSS
+    END ELSE
+        GOSUB ACCUMULATE.REVERSAL
+    END
+
+    RETURN
+*
+*************************************************************************
+*
+FLUSH.OUT.ENTRIES:
+*
+    IF POST.PROFIT OR POST.REV THEN
+        GOSUB SETUP.ENTRY.DETAILS
+        IF POST.PROFIT THEN
+            GOSUB POST.PROFIT.LOSS
+            POST.PROFIT = 0
+            OLD.POST.PROFIT = 0
+        END
+        IF POST.REV THEN
+            GOSUB REVERSE.PROFIT.LOSS
+            POST.REV = 0
+        END
+    END
+
+    RETURN
+*
+*************************************************************************
+*
+REVERSE.PROFIT.LOSS:
+*
+    CCY1 = MKT.TYP.DSK.CCY[6,3]
+
+    IF CCY1 EQ LCCY THEN
+        RETURN
+    END
+
+    IF POST.REV > 0 THEN
+        REVAL.ACC.CAT = REST.PRFT.PROD.CATEG
+        CR.TRN.CODE = REST.PRFT.CR.TXN.CD
+        DB.TRN.CODE = REST.PRFT.DB.TXN.CD
+        FWD.CATEG = REST.PRFT.CATEG
+    END ELSE
+        REVAL.ACC.CAT = REST.LOSS.PROD.CATEG
+        CR.TRN.CODE = REST.LOSS.CR.TXN.CD
+        DB.TRN.CODE = REST.LOSS.DB.TXN.CD
+        FWD.CATEG = REST.LOSS.CATEG
+    END
+    POST.REV = -POST.REV
+    LCY.AMT = OCONV(ICONV(POST.REV,LOCAL.FORMAT),LOCAL.FORMAT)
+    NARR = 'A/L REVAL BACKOUT FOR ':CURRENCY
+    BUY.AMT = ''
+    STMT.RATE = ''
+
+    CALL EXCHRATE(CURRENCY.MKT,CCY1,BUY.AMT,LCCY,POST.REV,'',
+    STMT.RATE,'','','')
+*
+* Generate category entry
+*
+
+    ACC.NO = ''
+
+    GOSUB GEN.ENTRIES
+*
+* Generate statement entry
+*
+    IF POST.REV < 0 THEN
+        ACC.NO = LCCY:REST.PRFT.INT.CATEG:"0001"
+    END ELSE
+        ACC.NO = LCCY:REST.LOSS.INT.CATEG:"0001"
+    END
+    LCY.AMT = -LCY.AMT
+    BUY.AMT = -BUY.AMT
+
+    GOSUB GEN.ENTRIES
+
+    RETURN
+*
+*************************************************************************
+*
+POST.PROFIT.LOSS:
+*
+    CCY1 = MKT.TYP.DSK.CCY[6,3]
+
+    IF CCY1 EQ LCCY THEN
+        RETURN
+    END
+
+*
+** Decide the posting style to be used.
+*
+    IF REST.POSTING.STYLE = "" THEN
+        IF (POST.PROFIT < 0 AND OLD.POST.PROFIT > 0) OR (POST.PROFIT > 0 AND OLD.POST.PROFIT < 0) THEN
+            REST.POSTING.STYLE = "I.O"
+        END ELSE
+            REST.POSTING.STYLE = "ADJ"
+        END
+
+    END
+
+    BEGIN CASE
+
+    CASE REST.POSTING.STYLE = "ADJ"
+
+        LCY.AMT = OCONV(ICONV(POST.PROFIT,LOCAL.FORMAT),LOCAL.FORMAT)
+        NARR = 'A/L REVALUATION FOR FORWARD ':CURRENCY
+        BUY.AMT = ''
+        STMT.RATE = ''
+
+        CALL EXCHRATE(CURRENCY.MKT,CCY1,BUY.AMT,LCCY,LCY.AMT,'',
+        STMT.RATE,'','','')   ;* CI_10007170 E
+*
+* Generate category entry
+*
+        ACC.NO = ''
+        REVAL.ACC.CAT = REST.PRFT.PROD.CATEG
+        CR.TRN.CODE = REST.PRFT.CR.TXN.CD
+        DB.TRN.CODE = REST.PRFT.DB.TXN.CD
+        FWD.CATEG = REST.PRFT.CATEG
+
+        GOSUB GEN.ENTRIES
+*
+* Generate statement entry
+*
+        ACC.NO = LCCY:REST.PRFT.INT.CATEG:"0001"
+        LCY.AMT = -LCY.AMT
+        BUY.AMT = -BUY.AMT
+
+        GOSUB GEN.ENTRIES
+
+    CASE REST.POSTING.STYLE = "I.O"
+*
+** Requires two sets of entries one to reverse out
+** the old amount and one to add new amount
+*
+        LCY.AMT = OCONV(ICONV(OLD.POST.PROFIT,LOCAL.FORMAT),LOCAL.FORMAT)
+        NARR = 'A/L REVALUATION FOR FORWARD ':CURRENCY
+        BUY.AMT = ''
+        STMT.RATE = ''
+
+        CALL EXCHRATE(CURRENCY.MKT,CCY1,BUY.AMT,LCCY,OLD.POST.PROFIT,'',
+        STMT.RATE,'','','')   ;* CI_10007170 S
+        LCY.AMT = -LCY.AMT
+        BUY.AMT = -BUY.AMT
+*
+* Generate category entry
+*
+        ACC.NO = ''
+        IF OLD.POST.PROFIT > 0 THEN
+            REVAL.ACC.CAT = REST.PRFT.PROD.CATEG
+            CR.TRN.CODE = REST.PRFT.CR.TXN.CD
+            DB.TRN.CODE = REST.PRFT.DB.TXN.CD
+            FWD.CATEG = REST.PRFT.CATEG
+        END ELSE
+            REVAL.ACC.CAT = REST.LOSS.PROD.CATEG
+            CR.TRN.CODE = REST.LOSS.CR.TXN.CD
+            DB.TRN.CODE = REST.LOSS.DB.TXN.CD
+            FWD.CATEG = REST.LOSS.CATEG
+        END
+
+* If condition is included to restrict the entries which are raised with
+*Local currency amt value as zero
+        GOSUB GEN.ENTRIES
+*
+* Generate statement entry
+*
+        IF OLD.POST.PROFIT > 0 THEN
+            ACC.NO = LCCY:REST.PRFT.INT.CATEG:"0001"
+        END ELSE
+            ACC.NO = LCCY:REST.LOSS.INT.CATEG:"0001"
+        END
+        LCY.AMT = -LCY.AMT
+        BUY.AMT = -BUY.AMT
+
+        GOSUB GEN.ENTRIES
+*
+** Now the new entry
+*
+        LCY.AMT = OLD.POST.PROFIT + POST.PROFIT   ;* CI_10007170 S/E
+        LCY.AMT = OCONV(ICONV(LCY.AMT,LOCAL.FORMAT),LOCAL.FORMAT)
+        NARR = 'A/L REVALUATION FOR FORWARD ':CURRENCY
+        BUY.AMT = ''
+        STMT.RATE = ''
+
+        CALL EXCHRATE(CURRENCY.MKT,CCY1,BUY.AMT,LCCY,LCY.AMT,'',
+        STMT.RATE,'','','')   ;* CI_10007170 S/E
+*
+* Generate category entry
+*
+        ACC.NO = ''
+
+        IF LCY.AMT > 0 THEN
+            REVAL.ACC.CAT = REST.PRFT.PROD.CATEG
+            CR.TRN.CODE = REST.PRFT.CR.TXN.CD
+            DB.TRN.CODE = REST.PRFT.DB.TXN.CD
+            FWD.CATEG = REST.PRFT.CATEG
+        END ELSE
+            REVAL.ACC.CAT = REST.LOSS.PROD.CATEG
+            CR.TRN.CODE = REST.LOSS.CR.TXN.CD
+            DB.TRN.CODE = REST.LOSS.DB.TXN.CD
+            FWD.CATEG = REST.LOSS.CATEG
+        END
+
+        GOSUB GEN.ENTRIES
+*
+* Generate statement entry
+*
+        IF LCY.AMT > 0 THEN
+            ACC.NO = LCCY:REST.PRFT.INT.CATEG:"0001"
+        END ELSE
+            ACC.NO = LCCY:REST.LOSS.INT.CATEG:"0001"
+        END
+        LCY.AMT = -LCY.AMT
+        BUY.AMT = -BUY.AMT
+
+        GOSUB GEN.ENTRIES
+
+    END CASE
+
+    RETURN
+*
+*************************************************************************
+*
+ACCUMULATE.POS.CCY.AMT:
+*
+* Accumulate currency amount from deals on a mixed position
+*
+    CCY.1 = ID[15,3]
+    DEALER.DESK = ID[13,2]
+* GB9800475 (Starts)
+    IF POS.REC<CCY.POS.APPLIC.ID> THEN
+        APPLIC.CNT = DCOUNT(POS.REC<CCY.POS.APPLIC.ID>,VM)
+        FOR APC = 1 TO APPLIC.CNT
+            IF POS.REC<CCY.POS.TXN.REF.NO,APC> <> '' THEN
+                SMC = DCOUNT(POS.REC<CCY.POS.TXN.REF.NO,APC>, SM)
+                FOR YI = 1 TO SMC
+* GB9800475 (Ends)
+                    TRANSACTION.ID = POS.REC<CCY.POS.TXN.REF.NO,APC,YI>
+                    ETEXT = ''
+                    CALL F.MATREAD(FN.POS.TRANSACTION, TRANSACTION.ID, MAT TRANSACTION, POS.TXN.DEALER.DESK, FV.POS.TRANSACTION, ETEXT)
+*
+                    IF NOT(ETEXT) THEN
+*
+** Only include the movements from updated positions that are
+** authorised and took place today or before
+*
+                        IDX = ''
+                        LOOP
+                            IDX +=1
+                            SYS.DATE = TRANSACTION(POS.TXN.SYSTEM.DATE)<1,IDX>
+                        WHILE SYS.DATE
+*
+                            IF SYS.DATE NE "UNAUTH" AND SYS.DATE <= TODAY THEN
+*
+                                BEGIN CASE
+                                CASE CCY.1 = TRANSACTION(POS.TXN.CURRENCY.1)
+                                    TOTAL.POS.CCY.AMT += TRANSACTION(POS.TXN.SD.AMOUNT.1)<1,IDX>
+* GB9800425
+                                    TOTAL.POS.LCY.AMT += TRANSACTION(POS.TXN.SD.LCY.AMOUNT.1)<1,IDX>
+                                CASE OTHERWISE
+                                    TOTAL.POS.CCY.AMT += TRANSACTION(POS.TXN.SD.AMOUNT.2)<1,IDX>
+* GB9800425
+                                    TOTAL.POS.LCY.AMT += TRANSACTION(POS.TXN.SD.LCY.AMOUNT.2)<1,IDX>
+                                END CASE
+                            END
+                        REPEAT
+*
+                    END
+*
+                NEXT YI
+            END
+* GB9800475 (Starts)
+        NEXT APC
+    END
+* GB9800475 (Ends)
+*
+    RETURN
+*
+*************************************************************************
+*
+ACCUMULATE.PROFIT.LOSS:
+*
+* Calculate any P&L by obtaining the new local currency equivelant
+* of the currency 'for amount'.
+* The P&L is the difference between the local equiv + the reval posted
+* to date and the new local equiv.
+*
+    TOTAL.POS.CCY.AMT = 0
+* GB9800425
+    TOTAL.POS.LCY.AMT = 0
+    GOSUB ACCUMULATE.POS.CCY.AMT
+*
+** Accumulate the position amounts from todays transactions only*
+*
+    CCY.1 = ID[15,3]
+    CCY.2 = ID[18,3]
+    CCY.MKT = ID[10,1]
+*
+    TOT.AMT.1 = '' ; TOT.AMT.2 = ''
+    TOT.LCY.AMT = ''
+    IDX = ''
+    LOOP
+        IDX +=1
+        SYS.DATE = POS.REC<CCY.POS.SYSTEM.DATE, IDX>
+    WHILE SYS.DATE
+        IF SYS.DATE NE "UNAUTH" AND SYS.DATE LE TODAY THEN
+            TOT.AMT.1 += POS.REC<CCY.POS.SD.AMOUNT.1, IDX>
+            TOT.AMT.2 += POS.REC<CCY.POS.SD.AMOUNT.2, IDX>
+            TOT.LCY.AMT += POS.REC<CCY.POS.SD.LCY.AMOUNT, IDX>
+        END
+    REPEAT
+*
+    AMT1 = TOT.AMT.1 - TOTAL.POS.CCY.AMT
+    AMT2 = ""
+    BASE = ""
+    RATE = ""
+    DIFF = ""
+    NEW.LCY = ""
+    RETURN.CODE = 0
+
+    CALL EXCHRATE(CCY.MKT,CCY.1,AMT1,CCY.2,AMT2,
+    BASE,RATE,DIFF,NEW.LCY,RETURN.CODE)
+
+    PROFIT = TOT.LCY.AMT - POS.REC<CCY.POS.FWD.REVAL.POSTED> - NEW.LCY - TOTAL.POS.LCY.AMT          ;* Note: difference negated
+    IF PROFIT > 0 AND BOOK.PROFITS # "YES" THEN
+        RETURN
+    END
+    PROFIT = OCONV(ICONV(PROFIT,LOCAL.FORMAT),LOCAL.FORMAT) ;* Right decimals
+    POST.PROFIT += PROFIT     ;* Accumulate P&L to post
+    OLD.POST.PROFIT += POS.REC<CCY.POS.FWD.REVAL.POSTED>    ;* Accumulate old P&L posted
+*
+* Update report file
+*
+    REP.REC(EB.REVREP.FOR.AMT) += AMT1
+    REP.REC(EB.REVREP.BEF.LCY) += TOT.LCY.AMT - POS.REC<CCY.POS.FWD.REVAL.POSTED> - TOTAL.POS.LCY.AMT
+    REP.REC(EB.REVREP.AFT.LCY) += NEW.LCY
+    REP.REC(EB.REVREP.EXCHPL) += PROFIT
+    REP.REC(EB.REVREP.EXCHPL.TD) += POS.REC<CCY.POS.FWD.REVAL.POSTED> + PROFIT
+*
+* Update total amount posted for revaluation on POSITION record
+*
+    POS.REC<CCY.POS.FWD.REVAL.POSTED> += PROFIT   ;* New P&L to date
+
+    RETURN
+*
+*************************************************************************
+*
+ACCUMULATE.REVERSAL:
+*
+    POST.REV += POS.REC<CCY.POS.FWD.REVAL.POSTED>
+    POS.REC<CCY.POS.FWD.REVAL.POSTED> = ''
+
+    RETURN
+*
+*************************************************************************
+*
+SETUP.ENTRY.DETAILS:
+*
+    CURRENCY = MKT.TYP.DSK.CCY[6,3]
+    DEALER.DESK.ID = MKT.TYP.DSK.CCY[4,2]
+    CURRENCY.MKT = MKT.TYP.DSK.CCY[1,1]
+    ACCOUNT.OFFICER = ''
+
+    CALL DBR('DEALER.DESK':FM:FX.DD.DEPT:FM:'.A',DEALER.DESK.ID,
+    ACCOUNT.OFFICER)
+*
+    RETURN
+*
+*************************************************************************
+*
+GEN.ENTRIES:
+*
+    IF LCY.AMT = 0 THEN
+        RETURN          ;* CI_10007170 S/E
+    END
+    IF LCY.AMT LT 0 THEN
+        TRANSACTION.CODE = DB.TRN.CODE
+    END ELSE
+        TRANSACTION.CODE = CR.TRN.CODE
+    END
+
+    STD.ENTRY = ACC.NO
+    STD.ENTRY<AC.STE.COMPANY.CODE> = COMPANY.CODE
+    STD.ENTRY<AC.STE.AMOUNT.LCY> = LCY.AMT
+    STD.ENTRY<AC.STE.TRANSACTION.CODE> = TRANSACTION.CODE
+    STD.ENTRY<AC.STE.NARRATIVE> = NARR
+    STD.ENTRY<AC.STE.ACCOUNT.OFFICER> = ACCOUNT.OFFICER
+    STD.ENTRY<AC.STE.PRODUCT.CATEGORY> = REVAL.ACC.CAT
+    STD.ENTRY<AC.STE.EXCHANGE.RATE> = STMT.RATE
+    STD.ENTRY<AC.STE.OUR.REFERENCE> = 'AL':JDATE:'00000'
+    STD.ENTRY<AC.STE.DEPARTMENT.CODE> = DEPARTMENT.CODE
+    STD.ENTRY<AC.STE.BOOKING.DATE> = TODAY
+    STD.ENTRY<AC.STE.VALUE.DATE> = TODAY
+    STD.ENTRY<AC.STE.SYSTEM.ID> = REST.SYSTEM.ID
+
+    IF NOT(ACC.NO) THEN
+        STD.ENTRY<AC.STE.PL.CATEGORY> = FWD.CATEG
+        STD.ENTRY<AC.STE.CURRENCY> = CCY1
+        STD.ENTRY<AC.STE.AMOUNT.FCY> = BUY.AMT
+    END ELSE
+        STD.ENTRY<AC.STE.CURRENCY> = LCCY
+    END
+
+    CONVERT FM TO VM IN STD.ENTRY
+    IF MULTI.STMT THEN
+        MULTI.STMT := FM:STD.ENTRY
+    END ELSE
+        MULTI.STMT = STD.ENTRY
+    END
+    RETURN
+*
+*************************************************************************
+*
+WRITE.REPORT:
+*
+* If REP.KEY is null do not write away A REVAL.REPORT
+* record as this causes a primos error message.
+*
+    IF REP.KEY # "" AND REP.KEY[6,8] GE NXT.WORKING.DAY THEN
+        IF REP.KEY[2,3] NE LCCY THEN
+            FOR X = 1 TO 4
+                IF INT(REP.REC(X)) = REP.REC(X) THEN
+                    IF NOT(COUNT(REP.REC(X),'.')) THEN
+                        REP.REC(X) := ".00"
+                    END
+                END
+            NEXT X
+            REP.REC(EB.REVREP.EXCH.RT) = OCONV(ICONV(RATE,'MD6'),'MD6')
+            SIZE = 7
+            CALL F.MATWRITE(FN.REVAL.REPORT, REP.KEY, MAT REP.REC, SIZE)
+            REP.LOCKED = @FALSE
+        END ELSE
+*
+* log as error any A/L effects generated by revaluation of local positions.
+*
+            IF POST.PROFIT THEN
+                CALL EXCEPTION.LOG('S','FX','REVALUATION.AL','',970,
+                POST.PROFIT,'POSITION','','',
+                'INVALID A/L REVALUATION (LOCAL CURRENCY POSITION)','')
+                POST.PROFIT = 0
+            END
+        END
+    END
+    
+    IF REP.LOCKED THEN
+        CALL F.RELEASE(FN.REVAL.REPORT, REP.KEY, F.REVAL.REPORT)
+        REP.LOCKED = @FALSE
+    END
+
+    RETURN
+*
+*************************************************************************
+*
+*EN_10002090 /S
+GET.REVAL.RECORDS:
+*================
+    LOCATE "REST" IN REVAL.PARAM.REC<REVAL.P.APPLIC.ID,1> SETTING REVAL.PARAM.POS ELSE
+        REVAL.PARAM.POS = ""
+    END
+    IF REVAL.PARAM.POS = "" THEN
+        DONT.BOTHER = 1
+        RETURN
+    END ELSE
+        REST.PRFT.CATEG = REVAL.PARAM.REC<REVAL.P.PRFT.CATEG,REVAL.PARAM.POS>
+        REST.LOSS.CATEG = REVAL.PARAM.REC<REVAL.P.LOSS.CATEG,REVAL.PARAM.POS>
+        REST.PRFT.INT.CATEG = REVAL.PARAM.REC<REVAL.P.PRFT.INT.CATEG,REVAL.PARAM.POS>
+        REST.LOSS.INT.CATEG = REVAL.PARAM.REC<REVAL.P.LOSS.INT.CATEG,REVAL.PARAM.POS>
+        REST.PRFT.PROD.CATEG = REVAL.PARAM.REC<REVAL.P.PRFT.PROD.CATEG,REVAL.PARAM.POS>
+        REST.LOSS.PROD.CATEG = REVAL.PARAM.REC<REVAL.P.LOSS.PROD.CATEG,REVAL.PARAM.POS>
+        REST.PRFT.CR.TXN.CD = REVAL.PARAM.REC<REVAL.P.PRFT.CR.TXN.CD,REVAL.PARAM.POS>
+        REST.PRFT.DB.TXN.CD = REVAL.PARAM.REC<REVAL.P.PRFT.DB.TXN.CD,REVAL.PARAM.POS>
+        REST.LOSS.CR.TXN.CD = REVAL.PARAM.REC<REVAL.P.LOSS.CR.TXN.CD,REVAL.PARAM.POS>
+        REST.LOSS.DB.TXN.CD = REVAL.PARAM.REC<REVAL.P.LOSS.DB.TXN.CD,REVAL.PARAM.POS>
+*
+** The posting style will be I.O if it is set to it or ADJ if
+** it was set to it and also the categories specified for both
+** the profit & loss sides are the same. Otherwise the posting
+** style will be dependent on whether or not the P&L entry is
+** causing a change in sign.
+*
+        REST.POSTING.STYLE = REVAL.PARAM.REC<REVAL.P.POSTING.STYLE,REVAL.PARAM.POS>
+        IF REST.PRFT.CATEG # REST.LOSS.CATEG THEN
+            REST.POSTING.STYLE = ""
+        END
+        REST.SYSTEM.ID = REVAL.PARAM.REC<REVAL.P.REVAL.SYS.ID,REVAL.PARAM.POS>
+        BOOK.PROFITS = REVAL.PARAM.REC<REVAL.P.BOOK.PROFITS,REVAL.PARAM.POS>
+*
+    END
+*
+*     Format currency amounts passed to accounting
+*
+    LOCAL.FORMAT = ''
+    CALL DBR('CURRENCY':FM:EB.CUR.NO.OF.DECIMALS:FM:'.A',LCCY,LOCAL.FORMAT)
+    LOCAL.FORMAT = 'MD':LOCAL.FORMAT
+    RETURN
+* EN_10002090 /E
+*
+GET.AL.REVAL.RATE:
+*================
+*
+*************************************************************************
+*
+FATAL.ERROR:
+*
+    TEXT = E ; CALL FATAL.ERROR('REVALUATION.AL.FWD')
+*
+*************************************************************************
+END

@@ -1,0 +1,320 @@
+*-----------------------------------------------------------------------------
+* <Rating>-192</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE EB.UPDATE.VALIDATE
+*-----------------------------------------------------------------------------
+** Template FOR validation routines
+* @author vtan@temenos.com
+* @stereotype validator
+* @package infra.eb
+*
+*-----------------------------------------------------------------------------
+*** <region name= Modification History>
+*-----------------------------------------------------------------------------
+* Modification History :
+* 16/01/09 - EN_10003994
+*            Created. Add validate for EB.UPDATE
+*
+* 11/03/09 - BG_100022569
+*            Added validation for dependent updates
+*
+* 13/03/09 - BG_100022639
+*            Extra validation for missing files
+*            Remove previous updates by writing flag to SUPERCEDED field
+*            Check 'ALL' platform updates physical files are present
+*            Check previous updates are uploaded correctly
+*            Check platforms for releases are in place.
+*-----------------------------------------------------------------------------
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= INSERTS>
+***
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.EB.UPDATE
+    $INSERT I_F.SPF
+    $INSERT I_F.EB.COMPONENT
+    $INSERT I_F.EB.UPDATE.RELEASE
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= Main section>
+    GOSUB INITIALISE
+
+* status changed
+    IF UPDATE.RELEASED THEN
+        GOSUB PROCESS.MESSAGE
+    END
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= INITIALISE>
+INITIALISE:
+***
+*
+    UPDATE.RELEASED = ""
+
+    CALL GET.EB.UPDATE.ID(ID.NEW, EB.UPDATE.ID.ARRAY)
+
+    GA.RELEASE = EB.UPDATE.ID.ARRAY<1>
+    component = EB.UPDATE.ID.ARRAY<2>
+    sequence = EB.UPDATE.ID.ARRAY<3>
+
+    F.EB.UPDATE = ""
+    CALL OPF("F.EB.UPDATE", F.EB.UPDATE)
+
+    BEGIN CASE
+* has the update been marked for release? If so then use validation
+    CASE R.NEW(EbUpdate_UpdateReleased) = "YES" AND R.OLD(EbUpdate_UpdateReleased) = ""
+
+        UPDATE.RELEASED = 1
+
+* check to see if file exists
+        spfFileName = 'F.SPF';
+        spfRecord = '';
+
+        CALL CACHE.READ(spfFileName, "SYSTEM", spfRecord, retError);
+
+        IF retError THEN
+            TEXT = "MISSING SPF SYSTEM RECORD"
+            CALL FATAL.ERROR("SPF");
+        END
+
+        ACCOUNT.NAME = spfRecord< SPF.DATA.ACC.NAME>;
+        EB.DIR = ACCOUNT.NAME : "/eb/";
+
+        UPDATES.DIR = EB.DIR : "F_T24_UPDATES" : '/' : GA.RELEASE : '/' : component : '/'
+
+        CALL CACHE.READ('F.EB.COMPONENT', component, R.EB.COMPONENT, ON.ERROR);
+
+        IF R.EB.COMPONENT<EbComponent_NoPlatforms> = "YES" THEN
+* stands for "ALL" platforms
+* set the name of the file that should be in the directory
+            THE.FILE.ID = ID.NEW : '_' : 'ALL' : ".tar"
+
+* platform directory
+            UPDATES.DIR.PLATFORM = UPDATES.DIR : 'ALL' : '/'
+
+* file var
+            UPDATES.DIR.FILE.NAME = UPDATES.DIR.PLATFORM : THE.FILE.ID
+
+* check the file exists by opening it
+            OSOPEN UPDATES.DIR.FILE.NAME TO UPDATE.DIR.FILE.VAR ELSE
+                AF = EbUpdate_UpdateReleased
+                errorMessage = THE.FILE.ID : " missing in ": UPDATES.DIR.PLATFORM
+                ETEXT = errorMessage
+                CALL STORE.END.ERROR
+            END
+
+        END ELSE
+* check the platforms that this update has been released for.
+            GOSUB CHECK.SUPPORTED.PLATFORMS
+        END
+
+    CASE R.NEW(EbUpdate_UpdateReleased) = "" AND R.OLD(EbUpdate_UpdateReleased) = "YES"
+        IF sequence GT 1 THEN
+* update has been unpublished...
+            NEXT.UPDATE.ID = GA.RELEASE : "_" : component : "_" : sequence + 1
+
+* just check the next one quickly to see if it's been released...
+* if there is a newer update do not clear the superceded flag
+            CALL F.READ( 'F.EB.UPDATE', NEXT.UPDATE.ID, EB.UPDATE.RECORD.TEMP, ebUpdateFileVar, ON.ERROR);
+* we need to display the latest update and it must not be superceded otherwise it will mess up the selection
+* error - so we don't have a newer file...
+            IF ON.ERROR OR EB.UPDATE.RECORD.TEMP<EbUpdate_UpdateReleased> = "" THEN
+                PREVIOUS.UPDATE.ID = GA.RELEASE : "_" : component : "_" : sequence-1
+                CALL F.READ( 'F.EB.UPDATE', PREVIOUS.UPDATE.ID, EB.UPDATE.RECORD.TEMP, ebUpdateFileVar, ON.ERROR);
+
+                EB.UPDATE.RECORD.TEMP<EbUpdate_Superceded> = ""
+                WRITE EB.UPDATE.RECORD.TEMP ON F.EB.UPDATE, PREVIOUS.UPDATE.ID ON ERROR
+                    ETEXT = 'EB-MISSING.T24.UPDATE'
+                    CALL STORE.END.ERROR
+                END
+            END
+        END
+
+    CASE OTHERWISE
+    END CASE
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= PROCESS.MESSAGE>
+PROCESS.MESSAGE:
+    BEGIN CASE
+    CASE MESSAGE EQ ''        ;* Only during commit...
+        BEGIN CASE
+        CASE V$FUNCTION EQ 'D'
+            GOSUB VALIDATE.DELETE
+        CASE V$FUNCTION EQ 'R'
+            GOSUB VALIDATE.REVERSE
+        CASE OTHERWISE        ;* The real VALIDATE...
+            GOSUB VALIDATE
+        END CASE
+    CASE MESSAGE EQ 'AUT' OR MESSAGE EQ 'VER'     ;* During authorisation and verification...
+        GOSUB VALIDATE.AUTHORISATION
+* during commit, supercede previous updates
+        GOSUB CHECK.PREVIOUS.UPDATES
+    END CASE
+*
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= VALIDATE>
+VALIDATE:
+    AF = EbUpdate_DependentUpdate
+
+* now for each update, check each field is valid
+    TOTAL.UPDATES = DCOUNT(R.NEW(EbUpdate_DependentUpdate),VM)
+    USE.OVERRIDE = ""
+
+* this bit works out if we have to use overrides
+    FOR O.UPDATE.CNT = 1 TO TOTAL.UPDATES
+* get each dependency
+        D.EB.UPDATE.ID = R.NEW(EbUpdate_DependentUpdate)<1,O.UPDATE.CNT>
+        IF D.EB.UPDATE.ID NE "" THEN
+* read the record to see if it's there
+            CALL F.READ( 'F.EB.UPDATE', D.EB.UPDATE.ID, DEPENDENT.RECORD.TEMP, ebUpdateFileVar, ON.ERROR);
+* if two updates are dependent on each other we must allow it to be released but with an override
+* otherwise we would never be able to release it
+            LOCATE ID.NEW IN DEPENDENT.RECORD.TEMP<EbUpdate_DependentUpdate> SETTING POS THEN
+                USE.OVERRIDE = 1
+            END
+        END
+    NEXT O.UPDATE.CNT
+
+* now loop through setting errors. But if we have overrides, don't set errors if the record is not released
+    FOR UPDATE.CNT = 1 TO TOTAL.UPDATES
+        D.EB.UPDATE.ID = R.NEW(EbUpdate_DependentUpdate)<1,UPDATE.CNT>
+        IF D.EB.UPDATE.ID NE "" THEN
+
+            BEGIN CASE
+
+            CASE NOT(DEPENDENT.RECORD.TEMP) OR ON.ERROR
+* record does not exist, use error
+                AV = UPDATE.CNT
+                ETEXT = 'EB-MISSING.T24.UPDATE'
+                CALL STORE.END.ERROR
+
+            CASE DEPENDENT.RECORD.TEMP<EbUpdate_UpdateReleased> = "" AND USE.OVERRIDE = 1
+* record not released but it has dependent updates so allow it but warn
+                AV = UPDATE.CNT
+                TEXT = "EB.T24.UPDATE.NOT.RELEASED"
+                CURR.NO = 1
+                CALL STORE.OVERRIDE(CURR.NO)
+                EXIT
+
+            CASE DEPENDENT.RECORD.TEMP<EbUpdate_UpdateReleased> = "" AND USE.OVERRIDE = ""
+* record has not been released, use error
+                AV = UPDATE.CNT
+                ETEXT = 'EB-UNRELEASED.T24.UPDATE'
+                CALL STORE.END.ERROR
+            CASE 1
+* OK
+            END CASE
+        END
+    NEXT UPDATE.CNT
+
+    CALL DUP
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= CHECK.PREVIOUS.UPDATES>
+CHECK.PREVIOUS.UPDATES:
+* if this is not the first update then mark the other ones superceded. This is because we are only interested in showing
+* the latest one and it already contains all the previous updates.
+    IF sequence GT 1 THEN
+        PREVIOUS.SEQUENCE = sequence - 1
+* don't bother if this is the first update - also don't modify current update in this bit...
+        FOR UPDATE.CNT = PREVIOUS.SEQUENCE TO 1 STEP - 1
+            PREVIOUS.UPDATE.ID = GA.RELEASE : "_" : component : "_" : UPDATE.CNT
+            CALL F.READ( 'F.EB.UPDATE', PREVIOUS.UPDATE.ID, EB.UPDATE.RECORD.TEMP, ebUpdateFileVar, ON.ERROR);
+
+* set the flag to be superceded as we already have the latest update
+            BEGIN CASE
+* dependencies and not being able to release anything...
+            CASE EB.UPDATE.RECORD.TEMP<EbUpdate_UpdateReleased> EQ ""
+                AF = EbUpdate_UpdateReleased
+* missing updates, report error
+                ETEXT = 'Previous Update not released - ': PREVIOUS.UPDATE.ID
+                CALL STORE.END.ERROR
+
+            CASE EB.UPDATE.RECORD.TEMP
+* don't bother writing if it's already set
+                IF EB.UPDATE.RECORD.TEMP<EbUpdate_Superceded> NE "YES" THEN
+                    EB.UPDATE.RECORD.TEMP<EbUpdate_Superceded> = "YES"
+                    WRITE EB.UPDATE.RECORD.TEMP ON F.EB.UPDATE, PREVIOUS.UPDATE.ID ON ERROR
+                        ETEXT = 'EB-MISSING.T24.UPDATE'
+                        CALL STORE.END.ERROR
+                    END
+                END
+
+            CASE ON.ERROR
+                AF = EbUpdate_UpdateReleased
+* missing updates, report error
+                ETEXT = 'Missing previous update record in F.EB.UPDATE - ': PREVIOUS.UPDATE.ID
+                CALL STORE.END.ERROR
+
+            END CASE
+        NEXT UPDATE.CNT
+    END
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= VALIDATE.DELETE>
+VALIDATE.DELETE:
+* Any special checks for deletion
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= VALIDATE.REVERSE>
+VALIDATE.REVERSE:
+* Any special checks for reversal
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= VALIDATE.AUTHORISATION>
+VALIDATE.AUTHORISATION:
+* Any special checks for authorisation
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= CHECK.SUPPORTED.PLATFORMS>
+CHECK.SUPPORTED.PLATFORMS:
+
+    CALL CACHE.READ('F.EB.UPDATE.RELEASE', GA.RELEASE, R.EB.UPDATE.RELEASE, ON.ERROR);
+
+    PLATFORM.LIST = R.EB.UPDATE.RELEASE<EbUpdateRelease_SupportedPlatforms>
+    PLATFORM.TOTAL = DCOUNT(PLATFORM.LIST, VM)
+
+    FOR PLATFORM.CNT = 1 TO PLATFORM.TOTAL
+* for each platform check file is present
+        platform = PLATFORM.LIST<1,PLATFORM.CNT>
+
+* set the name of the file that should be in the directory
+        THE.FILE.ID = ID.NEW : '_' : platform : ".tar"
+
+* platform directory
+        UPDATES.DIR.PLATFORM = UPDATES.DIR : platform : '/'
+
+* file var
+        UPDATES.DIR.FILE.NAME = UPDATES.DIR.PLATFORM : THE.FILE.ID
+
+* check the file exists by opening it
+        OSOPEN UPDATES.DIR.FILE.NAME TO UPDATE.DIR.FILE.VAR ELSE
+            AF = EbUpdate_UpdateReleased
+            errorMessage = "Missing file " : THE.FILE.ID : " from ": UPDATES.DIR.PLATFORM
+            ETEXT = errorMessage
+            CALL STORE.END.ERROR
+        END
+    NEXT PLATFORM.CNT
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+END
+

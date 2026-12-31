@@ -1,0 +1,611 @@
+*-----------------------------------------------------------------------------
+* <Rating>-193</Rating>
+*-----------------------------------------------------------------------------
+* Version 3 02/06/00  GLOBUS Release No. G11.0.00 29/06/00
+    SUBROUTINE SC.CLEAR.FEE.EXTRACT.DATA(SEC.ACC.MASTER.ID,CHARGE.TYPE,FN.SC.FEE.GROUP,F.SC.FEE.GROUP,SINGLE.CHARGE.METHOD,PERIOD.TO,BV.FEE.RECALC,UPD.FLAG)
+*-----------------------------------------------------------------------------
+* Program Description:
+* subroutine called from the fee posting and fee realisation process to
+* clear down the month end extracts in sc.asset.bal and safecustody.extract
+*
+*-----------------------------------------------------------------------------
+* Subroutine arguments:
+*
+* IN:
+* SEC.ACC.MASTER.ID - SEC.ACC.MASTER Id
+* CHARGE.TYPE       - SC or IC for Custody or Advisory respectively
+* SINGLE.CHARGE.METHOD - set only when daily accruals uses prev.month.close for
+*                        all charge parameters
+* PERIOD.TO - the period to which the charges apply
+*
+* RETURNED/OUT:
+* UPD.FLAG          - 1 or 0
+*-----------------------------------------------------------------------------
+* Modification History :
+*
+* 03/03/08 - GLOBUS_BG_100017423
+*            new routine, extracted from fees accounting routines so that
+*            it can be called from the fee realisation process as well.
+*
+* 09/09/09 - EN_10004316 - cgraf@temenos.com
+*            SAR-2009-05-19-0007
+*            Write a copy of safecustody.extract/sc.asset.bal to a posted file.
+*            Write .POSTED files using AUTH.RECORD.WRITE
+*-----------------------------------------------------------------------------
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.SC.FEE.GROUP
+    $INSERT I_F.FILE.CONTROL
+    $INSERT I_F.PGM.FILE
+    $INSERT I_F.SC.ASSET.BAL
+    $INSERT I_F.SAFECUSTODY.EXTRACT
+    $INSERT I_F.SC.ASSET.BAL.POSTED
+    $INSERT I_F.SAFECUSTODY.EXTRACT.POSTED
+*-----------------------------------------------------------------------------
+
+    GOSUB INITIALISE
+
+    GOSUB READ.SC.FEE.GROUP
+
+    GOSUB PROCESS.SAM.LIST
+
+    GOSUB RESET.COMMON.VARIABLES
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+INITIALISE:
+* initialisation
+
+    SAM.LIST = SEC.ACC.MASTER.ID
+    UPD.FLAG = @FALSE
+
+    S.FUNCTION = V$FUNCTION
+    S.APPLICATION = APPLICATION
+    S.OPERATOR = OPERATOR
+    S.FILE = F.FILE
+    S.FILEUNAU = F.FILE$NAU
+    S.FILEHIST = F.FILE$HIS
+
+    OPERATOR = 'SC.CLEAR.FEE.EXTRACT.DATA'
+
+    IF CHARGE.TYPE = 'SC' THEN
+        GOSUB INITIALISE.SC
+    END ELSE
+        GOSUB INITIALISE.IC
+    END
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+READ.SC.FEE.GROUP:
+
+    ERR = ''; R.SC.FEE.GROUP = ''
+* Check whether the portfolio is grouped, then collect all the child portfolio in a list and
+* update the SAFECUSTODY.EXTRACT/SC.ASSET.BAL for both the parent and child portfolio.
+    CALL F.READ(FN.SC.FEE.GROUP, SEC.ACC.MASTER.ID, R.SC.FEE.GROUP, F.SC.FEE.GROUP, ERR)
+    IF R.SC.FEE.GROUP<SFG.PAYMENT> EQ 'SINGLE' THEN
+        LOCATE CHARGE.TYPE IN R.SC.FEE.GROUP<SFG.CHARGE.TYPE,1> SETTING POS THEN  ;* BG_100015356
+            PORT.LIST = R.SC.FEE.GROUP<SFG.PORTFOLIO.NO,POS>
+            SAM.LIST<-1> = RAISE(PORT.LIST)
+        END
+    END
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+PROCESS.SAM.LIST:
+
+    LOOP
+        REMOVE SAM.ID FROM SAM.LIST SETTING MORE.SAM
+    WHILE SAM.ID:MORE.SAM DO
+        R.EXT.KEYS = ''
+        IF CHARGE.TYPE = 'SC' THEN
+            CALL SC.GET.SAFECUSTODY.LIST(FN.SAFECUSTODY.EXTRACT,SAM.ID,R.EXT.KEYS)
+        END ELSE
+            CALL SC.GET.SC.ASSET.BAL.LIST(FN.SC.ASSET.BAL,SAM.ID,R.EXT.KEYS)
+        END
+
+        LOOP
+            REMOVE EXT.KEY FROM R.EXT.KEYS SETTING MORE.KEYS
+        WHILE EXT.KEY:MORE.KEYS DO
+            GOSUB UPDATE.BAL.REC
+            UPD.FLAG = @TRUE
+        REPEAT
+    REPEAT
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+UPDATE.BAL.REC:
+
+    IF CHARGE.TYPE = 'SC' THEN
+        GOSUB UPDATE.SAFECUSTODY.EXTRACT.REC
+    END ELSE
+        GOSUB UPDATE.SC.ASSET.BAL.REC
+    END
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+*** <region name= UPDATE.SAFECUSTODY.EXTRACT.REC>
+*** <desc>Update safecustody.extract record </desc>
+UPDATE.SAFECUSTODY.EXTRACT.REC:
+
+    V = SC.CBL.AUDIT.DATE.TIME
+    ID.NEW = EXT.KEY
+    MAT R.NEW = '' ; ER = '' ;TRY = ''
+    CALL F.MATREAD(FN.SAFECUSTODY.EXTRACT,ID.NEW,MAT R.NEW,V,F.SAFECUSTODY.EXTRACT,TRY)
+
+    S.ID.NEW = ID.NEW
+    DIM S.R.OLD(V)
+    MAT S.R.OLD = MAT R.NEW
+    DIM R.POSTED(V)
+    MAT R.POSTED = MAT R.NEW
+
+    IF ER THEN
+        TEXT ='RECORD ':ID.NEW:' NOT FOUND IN F.SAFECUSTODY.EXTRACT'
+        GOSUB FATAL
+    END
+
+    R.NAU = ''
+    CALL F.READ(FN.SAFECUSTODY.EXTRACT$NAU,ID.NEW,R.NAU,F.SAFECUSTODY.EXTRACT$NAU,NAU.ER)
+
+    YWRITE = 0
+    EXT.DATE.COUNT = DCOUNT(R.NEW(SC.CBL.EXT.DATE),VM)
+    FOR CT = EXT.DATE.COUNT TO 1 STEP -1
+        BEGIN CASE
+            CASE SINGLE.CHARGE.METHOD = "PREV.MONTH.CLOSE"      ;* For PREV.MONTH.CLOSE method we need
+                * the last month's figures to remain
+                IF CT NE EXT.DATE.COUNT THEN
+                    GOSUB CLEAR.SAFECUSTODY.EXT.FIELDS          ;*Clear out the charged months figures
+                END
+            CASE 1
+                BEGIN CASE
+                    CASE R.NEW(SC.CBL.EXT.DATE)<1,CT> GT PERIOD.TO
+                        * Clear the values from the fields that are after the period to in the .POSTED record
+                        GOSUB CLEAR.SAFECUSTODY.EXT.FIELDS.FOR.POSTED
+                    CASE R.NEW(SC.CBL.EXT.DATE)<1,CT> EQ PERIOD.TO
+                        IF BV.FEE.RECALC = 'YES' THEN
+                            POSTED.KEY = ID.NEW:'.':PERIOD.TO[1,6]
+                            GOSUB UPDATE.POSTED
+                        END
+                        GOSUB CLEAR.SAFECUSTODY.EXT.FIELDS      ;*Clear out the charged months figures
+                    CASE 1
+                        GOSUB CLEAR.SAFECUSTODY.EXT.FIELDS      ;*Clear out the charged months figures
+                END CASE
+        END CASE
+    NEXT CT
+
+    MAT R.OLD = MAT S.R.OLD
+    ID.NEW = S.ID.NEW
+    GOSUB INITIALISE.BEFORE.SC.WRITE
+
+    IF YWRITE THEN
+        V$FUNCTION = "I"
+        ID.OLD = ID.NEW:';':R.NEW(SC.CBL.CURR.NO)
+        END.ERROR = ""
+        CALL UNAUTH.RECORD.WRITE
+        V$FUNCTION = "A"
+        CALL AUTH.RECORD.WRITE
+    END ELSE
+        CALL F.RELEASE(FN.SAFECUSTODY.EXTRACT,ID.NEW,F.SAFECUSTODY.EXTRACT)
+    END
+
+    IF R.NAU THEN
+        R.NAU<SC.CBL.RECORD.STATUS> = 'IHLD'
+        CALL F.WRITE(F.SAFECUSTODY.EXTRACT$NAU,ID.NEW,R.NAU)
+    END
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+*** <region name= CLEAR.SAFECUSTODY.EXT.FIELDS>
+CLEAR.SAFECUSTODY.EXT.FIELDS:
+*** <desc>Clear out the charged months figures </desc>
+
+    DEL R.NEW(SC.CBL.EXT.DATE)<1,CT>
+    DEL R.NEW(SC.CBL.MARKET.VAL.LCY)<1,CT>
+    DEL R.NEW(SC.CBL.CLOSING.NOM.LCY)<1,CT>
+    DEL R.NEW(SC.CBL.AVG.CLOSING.NOM)<1,CT>
+    DEL R.NEW(SC.CBL.AVG.AST.BAL.LCY)<1,CT>
+    DEL R.NEW(SC.CBL.CL.NOM.IN.LCY)<1,CT>
+    DEL R.NEW(SC.CBL.AVG.CL.NOM.LCY)<1,CT>
+    DEL R.NEW(SC.CBL.MARKET.VAL.SCY)<1,CT>
+    DEL R.NEW(SC.CBL.AVG.AST.BAL.SCY)<1,CT>
+    DEL R.NEW(SC.CBL.ACT.CLOSING.NOM)<1,CT>
+    DEL R.NEW(SC.CBL.ACT.CL.NOM.LCY)<1,CT>
+    DEL R.NEW(SC.CBL.MARKET.PRICE)<1,CT>
+    DEL R.NEW(SC.CBL.PRICE.CCY.XRATE)<1,CT>
+    DEL R.NEW(SC.CBL.ACT.MRKT.VAL.LCY)<1,CT>
+    YWRITE = 1
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+*** <region name= CLEAR.SAFECUSTODY.EXT.FIELDS.FOR.POSTED>
+CLEAR.SAFECUSTODY.EXT.FIELDS.FOR.POSTED:
+*** <desc>Clear out the charged months figures </desc>
+
+    DEL R.POSTED(SC.CBL.EXT.DATE)<1,CT>
+    DEL R.POSTED(SC.CBL.MARKET.VAL.LCY)<1,CT>
+    DEL R.POSTED(SC.CBL.CLOSING.NOM.LCY)<1,CT>
+    DEL R.POSTED(SC.CBL.AVG.CLOSING.NOM)<1,CT>
+    DEL R.POSTED(SC.CBL.AVG.AST.BAL.LCY)<1,CT>
+    DEL R.POSTED(SC.CBL.CL.NOM.IN.LCY)<1,CT>
+    DEL R.POSTED(SC.CBL.AVG.CL.NOM.LCY)<1,CT>
+    DEL R.POSTED(SC.CBL.MARKET.VAL.SCY)<1,CT>
+    DEL R.POSTED(SC.CBL.AVG.AST.BAL.SCY)<1,CT>
+    DEL R.POSTED(SC.CBL.ACT.CLOSING.NOM)<1,CT>
+    DEL R.POSTED(SC.CBL.ACT.CL.NOM.LCY)<1,CT>
+    DEL R.POSTED(SC.CBL.MARKET.PRICE)<1,CT>
+    DEL R.POSTED(SC.CBL.PRICE.CCY.XRATE)<1,CT>
+    DEL R.POSTED(SC.CBL.ACT.MRKT.VAL.LCY)<1,CT>
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+*** <region name= UPDATE.SC.ASSET.BAL.REC>
+*** <desc>Update sc.asset.bal Record </desc>
+UPDATE.SC.ASSET.BAL.REC:
+
+    V = SC.ABL.AUDIT.DATE.TIME
+    MAT R.NEW = '' ; ER = '' ; TRY = ''
+    ID.NEW = EXT.KEY
+    CALL F.MATREADU(FN.SC.ASSET.BAL,ID.NEW,MAT R.NEW,V,F.SC.ASSET.BAL,ER,TRY)
+
+    S.ID.NEW = ID.NEW
+    DIM S.R.OLD(V)
+    MAT S.R.OLD = MAT R.NEW
+    DIM R.POSTED(V)
+    MAT R.POSTED = MAT R.NEW
+
+    IF ER THEN
+        TEXT ='RECORD ':ID.NEW:' NOT FOUND IN F.SC.ASSET.BAL'
+        GOSUB FATAL
+    END
+
+    R.NAU = ''
+    CALL F.READ(FN.SC.ASSET.BAL$NAU,ID.NEW,R.NAU,F.SC.ASSET.BAL$NAU,NAU.ER)
+
+    YWRITE = 0
+    EXT.DATE.COUNT = DCOUNT(R.NEW(SC.ABL.EXT.DATE),VM)
+    FOR CT = EXT.DATE.COUNT TO 1 STEP -1
+        BEGIN CASE
+            CASE SINGLE.CHARGE.METHOD = "PREV.MONTH.CLOSE"      ;* For PREV.MONTH.CLOSE method we need
+                * the last month's figures to remain
+                IF CT NE EXT.DATE.COUNT THEN
+                    GOSUB CLEAR.ASSET.BAL.FIELDS      ;*Clear out the charged months figures
+                END
+            CASE 1
+                BEGIN CASE
+                    CASE R.NEW(SC.ABL.EXT.DATE)<1,CT> GT PERIOD.TO
+                        * Clear the values from the fields that are after the period to in the .POSTED record
+                        GOSUB CLEAR.ASSET.BAL.FIELDS.FOR.POSTED
+                    CASE R.NEW(SC.ABL.EXT.DATE)<1,CT> EQ PERIOD.TO
+                        IF BV.FEE.RECALC = 'YES' THEN
+                            POSTED.KEY = ID.NEW:'.':PERIOD.TO[1,6]
+                            GOSUB UPDATE.POSTED
+                        END
+                        GOSUB CLEAR.ASSET.BAL.FIELDS      ;*Clear out the charged months figures
+                    CASE 1
+                        GOSUB CLEAR.ASSET.BAL.FIELDS      ;*Clear out the charged months figures
+                END CASE
+        END CASE
+    NEXT CT
+
+    MAT R.OLD = MAT S.R.OLD
+    ID.NEW = S.ID.NEW
+    GOSUB INITIALISE.BEFORE.IC.WRITE
+
+* UNAUTH & AUTH.RECORD.WRITE ROUTINES ARE USED TO MAINTAIN THE HISTORY
+    IF YWRITE THEN
+        V$FUNCTION = "I"
+        ID.OLD = ID.NEW:';':R.NEW(SC.ABL.CURR.NO)
+        END.ERROR = ""
+        CALL UNAUTH.RECORD.WRITE
+        V$FUNCTION = "A"
+        CALL AUTH.RECORD.WRITE
+    END ELSE
+        CALL F.RELEASE(FN.SC.ASSET.BAL,ID.NEW,F.SC.ASSET.BAL)
+    END
+
+* WRITE BACK THE NAU RECORD WITH 'HLD' STATUS
+    IF R.NAU THEN
+        R.NAU<SC.ABL.RECORD.STATUS> = 'IHLD'
+        CALL F.WRITE(F.SC.ASSET.BAL$NAU,ID.NEW,R.NAU)
+    END
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+*** <region name= CLEAR.ASSET.BAL.FIELDS>
+CLEAR.ASSET.BAL.FIELDS:
+*** <desc>Clear out the charged months figures </desc>
+
+    DEL R.NEW(SC.ABL.EXT.DATE)<1,CT>
+    DEL R.NEW(SC.ABL.SUB.AST.TYPE)<1,CT>
+    DEL R.NEW(SC.ABL.NOMINAL)<1,CT>
+    DEL R.NEW(SC.ABL.ASSET.BAL)<1,CT>
+    DEL R.NEW(SC.ABL.TOT.ASSET.BAL)<1,CT>
+    DEL R.NEW(SC.ABL.TOT.AVG.NOMINAL)<1,CT>
+    DEL R.NEW(SC.ABL.TOT.AVG.NOM.LCY)<1,CT>
+    DEL R.NEW(SC.ABL.TOT.AVG.AST.BAL)<1,CT>
+    DEL R.NEW(SC.ABL.NOMINAL.LCY)<1,CT>
+    DEL R.NEW(SC.ABL.AST.BAL.SCY)<1,CT>
+    DEL R.NEW(SC.ABL.SECURITY.CCY)<1,CT>
+    DEL R.NEW(SC.ABL.PRODUCT)<1,CT>
+    DEL R.NEW(SC.ABL.ASSET.ID)<1,CT>
+    DEL R.NEW(SC.ABL.TOT.AST.BAL.SCY)<1,CT>
+    DEL R.NEW(SC.ABL.TOT.AV.AS.BL.SC)<1,CT>
+    YWRITE = 1
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+*** <region name= CLEAR.ASSET.BAL.FIELDS.FOR.POSTED>
+CLEAR.ASSET.BAL.FIELDS.FOR.POSTED:
+*** <desc>Clear out the charged months figures that are greated that the posted date</desc>
+
+    DEL R.POSTED(SC.ABL.EXT.DATE)<1,CT>
+    DEL R.POSTED(SC.ABL.SUB.AST.TYPE)<1,CT>
+    DEL R.POSTED(SC.ABL.NOMINAL)<1,CT>
+    DEL R.POSTED(SC.ABL.ASSET.BAL)<1,CT>
+    DEL R.POSTED(SC.ABL.TOT.ASSET.BAL)<1,CT>
+    DEL R.POSTED(SC.ABL.TOT.AVG.NOMINAL)<1,CT>
+    DEL R.POSTED(SC.ABL.TOT.AVG.NOM.LCY)<1,CT>
+    DEL R.POSTED(SC.ABL.TOT.AVG.AST.BAL)<1,CT>
+    DEL R.POSTED(SC.ABL.NOMINAL.LCY)<1,CT>
+    DEL R.POSTED(SC.ABL.AST.BAL.SCY)<1,CT>
+    DEL R.POSTED(SC.ABL.SECURITY.CCY)<1,CT>
+    DEL R.POSTED(SC.ABL.PRODUCT)<1,CT>
+    DEL R.POSTED(SC.ABL.ASSET.ID)<1,CT>
+    DEL R.POSTED(SC.ABL.TOT.AST.BAL.SCY)<1,CT>
+    DEL R.POSTED(SC.ABL.TOT.AV.AS.BL.SC)<1,CT>
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+INITIALISE.SC:
+
+    FN.SAFECUSTODY.EXTRACT = 'F.SAFECUSTODY.EXTRACT'
+    F.SAFECUSTODY.EXTRACT = ''
+    CALL OPF(FN.SAFECUSTODY.EXTRACT,F.SAFECUSTODY.EXTRACT)
+
+    FN.SAFECUSTODY.EXTRACT$NAU = 'F.SAFECUSTODY.EXTRACT$NAU'
+    F.SAFECUSTODY.EXTRACT$NAU = ''
+    CALL OPF(FN.SAFECUSTODY.EXTRACT$NAU,F.SAFECUSTODY.EXTRACT$NAU)
+
+    RETURN
+*-----------------------------------------------------------------------------
+INITIALISE.BEFORE.SC.WRITE:
+
+* THESE VARIABLES ARE SET TO BE USED BY AUTH & UNAUTH.RECORD.WRITE
+    APPLICATION = 'SAFECUSTODY.EXTRACT'
+    PROGRAM.NAME = APPLICATION
+    V$FUNCTION = "DUMMY"
+* TO SET THE F, T AND N ARRAY & V FOR RECORD.WRITE ROUTINES
+    CALL @PROGRAM.NAME
+
+    CALL CACHE.READ('F.FILE.CONTROL',APPLICATION,R.FILE.CONTROL,ER)
+    IF ER = '' THEN
+        FILE.CLASS = R.FILE.CONTROL<EB.FILE.CONTROL.CLASS>
+    END ELSE
+        TEXT = "NO FILE.CONTROL RECORD FOR FILE ":APPLICATION
+        GOSUB FATAL
+    END
+
+    R.PGM.FILE = ''  ; PGM.TYPE = ''
+    CALL CACHE.READ('F.PGM.FILE', APPLICATION, R.PGM.FILE, ER)
+    IF NOT(ER) THEN
+        PGM.TYPE = R.PGM.FILE<EB.PGM.TYPE>
+    END ELSE
+        TEXT = "CANNOT READ ":APPLICATION:" FROM F.PGM.FILE"
+        GOSUB FATAL
+    END
+
+    LIVE.FILE = 'F.SAFECUSTODY.EXTRACT'
+    UNAU.FILE = 'F.SAFECUSTODY.EXTRACT$NAU'
+    HIST.FILE = 'F.SAFECUSTODY.EXTRACT$HIS'
+
+    F.FILE = ""
+    F.FILE$NAU = ""
+    F.FILE$HIS = ""
+
+    CALL OPF(LIVE.FILE,F.FILE)
+    CALL OPF(UNAU.FILE,F.FILE$NAU)
+    CALL OPF(HIST.FILE,F.FILE$HIS)
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+INITIALISE.BEFORE.SC.POSTED.WRITE:
+
+* THESE VARIABLES ARE SET TO BE USED BY AUTH & UNAUTH.RECORD.WRITE
+    APPLICATION = 'SAFECUSTODY.EXTRACT.POSTED'
+    PROGRAM.NAME = APPLICATION
+    V$FUNCTION = "DUMMY"
+* TO SET THE F, T AND N ARRAY & V FOR RECORD.WRITE ROUTINES
+    CALL @PROGRAM.NAME
+
+    CALL CACHE.READ('F.FILE.CONTROL',APPLICATION,R.FILE.CONTROL,ER)
+    IF ER = '' THEN
+        FILE.CLASS = R.FILE.CONTROL<EB.FILE.CONTROL.CLASS>
+    END ELSE
+        TEXT = "NO FILE.CONTROL RECORD FOR FILE ":APPLICATION
+        GOSUB FATAL
+    END
+
+    R.PGM.FILE = ''  ; PGM.TYPE = ''
+    CALL CACHE.READ('F.PGM.FILE', APPLICATION, R.PGM.FILE, ER)
+    IF NOT(ER) THEN
+        PGM.TYPE = R.PGM.FILE<EB.PGM.TYPE>
+    END ELSE
+        TEXT = "CANNOT READ ":APPLICATION:" FROM F.PGM.FILE"
+        GOSUB FATAL
+    END
+
+    LIVE.FILE = 'F.SAFECUSTODY.EXTRACT.POSTED'
+    UNAU.FILE = 'F.SAFECUSTODY.EXTRACT.POSTED$NAU'
+    HIST.FILE = 'F.SAFECUSTODY.EXTRACT.POSTED$HIS'
+
+    F.FILE = ""
+    F.FILE$NAU = ""
+    F.FILE$HIS = ""
+
+    CALL OPF(LIVE.FILE,F.FILE)
+    CALL OPF(UNAU.FILE,F.FILE$NAU)
+    CALL OPF(HIST.FILE,F.FILE$HIS)
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+INITIALISE.IC:
+
+    FN.SC.ASSET.BAL = 'F.SC.ASSET.BAL'
+    F.SC.ASSET.BAL = ''
+    CALL OPF(FN.SC.ASSET.BAL,F.SC.ASSET.BAL)
+
+    FN.SC.ASSET.BAL$NAU = 'F.SC.ASSET.BAL$NAU'
+    F.SC.ASSET.BAL$NAU = ''
+    CALL OPF(FN.SC.ASSET.BAL$NAU,F.SC.ASSET.BAL$NAU)
+
+    RETURN
+*-----------------------------------------------------------------------------
+INITIALISE.BEFORE.IC.WRITE:
+
+* THESE VARIABLES ARE SET TO BE USED BY AUTH & UNAUTH.RECORD.WRITE
+    APPLICATION = 'SC.ASSET.BAL'
+    PROGRAM.NAME = APPLICATION
+    V$FUNCTION = "DUMMY"
+* TO SET THE F, T AND N ARRAY & V FOR RECORD.WRITE ROUTINES
+    CALL @PROGRAM.NAME
+
+    CALL CACHE.READ('F.FILE.CONTROL',APPLICATION,R.FILE.CONTROL,ER)
+    IF ER = '' THEN
+        FILE.CLASS = R.FILE.CONTROL<EB.FILE.CONTROL.CLASS>
+    END ELSE
+        TEXT = "NO FILE.CONTROL RECORD FOR FILE ":APPLICATION
+        GOSUB FATAL
+    END
+
+    R.PGM.FILE = ''  ; PGM.TYPE = ''
+    CALL CACHE.READ('F.PGM.FILE', APPLICATION, R.PGM.FILE, ER)
+    IF NOT(ER) THEN
+        PGM.TYPE = R.PGM.FILE<EB.PGM.TYPE>
+    END ELSE
+        TEXT = "CANNOT READ ":APPLICATION:" FROM F.PGM.FILE"
+        GOSUB FATAL
+    END
+    LIVE.FILE = 'F.SC.ASSET.BAL'
+    UNAU.FILE = 'F.SC.ASSET.BAL$NAU'
+    HIST.FILE = 'F.SC.ASSET.BAL$HIS'
+
+    F.FILE = ""
+    F.FILE$NAU = ""
+    F.FILE$HIS = ""
+
+    CALL OPF(LIVE.FILE,F.FILE)
+    CALL OPF(UNAU.FILE,F.FILE$NAU)
+    CALL OPF(HIST.FILE,F.FILE$HIS)
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+INITIALISE.BEFORE.IC.POSTED.WRITE:
+
+* THESE VARIABLES ARE SET TO BE USED BY AUTH & UNAUTH.RECORD.WRITE
+    APPLICATION = 'SC.ASSET.BAL.POSTED'
+    PROGRAM.NAME = APPLICATION
+    V$FUNCTION = "DUMMY"
+* TO SET THE F, T AND N ARRAY & V FOR RECORD.WRITE ROUTINES
+    CALL @PROGRAM.NAME
+
+    CALL CACHE.READ('F.FILE.CONTROL',APPLICATION,R.FILE.CONTROL,ER)
+    IF ER = '' THEN
+        FILE.CLASS = R.FILE.CONTROL<EB.FILE.CONTROL.CLASS>
+    END ELSE
+        TEXT = "NO FILE.CONTROL RECORD FOR FILE ":APPLICATION
+        GOSUB FATAL
+    END
+
+    R.PGM.FILE = ''  ; PGM.TYPE = ''
+    CALL CACHE.READ('F.PGM.FILE', APPLICATION, R.PGM.FILE, ER)
+    IF NOT(ER) THEN
+        PGM.TYPE = R.PGM.FILE<EB.PGM.TYPE>
+    END ELSE
+        TEXT = "CANNOT READ ":APPLICATION:" FROM F.PGM.FILE"
+        GOSUB FATAL
+    END
+
+    LIVE.FILE = 'F.SC.ASSET.BAL.POSTED'
+    UNAU.FILE = 'F.SC.ASSET.BAL.POSTED$NAU'
+    HIST.FILE = 'F.SC.ASSET.BAL.POSTED$HIS'
+
+    F.FILE = ""
+    F.FILE$NAU = ""
+    F.FILE$HIS = ""
+
+    CALL OPF(LIVE.FILE,F.FILE)
+    CALL OPF(UNAU.FILE,F.FILE$NAU)
+    CALL OPF(HIST.FILE,F.FILE$HIS)
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+RESET.COMMON.VARIABLES:
+* reset common variables
+
+    V$FUNCTION = S.FUNCTION
+    OPERATOR = S.OPERATOR
+    APPLICATION = S.APPLICATION
+    F.FILE = S.FILE
+    F.FILE$NAU = S.FILEUNAU
+    F.FILE$HIS = S.FILEHIST
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+*** <region name= UPDATE.POSTED>
+UPDATE.POSTED:
+*** <desc>Update the .POSTED files before clearing SC.ASSET.BAL/SAFECUSTODY.EXTRACT </desc>
+
+    IF CHARGE.TYPE = 'SC' THEN
+        GOSUB INITIALISE.BEFORE.SC.POSTED.WRITE
+    END ELSE
+        GOSUB INITIALISE.BEFORE.IC.POSTED.WRITE
+    END
+    ID.NEW = POSTED.KEY
+    MAT R.OLD = ''
+    DIM S.R.NEW(V)
+    MAT S.R.NEW = MAT R.NEW
+    MAT R.NEW = ''
+    MAT R.NEW = MAT R.POSTED
+    V$FUNCTION = "I"
+    ID.OLD = ''
+    END.ERROR = ""
+    CALL UNAUTH.RECORD.WRITE
+    V$FUNCTION = "A"
+    CALL AUTH.RECORD.WRITE
+    MAT R.NEW = ''
+    MAT R.NEW = MAT S.R.NEW
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+*** <region name= FATAL>
+*** <desc>Fatal error </desc>
+FATAL:
+
+    CALL FATAL.ERROR('SC.CLEAR.FEE.EXTRACT.DATA')
+*** </region>
+
+    END
+

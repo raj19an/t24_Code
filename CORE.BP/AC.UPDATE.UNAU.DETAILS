@@ -1,0 +1,449 @@
+*-----------------------------------------------------------------------------
+* <Rating>-346</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE AC.UPDATE.UNAU.DETAILS(PGM, TXN.REF, UNAUTH.ENTRIES, OLD.UNAUTH.ENTRIES, ACCOUNTING.TYPE, FWD.FLAG, SPARE.1, RETURN.ERR)
+*------------------------------------------------------------------------------------------------------------
+
+*** <region name= Program Description>
+*** <desc>Purpose of the sub-routine</desc>
+**
+**  This routine will update all the unauthorised transaction balances and the relevant
+**  transaction references in EB.CONTRACT.BALANCES file. If the threshold limit defined
+**  in ACCOUNT.PARAMETER is crossed, then system will update all the unauthorised transactions
+**  in AC.UNAUTH.TRANSACTION(for real entries) or AC.FWD.UNAU.TRANSACTION(for fwd entries).
+**  Here, system will clear all the unauthorsied txn. references in ECB, but still it will hold
+**  the unauthorised DR or CR balances. These information will be cleared once the transaction
+**  is authorised or deleted in exception.
+**
+**  For HVT accounts, system will update the trigger file instead of ECB. ECB Merger routine will
+**  take care of other unauth related process such as threshold check & unauth field maintenance.
+**
+** Incoming Parameters:
+** --------------------
+**
+**  PGM                - Calling application passed from EB.ACCOUNTING.
+**  TXN.REF            - Id of ENTRY.HOLD or FWD.ENTRY.HOLD.
+**  UNAUTH.ENTRIES     - Holds the unauthorised entries.
+**  OLD.UNAUTH.ENTRIES - Holds the previous unauth. entries to handle change on change scenarios.
+**  ACCOUNTING.TYPE    - Accounting Mode passed from EB.ACCOUNTING.
+**  FWD.FLAG           - Forward Flag will set if it is fwd entry.
+**  SPARE.1            - For future use.
+**  RETURN.ERR         - Variable for error handling.
+**
+*** </region>
+*------------------------------------------------------------------------------------------------------------
+* @package BankingFramework.AC
+* @stereotype subroutine
+* @link EB.ACCOUNTING, FWD.ACCOUNTING, ACCOUNTING.AUT
+* @author kasi@temenos.com
+*------------------------------------------------------------------------------------------------------------
+
+*** <region name= Modification History>
+*** <desc>Changes done to the sub-routine</desc>
+* Modification History :
+*
+* 30/08/11 - Enhancement - 99121 / Task - 112131
+*            Initial version. Build link to unauthorised entries for accounts.
+*
+* 03/11/2011 - DEFECT 297991 / TASK 302427
+*              ECB Field name has been corrected.
+*
+* 09/11/11 - Enhancement - 99121 / Task - 295666
+*             Add functionality for HVT accounts - Build link to unauthorised entries for accounts.
+*
+* 12/12/11 - Defect 320522 / Task 323632
+*            While an INAU transaction is deleted on the same session and when the update is on same 
+*            trigger record locate and delete the unauth key in the ECB in AC.HVT.TRIGGER file else
+*            Update with DEL flag so that the deletion is handled in the merge service. 
+*
+* 21/01/2011 - DEFECT 293939 / TASK 343122
+*              While Reversal of F entry, CHG accounting mode will be passed, so during input of the 
+*              contract need to update the unauth amount in EB.CONTRACT.BALANCES
+*
+*** </region>
+*------------------------------------------------------------------------------------------------------------
+
+*** <region name= Inserts>
+*** <desc>Inserts used in the sub-routine</desc>
+
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.ACCOUNT
+    $INSERT I_ACCT.COMMON
+    $INSERT I_F.STMT.ENTRY
+    $INSERT I_F.ACCOUNT.PARAMETER
+    $INSERT I_F.AC.UNAUTH.TRANSACTION
+    $INSERT I_F.AC.FWD.UNAU.TRANSACTION
+    $INSERT I_F.EB.CONTRACT.BALANCES
+
+*** </region>
+*------------------------------------------------------------------------------------------------------------
+
+*** <region name= Process Logic>
+*** <desc>Program Control</desc>
+
+    GOSUB INITIALISE          ;* Initialise local variables and file variables.
+    GOSUB GET.REQUIRED.INFO   ;* Get Required Information.
+
+    IF NOT(UNAU.UPDATION) THEN          ;* Don't process for the types VALAUT, ADD.AUT, REV.AUT, SAO, RSAO, SSS and SNP.
+        RETURN
+    END
+
+    GOSUB GET.RELEVANT.FIELD.NAMES      ;* Get the field names w.r.to the read unauth. file.
+    GOSUB GENERALISE.ENTRY.ARRAY        ;* Generalise the entry array for normal cases and chg-on-chg cases.
+    GOSUB WRITE.UNAUTH.FILES  ;* Update AC.UNAUTH.TRANSACTION or AC.FWD.UNAU.TRANSACTION.
+
+    RETURN
+
+*** </region>
+*------------------------------------------------------------------------------------------------------------
+
+*** <region name= Initialise>
+*** <desc>Initialise local variables and file variables</desc>
+
+INITIALISE:
+
+    UPDATION.MODE = ''        ;* Initialise local variables here...
+    ACCOUNTING.MODE = ''      ;* To differentiate change on change and normal scenarios.
+    UNAU.UPDATION = 1         ;* Used to Identify wheather the process has to be continued or not.
+    R.UNAU.ENTRY = ''         ;* Holds the unauthorised entries from ENTRY.HOLD one by one.
+    R.AC.UNAUTH.TXN = ''      ;* AC.UNAUTH.TRANSACTION or AC.FWD.UNAU.TRANSACTION array is initialised.
+    UNAU.REC.LOCKED = 0       ;* Flag to identify wheather the AC.UNAUTH.TRANSACTION or AC.FWD.UNAU.TRANSACTION file is locked or not.
+
+    TXN.REFERENCE = PGM:TXN.REF         ;* ID of AC.UNAUTH.TRANSACTION & AC.FWD.UNAU.TRANSACTION as same as ENTRY.HOLD.
+    THRESHOLD.LIMIT = R.ACCOUNT.PARAMETER<AC.PAR.NO.UNAU.KEYS>        ;* Threshold limit to hold the unauth. keys in ECB.
+
+    FN.EB.CONT.BAL = 'F.EB.CONTRACT.BALANCES'     ;* File variables initialised here...
+    F.EB.CONT.BAL = ''
+
+    RETURN
+
+*** </region>
+*------------------------------------------------------------------------------------------------------------
+
+*** <region name= Get Required Information>
+*** <desc>Get the necessary information to update unauthorised entries</desc>
+
+GET.REQUIRED.INFO:
+
+    BEGIN CASE
+
+        CASE ACCOUNTING.TYPE MATCHES 'VALAUT':@VM:'ADD.AUT':@VM:'REV.AUT':@VM:'SAO':@VM:'RSAO':@VM:'SSS':@VM:'SNP'          ;* No need to process for these modes.
+            UNAU.UPDATION = 0
+
+        CASE ACCOUNTING.TYPE EQ 'AUT' AND PGM EQ 'ACCOUNT.CLOSURE'
+            ** During Account Closure Authorisation, system will make a call to EB.ACCOUNTING thrice with three different modes. (DEL, VALAUT, AUT)
+            ** Since we processed unauth related stuffs in DEL mode, we can restrict AUT mode during account closure. (Online - Cash mode)
+            UNAU.UPDATION = 0
+
+        CASE ACCOUNTING.TYPE MATCHES 'ADD':@VM:'VAL':@VM:'REV'  ;* Assume the mode as Input.
+            UPDATION.MODE = 'INP'
+            ACCOUNTING.MODE = 'NO.CHANGE'
+
+        CASE ACCOUNTING.TYPE MATCHES 'DEL':@VM:'AUT'  ;* Assume the mode as Delete.
+            UPDATION.MODE = 'DEL'
+            ACCOUNTING.MODE = 'NO.CHANGE'
+
+        CASE ACCOUNTING.TYPE MATCHES 'CHG'  ;* For CHG mode, do process in both Delete and Input.
+            UPDATION.MODE = 'DEL':@FM:'INP'
+            ACCOUNTING.MODE = 'CHG.DEL':@FM:'CHG.INP'
+            IF NOT(OLD.UNAUTH.ENTRIES) AND NOT(FWD.FLAG) THEN
+                UNAU.UPDATION = 0
+            END
+
+        CASE OTHERWISE  ;* For other cases.
+
+    END CASE
+
+    RETURN
+
+*** </region>
+*------------------------------------------------------------------------------------------------------------
+
+*** <region name= Get Relevant Field Names>
+*** <desc>Get Relevant Field Names</desc>
+
+GET.RELEVANT.FIELD.NAMES:
+
+    IF FWD.FLAG THEN
+        FN.AC.UNAUTH.TXN = 'F.AC.FWD.UNAU.TRANSACTION'      ;* File Variable - AC.FWD.UNAU.TRANSACTION.
+        F.AC.UNAUTH.TXN = ''
+        TOT.NAU.CR.FLD = ECB.TOT.FWD.UNAU.CR      ;* Fields in AC.FWD.UNAU.TRANSACTION.
+        TOT.NAU.DR.FLD = ECB.TOT.FWD.UNAU.DB
+        UNAUTH.KEY.FLD = ECB.FWD.UNAUTH.KEY
+    END ELSE
+        FN.AC.UNAUTH.TXN = 'F.AC.UNAUTH.TRANSACTION'        ;* File Variable - AC.UNAUTH.TRANSACTION.
+        F.AC.UNAUTH.TXN = ''
+        TOT.NAU.CR.FLD = ECB.TOT.UNAUTH.CR        ;* Fields in AC.UNAU.TRANSACTION.
+        TOT.NAU.DR.FLD = ECB.TOT.UNAUTH.DB
+        UNAUTH.KEY.FLD = ECB.UNAUTH.KEY
+    END
+
+    RETURN
+
+*** </region>
+*------------------------------------------------------------------------------------------------------------
+
+*** <region name= Process Unauthorised Details>
+*** <desc>Main logic to maintain unauthorised information at account level</desc>
+
+GENERALISE.ENTRY.ARRAY:
+
+    ACC.MODE.POS = 1
+    LOOP
+        ACC.MODE = ACCOUNTING.MODE<ACC.MODE.POS>  ;* Accounting Mode.
+        UPD.MODE = UPDATION.MODE<ACC.MODE.POS>    ;* Updation Mode.
+    WHILE ACC.MODE
+        BEGIN CASE
+            CASE ACC.MODE MATCHES 'NO.CHANGE':@VM:'CHG.INP'     ;* For normal cases and input during chg-on-chg.
+                UNAU.ENTRY.ARRAY = UNAUTH.ENTRIES
+            CASE ACC.MODE EQ 'CHG.DEL'      ;* For delete chg-on-chg.
+                UNAU.ENTRY.ARRAY = OLD.UNAUTH.ENTRIES
+        END CASE
+        GOSUB PROCESS.UNAUTH.DETAILS    ;* Maintain unauthorised information at account level.
+        ACC.MODE.POS += 1
+    REPEAT
+
+    RETURN
+
+*** </region>
+*------------------------------------------------------------------------------------------------------------
+
+*** <region name= Process Unauthorised Details>
+*** <desc>Main logic to maintain unauthorised information at account level</desc>
+
+PROCESS.UNAUTH.DETAILS:
+
+** COUNT used here instead of DCOUNT since ENTRY.HOLD/FWD.ENTRY.HOLD will hold the available balance updation flag in last position.
+** We need to skip that while processing unauthorised entries.
+
+    CNT.UNAUTH.ENTRIES = COUNT(UNAU.ENTRY.ARRAY, @FM)
+    FOR LOOP.ENTRY = 1 TO CNT.UNAUTH.ENTRIES      ;* Loop all the entries one by one.
+        GOSUB GET.UNAUTH.ENTRY.DETAILS            ;* Get the required details from the entry array.
+        IF NOT(ACCT.NO) THEN
+            CONTINUE                              ;* No need to process if an entry hits P/L.
+        END
+        GOSUB READ.ACCOUNT.RECORD                 ;* Read account record to identify the HVT account.
+        GOSUB READ.EB.CONTRACT.BALANCES           ;* Read and lock the record in ECB.
+        GOSUB PROCESS.ALL.UNAUTH.ENTRIES          ;* Holds main logic to maintain unauth. entries at account level.
+        GOSUB UPDATE.EB.CONTRACT.BALANCES         ;* Update or Delete the record in ECB.
+    NEXT LOOP.ENTRY
+
+    RETURN
+
+*** </region>
+*------------------------------------------------------------------------------------------------------------
+
+*** <region name= Get Unauth Entry Details>
+*** <desc>Pick the necessary details from the unauth entry array</desc>
+
+GET.UNAUTH.ENTRY.DETAILS:
+
+    R.UNAU.ENTRY = UNAU.ENTRY.ARRAY<LOOP.ENTRY>
+    ACCT.NO = R.UNAU.ENTRY<1, AC.STE.ACCOUNT.NUMBER>    ;* Account number in current txn.
+    REVERSAL.INDEX = R.UNAU.ENTRY<1, AC.STE.RECORD.STATUS>[1,3]   ;* It will hold REV if it is in reversal mode.
+
+** For Fwd dated txns system won't update balances during input and same will be removed while reverse w/o sign change.
+** Hence sign change is required here while updating the fwd unauth balances.
+** Sign change required for Forward Reversal, Fwd Rev Delete, Fwd Rev Auth.
+
+    IF ACCOUNTING.TYPE MATCHES 'REV':@VM:'DEL':@VM:'AUT' AND FWD.FLAG AND REVERSAL.INDEX EQ 'REV' THEN
+        TXN.AMOUNT = R.UNAU.ENTRY<1, AC.STE.AMOUNT.LCY> * -1      ;* Transaction amount for current txn with opposite sign.
+    END ELSE
+        TXN.AMOUNT = R.UNAU.ENTRY<1, AC.STE.AMOUNT.LCY> ;* Transaction amount for current txn.
+    END
+
+    RETURN
+
+*** </region>
+*------------------------------------------------------------------------------------------------------------
+
+*** <region name= Read Account Record>
+*** <desc>Read account record to identify the HVT account.</desc>
+
+READ.ACCOUNT.RECORD:
+
+    FN.ACCOUNT = 'F.ACCOUNT'      ;* Initialise file variables.
+    F.ACCOUNT = ''
+    R.ACCOUNT = ''   ;    RETURN.ERROR = ''
+
+    CALL F.READ(FN.ACCOUNT, ACCT.NO, R.ACCOUNT, F.ACCOUNT, RETURN.ERROR)    ;* Read Account record.
+
+    HVT.ACCOUNT = 0    ;* HVT account flag to identify the HVT account.
+    IF R.ACCOUNT<AC.HVT.FLAG> EQ 'YES' AND HVT.SUFF.ID THEN     ;* Check for HVT account.
+        HVT.ACCOUNT = 1
+        ACCT.NO := HVT.SUFF.ID            ;* Modify the account number with the HVT format.
+    END
+
+    RETURN
+
+*** </region>
+*------------------------------------------------------------------------------------------------------------
+
+*** <region name= Read EB.CONTRACT.BALANCES>
+*** <desc>Read ECB and get unauthorised information for an account</desc>
+
+READ.EB.CONTRACT.BALANCES:
+
+    R.EB.CONT.BAL = ''
+    RETURN.ERROR = ''  ;   RETRY = ''   ;* Read and lock the record in ECB. For HVT accounts, it will update trigger file.
+
+    CALL EB.READ.CONTRACT.BALANCES(ACCT.NO, R.EB.CONT.BAL, RETURN.ERROR, 'LOCK')
+
+    RETURN
+
+*** </region>
+*------------------------------------------------------------------------------------------------------------
+
+*** <region name= Process All Unanuthorised Entries>
+*** <desc>Unauth processing logic branch out</desc>
+
+PROCESS.ALL.UNAUTH.ENTRIES:
+
+    BEGIN CASE
+        CASE UPD.MODE EQ 'INP'
+            GOSUB PROCESS.UNAU.INPUT        ;* Process unauthorised entries in Input mode.
+        CASE UPD.MODE EQ 'DEL'
+            GOSUB PROCESS.UNAU.DELETE       ;* Process unauthorised entries in Delete mode.
+        CASE OTHERWISE
+    END CASE
+
+    RETURN
+
+*** </region>
+*------------------------------------------------------------------------------------------------------------
+
+*** <region name= Process Unanu Input>
+*** <desc>Unauth processing During Input</desc>
+
+PROCESS.UNAU.INPUT:
+
+    IF TXN.AMOUNT GT 0 THEN
+        R.EB.CONT.BAL<TOT.NAU.CR.FLD> += TXN.AMOUNT         ;* Add the current transaction amount in CR field.
+    END ELSE
+        R.EB.CONT.BAL<TOT.NAU.DR.FLD> += TXN.AMOUNT         ;* Add the current transaction amount in DR field.
+    END
+
+    R.EB.CONT.BAL<UNAUTH.KEY.FLD, -1> = TXN.REFERENCE       ;* Update ECB until crossing threshold.
+
+    NO.OF.UNAU.KEYS = DCOUNT(R.EB.CONT.BAL<UNAUTH.KEY.FLD>, @VM)      ;* Count the number of unauthorised keys.
+
+    IF (THRESHOLD.LIMIT) AND (NO.OF.UNAU.KEYS GT THRESHOLD.LIMIT) AND NOT(HVT.ACCOUNT) THEN    ;* Dont process for HVT accounts.
+        GOSUB READ.UNAUTH.FILES         ;* Read AC.UNAUTH.TRANSACTION or AC.FWD.UNAU.TRANSACTION.
+        GOSUB UPDATE.UNAUTH.FILES       ;* Update AC.UNAUTH.TRANSACTION or AC.FWD.UNAU.TRANSACTION.
+    END
+
+    RETURN
+
+*** </region>
+*------------------------------------------------------------------------------------------------------------
+
+*** <region name= Process Unanu Delete>
+*** <desc>Unauth processing During Delete</desc>
+
+PROCESS.UNAU.DELETE:
+
+    IF TXN.AMOUNT GT 0 THEN
+        R.EB.CONT.BAL<TOT.NAU.CR.FLD> -= TXN.AMOUNT         ;* Subtract the current transaction amount in CR field.
+    END ELSE
+        R.EB.CONT.BAL<TOT.NAU.DR.FLD> -= TXN.AMOUNT         ;* Subtract the current transaction amount in DR field.
+    END
+
+** Locate the transaction reference with PGM in ECB. If found delete that reference else update the file
+** AC.UNAUTH.TRANSACTION or AC.FWD.UNAU.TRANSACTION.
+
+    BEGIN CASE
+        CASE HVT.ACCOUNT ;* Try to locate and delete if the updation is on the same ssession trigger file     
+            LOCATE TXN.REFERENCE IN R.EB.CONT.BAL<UNAUTH.KEY.FLD, 1> SETTING UNAUTH.POS THEN
+                DEL R.EB.CONT.BAL<UNAUTH.KEY.FLD, UNAUTH.POS>    ;* Delete if located in ECB.
+            END ELSE ;* Just update this information in trigger file. Merger routine will take care of other process.
+                R.EB.CONT.BAL<UNAUTH.KEY.FLD, -1> = TXN.REFERENCE:'*DEL'
+            END
+        CASE OTHERWISE           ;* Applicable for normal accounts. i.e., non HVT account.
+            LOCATE TXN.REFERENCE IN R.EB.CONT.BAL<UNAUTH.KEY.FLD, 1> SETTING UNAUTH.POS THEN
+                DEL R.EB.CONT.BAL<UNAUTH.KEY.FLD, UNAUTH.POS>    ;* Delete if located in ECB.
+            END ELSE
+                GOSUB READ.UNAUTH.FILES     ;* Read AC.UNAUTH.TRANSACTION or AC.FWD.UNAU.TRANSACTION.
+                GOSUB UPDATE.UNAUTH.FILES   ;* Update trigger file and service will take care of deletion.
+            END
+    END CASE
+
+    RETURN
+
+*** </region>
+*------------------------------------------------------------------------------------------------------------
+
+*** <region name= Read Unauth Files>
+*** <desc>Read Unauthorised files for further processing</desc>
+
+READ.UNAUTH.FILES:
+
+    IF UNAU.REC.LOCKED THEN   ;* Record is already locked. So just update the array R.AC.UNAUTH.TXN.
+        RETURN
+    END
+
+    R.AC.UNAUTH.TXN = ''
+    RETURN.ERROR = ''  ;  RETRY = ''    ;* Read the relevant file based on the FWD.FLAG.
+    UNAU.REC.LOCKED = 1
+
+    CALL F.READU(FN.AC.UNAUTH.TXN, TXN.REFERENCE, R.AC.UNAUTH.TXN, F.AC.UNAUTH.TXN, RETURN.ERROR, RETRY)
+
+    RETURN
+
+*** </region>
+*------------------------------------------------------------------------------------------------------------
+
+*** <region name= Update Unauth Files>
+*** <desc>Form Array with Unauth informations to update ECB record</desc>
+
+UPDATE.UNAUTH.FILES:
+
+    BEGIN CASE
+        CASE UPD.MODE EQ 'INP'    ;* Updation for Input mode.
+            IF R.AC.UNAUTH.TXN THEN
+                R.AC.UNAUTH.TXN = R.AC.UNAUTH.TXN:@FM:ACCT.NO:'#I'
+            END ELSE
+                R.AC.UNAUTH.TXN = ACCT.NO:'#I'
+            END
+        CASE UPD.MODE EQ 'DEL'    ;* Updation for Delete mode.
+            IF R.AC.UNAUTH.TXN THEN
+                R.AC.UNAUTH.TXN = R.AC.UNAUTH.TXN:@FM:ACCT.NO:'#D'
+            END ELSE
+                R.AC.UNAUTH.TXN = ACCT.NO:'#D'
+            END
+        CASE OTHERWISE
+    END CASE
+
+    RETURN
+
+*** </region>
+*------------------------------------------------------------------------------------------------------------
+
+*** <region name= Write Updated ECB Record>
+*** <desc>Update Unauthorised details into the ECB record</desc>
+
+UPDATE.EB.CONTRACT.BALANCES:
+
+    CALL EB.WRITE.CONTRACT.BALANCES(ACCT.NO, R.EB.CONT.BAL)
+
+    RETURN
+
+*** </region>
+*------------------------------------------------------------------------------------------------------------
+
+*** <region name= Update Unauth Files>
+*** <desc>Write unauthorised file with account numbers in record</desc>
+
+WRITE.UNAUTH.FILES:
+
+    IF R.AC.UNAUTH.TXN THEN   ;* Update AC.UNAUTH.TRANSACTION or AC.FWD.UNAU.TRANSACTION only when R.AC.UNAUTH.TXN is available.
+        CALL F.WRITE(FN.AC.UNAUTH.TXN, TXN.REFERENCE, R.AC.UNAUTH.TXN)
+    END
+
+    RETURN
+
+*** </region>
+*------------------------------------------------------------------------------------------------------------
+
+    END
+

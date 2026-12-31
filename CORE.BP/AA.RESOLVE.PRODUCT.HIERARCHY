@@ -1,0 +1,630 @@
+*-----------------------------------------------------------------------------
+* <Rating>-404</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE AA.RESOLVE.PRODUCT.HIERARCHY(PRODUCT.ID, REQUEST.TYPE, AVAILABLE.DATE, EXPIRY.DATE, RET.ERROR)
+
+*** <region name= Program Description>
+*** <desc>To resolve the various Product/Property condition for the given product</desc>
+* This is the central routine for the Proofing process which does the hierarchy resolving for the requested product
+* 1. Resolves the Product dates - which includes that of the parent for this product
+* 2. For each of the product dates, reads the designer record to find the various properties.
+* 3. If the product is a child, then the properties not overridden in this product are picked from parent product
+* 4. The full product record is formed and stored for all the dates for the product
+* 5. For each of the currencies in the product record, checks the property condition and finds the effective dates for each of the condition
+* 6. If a condition for a currency is not found, errors are recorded. But system proceeds further to collect all such anomalies
+* 7. For each condition and for each date, builds the property records
+* 8. Does Integrity check for the product as a whole - for example, if the product has a PAYMENT.SCHEDULE property, system checks if the properties
+*    stated in there are part of the current product. If not errors are recorded.
+* 9. Assigns the various PUBLISH COMMONS which can be used elsewhere
+*
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= Arguments>
+*** <desc>Input and output arguments required for the sub-routine</desc>
+* Arguments
+*
+* Input
+*
+* @param  PRODUCT.ID   The product Id for which to resolve the Hierarchy - Mandatory
+* @param  REQUEST.TYPE  The request type for this routine. This routine has various capabilities. Intend to control the capability through this argument.
+*                       Options : PRODUCT.PROOF - Full proofing process requsted. Returns all possible details
+*                                 PROPERTY      - Only returns the list of PROPERTIES that this product is using
+*                                 PROPERTY.RECORDS -  Returns a list of properties along with their records. Might be useful during next phase of Designer definitions
+* @param  AVAILABLE.DATE  The date from which the details are sought. For Proofing, this would be the product available date.
+*                         Other options can pass their own dates from which details are sought
+* @param  EXPIRY.DATE   The date to which the details are sought.
+
+* Output
+*
+* @param  RET.ERROR   Returns a list of errors found during Hierarchy resolving. Seperated by VMs
+*
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= Modification History>
+*** <desc>Changes done in the sub-routine</desc>
+* Modification History
+*
+* 27/11/06 - EN_10003111
+*            Ref : SAR-2006-03-04-0001
+*            Product Publishing - Creation
+*
+* 08/02/07 - BG_100012811
+*            Introduce a new COMMON for Classic Target application
+*
+* 08/05/07 - EN_10003354
+*            Activity API/Presentation Merging - included PRODUCT.ID as
+*            a parameter to AA.PROOF.PROPERTY.VALIDATIONS routine
+*            Ref: SAR-2007-02-15-0004
+*
+* 19/05/07 - BG_100013936
+*            Removed the changes done thru EN_10003354
+*
+* 10/06/07 - EN_10003400
+*            Ref: SAR-2006-04-22-0001(Chg Product)
+*            Introduce a new publish common - AA$PUBLISH.CLASS.FLD.POS
+*
+* 15/07/07 - BG_100014617
+*            Ref : SAR-2006-10-02-0016
+*            Changes done to handle OPT.CCY
+*
+* 24/09/07 - CI_10051491
+*            Ref : TTS0706677
+*            When condition is forward dated system expects the same condition
+*            on proofing date and throws error message.
+*
+* 21/12/07 - BG_100016418
+*            Ref : TTS0754532
+*            Validation to raise proofing error if currency in published product missing in designer
+*
+* 05/08/09 - CI_10065112
+*            Ref : HD0928098
+*            New argument added to the AA.GET.TERM.END.DATE routine.
+*
+* 08/12/10 - Ref : HD1047290 / 115655
+*            Updation of Child product Calculation property from the Parent product changed.
+*
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= Inserts>
+*** <desc>File inserts and common variables used in the sub-routine</desc>
+* Inserts
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_AA.APP.COMMON
+    $INSERT I_AA.PUBLISH.COMMON
+    $INSERT I_F.AA.PRODUCT.GROUP
+    $INSERT I_F.AA.PRODUCT.DESIGNER
+    $INSERT I_F.AA.PROPERTY.CLASS
+
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= Main control>
+*** <desc>Hierarchy main process</desc>
+
+    GOSUB INITIALISE          ;* Initialise variables
+    GOSUB RESOLVE.PRODUCT.DATES         ;* Resolve the product dates
+    IF NOT(AA$PUBLISH.PRODUCT.DATES) THEN
+        ERR.MSG = 'AA.PRF.MISSING.PRODUCT.RECORD':VM:PRODUCT.ID:SM:AVAILABLE.DATE         ;* No parent found on the Child Available date
+        GOSUB APPEND.ERROR.MESSAGES
+    END ELSE
+        GOSUB RESOLVE.PRODUCT.PROPERTIES          ;* Find the properties and its conditions
+        GOSUB RESOLVE.PROPERTY.RECORDS  ;* Resolve the records for each of these conditions
+        GOSUB SET.PUBLISH.COMMONS       ;* Set the COMMONs
+        GOSUB DO.SPECIFIC.PROPERTY.CHECKS         ;* Do integrity checks
+    END
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= Initialise>
+*** <desc>Initialise local variables and file variables</desc>
+INITIALISE:
+
+    RET.ERROR = ''
+
+    PROOF.PROPERTIES = ''     ;* List of properties for this product . Seperated by FMs
+    PROOF.CCY.PROPERTIES = '' ;* List of Property concatenated with Currency. FM seperation . Grouping adopted so that we do not run out of MV markers
+    PROOF.CLASSES = ''        ;* Classes of the resolved property. Linked with PROOF.PROPERTIES/PROOF.CCY.PROPERTIES
+    PROOF.CONDITIONS = ''     ;* Conditions for the Properties. Linked with CCY.PROPERTIES. Seperated by VMs for each Property
+
+    PROOF.EFFECTIVE = ''      ;* Effective period for each condition(if EFFECTIVE is stated in Designer). Links with Conditions. Seperated by VMs
+    PROOF.DATES = ''          ;* Effective date for each condition under the Property. Dates seperated by SMs
+    ORIG.RECORD.DATES = ''    ;* The Original property record dates. Used to read the property records directly when the Effective date varies with Property dates
+    PROOF.KEYS = '' ;* The actual Proofing keys for each property. Seperated by VMs
+    PROOF.RECORDS = ''        ;* Proof records for each key. Seperated by VMs
+
+    NEW.CONDITION = ''
+
+    ORIG.RANGE = AVAILABLE.DATE:FM:EXPIRY.DATE    ;* This is the range for product resolver
+
+    START.DATE = ''
+
+    CALL AA.INIT.PUBLISH.COMMON         ;* Initialise Publish commons
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+
+*** <region name= Resolve Product changes>
+***
+RESOLVE.PRODUCT.DATES:
+
+    DATE.RANGE = ORIG.RANGE
+    CALL AA.RESOLVE.PRODUCT.DATES(PRODUCT.ID, DATE.RANGE)   ;* Resolve the Product change dates
+    AA$PUBLISH.PRODUCT.DATES = DATE.RANGE         ;* This is the list of Product change dates. Seperated by FMs
+    RETURN
+
+*** </region>
+
+*** <region name= Within each date of the product, resolve the properties>
+***
+RESOLVE.PRODUCT.PROPERTIES:
+
+    NO.PRODUCTS = DCOUNT(AA$PUBLISH.PRODUCT.DATES,FM)       ;* How many product changes are found
+    FOR PROD.CHG = NO.PRODUCTS TO 1 STEP -1       ;* Start from the Lowest to Highest date
+        DATE.TXN = AA$PUBLISH.PRODUCT.DATES<PROD.CHG>
+        VAL.RECORD = ''
+        CALL AA.GET.PRODUCT.PROPERTY.RECORD('PRODUCT', AA$PRODUCT, PRODUCT.ID, '' , '', '' ,'', DATE.TXN, R.PRODUCT.DESIGNER, VAL.ERROR)    ;* Get the designer record for this date
+        IF VAL.ERROR THEN
+            ERR.MSG = 'AA.PRF.MISSING.PRODUCT.RECORD':VM:PRODUCT.ID:SM:AA$PUBLISH.PRODUCT.DATES<PROD.CHG>     ;* Nothing can be done if the record is not found
+            GOSUB APPEND.ERROR.MESSAGES
+
+        END ELSE
+
+
+            PARENT.PRODUCT.ID = R.PRODUCT.DESIGNER<AA.PRD.PARENT.PRODUCT>       ;* Does this product have a parent?
+            PRODUCT.RECORD = R.PRODUCT.DESIGNER
+
+            GOSUB SET.PRODUCT.GROUP     ;* Get the group record for this product id
+
+            CURRENT.PROPERTIES = R.PRODUCT.DESIGNER<AA.PRD.PROPERTY>  ;* These properties have been stated exclusively on this product
+            CURRENT.CONDITIONS = R.PRODUCT.DESIGNER<AA.PRD.PRD.PROPERTY>        ;* These conditions are exclusive for this product
+            CURRENT.PERIODS = R.PRODUCT.DESIGNER<AA.PRD.EFFECTIVE>    ;* Effective dates
+
+            GOSUB RESOLVE.PARENT.PROPERTIES       ;* Check the parent product and take the rest of the properties from there
+            GOSUB VALIDATE.PROPERTIES   ;* We know all the properties. Check if there are no anomalies in property definitions
+            GOSUB RESOLVE.PRODUCT.CONDITIONS      ;* Go and resolve all the conditions for these properties
+
+            GOSUB SET.CLASSIC.TARGET    ;* Set the Common variable for classic mapping applications
+
+            AA$PUBLISH.PRODUCT.RECORDS<PROD.CHG> = LOWER(PRODUCT.RECORD)        ;* This is the product record for this date. Contains a full list of properties
+
+            IF R.PRODUCT.GROUP<AA.PG.SYSTEM.GROUP>  NE  'YES' THEN    ;** no need to validate if classic product
+                GOSUB CHECK.PUBLISHED.CURRENCY    ;**check if currencies in the already published record missing in changed designer
+            END
+
+        END
+    NEXT PROD.CHG
+    RETURN
+*** </region>
+
+*** <region name= Get the product record for the product>
+***
+SET.PRODUCT.GROUP:
+
+    R.PRODUCT.GROUP = '' ; ERR.PRODUCT = ''
+    PRODUCT.GROUP = R.PRODUCT.DESIGNER<AA.PRD.PRODUCT.GROUP>
+    CALL CACHE.READ('F.AA.PRODUCT.GROUP', PRODUCT.GROUP, R.PRODUCT.GROUP, ERR.PRODUCT)    ;* read from AA.PRODUCT.GROUP
+    RETURN
+
+*** </region>
+
+*** <region name= Resolve parent record>
+***
+RESOLVE.PARENT.PROPERTIES:
+
+    IF PARENT.PRODUCT.ID THEN ;* If a parent is stated
+        PARENT.RECORD = ''
+        ERR.RECORD = ''
+        DATE.TXN = AA$PUBLISH.PRODUCT.DATES<PROD.CHG>       ;* For this date of the child, get the corresponding parent record
+
+        IF PRODUCT.ID = AA$PUBLISH.PRODUCT.ID THEN          ;* If this is the trigger product, then it is mandatory that the parent is published
+            CALL AA.GET.PRODUCT.PROPERTY.RECORD('PRODUCT', AA$PUBLISH, PARENT.PRODUCT.ID, '' , '', '' ,'', DATE.TXN, PARENT.RECORD, ERR.RECORD)       ;* Get the parent record from Catalog
+        END ELSE
+            CALL AA.GET.PRODUCT.PROPERTY.RECORD('PRODUCT', AA$PROOF, PARENT.PRODUCT.ID, '' , '', '' ,'', DATE.TXN, PARENT.RECORD, ERR.RECORD)         ;* This is a product somewhere in the proofing hierarchy. Get the parent from PROOF. That would have already been updated
+        END
+
+        IF NOT(PARENT.RECORD) THEN
+            ERR.MSG = 'AA.PRF.PARENT.RECORD':VM:PARENT.PRODUCT.ID:SM:AA$PUBLISH.PRODUCT.DATES<PROD.CHG>       ;* No parent found on the Child Available date
+            GOSUB APPEND.ERROR.MESSAGES
+        END ELSE
+            GOSUB PROCESS.PARENT        ;* We have a parent. Get the properties from there
+        END
+    END
+
+    RETURN
+*** </region>
+
+
+*** <region name= Process parent record>
+***
+PROCESS.PARENT:
+
+
+    NO.PARENT.PROPS =  DCOUNT(PARENT.RECORD<AA.PRD.PROPERTY>,VM)      ;* How many properties have been stated there
+    FOR PROP.CNT = 1 TO NO.PARENT.PROPS
+        PARENT.PROP = PARENT.RECORD<AA.PRD.PROPERTY,PROP.CNT>
+
+        LOCATE PARENT.PROP IN CURRENT.PROPERTIES<1,1> SETTING PPOS THEN         ;* Has that property been again stated in the child. Dont override it.
+            IF CURRENT.CONDITIONS<1,PPOS> = '' THEN         ;* For Inheritance properties, Conditions may be NULL
+                CURRENT.CONDITIONS<1,PPOS> = PARENT.RECORD<AA.PRD.PRD.PROPERTY,PROP.CNT,1>          ;* This needs to be inherited from the parent
+                PRODUCT.RECORD<AA.PRD.PRD.PROPERTY,PPOS,1> = PARENT.RECORD<AA.PRD.PRD.PROPERTY,PROP.CNT,1>    ;* Inherit condition
+            END
+        END ELSE
+            CURRENT.PROPERTIES<1,-1> = PARENT.PROP          ;* This needs to be inherited from the parent
+            CURRENT.CONDITIONS<1,-1> = PARENT.RECORD<AA.PRD.PRD.PROPERTY,PROP.CNT>        ;* Inherit condition
+            CURRENT.PERIODS<1,-1> = PARENT.RECORD<AA.PRD.EFFECTIVE,PROP.CNT>    ;* Inherit Effective specification
+
+            GOSUB INHERIT.PARENT.PROPERTY         ;* Update the current Child record with the complete list that has been inherited
+
+        END
+
+    NEXT PROP.CNT
+
+    GOSUB INHERIT.CALC.LREF.FIELDS      ;* Inherit Calculation and Local ref fields
+    RETURN
+*** </region>
+
+
+*** <region name= Update Child record with parent details>
+***
+INHERIT.PARENT.PROPERTY:
+
+    FOR PROD.FLDS = AA.PRD.PROPERTY TO AA.PRD.EFFECTIVE
+        PRODUCT.RECORD<PROD.FLDS> := VM:PARENT.RECORD<PROD.FLDS,PROP.CNT>       ;* Update the fields. Use VM, so that NULL fields are populated as NULL and positions are not corrupted.
+    NEXT PROD.FLDS
+
+
+    RETURN
+*** </region>
+
+*** <region name= Update Child record with parent calculation details>
+***
+INHERIT.CALC.LREF.FIELDS:
+
+    IF PARENT.RECORD<AA.PRD.CALC.PROPERTY> THEN
+        NO.CALC = DCOUNT(PARENT.RECORD<AA.PRD.CALC.PROPERTY>,VM)
+        FOR CALC.PROP = 1 TO NO.CALC
+            PARENT.CALC.PROP = PARENT.RECORD<AA.PRD.CALC.PROPERTY,CALC.PROP>
+            GOSUB CHECK.CALCULATION.FIELDS
+        NEXT CALC.PROP
+    END
+
+    CURR.LREF = DCOUNT(PRODUCT.RECORD<AA.PRD.LOCAL.REF>,VM) ;* How many Lrefs have been populated in current record
+    TOTAL.LREFS = DCOUNT(PARENT.RECORD<AA.PRD.LOCAL.REF>,VM)          ;* How many Lrefs have been populated in Parent
+    IF CURR.LREF GT TOTAL.LREFS THEN    ;* This is to check for how many fields, lref multi-value has to be looped
+        TOTAL.LREFS = CURR.LREF         ;* Current record has more details populated
+    END
+*   TOTAL.LREFS = DCOUNT(PRODUCT.RECORD<AA.PRD.LOCAL.REF>,VM)
+    FOR LREF.CNT = 1 TO TOTAL.LREFS
+        IF PRODUCT.RECORD<AA.PRD.LOCAL.REF,LREF.CNT> ELSE   ;* If Local ref have been stated here, dont overwrite that with parent
+            PRODUCT.RECORD<AA.PRD.LOCAL.REF,LREF.CNT> = PARENT.RECORD<AA.PRD.LOCAL.REF,LREF.CNT>    ;* Otherwise pick the details from parent
+        END
+    NEXT LREF.CNT
+
+    RETURN
+
+CHECK.CALCULATION.FIELDS:
+
+
+    LOCATE PARENT.CALC.PROP IN PRODUCT.RECORD<AA.PRD.CALC.PROPERTY,1> SETTING CALC.POS ELSE
+        ;* If the calc property has been overriden, dont update it
+        FOR PROD.FLDS = AA.PRD.CALC.PROPERTY TO AA.PRD.SOURCE.PROPERTY
+            PRODUCT.RECORD<PROD.FLDS,CALC.POS> = PARENT.RECORD<PROD.FLDS,CALC.PROP>   ;* OK pick it from parent
+        NEXT PROD.FLDS
+
+    END
+    RETURN
+
+*** </region>
+
+*** <region name= Validate properties>
+***
+VALIDATE.PROPERTIES:
+
+    IF REQUEST.TYPE EQ 'PRODUCT.PROOF' THEN       ;* If this is proofing process, validate if all the properties are in place
+        CALL AA.PROOF.PROPERTY.VALIDATIONS(PRODUCT.RECORD, R.PRODUCT.GROUP, CURRENT.PROPERTIES, CURRENT.CLASSES, PRODUCT.CLASS.RECORDS, ERR.MSG)      ;* Validate the properties
+        IF ERR.MSG THEN       ;* if error messages are found
+            GOSUB APPEND.ERROR.MESSAGES ;* Update them to the return variable
+        END
+    END
+    RETURN
+*** </region>
+
+
+*** <region name= Process Property conditions>
+***
+
+*** <region name= Resolve product condition>
+***
+RESOLVE.PRODUCT.CONDITIONS:
+
+    PRODUCT.CURRENCIES = R.PRODUCT.DESIGNER<AA.PRD.CURRENCY>          ;* List of currencies that this product is available on
+    INHERITANCE.PDT = R.PRODUCT.DESIGNER<AA.PRD.INHERITANCE.ONLY>
+    NO.CCY = COUNT(R.PRODUCT.DESIGNER<AA.PRD.CURRENCY>,VM) + 1
+    TO.DATE = AA$PUBLISH.PRODUCT.DATES<PROD.CHG-1>          ;* this is crucial. Find the condition dates only upto the next product change. The condition itself migh change during the next instance. Do not waste time in collecting all dates
+    IF TO.DATE THEN
+        CALL CDT('', TO.DATE,'-1C')     ;* One day before the next designer change
+    END
+
+    DATE.RANGE = AA$PUBLISH.PRODUCT.DATES<PROD.CHG>:FM:TO.DATE        ;* This is the range we should concentrate on
+
+    FOR CCY.CNT = 1 TO NO.CCY ;* Start currency looping
+
+        PUBLISH.CURRENCY = R.PRODUCT.DESIGNER<AA.PRD.CURRENCY,CCY.CNT>          ;* Used in BUILD dates routine
+        NO.PROP = DCOUNT(CURRENT.PROPERTIES,VM)   ;* List of all properties on the start date
+        FOR PROP.CNT = 1 TO NO.PROP     ;* Start looping on the properties
+
+            CURRENT.PROPERTY = CURRENT.PROPERTIES<1,PROP.CNT>         ;* Current property to process
+            CURRENT.CLASS = CURRENT.CLASSES<1,PROP.CNT>     ;* Classes already found during validations
+            GOSUB PROCESS.CONDITIONS    ;* Process the current property
+        NEXT PROP.CNT
+    NEXT CCY.CNT
+
+
+    RETURN
+*** </region>
+
+
+*** <region name= Process the current property>
+***
+PROCESS.CONDITIONS:
+
+    PROP.COND = CURRENT.CONDITIONS<1,PROP.CNT>    ;* Multiple conditions could be stated
+    NO.CONDS = DCOUNT(PROP.COND,SM)     ;* How many have been stated
+    IF NOT(NO.CONDS) AND INHERITANCE.PDT NE 'YES' THEN
+        ERR.MSG = 'AA.PRF.MISSING.CCY.CONDITION':VM:PUBLISH.CURRENCY:SM:'':SM:CURRENT.PROPERTY      ;* No condition found in the current range
+        GOSUB APPEND.ERROR.MESSAGES
+    END
+
+    FOR CCNT = 1 TO NO.CONDS
+
+        CURRENT.CONDITION = PROP.COND<1,1,CCNT>   ;* This is the current condition
+        CURRENT.EFFECTIVE = CURRENT.PERIODS<1,PROP.CNT,CCNT>          ;* Current effective - could be NULL
+
+        ORIG.RANGE = DATE.RANGE
+        IF CURRENT.EFFECTIVE THEN       ;* Get the new condition date
+            GOSUB GET.NEW.CONDITION.DATE
+        END
+        CALL AA.BUILD.PROPERTY.DATES('PROPERTY', AA$PRODUCT, PUBLISH.CURRENCY, PRODUCT.ID, CURRENT.PROPERTY, '', '', CURRENT.CONDITION, DATE.RANGE)   ;* Build the list of date changes for this condition
+        IF NOT(DATE.RANGE) THEN
+            ERR.MSG = 'AA.PRF.MISSING.CCY.CONDITION':VM:PUBLISH.CURRENCY:SM:CURRENT.CONDITION:SM:CURRENT.PROPERTY       ;* No condition found in the current range
+            GOSUB APPEND.ERROR.MESSAGES
+        END ELSE
+            * We are checking this so that we can group Property and condition and reduce atleast a level in our hierarchy of storage.
+            * The following would be the various levels:
+            * 1. Currency
+            * 2. For each currency, what are the properties.
+            * 3. For each of the properties, what are the conditions.
+            * 4. For each of the conditions, what are the dates.
+            * 5. For each of the dates, what are the property records.
+            * With the below code, we are grouping 1 and 2 levels.
+
+            GOSUB DO.CURRENCY.CHECK     ;* Check if the current class is currency specific.
+            GOSUB COLLATE.PROPERTIES    ;* Start collating the properties
+
+            DATE.RANGE = ORIG.RANGE
+        END
+    NEXT CCNT
+    RETURN
+*** </region>
+
+*** <region name= Get new condition date>
+*** <desc> If there is any new condition then get that date and assign it in date range</desc>
+GET.NEW.CONDITION.DATE:
+
+    NEW.CONDITION.DATE = ''
+
+    START.DATE = AA$PUBLISH.PRODUCT.DATES<PROD.CHG>
+
+    CALL AA.GET.TERM.END.DATE(CURRENT.EFFECTIVE, '', '', 'CALENDAR', '', '', '', START.DATE, NEW.CONDITION.DATE, '')
+
+    DATE.RANGE<1> = NEW.CONDITION.DATE
+
+    IF TO.DATE AND NEW.CONDITION.DATE GT TO.DATE THEN       ;* If new condtion date is outside the range
+        DATE.RANGE<2> = ''
+    END
+
+    RETURN
+*** </region>
+
+*** <region name= Check if the property is currency specific>
+***
+DO.CURRENCY.CHECK:
+
+    R.PROPERTY.CLASS = RAISE(RAISE(PRODUCT.CLASS.RECORDS<1,PROP.CNT>))          ;* This is the class record for the property
+    LOCATE 'CCY' IN R.PROPERTY.CLASS<AA.PC.TYPE,1> SETTING CPOS THEN  ;* Is it CCY specific?
+        UPDATE.PROPERTY = CURRENT.PROPERTY:AA$SEP:PUBLISH.CURRENCY    ;* Then append the currency to the property
+    END ELSE
+        LOCATE 'OPT.CCY' IN R.PROPERTY.CLASS<AA.PC.TYPE,1> SETTING CPOS THEN    ;* This is also CCY specific
+            UPDATE.PROPERTY = CURRENT.PROPERTY:AA$SEP:PUBLISH.CURRENCY          ;* So append the currency
+        END ELSE
+            UPDATE.PROPERTY = CURRENT.PROPERTY    ;* No. The condition applies for all currencies
+        END
+    END
+    RETURN
+*** </region>
+
+
+
+*** <region name= Collate properties>
+***
+COLLATE.PROPERTIES:
+
+
+    LOCATE UPDATE.PROPERTY IN PROOF.CCY.PROPERTIES<1> SETTING PROP.POS ELSE     ;* Does this property already exists
+        INS UPDATE.PROPERTY BEFORE PROOF.CCY.PROPERTIES<PROP.POS>     ;* Update them to the CCY property array
+        INS CURRENT.CLASS BEFORE PROOF.CLASSES<PROP.POS>    ;* Class array
+
+    END
+
+    LOCATE CURRENT.PROPERTY IN PROOF.PROPERTIES<1> SETTING CPROP.POS ELSE
+        INS CURRENT.PROPERTY BEFORE PROOF.PROPERTIES<CPROP.POS>       ;* Exclusive property array i.e. Without currency
+    END
+
+    GOSUB COLLATE.CONDS       ;* Collate conditions
+    RETURN
+*** </region>
+
+
+*** <region name= Collate the condition for the property>
+***
+COLLATE.CONDS:
+
+    LOCATE CURRENT.CONDITION IN PROOF.CONDITIONS<PROP.POS,1> SETTING COND.POS ELSE        ;* Has the current condition been updated previously
+        INS CURRENT.CONDITION BEFORE PROOF.CONDITIONS<PROP.POS,COND.POS>        ;* Update it
+        IF CURRENT.EFFECTIVE THEN
+            INS CURRENT.EFFECTIVE BEFORE PROOF.EFFECTIVE<PROP.POS,COND.POS>     ;* Insert effective
+        END
+
+        NEW.CONDITION = 1     ;* This is a new condition. This variable is used to avoid repetition of dates in the date array for the same condition
+    END
+    GOSUB COLLATE.DATES       ;* Collate dates
+    NEW.CONDITION = ''        ;* Reset the variable
+    RETURN
+*** </region>
+
+
+*** <region name= Collate dates>
+***
+COLLATE.DATES:
+
+    NO.COND.DATES = DCOUNT(DATE.RANGE,FM)         ;* These are the dates for this condition
+    FOR DT.CNT = 1 TO NO.COND.DATES
+        CURRENT.DATE = DATE.RANGE<DT.CNT>
+        IF CURRENT.DATE THEN
+            PROPERTY.RECORD.DATE = CURRENT.DATE   ;* This variable holds the original property date since the current date could be changed as follows
+            IF NEW.CONDITION AND CURRENT.DATE LT AA$PUBLISH.PRODUCT.DATES<PROD.CHG> THEN  ;* If it is a new condition and the condition starts before our start date, change the current date to our start date
+                CURRENT.DATE = AA$PUBLISH.PRODUCT.DATES<PROD.CHG>     ;* Change the current date to the start date
+            END
+
+            IF CURRENT.DATE LT AA$PUBLISH.PRODUCT.DATES<NO.PRODUCTS> THEN       ;* If it is less than the product start date, make that to product start date
+                CURRENT.DATE = AA$PUBLISH.PRODUCT.DATES<NO.PRODUCTS>  ;* Change the current date to the product start date
+            END
+
+            LOCATE CURRENT.DATE IN PROOF.DATES<PROP.POS, COND.POS, 1> BY 'DR' SETTING DTPOS ELSE    ;* Check if the date exists in the array
+                INS CURRENT.DATE BEFORE PROOF.DATES<PROP.POS,COND.POS,DTPOS>    ;* Insert it at the right position
+                INS PROPERTY.RECORD.DATE BEFORE ORIG.RECORD.DATES<PROP.POS,COND.POS,DTPOS>          ;* Insert the property date as well in the same position in a different array so that we dont lose track
+            END
+        END
+
+    NEXT DT.CNT
+    RETURN
+*** </region>
+
+*** </region>
+
+*** <region name= Build the property records>
+***
+RESOLVE.PROPERTY.RECORDS:
+
+    IF REQUEST.TYPE MATCHES 'PRODUCT.PROOF':VM:'PROPERTY.RECORDS' THEN
+        CALL AA.PROOF.BUILD.RECORDS(PRODUCT.ID, PROOF.CCY.PROPERTIES, PROOF.CONDITIONS, PROOF.EFFECTIVE, PROOF.DATES, ORIG.RECORD.DATES, PROOF.CLASSES, CLASS.LAST.POSITION, DESIGNER.KEYS, PROOF.KEYS, PROOF.RECORDS, ERR.MSG)       ;* Build the records for all properties/dates
+        IF ERR.MSG THEN
+            GOSUB APPEND.ERROR.MESSAGES
+        END
+
+    END
+
+    RETURN
+*** </region>
+
+
+
+*** <region name= Set the Publish COMMONs>
+***
+SET.PUBLISH.COMMONS:
+
+    AA$PUBLISH.CCY.PROPERTIES = PROOF.CCY.PROPERTIES        ;* Holds the list of properties with Ccy separate by FMs - CURR.INT-USD, CURR.INT-GBP etc
+    AA$PUBLISH.CLASSES = PROOF.CLASSES  ;* Class for the property above - INTEREST, TERM.AMOUNT etc
+    AA$PUBLISH.CLASS.FLD.POS = CLASS.LAST.POSITION          ;* The last field position for various classes. Used during comparison of data to track changes.
+    AA$PUBLISH.PROPERTIES = PROOF.PROPERTIES      ;* Exclusive property list alone without currency combination. - CURR.INT, CURR.PRIN etc
+    AA$PUBLISH.CONDITIONS = PROOF.CONDITIONS      ;* Conditions for the Properties stated in PROOF.CCY.PROPERTIES. Each condition within a property seperated by VMs
+    AA$PUBLISH.EFFECTIVE = PROOF.EFFECTIVE        ;* Effective (if any) of the condition above. Each effective within a property seperated by VMs
+    AA$PUBLISH.DATES = PROOF.DATES      ;* Dates for the conditions stated above. Each date within a condition seperated by SMs
+
+    AA$PUBLISH.DES.KEYS = DESIGNER.KEYS ;* Designer keys. May be required for external calls.
+
+    AA$PUBLISH.KEYS = PROOF.KEYS        ;* Proof keys for each property in PROOF.CCY.PROPERTIES . Seperate by VMs
+    AA$PUBLISH.RECORDS = PROOF.RECORDS  ;* Actual property record for the key above. Lowered Twice to maintain data hierarchy
+
+    RETURN
+*** </region>
+
+*** <region name= Set the classic target variable>
+***
+SET.CLASSIC.TARGET:
+
+    IF R.PRODUCT.GROUP<AA.PG.SYSTEM.GROUP> = 'YES' THEN
+        AA$PUBLISH.CLASSIC.TARGET = PRODUCT.GROUP[1,2]      ;* Target application is always the first 2 chars of group id
+    END
+    RETURN
+
+*** </region>
+
+*** <region name= Check Published Currency>
+*** <desc>Check whether the currency in published record is in the changed designer record
+*** otherewise this could result in missing condition records for exsiting arrangement contracts</desc>
+CHECK.PUBLISHED.CURRENCY:
+
+    PUBLISHED.PRODUCT.RECORD = ''
+    CALL AA.GET.PRODUCT.PROPERTY.RECORD('PRODUCT', AA$PUBLISH, PRODUCT.ID, '' , '', '' ,'', DATE.TXN, PUBLISHED.PRODUCT.RECORD, ERR.RECORD)
+
+    IF PUBLISHED.PRODUCT.RECORD THEN    ;**if the product is published
+
+        PUBLISHED.PROD.CCY.LIST = PUBLISHED.PRODUCT.RECORD<AA.PRD.CURRENCY>     ;** list of currency in published product
+        DESIGNER.PROD.CCY.LIST = R.PRODUCT.DESIGNER<AA.PRD.CURRENCY>  ;** list of currency in designer
+
+        TOT.CCY.PUBLISHED = DCOUNT(PUBLISHED.PROD.CCY.LIST, VM)
+        FOR CCY.CNT = 1 TO TOT.CCY.PUBLISHED
+            CCY.PUBLISHED = PUBLISHED.PROD.CCY.LIST<1, CCY.CNT>
+            IF CCY.PUBLISHED MATCHES DESIGNER.PROD.CCY.LIST ELSE      ;** if the currency not in the list
+                ERR.MSG = "AA.PRF.CCY.IN.PUB.PROD.MISS.DES"
+                GOSUB APPEND.ERROR.MESSAGES
+
+            END
+        NEXT CCY.CNT
+    END
+
+    RETURN
+*** </region>
+
+
+*** <region name= Do integrity checks>
+***
+DO.SPECIFIC.PROPERTY.CHECKS:
+
+* We have validated the Mandatory classes, checked for duplicates and did all preliminary validation on the class individually.
+* Now, this para is for checking the integrity of the product as a whole. For example, we need to check of the properties
+* defined in PAYMENT.SCHEDULE property are also part of this product. Do such Product level integrity checks here.
+
+    IF PRODUCT.RECORD<AA.PRD.INHERITANCE.ONLY> NE 'YES' AND REQUEST.TYPE = 'PRODUCT.PROOF' THEN     ;* Dont perform integrity checks for Abstract products. Only for proofing process
+        CALL AA.PROOF.PERFORM.INTEGRITY.CHECKS(PRODUCT.ID, ERR.MSG)   ;* Do checks
+        IF ERR.MSG THEN
+            GOSUB APPEND.ERROR.MESSAGES ;* Append to the error repository
+        END
+    END
+
+
+    RETURN
+*** </region>
+
+
+*** <region name= Append the errors to the return variable>
+***
+APPEND.ERROR.MESSAGES:
+
+    RET.ERROR<-1> = ERR.MSG   ;* Append the error.
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+    END
+

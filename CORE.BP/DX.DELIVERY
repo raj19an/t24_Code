@@ -1,0 +1,526 @@
+* Version 3 02/06/00  GLOBUS Release No. G14.0.01 12/08/03
+*-----------------------------------------------------------------------------
+* <Rating>-184</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE DX.DELIVERY
+*-----------------------------------------------------------------------------
+
+*** <region name= Modification History>
+***
+*-----------------------------------------------------------------------------
+* Modification History :
+*-----------------------------------------------------------------------------
+*
+*  02/04/02 - EN_10000475
+*   Fixed unassigned variable, ADVICE.TYPE
+*
+* 29/08/02 - GLOBUS_CI_10003412
+*            Delivery event handling for DX.ORDER
+*
+* 28/11/02 - GLOBUS_CI_10005035
+*            Swift/Print Message - FX Option
+*
+* 18/12/02 - GLOBUS_CI_10005646
+* Add logic for COBA to prevent messages being produced if field
+* SEND.MSG is set to YES.
+
+* 09/01/03 - BG_100003156
+* Bug fix to remove the code related to Commerzbank
+
+* 28/01/03 - BG_100003268
+* Code Patched from 131Dev
+* 10/11/03 - EN_10002067
+*            Trade Transfer Enhancement
+*
+* 06/08/04 - CI_10021923
+*            Duplicate swift message in DX
+*
+* 01/03/05 - CI_10027868
+*          - Globus sends DX MT202 to incorrect CUSTOMER
+*
+* 21/09/07 - CI_10051504
+*          - The language for DX-advices is not set in HANDOFF record
+*
+* 12/12/07 - BG_100016290 - aleggett@temenos.com
+*            Delivery message suppression via SUPPRESS.ALL.MSG in DX.TRADE.
+*
+* 14/04/09 - CI_10061897 - aleggett@temenos.com
+*            One step closeout should be event RP not CS
+*            Populate HANDOFF.REC(3) with DX.TRADE record when called from
+*            DX.CO.MANUAL.INPUT etc.
+*            Ref: HD0909042
+*
+* 1/10/09 - RTC 4642
+*           DE.O.HEADER is updated with incorrect customer.
+*
+* 20/10/09 - 5441
+*            Incorrect Transaction Reference is getting updated during
+*            Closeout.
+*
+* 08/06/10 - 56656
+*            REC5 is generated for DX.CO.EXPIRE.AUTO also
+*
+* 20/10/11 - EN - 35689 / Task - 140788
+*            Handling Option Premiums in any ccy for FX OTC option trades
+*
+* 28/11/11 - Defect 312146 / Task 314314
+*			 The id's of the delivery messages generated for the DX.TRADE
+*			 updated in the field MESSAGE.REF of DX.TRANSACTION records are overlapped.
+*
+* 29/11/11 - Defect 309489/Task 312704
+*            During the COB, no delivery messages are being generated for the system generated
+*            closeout.
+*
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= Inserts>
+***
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.DX.TRANSACTION
+    $INSERT I_F.DX.CLOSEOUT
+    $INSERT I_F.DX.TRADE
+    $INSERT I_F.USER
+    $INSERT I_F.COMPANY
+    $INSERT I_DX.COMMON
+    $INSERT I_F.DX.REVALUE.SUMMARY
+    $INSERT I_F.DX.EVENT.TYPE
+    $INSERT I_DX.CO.COMMON
+    $INSERT I_CustomerService_Language
+    $INSERT I_TSA.COMMON
+    $INSERT I_F.TSA.STATUS
+
+
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= Main body of code>
+*** <desc> </desc>
+* CI_10005646
+    COB.MODE = ""
+    COB.MODE = RUNNING.UNDER.BATCH AND R.TSA.STATUS<TS.TSS.CURRENT.SERVICE>[1,3] = 'COB'
+
+*During the COB, system should generate the delivery message for the system generated closeout.
+    IF (APPLICATION MATCHES "DX.TRADE":VM:"DX.ORDER" AND MESSAGE EQ 'AUT') OR (C$TRANS.UPD.SOURCE = "C" AND C$CO.FUNCTION EQ 'A' AND (V$FUNCTION EQ 'A' OR COB.MODE)) THEN    ;* CI_10021923 S/E
+
+        OLD.APPLIC = APPLICATION        ;* For one step closeout Application will get changed to DX.CLOSEOUT
+        GOSUB INITIALISE
+
+        GOSUB BUILD.INFO
+
+        * BG_100003156
+        TRANSFER.NO.DELIVERY = @FALSE
+
+        EVENT.TYPES = R$TRANSACTION(DX.TX.EVENT.TYPE)
+        NUMBER.OF.EVENTS = DCOUNT(EVENT.TYPES,VM) + 1
+        *
+        FOR EVENT.NUMBER = 1 TO NUMBER.OF.EVENTS
+
+
+            THIS.EVENT = EVENT.TYPES<1,EVENT.NUMBER>
+            IF THIS.EVENT # '' THEN
+                GOSUB PROCESS.EVENT
+            END
+
+        NEXT EVENT.NUMBER
+
+        APPLICATION = OLD.APPLIC        ;* Reset the APPLICATION
+    END
+
+
+
+    RETURN
+
+*** </region>
+*
+*-----------------------------------------------------------------------------
+*** <region name= PROCESS.EVENT>
+*** <desc>Process the event code </desc>
+PROCESS.EVENT:
+
+    TEST.ADV = R$TRANSACTION(DX.TX.ADVICE)
+    ADVICE = FIELD(TEST.ADV,'-',2)
+    SET.YES = FIELD(TEST.ADV,'-',1)
+
+    GOSUB TEST.IF.TRANSFER.DELIVERY
+
+    IF NOT(TRANSFER.NO.DELIVERY) AND NOT(SUPPRESS.ALL.MSG) THEN
+
+        GOSUB DETERMINE.EVENT
+
+        ACT.CODE.LIST = ACTIVITY.CODE
+        ACTIVITY.CODE = ""
+
+        NUMBER.OF.ACTS = DCOUNT(ACT.CODE.LIST,VM) + 1
+        FOR THIS.ACT = 1 TO NUMBER.OF.ACTS
+
+            ACTIVITY.CODE = ACT.CODE.LIST<1,THIS.ACT>
+
+            IF ACTIVITY.CODE NE "" THEN
+
+                GOSUB BUILD.HANDOFF
+
+                GOSUB CALL.HANDOFF
+
+            END
+
+        NEXT THIS.ACT
+
+    END
+
+    RETURN
+
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= TEST.IF.TRANSFER.DELIVERY>
+*** <desc>Test to see if delivery should take place</desc>
+
+TEST.IF.TRANSFER.DELIVERY:
+
+    IF APPLICATION MATCHES "DX.CLOSEOUT" AND THIS.EVENT MATCHES "CN" AND V$FUNCTION = 'I' THEN
+        GOSUB TEST.DELIVERY.IF.CN
+    END ELSE
+        IF APPLICATION MATCHES "DX.CLOSEOUT":VM:"DX.CO.XFER.MANUAL" AND THIS.EVENT = "CS" THEN
+            IF ADVICE = "INTERNAL" OR ADVICE = "EXTERNAL" THEN
+                TRANSFER.NO.DELIVERY = @TRUE
+            END
+        END
+    END
+
+    IF APPLICATION MATCHES "DX.CLOSEOUT" AND THIS.EVENT MATCHES "CO" AND V$FUNCTION = 'I' THEN
+        GOSUB TEST.DELIVERY.IF.CO
+    END ELSE
+        IF APPLICATION MATCHES "DX.CLOSEOUT":VM:"DX.CO.EXT.XFER.MANUAL" AND THIS.EVENT = "CS" THEN
+            IF ADVICE = "INTERNAL" OR ADVICE = "EXTERNAL" THEN
+                TRANSFER.NO.DELIVERY = @TRUE
+            END
+        END
+    END
+
+    RETURN
+
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= TEST.DELIVERY.IF.CN>
+*** <desc>Test to see if delivery should take place if event code CN. </desc>
+TEST.DELIVERY.IF.CN:
+
+    IF ADVICE = "INTERNAL" OR ADVICE = "EXTERNAL" THEN
+        IF SET.YES = "YES" THEN
+            TRANSFER.NO.DELIVERY = @FALSE
+        END ELSE
+            IF SET.YES = "NO" THEN
+                TRANSFER.NO.DELIVERY = @TRUE
+            END
+        END
+    END
+
+    RETURN
+
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= TEST.DELIVERY.IF.CO>
+*** <desc>Test to see if delivery should take place if event code CO. </desc>
+TEST.DELIVERY.IF.CO:
+
+    IF ADVICE = "INTERNAL" OR ADVICE = "EXTERNAL" THEN
+        IF SET.YES = "YES" THEN
+            TRANSFER.NO.DELIVERY = @FALSE
+        END ELSE
+            IF SET.YES = "NO" THEN
+                TRANSFER.NO.DELIVERY = @TRUE
+            END
+        END
+    END
+
+    RETURN
+
+*** </region>
+*-----------------------------------------------------------------------------
+*
+*** <region name= CALL.HANDOFF>
+*** <desc>Call to Delivery subsystem </desc>
+
+CALL.HANDOFF:
+
+
+* ADVICE.TYPE is set in BUILD.INFO - it is only used with DX.TRADE
+*it is set in the TRADE section of BUILD.INFO
+
+
+    SEND.NOTICE = ''
+    PREVIEW.MODE = ''
+    DELIVERY.REF = ''
+    ERROR.MESSAGE = ''
+    ACTIVITY.DATE.INFO = ''
+
+    CALL EB.HANDOFF(ACTIVITY.CODE,ADVICE.TYPE,ACTIVITY.DATE.INFO,SEND.NOTICE, MAT HANDOFF.INFO,PREVIEW.MODE,DELIVERY.REF,ERROR.MESSAGE)
+
+* CI_10005646
+
+    NO.STORED.ACT.CODES = DCOUNT(R$TRANSACTION(DX.TX.ACTIVITY.CODE)<1>,VM)
+
+    NEW.VM = NO.STORED.ACT.CODES + 1
+    R$TRANSACTION(DX.TX.ACTIVITY.CODE)<1,NEW.VM> = ACTIVITY.CODE<1>
+    R$TRANSACTION(DX.TX.ACTIVITY.DATE)<1,NEW.VM> = TODAY
+    R$TRANSACTION(DX.TX.ACT.EVENT.TYPE)<1,NEW.VM> = THIS.EVENT
+    R$TRANSACTION(DX.TX.MESSAGE)<1,NEW.VM> = ACTIVITY.CODE<3>
+    R$TRANSACTION(DX.TX.MESSAGE.MAP)<1,NEW.VM> = ACTIVITY.CODE<2>
+    R$TRANSACTION(DX.TX.MESSAGE.DATE)<1,NEW.VM> = TODAY
+* To avoid overlapping of id's of the delivery messages in MESSAGE.REF field of DX.TRANSACTION record
+    NO.STORED.DEL.REF = DCOUNT(DELIVERY.REF<1>,SM)
+    FOR NEW.SM = 1 TO NO.STORED.DEL.REF
+        R$TRANSACTION(DX.TX.MESSAGE.REF)<1,NEW.VM,NEW.SM> = DELIVERY.REF<1,1,NEW.SM>
+    NEXT NEW.SM
+
+    RETURN
+
+
+*** </region>
+*
+********************************************************************************
+**** <region name= INITIALISE>
+*** <desc>Initialise variables and open files. </desc>
+
+INITIALISE:
+
+    ADVICE.TYPE = ''
+
+    FN.DX.TRADE = 'F.DX.TRADE'
+    F.DX.TRADE = ''
+    CALL OPF(FN.DX.TRADE,F.DX.TRADE)
+
+    FN.DX.TRADE$HIS = 'F.DX.TRADE$HIS'
+    F.DX.TRADE$HIS = ''
+    CALL OPF(FN.DX.TRADE$HIS,F.DX.TRADE$HIS)
+
+    FN.DX.CLOSEOUT = 'F.DX.CLOSEOUT'
+    F.DX.CLOSEOUT = ''
+    CALL OPF(FN.DX.CLOSEOUT,F.DX.CLOSEOUT)
+
+    FN.DX.CLOSEOUT$HIS = 'F.DX.CLOSEOUT$HIS'
+    F.DX.CLOSEOUT$HIS = ''
+    CALL OPF(FN.DX.CLOSEOUT$HIS,F.DX.CLOSEOUT$HIS)
+
+    FN.EB.ACTIVITY = 'F.EB.ACTIVITY'
+    F.EB.ACTIVITY = ''
+    CALL OPF(FN.EB.ACTIVITY, F.EB.ACTIVITY)
+
+    customerKey = R$TRANSACTION(DX.TX.CUSTOMER)
+    customerLanguage = ''
+    CALL CustomerService.getLanguage(customerKey,customerLanguage)
+    ETEXT = ''
+    SUPPRESS.ALL.MSG = @FALSE
+
+    IF APPLICATION = 'DX.TRADE' THEN
+        IF R.NEW(DX.TRA.SUPPRESS.ALL.MSG) = 'YES' THEN
+            SUPPRESS.ALL.MSG = @TRUE
+        END
+    END
+
+    REC1 = ''
+    REC2 = ''
+    REC3 = ''
+    REC4 = ''
+    REC5 = ''
+    REC6 = ''
+    REC7 = ''
+    REC8 = ''
+    REC9 = ''
+
+    RETURN
+
+
+*** </region>
+********************************************************************************
+**** <region name= BUILD.INFO>
+*** <desc>Build information to be used by delivery </desc>
+
+*rec's to be passed are built here and then passed to BUILD.HEADER before EB.HANDOFF is called
+******************************************************************************
+BUILD.INFO:
+
+    MATBUILD REC1 FROM R$TRANSACTION    ;* FROM I_DX.COMMON
+    MATBUILD REC2 FROM R$LAST.TRANSACTION         ;* FROM I_DX.COMMON
+
+    ER = ''
+
+*REC1 - DX TRANSACTION
+*REC2 - DX.TRANSACTION (previous version)
+*REC3 - DX.TRADE - R.NEW
+*REC4 - DX.TRADE - R.OLD
+*REC5 - DX.CLOSEOUT
+*REC6 - DX.OPTION.ACTION - NOT USED YET
+*REC7 - DX.REVALUE.SUMMARY
+*REC8 - HEADER INFO
+
+
+    BEGIN CASE
+            * IF CALLED FROM DX.TRADE or DX.ORDER
+        CASE APPLICATION MATCHES 'DX.TRADE':VM:'DX.ORDER'
+
+            MATBUILD REC3 FROM R.NEW
+            MATBUILD REC4 FROM R.OLD
+            REC5 = ''
+
+            R.DX.TRADE = ''
+            TRADE.ID = FIELD(C$TRANS.ID,'.',1)
+            ADVICE.TYPE = R.NEW(DX.TRA.TRADE.TYPE)
+
+            *IF CALLED FROM DX.CLOSEOUT
+        CASE APPLICATION = 'DX.CLOSEOUT' OR APPLICATION[1,5] = 'DX.CO'
+
+            * When code reaches this part of code , the application has to be 'DX.CLOSEOUT' , as R.NEW
+            * will also hold the information about DX.CLOSEOUT Which should be passed to REC5
+            APPLICATION = 'DX.CLOSEOUT'
+            REC3 = DX$CO.TRADES(1)
+
+            REC4 = ''
+            TRADE.ID = FIELD(C$TRANS.ID,'.',1)
+
+            ADVICE.TYPE = ''
+
+
+            MATBUILD REC5 FROM R.NEW
+
+
+            *            CALL F.READ(FN.DX.TRADE,TRADE.ID,REC5,F.DX.TRADE,ER)
+
+*****************************************************************************************
+            * DX.OPTION.ACTION hasn't been written yet
+            *          CASE APPLICATION ='DX.OPTION.ACTION'
+            *           REC6 = ''
+            **;***CALL F.READ(FN.DX.OPTION.ACTION,ID.NEW,REC6,F.DX.OPTION.ACTION,ER)
+*****************************************************************************************
+    END CASE
+
+    REC7 = ''       ;*will only be populated when part of DX.TRANS.UPDATE.SESSION
+
+    GOSUB BUILD.HEADER
+* Rec 8 holds Header Rec info
+    REC8 = HEADER.REC         ;*  HEADER.REC is built in BUILD.HEADER
+    REC9 = ''
+
+
+    RETURN
+
+*** </region>
+***********************************************************************************
+*** <region name= BUILD.HEADER>
+*** <desc>Build header for delivery array </desc>
+
+BUILD.HEADER:
+    HEADER.REC = ''
+
+    HEADER.REC<1> = ID.COMPANY          ;*ID.COMPANY
+    HEADER.REC<2> = R.COMPANY(EB.COM.CUSTOMER.COMPANY)      ;*customer company
+    HEADER.REC<3> = ''        ;*null
+    HEADER.REC<4> = ''        ;*null
+    HEADER.REC<5> = R$TRANSACTION(DX.TX.REF.CCY)  ;*currency
+    HEADER.REC<6> = R.USER<EB.USE.DEPARTMENT.CODE>          ;*user dept code
+    HEADER.REC<7> = R$TRANSACTION(DX.TX.CUSTOMER) ;* Customer
+
+*** If the UNAUTH.AUTH is set to 'AUTHORISED' while creating Closeout then get the Closeout Id
+*** from DX.TRANSACTION and update it in the Header Record.
+
+    IF (C$CO.FUNCTION EQ 'A' AND R$TRANSACTION(DX.TX.TRASETTNOS)) THEN
+        NO.OF.REC = DCOUNT(R$TRANSACTION(DX.TX.TRASETTNOS),VM)
+        HEADER.REC<8> = R$TRANSACTION(DX.TX.TRASETTNOS)<1,NO.OF.REC>
+    END ELSE
+        IF (C$CO.FUNCTION EQ 'A' AND R$TRANSACTION(DX.TX.SOURCE.REF) EQ 'DXCO') THEN
+            HEADER.REC<8> = R$TRANSACTION(DX.TX.SOURCE.ID)
+        END ELSE
+            HEADER.REC<8> = ID.NEW
+        END
+    END
+
+    HEADER.REC<9> = customerLanguage<Language.language>     ;*language code goes here
+    HEADER.REC<10> = R$TRANSACTION(DX.TX.ACCOUNT) ;*account
+    HEADER.REC<11> = R$TRANSACTION(DX.TX.TRANS.DATE)        ;*value date
+
+
+    RETURN
+
+*** </region>
+***************************************************************************************
+*** <region name= BUILD.HANDOFF>
+*** <desc>Build the handoff info record and call DX.FX.HANDOFF </desc>
+
+BUILD.HANDOFF:
+
+    DIM HANDOFF.INFO(9)
+    MAT HANDOFF.INFO = ''
+
+    HANDOFF.INFO(1) = REC1    ;*DX.TRANSACTION - LATEST VERSION
+    HANDOFF.INFO(2) = REC2    ;*DX.TRANSACTION - LASAT VERSION
+    HANDOFF.INFO(3) = REC3    ;*DX.TRADE (R.NEW)
+    HANDOFF.INFO(4) = REC4    ;*DX.TRADE (R.OLD)
+    HANDOFF.INFO(5) = REC5    ;*DX.CLOSEOUT
+*     HANDOFF.INFO(6) = REC6 ; *DX.OPTION.ACTION - doesn't exist yet
+    HANDOFF.INFO(8) = REC8    ;* HEADER INFO
+    HANDOFF.INFO(9) = REC9    ;* RESERVED
+
+* EN_10001415
+*            Building up REC7 for Delivery Handoff Records
+    CALL DX.FX.HANDOFF(REC7,MAT HANDOFF.INFO,THIS.EVENT)
+
+    IF REC1<128> EQ 'YES' THEN
+        * Primary side when dx transaction contains primary as YES
+
+        REC7<42> = REC3<11>   ;* Trade ccy as Premium ccy
+        REC7<43> = REC3<30>   ;* Pri Price as Premium Price
+        REC7<44> = REC3<32>   ;* Pri Trade Cost as Premium amount
+    END ELSE
+        * Secondary
+
+        REC7<42> = REC3<11>   ;* Trade ccy as Premium ccy
+        REC7<43> = REC3<117>  ;* Sec Price as Premium Price
+        REC7<44> = REC3<119>  ;* Sec Trade Cost as Premium amount
+    END
+
+* For FX OTC get the premium details from trade
+    CONTRACT.CODE = REC3<1>
+    EXCHANGE.TYPE = ''
+    RESERVED.1 = ''
+    RESERVED.2 = ''
+    CALL DX.DETERMINE.EXCHANGE.TYPE(CONTRACT.CODE,EXCHANGE.TYPE,RESERVED.1,RESERVED.2)
+    IF EXCHANGE.TYPE = 'FX.OTC' THEN
+        IF REC1<128> EQ 'YES' THEN
+            * Primary side when dx transaction contains primary as YES
+            REC7<42> = REC3<63>         ;* Pri Premium ccy
+            REC7<43> = REC3<64>         ;* Pri Premium Price
+            REC7<44> = REC3<66>         ;* Pri Total Prem amt
+        END ELSE
+            * Secondary
+            REC7<42> = REC3<63>         ;* Sec Premium ccy is same as Pri Premium ccy
+            REC7<43> = REC3<141>        ;* Sec Premium Price
+            REC7<44> = REC3<143>        ;* Sec Total Prem amt
+        END
+    END
+
+    HANDOFF.INFO(7) = REC7    ;*DX.REVALUE.SUMMARY
+
+    RETURN
+
+*** </region>
+*****************************************************************************************
+*** <region name= DETERMINE.EVENT>
+*** <desc>Get the activity code from the event type </desc>
+DETERMINE.EVENT:
+
+* CI_10005646
+
+    ACTIVITY.CODE = ''
+*
+*** read event record to determine if there is an activity code
+*
+    EVENT.FILE = "DX.EVENT.TYPE"
+    EVENT.FILE<2> = DX.ET.EB.ACTIVITY
+    EVENT.FILE<3> = ""
+    CALL DBR(EVENT.FILE,THIS.EVENT,ACTIVITY.CODE)
+
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+    END
+

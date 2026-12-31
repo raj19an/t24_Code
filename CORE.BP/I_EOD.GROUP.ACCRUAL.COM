@@ -1,0 +1,14 @@
+* Version 1 07/05/99  GLOBUS Release No. G8.2.00 30/03/98
+*
+*                 COMMON BLOCK FOR EOD GROUP ACCRUALS PROCESSING
+**********************************************************************
+      COM /EODGROUPACCR/ F.EOD.GROUP.ACCRUAL.LIST,
+         F.GROUP.ACCRUAL.BAL.WRK,
+         F.GROUP.ACCRUAL.BALANCES,
+         F.GROUP.ACCRUAL.DETAIL,
+         F.GROUP.ACCRUAL.PARAM,
+         FN.EOD.GROUP.ACCRUAL.LIST,
+         FN.GROUP.ACCRUAL.BAL.WRK,
+         FN.GROUP.ACCRUAL.BALANCES,
+         FN.GROUP.ACCRUAL.DETAIL,
+         FN.GROUP.ACCRUAL.PARAM

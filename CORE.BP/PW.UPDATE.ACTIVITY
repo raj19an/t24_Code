@@ -1,0 +1,829 @@
+*-----------------------------------------------------------------------------
+* <Rating>343</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE PW.UPDATE.ACTIVITY
+*
+* Routine to update PW.ACTIVITY.TXN records.
+* Invoked from JOURNAL.UPDATE whenever PW$ACTIVITY.TXN.ID is set, or called directly from
+* PW.PROCESS when we are creating a new process or altering an existing PW.PROCESS
+*
+*-----------------------------------------------------------------------------
+* 23/11/10 - EN_26656
+*            Looping Pattern Development
+*
+* 06/12/10 - EN_26657
+*            Recusrsive Pattern Development
+*
+* 03/01/10 - EN_26635
+*            Basic Control Flow patterns Development.
+*
+* 31/12/10 - Enhencement:84276/Task:84309
+*            During the following actions we needc to invoke the SLA component
+*            1.Start of the process
+*            2.End of the process
+*            3.Start of an activity
+*            4.End of an activity
+*17/1/11   - EN_26608
+*            xor pattern development
+*            call pw.process.split construct routine from process.transition.rule para
+*            to check  whether the xor branch is completed or not
+*
+* 20/4/11  - Defect-195570
+*            pass an argument EVAL.RULE to routine PW.CALL.RULE.GATEWAY to evalate the rule
+*
+*20/6/11   - Defect-227454
+*            to release the lock of activity txn record after that activity completed
+*
+*2/11/2011 - EN_287096
+*            To allow the xor and parallel gateway branch activity set as the pre requisite activity to
+*            another one.
+*
+*1/12/2011 - Defect-277626
+*            to update the Transaction Reference field when the activity commited
+*
+*--------------------------------------------------------------------------------
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_PW.COMMON
+    $INSERT I_F.PW.ACTIVITY
+    $INSERT I_F.PW.ACTIVITY.TXN
+    $INSERT I_F.PW.TRANSITION
+    $INSERT I_F.PW.PROCESS
+    $INSERT I_F.PW.PROCESS.DEFINITION
+    $INSERT I_F.USER
+    $INSERT I_F.STANDARD.SELECTION
+    $INSERT I_F.PW.PARTICIPANT          ;* BG_100007169
+    $INSERT I_F.ABBREVIATION  ;* BG_100007169
+    $INSERT I_F.VERSION       ;* EN_100002460
+    $INSERT I_EB.EXTERNAL.COMMON
+    $INSERT I_F.EB.EXTERNAL.USER
+    $INSERT I_SG.CONTRACT.INFO          ;* EN_84309
+    $INSERT I_F.SPF
+*-----------------------------------------------------------------------------
+* MAIN CONTROLLING SECTION
+*-----------------------------------------------------------------------------
+
+    GOSUB INITIALISE          ;* do the initialise operations
+    GOSUB MAIN.PROCESS
+    GOSUB SAVE.DATAS.PROCESS
+    GOSUB PROCESS
+
+    RETURN
+
+
+*-----------------------------------------------------------------------------
+INITIALISE:
+*-----------------------------------------------------------------------------
+*Initialise flag variables
+
+    CONDITION = 0   ;* initialise the variable that is used to check for transition rules
+    ANALYSE.FLAG = 1          ;* Control calls to PRO
+    RETRY = 'P'     ;* BG_100009755
+    CALL PW.LOAD.COMMON
+    PW$EXTERNAL.ACTIVITY = 0
+    CALL PW.CHECK.EXTERNAL.PROCESS
+    RETURN
+*-----------------------------------------------------------------------------
+MAIN.PROCESS:
+*-----------------------------------------------------------------------------
+* find initialise part and activity status like new process or not
+* Also find external process datas and used to get basic PW datas
+
+    IF NOT(PW$EXTERNAL.ACTIVITY) THEN   ;* If PW.ACTIVITY.TXN is not an PW$EXTERNAL.ACTIVITY
+        GOSUB INIT
+        GOSUB CHECK.CONDITIONS
+        IF SG.INSTALLED THEN
+            GOSUB SLA.INITIALISE        ;* EN_84309
+        END
+        R.PROCESS = ''        ;* BG_100007019
+        PW$R.PW.ACTIVITY = ''
+        PW$R.ACTIVITY.TXN = ''
+        TXN.REF.ID = APPLICATION:"*":ID.NEW
+
+* Lines removed... EN_10002851 S/E
+
+* Read the activity record that is set in PW$ACTIVITY.TXN.ID . This is the guy that we need to update.
+        IF PW$ACTIVITY.TXN.ID THEN      ;* BG_100008972  Will only have an id if executed an application from enq.
+            CALL F.READ(FN.PW.ACTIVITY.TXN,PW$ACTIVITY.TXN.ID,PW$R.ACTIVITY.TXN,F.PW.ACTIVITY.TXN,'')         ;* BG_100007019
+        END ELSE
+            PW$R.ACTIVITY.TXN = ''      ;*  BG_100008972    In here from PW.PROCESS so no activity.txn code yet.
+        END
+
+        CALL PW.RECORDS.DETAILS(ACTIVITY.LIST,UNIQUE.LIST,TOT.ACTIVITY)
+
+        IF NOT(TODAY) THEN    ;* if today common var not set then set it
+            CALL S.SET.COMMON('','')    ;* EN_100002460    resets the TODAY variable
+        END
+
+        FOLLOW.ON.ACT = ''    ;* EN_10002793 S/E
+        PW$R.ACT.TXN = ''     ;* CI_10040507 S/E
+
+        GOSUB CHECK.ORIGINATE.PROCESS
+
+        IF PW$FOLLOW.ON.ACT = 'YES' THEN          ;* this common variable may set if PW.UPDATE.ACTIVITY is called recursively
+            FOLLOW.ON.ACT = 'YES'       ;* set the local variable to 'YES'
+            PW$FOLLOW.ON.ACT = ''       ;* reset the common variable
+        END
+    END
+
+    PW$REG.CALL.FLAG = ''     ;* flag variables to be set when
+    TEC.CALL.FLAG = ''        ;* calling EB.CALL.REG and TEC
+
+    IF NOT(PW$CURRENT.OWNER) THEN       ;* if not a new process and not assigned previously
+        PW$CURRENT.OWNER = PW$R.ACTIVITY.TXN<PW.ACT.TXN.OWNER>        ;* assign from the current PW.ACTIVITY.TXN
+        PW$CURRENT.USER = PW$R.ACTIVITY.TXN<PW.ACT.TXN.USER,1>        ;* assign from the current PW.ACTIVITY.TXN
+    END
+
+    PARENT.PROCESS = ''       ;* Initialise the variable that stores parent process ID
+
+    CURRENT.USER = OPERATOR   ;* Varible that stores the current user
+    RETURN
+
+*-----------------------------------------------------------------------------
+PROCESS:
+*-----------------------------------------------------------------------------
+* main processing section trigger both new and update section
+* Also initialise new section in PW process
+
+    IF PW$EXTERNAL.ACTIVITY = "RETURN" THEN       ;* Return if EXTERNAL.ACTIVITY and the record is in "HLD"
+        RETURN
+    END
+
+
+    IF PW$NEW.PROCESS THEN    ;* app = pw.process and no activity.txns on pw.process rec
+
+        CALL PW.CREATE.NEXT.PW.ACTIVITY.TXN.IDS(PROCESS.DATA,SG.CONTRACT.INFO)
+        GOSUB RESTORE.DATAS.PROCESS
+
+        TXN.VM.COUNT= DCOUNT(ACTIVITY.TXN.IDS,VM)
+        FOR  VM.ACT=1 TO TXN.VM.COUNT
+            TXN.IDS<-1>=FIELD(ACTIVITY.TXN.IDS,VM,VM.ACT)
+        NEXT VM.ACT
+
+        ACT.LIST.COUNT=DCOUNT(ACTIVITY.NAME.LIST,VM)
+        FOR VM.ACT=1 TO ACT.LIST.COUNT
+            NAME.LIST<-1>=FIELD(ACTIVITY.NAME.LIST,VM,VM.ACT)
+        NEXT VM.ACT
+        ACTIVITY.TXN.IDS=TXN.IDS
+        ACTIVITY.NAME.LIST=NAME.LIST
+
+*        IF NOT(PW$PARENT.FLAG) THEN
+        IF ACTIVITY.TXN.IDS AND ACTIVITY.NAME.LIST THEN     ;* only if anything new added
+
+            PAT.COUNTER.NEW = DCOUNT(ACTIVITY.NAME.LIST,FM)
+            FOR ACTIVITY.TRIGGER =1 TO PAT.COUNTER.NEW
+
+                IF ACTIVITY.NAME.LIST<ACTIVITY.TRIGGER> EQ "PARALLEL.FLOW" THEN
+                    R.NEW(PW.PROC.PATTERN.CONSTR)<1,ACTIVITY.TRIGGER> = ACTIVITY.NAME.LIST<ACTIVITY.TRIGGER>
+
+                    R.NEW(PW.PROC.FLOW.ACT)<1,ACTIVITY.TRIGGER> = FLOW.ACT
+
+                END
+                ELSE IF ACTIVITY.NAME.LIST<ACTIVITY.TRIGGER> EQ "SWITCH" THEN
+                    R.NEW(PW.PROC.PATTERN.CONSTR)<1,ACTIVITY.TRIGGER> = ACTIVITY.NAME.LIST<ACTIVITY.TRIGGER>
+                END
+                ELSE
+                    IF PW.PARENT.FLAG THEN
+                        R.NEW(PW.PROC.ACTIVITY)<1,-1> = LOWER(ACTIVITY.NAME.LIST)
+
+                    END
+                    ELSE
+                        R.NEW(PW.PROC.ACTIVITY)<1,ACTIVITY.TRIGGER> = ACTIVITY.NAME.LIST<ACTIVITY.TRIGGER>
+                    END
+                END
+            NEXT ACTIVITY.TRIGGER
+            R.NEW(PW.PROC.ACTIVITY.TXN)<1,-1> = LOWER(ACTIVITY.TXN.IDS)         ;* BG_100007019
+            R.NEW(PW.PROC.UNIQUE.NAME)<1,-1> = LOWER(PW$UNIQUE.NAME.LIST)
+            R.NEW(PW.PROC.REPEAT.BLOCK)<1,-1> = LOWER(PW$REPEATED.BLOCK)
+
+*           END
+        END
+
+        MATBUILD PW$R.PW.PROCESS FROM R.NEW
+        CALL PW.CHECK.PROCESS.COMPLETE(SG.CONTRACT.INFO)
+        MATPARSE R.NEW FROM PW$R.PW.PROCESS
+        CALL PW.CHECK.PARENT.PROCESS(PARENT.PROCESS,R.PW.PARENT.PROCESS)        ;* check whether its a child process
+    END ELSE        ;* either comin in from enq or old pw.process rec being changed.
+        IF APPLICATION # 'PW.PROCESS' THEN        ;* BG_100008972
+            PW$FOLLOW.ON.ACT = ''       ;* EN_10002793 S/E
+            GOSUB UPDATE.ACTIVITY.TXN
+        END
+    END
+
+    GOSUB PERFORM.ARCHIVE
+
+    IF PW$FOLLOW.ON.ACT THEN  ;* if anything to follow-on
+        PW$ACTIVITY.TXN.ID = PW$FOLLOW.ON.ACT     ;* set the txn.id to follow-on
+    END
+
+    RETURN
+
+
+*-----------------------------------------------------------------------------
+INIT:
+*-----------------------------------------------------------------------------
+* Initialise the varibales and open the required files
+*EN_84309
+    SG.INSTALLED = 0
+* Check if SG product is installed
+    LOCATE "SG" IN R.SPF.SYSTEM<SPF.PRODUCTS,1> SETTING POS THEN
+        SG.INSTALLED = 1
+    END
+*EN_84309
+
+    FN.PW.TRANSITION = 'F.PW.TRANSITION'
+    F.PW.TRANSITION = ''
+    FN.PW.PARTICIPANT = 'F.PW.PARTICIPANT'        ;* BG_100007169
+    F.PW.PARTICIPANT = ''     ;* BG_100007169
+    FN.SG.SLA.COMMITMENT = 'F.SG.SLA.COMMITMENT'  ;* EN_84309
+    F.SG.SLA.COMMITMENT = ''  ;*EN_84309
+    IF SG.INSTALLED THEN
+        CALL OPF(FN.SG.SLA.COMMITMENT,F.SG.SLA.COMMITMENT)  ;* EN_84309
+    END
+    CALL OPF(FN.PW.PARTICIPANT, F.PW.PARTICIPANT) ;* open PW.PARTICIPANT table
+    CALL OPF(FN.PW.TRANSITION,F.PW.TRANSITION)    ;* open PW.TRANSITION table
+
+    PRE.REQ.RULE = ''         ;* initialise
+    ACTIVITY.TXN.IDS = ''     ;* initialise
+    ACTIVITY.NAME.LIST = ''   ;* initialise
+    PW$UNIQUE.NAME.LIST = ''  ;* initialise
+    PW$UPDATE.PARENT = ''     ;* initialise
+    ITERATION.FLAG=''
+    PATTERN.ROUTE.AGAIN=''
+    PATTERN.POS=''
+    FLOW.ACT=''
+    PROCESS.DATA=''
+    PW$REPEATED.BLOCK=''
+    APPL.NAME=''
+    LOCK.TYPE=''
+    CALL F.READU(FN.PW.PROCESS, ID.NEW, PW$R.PW.PROCESS,F.PW.PROCESS,ERR.CODE, RETRY)     ;* BG_100009755
+
+    RETURN
+*-----------------------------------------------------------------------------
+CHECK.CONDITIONS:
+*-----------------------------------------------------------------------------
+* Replacing the if by begin case for clarity purpose
+
+
+    BEGIN CASE
+    CASE PW$ACTIVITY.TXN.ID = 'NEW'
+        PW$UPDATE.PARENT = 1  ;* should update the parent process, if its a child
+        PW$NEW.PROCESS = 1
+        PW.PARENT.FLAG = 1
+        PW$ACTIVITY.TXN.ID = ''
+        IF NOT(PW$CURRENT.OWNER) THEN   ;* if not assigned prevously
+            PW$CURRENT.OWNER = R.NEW(PW.PROC.OWNER)         ;* then assign the owner from PW.PROCESS
+        END
+    CASE APPLICATION = 'PW.PROCESS' AND NOT(PW$R.PW.PROCESS<PW.PROC.ACTIVITY.TXN,1>)      ;* BG_100007019 Make sure an exist rec is not being changed
+        PW$NEW.PROCESS = 1
+        PW$ACTIVITY.TXN.ID = ''         ;* BG_100007019
+        IF NOT(PW$CURRENT.OWNER) THEN   ;* if not assigned prevously
+            PW$CURRENT.OWNER = R.NEW(PW.PROC.OWNER)         ;* then assign the owner from PW.PROCESS
+        END
+    CASE OTHERWISE
+        PW$NEW.PROCESS = 0
+        PW$UPDATE.PARENT = 1  ;* should update the parent process, if its a child
+    END CASE
+    RETURN
+
+*-----------------------------------------------------------------------------
+UPDATE.ACTIVITY.TXN:
+*-----------------------------------------------------------------------------
+* Update part in PW.ACTIVITY.TXN
+* Maping section trigger in here
+* to update the transaction ref at the commiting stage
+
+
+        PW$R.ACTIVITY.TXN<PW.ACT.TXN.TRANSACTION.REF> = ID.NEW        ;* Set the transaction reference
+
+
+* PATTERN
+
+
+    IF PW$R.ACTIVITY.TXN<PW.ACT.TXN.TXN.ITERATION> THEN
+        ITERATION.FLAG = PW$R.ACTIVITY.TXN<PW.ACT.TXN.TXN.ITERATION>
+        PATTERN.ROUTE.AGAIN = 1
+        IF PW$R.ACTIVITY.TXN<PW.ACT.TXN.PATTERN.CONSTRUCT> NE "PARALLEL.FLOW" AND  PW$R.ACTIVITY.TXN<PW.ACT.TXN.PATTERN.CONSTRUCT> NE "SWITCH"  THEN
+            LOCATE PW$R.ACTIVITY.TXN<PW.ACT.TXN.ACTIVITY> IN PW$R.PW.PROCESS.DEFINITION<PW.DEF.ACTIVITY,1> SETTING PATTERN.POS THEN
+            END
+        END
+        ELSE
+            LOCATE PW$R.ACTIVITY.TXN<PW.ACT.TXN.UNIQUE.NAME> IN PW$R.PW.PROCESS.DEFINITION<PW.DEF.UNIQUE.NAME,1> SETTING PATTERN.POS THEN
+            END
+        END
+
+    END
+
+
+    GOSUB UPDATE.MAPPING
+
+    GOSUB UPDATE.PROCESSING
+    RETURN
+
+*-----------------------------------------------------------------------------
+PROCESS.TRANSITION.RULES:
+*-----------------------------------------------------------------------------
+* Check Process Tranisition Rules
+* Trigger Recursive process in PW
+
+
+    PW.ACTIVITY.STATUS.RULES = PW$R.PW.ACTIVITY<PW.ACT.STATUS.RULES>
+    CONVERT VM TO FM IN PW.ACTIVITY.STATUS.RULES
+    NO.OF.RULES = DCOUNT(PW.ACTIVITY.STATUS.RULES,FM)
+    STATUS.SATISFIED = 0
+    PROCESS.COMPLETE.ACTIVITY = 0       ;* initialise
+    EVAL.RULE = PW$R.PW.ACTIVITY<PW.ACT.EVAL.RULE>          ;* EVAL rule - REG
+    APPL = PW$R.ACTIVITY.TXN<PW.ACT.TXN.TARGET>[" ",1,1]    ;* the Target application, may be a abbrevation
+    GOSUB GET.APPLICATION.NAME          ;* get the full application name
+    TARGET.APPL = APPL        ;* the full application name
+    R.TARGET.APPL = ''        ;* initialising
+    TRANS.REF = PW$R.ACTIVITY.TXN<PW.ACT.TXN.TRANSACTION.REF>         ;* get the trans.ref
+    IF NOT(RUNNING.UNDER.BATCH) THEN
+        MATBUILD R.TARGET.APPL FROM R.NEW         ;* get it from R.NEW
+    END ELSE
+        F.TARGET.APPL = ''
+        FN.TARGET.APPL = 'F.':TARGET.APPL
+        CALL OPF(FN.TARGET.APPL, F.TARGET.APPL)
+
+        CALL F.READ(FN.TARGET.APPL, TRANS.REF, R.TARGET.APPL, F.TARGET.APPL,E)
+    END
+
+    TEC.CALL.FLAG = 'PROCESS.ACTIVITY.STATUS'
+    IF PW.ACTIVITY.STATUS.RULES THEN
+        FOR I = 1 TO NO.OF.RULES
+            TRANS.RULE = PW.ACTIVITY.STATUS.RULES<I>        ;* the rule specified
+            RETURN.CODE = ''
+* Call to rule engine has been enhanced for generic rule mechanism
+            CALL PW.CALL.RULE.ENGINE(TRANS.REF,TRANS.RULE,TARGET.APPL,R.TARGET.APPL,CONDITION)
+* If the match is good, update the status of the record accordingly
+            IF CONDITION  THEN
+                STATUS.SATISFIED = 1
+                PW$R.ACTIVITY.TXN<PW.ACT.TXN.PW.ACTIVITY.STATUS> = PW$R.PW.ACTIVITY<PW.ACT.STATUS.CODES,I>
+* Add call to external system for activity status change
+                CALL PW.NOTIFY.TO.EXTERNAL(TEC.CALL.FLAG)
+
+* Lines deleted...EN_10003090 S/E
+
+            END
+            IF STATUS.SATISFIED THEN
+                EXIT
+            END
+        NEXT I
+    END ELSE
+        IF EVAL.RULE THEN     ;* STATUS of PW.ACTIVITY evaluated through REG RULE (EVAL.RULE)
+            IF PW$R.ACTIVITY.TXN<PW.ACT.TXN.TRANSACTION.REF> THEN
+                PW$REG.CALL.FLAG = 'ACTIVITY'
+                CALL PW.CALL.RULE.GATEWAY(EVAL.RULE,REG.RESULT.STATUS,REG.RESULT.MESSAGE,REG.RESULT.ERROR)    ;* calling  EB.CALL.REG to process REG.RULES to determine the status of PW.ACTIVITY
+                IF REG.RESULT.STATUS EQ "TRUE" AND REG.RESULT.MESSAGE NE ''  THEN
+                    PW$R.ACTIVITY.TXN<PW.ACT.TXN.PW.ACTIVITY.STATUS> = REG.RESULT.MESSAGE
+* Add call to external system for activity status change
+                    CALL PW.NOTIFY.TO.EXTERNAL(TEC.CALL.FLAG)
+                END
+            END
+        END
+    END
+* Set the default status on the activity record if a status has not been set
+
+    TIME.STAMP = TIMEDATE()
+    IF PW$R.ACTIVITY.TXN<PW.ACT.TXN.PW.ACTIVITY.STATUS> = '' THEN
+        PW$R.ACTIVITY.TXN<PW.ACT.TXN.PW.ACTIVITY.STATUS> = PW$R.PW.ACTIVITY<PW.ACT.DEF.STATUS.CODE>
+* Add call to external system for activity status change
+        CALL PW.NOTIFY.TO.EXTERNAL(TEC.CALL.FLAG)
+    END
+* Update status report
+    IF PW$R.ACTIVITY.TXN<PW.ACT.TXN.PW.ACTIVITY.STATUS> NE PW$R.ACTIVITY.TXN<PW.ACT.TXN.STATUS,1> THEN        ;* Avoid repeating of status in sequence, update only incase of diff status
+        CALL PW.UPDATE.STATUS.REPORT    ;* Update date and time for each status change
+    END
+
+    BEGIN CASE
+    CASE EVAL.RULE
+        IF REG.RESULT.STATUS = 'TRUE' AND REG.RESULT.MESSAGE NE '' THEN
+            LOCATE REG.RESULT.MESSAGE IN PW$R.PW.ACTIVITY<PW.ACT.COMPLETE.STATUS,1> SETTING POS THEN
+                PROCESS.COMPLETE.ACTIVITY = 1
+            END
+        END
+    CASE PW.ACTIVITY.STATUS.RULES
+        IF STATUS.SATISFIED THEN
+            LOCATE PW$R.ACTIVITY.TXN<PW.ACT.TXN.PW.ACTIVITY.STATUS> IN PW$R.PW.ACTIVITY<PW.ACT.COMPLETE.STATUS,1> SETTING POS THEN          ;* Check whether the status is complete status for the activity
+                PROCESS.COMPLETE.ACTIVITY = 1     ;* flag that the activity is complete
+            END
+        END
+    CASE OTHERWISE
+        PROCESS.COMPLETE.ACTIVITY = 1   ;* flag that the activity is complete
+    END CASE
+
+
+* PATTERN
+    CALL F.WRITE(FN.PW.ACTIVITY.TXN,PW$ACTIVITY.TXN.ID,PW$R.ACTIVITY.TXN)
+
+
+    IF  PW$R.ACTIVITY.TXN<PW.ACT.TXN.PW.ACTIVITY.STATUS> NE PW$R.PW.ACTIVITY<PW.ACT.DEF.STATUS.CODE> THEN
+        CALL PW.PROCESS.RECURSIVE.CONSTRUCT(POS.VAL)
+    END
+
+    IF PW$RECURCIVE.FLAG THEN
+        PW$R.ACTIVITY.TXN<PW.ACT.TXN.PW.ACTIVITY.STATUS> = 'RECURSION.PENDING'
+        PROCESS.COMPLETE.ACTIVITY = 0
+    END
+    GOSUB UPDATE.COMPLETION.DETAILS
+
+* PARENT.PROCESS is fetched and assigned to PW$R.ACTIVITY.TXN
+    ACT.PROCESS.ID = PW$R.ACTIVITY.TXN<PW.ACT.TXN.PROCESS>
+    GOSUB GET.PARENT.PROCESS  ;* get the parent process
+    IF NOT(PW$R.ACTIVITY.TXN<PW.ACT.TXN.PARENT.PROCESS>) AND ACT.PARENT.PROCESS THEN      ;* if parent process fld not previusly set then
+        PW$R.ACTIVITY.TXN<PW.ACT.TXN.PARENT.PROCESS> = ACT.PARENT.PROCESS       ;* set the parent process name
+    END
+    CALL F.WRITE(FN.PW.ACTIVITY.TXN,PW$ACTIVITY.TXN.ID,PW$R.ACTIVITY.TXN)       ;* write the pw.activity.txn record
+    GOSUB RECURSIVE.TRIGGER
+*EN_84309
+* End the activity,read the activity record, if ACTIVITY.REC(SLA) has a value then
+
+
+    IF SG.INSTALLED THEN
+        IF PW$R.PW.ACTIVITY<PW.ACT.SLA> NE '' AND PROCESS.COMPLETE.ACTIVITY THEN
+            SG.CONTRACT.INFO = ''
+
+            SG.CONTRACT.INFO<SG_SLA.COMMITMENT.KEY> =  PW$ACTIVITY.TXN.ID
+            SG.CONTRACT.INFO<SG_SG.SLA.KEY> = PW$R.PW.ACTIVITY<PW.ACT.SLA>
+            SG.CONTRACT.INFO<SG_END.DATE> = TODAY
+            SG.CONTRACT.INFO<SG_END.TIME> = OCONV(TIME(), "MTS")
+            GOSUB SLA.UPDATE.END
+        END
+    END
+*EN_84309
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+PROCESS.COMPLETE.ACTIVITY:
+*-----------------------------------------------------------------------------
+* Trigger process again till process meet completion
+
+    GOSUB SAVE.DATAS.PROCESS
+
+    CALL PW.CREATE.NEXT.PW.ACTIVITY.TXN.IDS(PROCESS.DATA,SG.CONTRACT.INFO)
+
+    GOSUB RESTORE.DATAS.PROCESS
+    RETURN
+
+*-----------------------------------------------------------------------------
+UPDATE.COMPLETION.DETAILS:
+*-----------------------------------------------------------------------------
+* on completion of the activity update the time details
+    IF PROCESS.COMPLETE.ACTIVITY THEN   ;* if the activity is complete....
+        PW$R.ACTIVITY.TXN<PW.ACT.TXN.COMPLETION.DATE> = TODAY         ;* Only update the completion date when it is complete
+        PW$R.ACTIVITY.TXN<PW.ACT.TXN.END.DATE,1> = TODAY
+        PW$R.ACTIVITY.TXN<PW.ACT.TXN.END.TIME,1> = TIME.STAMP[1,2]:':':TIME.STAMP[4,2]
+* If the activity is complete then update the PW.PROCESS record
+*
+        LOCATE PW$ACTIVITY.TXN.ID IN PW$R.PW.PROCESS<PW.PROC.ACTIVITY.TXN,1> SETTING POS THEN       ;* BG_100007019
+            PW$R.PW.PROCESS<PW.PROC.COMPLETED,POS> = 'Y'
+        END
+        CALL F.WRITE(FN.PW.PROCESS,PW$PROCESS.ID,PW$R.PW.PROCESS)
+        GOSUB RELEASE.LOCK
+    END
+    RETURN
+
+*---------------------------------------------------------------------------------------
+GET.PARENT.PROCESS:
+*----------------------------------------------------------------------------------------
+*
+* para to get the parent process name
+*
+    CALL F.READ(FN.PW.PROCESS,ACT.PROCESS.ID,R.ACT.PW.PROCESS,F.PW.PROCESS,ERR) ;* read the PW process record
+    IF R.ACT.PW.PROCESS<PW.PROC.PARENT.PROCESS> THEN        ;* if any thing updated in parent.process
+        ACT.PARENT.PROCESS = R.ACT.PW.PROCESS<PW.PROC.PARENT.PROCESS> ;* set the parent process name
+    END ELSE        ;* if parent process is not present
+        ACT.PARENT.PROCESS = ''         ;* set it to NULL
+    END
+
+    RETURN
+*--------------------------------------------------------------------------------------
+
+PERFORM.ARCHIVE:
+*-----------------------------------------------------------------------------
+* Perform archive process
+
+    IF NOT(PARENT.PROCESS) AND PW$R.PW.PROCESS<PW.PROC.COMPLETION.DATE> THEN    ;* Archive only un-nested process or parent process once they are completed
+        CALL PW.ARCHIVE(PW$PROCESS.ID,PW$R.PW.PROCESS,'')   ;* Do archival for txn ref related to Process ID
+    END
+
+    RETURN
+
+*---------------------------------------------------------------------------------------------
+GET.APPLICATION.NAME:
+*--------------------------------------------------------------------------------------------
+* The application mentioned in the Target field may be a abbrevation, get the full application name
+*
+    APPL = FIELD(APPL,',',1)  ;* just the appliction name alone without version
+    SAVE.COMI = COMI          ;* save the contents in the comi
+    COMI = APPL     ;* set comi to application name
+    CALL IN2PV('999',"PV":FM:"HULTMWD") ;* call in2pv for validations
+    APPL = COMI     ;* get the full app name incase of abbrevations specified
+    COMI = SAVE.COMI          ;* restore the contents of comi
+    RETURN
+
+*---------------------------------------------------------------------------------------------
+RESTORE.CURR.DATA:
+*-----------------------------------------------------------------------------
+* Restore all variables from Save variables
+*
+    ID.NEW = SAVE.ID.NEW
+    APPLICATION = SAVE.APPLICATION
+    FULL.FNAME = SAVE.FULL.FNAME
+    V$FUNCTION = SAVE.V$FUNCTION
+    ID.T = SAVE.ID.T
+    ID.N = SAVE.ID.N
+    ID.F = SAVE.ID.F
+    COMI = SAVE.COMI
+    ID.NEW = SAVE.ID.NEW
+    ID.NEW.LAST = SAVE.ID.NEW.LAST
+    MAT R.NEW = MAT SAVE.R.NEW
+    PW$ACTIVITY.TXN.ID = SAVE.PW$ACTIVITY.TXN.ID
+    PGM.TYPE = SAVE.PGM.TYPE
+*
+    RETURN
+
+*--------------------------------------------------------------------
+SAVE.CURR.DATA:
+*-----------------------------------------------------------------------------
+
+* save the current data
+    USER.DEPT.CODE =R.USER<EB.USE.DEPARTMENT.CODE>
+    SAVE.ID.NEW = ID.NEW
+    SAVE.APPLICATION = APPLICATION
+    SAVE.FULL.FNAME = FULL.FNAME
+    SAVE.V$FUNCTION = V$FUNCTION
+    SAVE.ID.T = ID.T
+    SAVE.ID.N = ID.N
+    SAVE.ID.F = ID.F
+    SAVE.COMI = COMI
+    SAVE.ID.NEW = ID.NEW
+    SAVE.ID.NEW.LAST = ID.NEW.LAST
+    DIM SAVE.R.NEW(C$SYSDIM)
+    MAT SAVE.R.NEW = MAT R.NEW
+    SAVE.PW$ACTIVITY.TXN.ID = PW$ACTIVITY.TXN.ID
+    SAVE.PGM.TYPE = PGM.TYPE
+
+    ACTIVITY.TXN.IDS = ''     ;* BG_100007019
+    ACTIVITY.NAME.LIST = ''
+    PW$UNIQUE.NAME.LIST = ''  ;* EN_100002263
+    PATTERN.CONSTRUCT.LIST=''
+    ROUTE.RULE.VALIDATION=''
+    ROUTE.TO.ACTIVITY.list=''
+    PW$REPEATED.BLOCK=''
+    RETURN
+
+*--------------------------------------------------------------------
+SET.NEW.DATA:
+*---------------------------------------------------------------------
+* set new data for creating new pw.activity.txn ids
+
+    V$FUNCTION = "I"
+    APPLICATION = 'PW.ACTIVITY.TXN'
+    FN.FULL.FNAME = FN.PW.ACTIVITY.TXN
+
+    FULL.FNAME = FN.FULL.FNAME
+    ID.F = 'PW.ACTIVITY.TXN.ID'
+    ID.N = '35'
+    ID.T<1> = 'A'
+    TEXT = ""
+    LIVE.RECORD.MANDATORY = 0
+    COMI = ''
+    PGM.TYPE = ".ID"
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+PARENT.STATUS.CHANGE:
+*-----------------------------------------------------------------------------
+    PARENT.PAT = PW$R.ACTIVITY.TXN<PW.ACT.TXN.PARENT.ACT.TXN>
+
+    CALL F.READ(FN.PW.ACTIVITY.TXN,PARENT.PAT,R.PAT,F.ACTIVITY.TXN,'')
+
+    R.PAT<PW.ACT.TXN.CONSTRUCT.STATUS> = "COMPLETED"
+
+    CALL F.WRITE(FN.PW.ACTIVITY.TXN,PARENT.PAT,R.PAT)
+
+    RETURN
+*---------------------------------------------------------------------
+CHECK.ORIGINATE.PROCESS:
+*-----------------------------------------------------------------------------
+* check origination process related flags
+    IF NOT(PW$ORIGINATE.PROCESS) THEN   ;* if not of originating process
+        IF PW$NEW.PROCESS THEN          ;*  new process is being initiated
+            PW$ORIGINATE.PROCESS = ID.NEW         ;* origination process id is same as ID.NEW
+        END ELSE
+            ORIG.PROCESS = PW$PROCESS.ID          ;* else set orig process id
+            PW.PROCESS.ID = PW$PROCESS.ID         ;* and PW.PROCESS id are same
+            LOOP
+            WHILE PW.PROCESS.ID
+                CALL F.READ(FN.PW.PROCESS,PW.PROCESS.ID, R.PW.PROCESS.ORIG,F.PW.PROCESS,OERR.CODE)
+                IF R.PW.PROCESS.ORIG<PW.PROC.PARENT.PROCESS> THEN
+                    ORIG.PROCESS = R.PW.PROCESS.ORIG<PW.PROC.PARENT.PROCESS>
+                    PW.PROCESS.ID = R.PW.PROCESS.ORIG<PW.PROC.PARENT.PROCESS>
+                END ELSE
+                    PW.PROCESS.ID = ''
+                END
+            REPEAT
+            PW$ORIGINATE.PROCESS = ORIG.PROCESS
+        END
+    END
+    RETURN
+*---------------------------------------------------------------
+UPDATE.PROCESSING:
+*-----------------------------------------------------------------------------
+* trigger activity based on external status
+    IF PW$EXTERNAL.ACTIVITY THEN        ;* If PW.ACTIVITY.TXN is an EXTERNAL.ACTIVITY
+        PW$R.ACTIVITY.TXN<PW.ACT.TXN.PW.ACTIVITY.STATUS> = "WS.COMPLETED"       ;* Mark the Status to "WS.COMPLETED"
+        PW$R.ACTIVITY.TXN<PW.ACT.TXN.COMPLETION.DATE> = TODAY         ;* Update the completion date when it is complete
+        CALL F.WRITE(FN.PW.ACTIVITY.TXN,PW$ACTIVITY.TXN.ID,PW$R.ACTIVITY.TXN)   ;* Write the PW.ACTIVITY.TXN record
+        TEC.CALL.FLAG = 'ACTIVITY.STATUS'
+        CALL PW.NOTIFY.TO.EXTERNAL(TEC.CALL.FLAG)
+
+    END ELSE
+
+        IF  PW$R.ACTIVITY.TXN<PW.ACT.TXN.MAPPING.COMP> = '' THEN      ;* if mapping not done yet
+            PW$R.ACTIVITY.TXN<PW.ACT.TXN.MAPPING.COMP> = 'Y'          ;* say that mapping is complete
+        END
+
+        GOSUB PROCESS.TRANSITION.RULES  ;* Work out which rules are used and try to match on them
+
+        CALL PW.UPDATE.XREF(TXN.REF.ID)
+
+        CALL PW.CHECK.PROCESS.COMPLETE(SG.CONTRACT.INFO)
+*
+        CALL PW.CHECK.PARENT.PROCESS(PARENT.PROCESS,R.PW.PARENT.PROCESS)
+    END
+    RETURN
+*---------------------------------------------------------------------------
+UPDATE.MAPPING:
+*-----------------------------------------------------------------------------
+* Set mapping related dats
+    TARGET = PW$R.ACTIVITY.TXN<PW.ACT.TXN.TARGET> ;* replacing F3 or '' in Target field with ID.NEW
+    APPL = TARGET[" ",1,1]
+    MY.FUNCTION = TARGET[" ",2,1]
+    MY.KEY =  TARGET[" ",3,1]
+    IF MY.KEY = '' OR MY.KEY = 'F3' THEN          ;* if F3 or '' in the Target
+        MY.KEY = ID.NEW       ;* replace it with ID.NEW
+        TARGET = APPL:' ':MY.FUNCTION:' ':MY.KEY  ;* forming the target field info
+        PW$R.ACTIVITY.TXN<PW.ACT.TXN.TARGET> = TARGET       ;* replacing
+    END
+    RETURN
+*-----------------------------------------------------------
+RECURSIVE.TRIGGER:
+*-----------------------------------------------------------------------------
+* Trigger activity again based on recurcive rule meet
+    IF PW$RECURCIVE.FLAG NE 1 THEN
+        IF PW$R.ACTIVITY.TXN<PW.ACT.TXN.PARENT.ACT.TXN> AND PW$R.ACTIVITY.TXN<PW.ACT.TXN.PATTERN.CONSTRUCT> NE "PARALLEL.FLOW" AND PW$R.ACTIVITY.TXN<PW.ACT.TXN.PATTERN.CONSTRUCT> NE "SWITCH"  THEN
+            PW$ACTIVITY.TXN.ID = PW$R.ACTIVITY.TXN<PW.ACT.TXN.PARENT.ACT.TXN>
+            CALL F.READ(FN.PW.ACTIVITY.TXN,PW$ACTIVITY.TXN.ID,PW$R.ACTIVITY.TXN,F.PW.ACTIVITY.TXN,'')
+            GOSUB UPDATE.ACTIVITY.TXN
+
+        END
+        ELSE IF PW$R.ACTIVITY.TXN<PW.ACT.TXN.PATTERN.CONSTRUCT> EQ "PARALLEL.FLOW" THEN
+
+            CALL PW.PROCESS.SPLIT.CONSTRUCT(PW$R.ACTIVITY.TXN<PW.ACT.TXN.UNIQUE.NAME>,RET.STS)
+            IF RET.STS EQ "COMPLETED" THEN
+                GOSUB PARENT.STATUS.CHANGE
+                GOSUB PROCESS.COMPLETE.ACTIVITY
+            END
+            ELSE
+                GOSUB PROCESS.COMPLETE.ACTIVITY   ;* To create next activity even if the parallel construct is not completed
+            END
+        END
+
+        ELSE IF PW$R.ACTIVITY.TXN<PW.ACT.TXN.PATTERN.CONSTRUCT> EQ "SWITCH" THEN
+            CALL PW.PROCESS.SPLIT.CONSTRUCT(PW$R.ACTIVITY.TXN<PW.ACT.TXN.UNIQUE.NAME>,RET.STS)
+            IF RET.STS EQ "COMPLETED" THEN
+
+                GOSUB PROCESS.COMPLETE.ACTIVITY
+            END
+        END
+
+        ELSE
+
+            GOSUB PROCESS.COMPLETE.ACTIVITY       ;* check whether the process is complete
+        END
+    END
+    ELSE
+
+        PW$ACTIVITY.ID = PW$R.ACTIVITY.TXN<PW.ACT.TXN.ACTIVITY>
+
+        GOSUB SAVE.CURR.DATA
+        GOSUB SET.NEW.DATA
+
+        CALL PW.CHECK.FOLLOW.ON.ACT(PARENT.PROCESS,R.PW.PARENT.PROCESS,POS.VAL)
+        GOSUB SAVE.DATAS.ACTIVITY
+        CALL PW.CREATE.NEW.ACTIVITY.TXN(ACTIVITY.DATA,SG.CONTRACT.INFO)
+
+
+        GOSUB RESTORE.CURR.DATA
+    END
+    RETURN
+*-------------------------------------------------------------------
+SAVE.DATAS.ACTIVITY:
+    ACTIVITY.DATA<1> =  ACTIVITY.LIST
+    ACTIVITY.DATA<2> =USER.DEPT.CODE
+    ACTIVITY.DATA<4> =CURRENT.USER
+    ACTIVITY.DATA<5> =UNIQUE.LIST
+    ACTIVITY.DATA<6> =ACTIVITY.TXN.IDS
+    ACTIVITY.DATA<7> =ACTIVITY.NAME.LIST
+    ACTIVITY.DATA<11> =PATTERN.ROUTE.AGAIN
+    ACTIVITY.DATA<13> =POS.VAL
+
+    RETURN
+*---------------------------------------------------------------------
+SAVE.DATAS.PROCESS:
+    PROCESS.DATA<1> = ACTIVITY.LIST
+    PROCESS.DATA<2> = UNIQUE.LIST
+    PROCESS.DATA<3> = TOT.ACTIVITY
+    PROCESS.DATA<4> =ACTIVITY.TXN.IDS
+    PROCESS.DATA<5> =ACTIVITY.NAME.LIST
+    PROCESS.DATA<6> =PATTERN.ROUTE.AGAIN
+    PROCESS.DATA<7> =PATTERN.POS
+    PROCESS.DATA<8> =FLOW.ACT
+    PROCESS.DATA<9> = ITERATION.FLAG
+    RETURN
+*------------------------------------------------------------------
+RESTORE.DATAS.PROCESS:
+    ACTIVITY.LIST =PROCESS.DATA<1>
+    UNIQUE.LIST =PROCESS.DATA<2>
+    TOT.ACTIVITY =PROCESS.DATA<3>
+    ACTIVITY.TXN.IDS =PROCESS.DATA<4>
+    ACTIVITY.NAME.LIST =PROCESS.DATA<5>
+    PATTERN.ROUTE.AGAIN =PROCESS.DATA<6>
+    PATTERN.POS =PROCESS.DATA<7>
+    FLOW.ACT =PROCESS.DATA<8>
+    ITERATION.FLAG=PROCESS.DATA<9>
+    RETURN
+*-----------------------------------------------------------------
+SLA.INITIALISE:
+*-----------------------------------------------------------------------------
+*
+* R.PW.PROCESS is the PW.PROCESS array for the activities
+* If the field SLA in the R.PW.PROCESS has a value then assign the following
+*
+
+    IF R.NEW(PW.PROC.SLA) NE '' THEN
+*
+        CALL F.READ(FN.SG.SLA.COMMITMENT,ID.NEW,R.SG.SLA.COMMITMENT,F.SG.SLA.COMMITMENT,ERR.SLA)
+        IF NOT(R.SG.SLA.COMMITMENT) THEN
+            SG.CONTRACT.INFO = ''
+*
+            SG.CONTRACT.INFO<SG_SLA.COMMITMENT.KEY> = ID.NEW
+            SG.CONTRACT.INFO<SG_SG.SLA.KEY> =  R.NEW(PW.PROC.SLA)
+            SG.CONTRACT.INFO<SG_CUSTOMER> = R.NEW(PW.PROC.CUSTOMER)
+            SG.CONTRACT.INFO<SG_COMPANY> = ID.COMPANY
+            SG.CONTRACT.INFO<SG_SOURCE.APPLICATION> = "PW.PROCESS"
+            SG.CONTRACT.INFO<SG_START.DATE> = R.NEW(PW.PROC.START.DATE)
+            SG.CONTRACT.INFO<SG_START.TIME> = OCONV(TIME(), "MTS")
+            GOSUB SLA.UPDATE.START      ;*SLA call
+        END
+    END
+*
+    RETURN
+*
+*-----------------------------------------------------------------------------
+SLA.UPDATE.START:
+*-----------------------------------------------------------------------------
+* Call the SLA function with arguments.Pass the process information and stat of process to SLA
+* Input Arguments  : SG.CONTRACT.INFO,"START"
+* Output Arguments : E1
+
+
+    CALL SG.SLA.COMMITMENT.PROCESS (SG.CONTRACT.INFO, "START", E1,'','','')
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+SLA.UPDATE.END:
+*-----------------------------------------------------------------------------
+* Call the SLA function with arguments.Pass the process information and stat of process to SLA
+* Input Arguments  : SG.CONTRACT.INFO,"END"
+* Output Arguments : E2
+
+    CALL SG.SLA.COMMITMENT.PROCESS (SG.CONTRACT.INFO, "END", E2,'','','')
+    RETURN
+
+*EN_84309
+*-----------------------------------------------------------------------------
+RELEASE.LOCK:
+*here the completed activity PAT record will be released from lock.
+
+    APPL.NAME="F.PW.ACTIVITY.TXN"
+    F.ACTIVITY.TXN=''
+    LOCK.TYPE="UNLOCK"
+
+
+    CALL EB.RECORD.LOCK(LOCK.TYPE,APPL.NAME,F.ACTIVITY.TXN,PW$ACTIVITY.TXN.ID)
+
+
+
+
+    RETURN
+*------------------------------------------------------------------------------
+
+
+END
+

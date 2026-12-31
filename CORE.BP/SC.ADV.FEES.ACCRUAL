@@ -1,0 +1,346 @@
+*
+*-----------------------------------------------------------------------------
+* <Rating>-43</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE SC.ADV.FEES.ACCRUAL(K.SCAC)
+************************************************
+*                                              *
+* Release No : G15.0.00                        *
+*                                              *
+* Date       : 26 APR 2004                     *
+*                                              *
+* Author     : SC Team, Chennai.               *
+*                                              *
+***********************************************
+* Modification Log
+*
+* 27/07/05 - CI_10032792
+*            SAFE.LAST.RUN is updated incorrectly in SAM
+*
+* 06/09/05 - CI_10034318
+*            Removed argument MONTH.END in SC.CALC.ADV.FEES.ACCRUAL
+*            Since it is included in COMMON file
+*
+* 09/10/07 - GLOBUS_BG_100015382  dadkinson@temenos.com
+*            Don't record invalid dates on SAM if
+*            not charging fees for this portfolio
+*
+* 04/01/08 - GLOBUS_EN_10003581 - dgearing@temenos.com
+*            custody commissions for dbsa, allow for this process to run before
+*            the charge frequency date but only when daily accrual and only when
+*            the daily.post.date is set in either safecustody.values (for
+*            company.calc = y) or on sec.acc.master (otherswise).
+*            remove eval (from select) as this will run badly on oracle and is
+*            moved to the record routine for daily.post.date.
+*            Allow for local interface to re-run this job, all set using new
+*            common variable c$sc.fee.recalc, the core job sets this as null.
+*            local devs can set it, it will only act with company.calc ne 'y'
+*            which is the DBSA setting.
+*
+* 22/02/08 - GLOBUS_BG_100017278 - dgearing@temenos.com
+*            for portfolios created in the last month of the charge cycle
+*            using prev.month.close then no calculation can be performed
+*            as we don't have extracts but we need to cycle the freq and
+*            NOT set last run date.
+*
+* 26/02/08 - GLOBUS_BG_100017299 - cgraf@temenos.com
+*            SAM closure after posting
+*
+* 04/03/08 - GLOBUS_BG_100017423 - dgearing@temenos.com
+*            still problems with closure after posting
+*
+* 05/03/08 - GLOBUS_BG_100017494 - dadkinson@temenos.com
+*            Problem with closure after Show Fee
+*
+* 02/04/08 - GLOBUS_CI_10054503 - dadkinson@temenos.com
+*            No carry over on portfolio closure due to LastRunDate
+*            inserted by SEC.ACC.MASTER application
+*
+* 22/04/08 - GLOBUS_CI_10054890 - dadkinson@temenos.com
+*            Daily Accrual charge period commences on SAM
+*            Start plus one day.
+*            Failure to carry-over for portfolio closed after Early Show Fee date
+*
+* 30/10/09 - 6875: PACS - PB - HD0942171 - dadkinson@temenos.com
+*            SC.ADVISORY.CHG fields CURR.NO, DATE.TIME not updated properly
+*            Included on Change Set only for recompilation of Common change.
+*-----------------------------------------------------------------------------
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.SEC.ACC.MASTER
+    $INSERT I_F.SAFECUSTODY.VALUES
+    $INSERT I_SC.ADV.FEES.ACCRUAL.COMMON
+    $INSERT I_F.SC.ADVISORY.CHG ; * BG_100017423
+    $INSERT I_F.SC.FEES.TO.POST ; * BG_100017423
+
+    PROCESS.TYPE = 'PERIODIC'
+    CALCULATION = 'REAL'
+
+    IF TERM.ACCTS THEN
+        LOCATE K.SCAC IN TERM.ACCTS<1> SETTING POSN THEN
+            PROCESS.TYPE = 'CLOSURE'
+        END
+    END
+
+    R.SAM = '' ; ER = '' ; RETRY = ''
+    CUST.BASIS.TOTAL = ''
+    CALL F.READU(FN.SEC.ACC.MASTER,K.SCAC,R.SAM,F.SEC.ACC.MASTER,ER,RETRY)
+
+    IF ER THEN
+        GOSUB RELEASE.RECORD
+        TEXT = "RECORD '":K.SCAC:"' NOT FOUND IN F.SEC.ACC.MASTER"
+        GOSUB FATAL
+    END
+
+    IF R.SAM<SC.SAM.DEALER.BOOK> OR R.SAM<SC.SAM.PORTFOLIO.FEES> = 'NONE' OR NOT(R.SAM<SC.SAM.ADV.CHG.SCALE>) OR R.SAM<SC.SAM.ADV.GROUP.PORT> THEN    ;* CI_10032792 S/E
+        GOSUB RELEASE.RECORD
+        RETURN
+    END
+
+    LOCATE 'IC' IN R.SCV<SC.SCV.CHARGE.TYPE,1> SETTING CHARGE.POS THEN          ;* EN_10003581 s
+        COMPANY.CALC = R.SCV<SC.SCV.COMPANY.CALC,CHARGE.POS>
+        PERFORM.ACCRUAL = R.SCV<SC.SCV.PERFORM.ACCRUAL,CHARGE.POS>
+        ADVISORY.FREQ = R.SCV<SC.SCV.CHARGE.FREQ,CHARGE.POS>[1,8]     ;* BG_100017278
+    END   ;* EN_10003581 e
+
+    OPENED.IN.LAST.MONTH = @FALSE       ;* BG_100017278
+
+    IF PROCESS.TYPE = 'PERIODIC' THEN   ;* EN_10003581 s
+* For non-closure type processing only
+* for non-company calc setup only
+* previously the select routine would have used eval to filter
+* out those portfolios who are not due a charge this is replaced
+* with programatical filters as it is more efficient on oracle databases
+        IF COMPANY.CALC NE 'Y' THEN
+            ADVISORY.FREQ = R.SAM<SC.SAM.ADVISORY.FREQ>[1,8]
+            DAILY.POST.DATE = R.SAM<SC.SAM.DAILY.POST.DATE>
+            IF PERFORM.ACCRUAL = 'DAILY' AND DAILY.POST.DATE NE '' THEN
+                ADVISORY.FREQ = ADVISORY.FREQ[1,6]:DAILY.POST.DATE "R%2"
+            END
+            BEGIN CASE
+                CASE PERFORM.ACCRUAL NE 'DAILY'
+                    IF ADVISORY.FREQ GE NEXT.WRK.DAY THEN
+* non-company calc, charge freq is greater or equal to next working day
+* so release record and do no further processing
+                        GOSUB RELEASE.RECORD
+                        RETURN
+                    END
+
+                CASE PERFORM.ACCRUAL = 'DAILY' AND C$SC.FEE.RECALC NE ''
+* this will allow for the local dev to re-run the record
+* creation at any time after the fee has been created.
+
+                CASE 1        ;* PERFORM.ACCRUAL = 'DAILY'
+                    IF ADVISORY.FREQ GT NEXT.WRK.DAY THEN
+* non-company calc, charge freq is greater than next working day
+* so release record and do no further processing
+                        GOSUB RELEASE.RECORD
+                        RETURN
+                    END
+            END CASE
+        END
+        EFFECTIVE.SAM.START = R.SAM<SC.SAM.START.DATE> ;* CI_10054890 S
+        IF PERFORM.ACCRUAL = 'DAILY' THEN
+           CALL CDT('',EFFECTIVE.SAM.START,'+01C')   
+        END          
+        IF EFFECTIVE.SAM.START[1,6] = ADVISORY.FREQ[1,6] AND SINGLE.CHARGE.METHOD = 'PREV.MONTH.CLOSE' THEN ;* BG_100017278 S / CI_10054890 E
+            OPENED.IN.LAST.MONTH = @TRUE
+        END         ;* BG_100017278 e
+    END   ;* EN_10003581 e
+
+    BEGIN CASE ;* CI_10054503 S
+    CASE PERFORM.ACCRUAL = 'DAILY' AND R.SAM<SC.SAM.ADV.LAST.RUN> GT TODAY AND PROCESS.TYPE = 'CLOSURE' ; *BG_100017299 s
+      * we've done a show fee, posted the fee and not yet reached the end of the
+      * charge period but the portfolio has been closed
+      LAST.RUN.DATE = R.SAM<SC.SAM.ADV.LAST.RUN>         ;* BG_1000117494 S/E
+      GOSUB READ.SC.FEES.TO.POST ; * BG_100017423
+      IF NOT(FEES.REALISED) THEN ;* CI_10054890 S  Not passed realisation yet
+         GOSUB READ.SAM.HISTORY  ;* Establish actual last run date
+         LAST.RUN.DATE = ACTUAL.LAST.RUN.DATE
+      END ;* CI_10054890 E
+      
+    CASE PERFORM.ACCRUAL = 'DAILY' AND PROCESS.TYPE = 'CLOSURE'
+   * closure not reached show fee, so last run will be set to closure date
+   * but we need the last date before this to work out where it was
+      GOSUB READ.SAM.HISTORY ;* Establish actual last run date
+      LAST.RUN.DATE = ACTUAL.LAST.RUN.DATE
+   
+    CASE 1
+       LAST.RUN.DATE = R.SAM<SC.SAM.ADV.LAST.RUN>
+    END CASE ; * BG_100017299 / CI_10054503 e
+
+* Before clearing the accrual fields total the accrual amount
+    TOT.CHGS.ACCR = SUM(R.SAM<SC.SAM.ADVISORY.FEES>)
+*
+    IF C$SC.FEE.RECALC NE '' THEN       ;* EN_10003581 s
+* no cycle, no accrual clear, no update of INAU SAM
+    END ELSE
+        GOSUB CYCLE.SAM.DATES ;*Cycle the dates on SEC.ACC.MASTER
+
+        GOSUB CLEAR.ACCRUAL.FIELDS      ;*Clear accrual data
+
+        CALL F.WRITE(FN.SEC.ACC.MASTER,K.SCAC,R.SAM)
+*
+        GOSUB UPDATE.NAU.SAM  ;*Update unauthorised SEC.ACC.MASTER record
+    END   ;* EN_10003581 e
+
+    IF R.SAM<SC.SAM.PORTFOLIO.FEES> NE 'AUTOMATIC' OR OPENED.IN.LAST.MONTH THEN ;* BG_100017278
+        RETURN
+    END
+
+    IF PROCESS.TYPE = 'PERIODIC' THEN
+        IF R.SAM<SC.SAM.CLOSURE.DATE> AND R.SAM<SC.SAM.CLOSURE.DATE> LE TODAY THEN
+            RETURN
+        END
+    END
+*
+    CALL SC.CALC.ADV.FEES.ACCRUAL(K.SCAC,R.SAM,PROCESS.TYPE,LAST.RUN.DATE,TOT.CHGS.ACCR,CALCULATION)          ;* CI_10034318
+
+    IF C$SC.FEE.RECALC NE '' THEN       ;* EN_10003581 s
+        GOSUB RELEASE.RECORD
+    END   ;* EN_10003581 e
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+*** <region name= READ.SAM.HISTORY>
+READ.SAM.HISTORY:
+*** <desc>Establish actual LastRunDate </desc>
+
+   CURR.NO = R.SAM<SC.SAM.CURR.NO> - 1
+   ACTUAL.LAST.RUN.DATE = ''
+   LOOP
+   UNTIL ACTUAL.LAST.RUN.DATE OR CURR.NO LT 1 DO
+      
+      R.SAM.HIS = ''
+      YERR = ''
+      K.SAM.HIS = K.SCAC:';':CURR.NO
+      CALL F.READ('F.SEC.ACC.MASTER$HIS',K.SAM.HIS,R.SAM.HIS,F.SEC.ACC.MASTER$HIS,YERR)
+      IF R.SAM<SC.SAM.CLOSURE.DATE> NE R.SAM.HIS<SC.SAM.ADV.LAST.RUN> THEN
+         IF R.SAM<SC.SAM.ADV.LAST.RUN> GT R.SAM.HIS<SC.SAM.ADV.LAST.RUN> THEN ;* CI_10054890 S  Ignore historical last run date created on show fee date
+         * Found it - LastRunDate is either null (new portfolio with potential carry-over)
+         * or portfolio was previously calculated, prior to closure (so no subsequent carry-over)
+            ACTUAL.LAST.RUN.DATE = R.SAM.HIS<SC.SAM.ADV.LAST.RUN>
+         END ;* CI_10054890 E   
+      END
+      
+      CURR.NO -= 1
+   REPEAT
+   
+   RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+RELEASE.RECORD:
+
+    CALL F.RELEASE(FN.SEC.ACC.MASTER,K.SCAC,F.SEC.ACC.MASTER)
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+FATAL:
+
+    BATCH.DETAILS<1> = '3'
+    BATCH.DETAILS<2> = TEXT
+    CALL FATAL.ERROR('SC.ADV.FEES.ACCRUAL')
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+*** <region name= CYCLE.SAM.DATES>
+CYCLE.SAM.DATES:
+*** <desc>Cycle the dates on SEC.ACC.MASTER </desc>
+
+* Cycle dates and write back to SEC.ACC.MASTER. Do it here as there
+* may be a reason for not calculating charges later.
+*
+    IF PROCESS.TYPE = 'PERIODIC' THEN
+        IF R.SAM<SC.SAM.CLOSURE.DATE> AND R.SAM<SC.SAM.CLOSURE.DATE> LE TODAY THEN
+            R.SAM<SC.SAM.ADVISORY.FREQ> = ''
+            R.SAM<SC.SAM.ADV.LAST.RUN> = TODAY
+        END ELSE
+            IF NOT(OPENED.IN.LAST.MONTH) THEN     ;* BG_100017278 s
+                R.SAM<SC.SAM.ADV.LAST.RUN> = R.SAM<SC.SAM.ADVISORY.FREQ>[1,8]
+            END     ;* BG_100017278 e
+            IF COMPANY.CALC = 'Y' THEN
+                COMI = R.SCV<SC.SCV.CHARGE.FREQ,CHARGE.POS> ;* EN_10003581
+            END ELSE
+                COMI = R.SAM<SC.SAM.ADVISORY.FREQ>
+            END
+            IF COMI NE '' THEN          ;* BG_100015382 S
+                CALL CFQ
+                R.SAM<SC.SAM.ADVISORY.FREQ> = COMI
+            END     ;* BG_100015382 E
+        END
+    END ELSE        ;* Closure
+        R.SAM<SC.SAM.ADVISORY.FREQ> = ''
+        R.SAM<SC.SAM.ADV.LAST.RUN> = TODAY
+    END
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+*** <region name= CLEAR.ACCRUAL.FIELDS>
+CLEAR.ACCRUAL.FIELDS:
+*** <desc>Clear accrual data </desc>
+
+    ACCRUAL.COUNT = DCOUNT(R.SAM<SC.SAM.MONTH.END.DATE>,VM)
+    DT.CNT = 1
+    FOR ACC.CT = 1 TO ACCRUAL.COUNT
+        DEL R.SAM<SC.SAM.ADVISORY.FEES,ACC.CT>
+        IF R.SAM<SC.SAM.SAFECUSTDY.FEES,DT.CNT> EQ '' THEN
+            DEL R.SAM<SC.SAM.SAFECUSTDY.FEES,DT.CNT>
+            DEL R.SAM<SC.SAM.MONTH.END.DATE,DT.CNT>
+        END ELSE
+            DT.CNT += 1
+        END
+        ACC.CT -= 1
+        ACCRUAL.COUNT -= 1
+    NEXT ACC.CT
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+*** <region name= UPDATE.NAU.SAM>
+UPDATE.NAU.SAM:
+*** <desc>Update unauthorised SEC.ACC.MASTER record </desc>
+
+    R.SAM$NAU = '' ; ER = '' ; RETRY = ''
+    CALL F.READU(FN.SEC.ACC.MASTER$NAU,K.SCAC,R.SAM$NAU,F.SEC.ACC.MASTER$NAU,ER,RETRY)
+
+    IF ER THEN
+        ER = ''
+        CALL F.RELEASE(FN.SEC.ACC.MASTER$NAU,K.SCAC,F.SEC.ACC.MASTER$NAU)
+    END ELSE
+        R.SAM$NAU<SC.SAM.ADVISORY.FREQ> = R.SAM<SC.SAM.ADVISORY.FREQ>
+        R.SAM$NAU<SC.SAM.ADV.LAST.RUN> = R.SAM<SC.SAM.ADV.LAST.RUN>
+        R.SAM$NAU<SC.SAM.MONTH.END.DATE> = R.SAM<SC.SAM.MONTH.END.DATE>
+        R.SAM$NAU<SC.SAM.SAFECUSTDY.FEES> = R.SAM<SC.SAM.SAFECUSTDY.FEES>
+        R.SAM$NAU<SC.SAM.ADVISORY.FEES> = R.SAM<SC.SAM.ADVISORY.FEES>
+        CALL F.WRITE(FN.SEC.ACC.MASTER$NAU,K.SCAC,R.SAM$NAU)
+    END
+
+    RETURN
+*** </region>
+*------------------------------------------------------------------------
+READ.SC.FEES.TO.POST:
+* read sc.fees.to.post to get details of last run dates BG_100017423
+
+   FEES.REALISED = @FALSE ;* CI_10054890 S
+   CALL F.READ('F.SC.ADVISORY.CHG',K.SCAC,R.SC.ADVISORY.CHG,F.SC.ADVISORY.CHG,ER)
+   VALUE.DATE = R.SC.ADVISORY.CHG<SC.ADC.VALUE.DATE>
+   IF VALUE.DATE NE '' THEN  ;* BG_100017494 S
+      K.SC.FEES.TO.POST = K.SCAC:'.IC.':VALUE.DATE
+      CALL F.READ('F.SC.FEES.TO.POST',K.SC.FEES.TO.POST,R.SC.FEES.TO.POST,F.SC.FEES.TO.POST,ER)
+      IF ER = '' THEN
+         LAST.RUN.DATE = R.SC.FEES.TO.POST<SCFTP.CHG.END.DATE>
+      END ELSE                 ;* CI_10054890 S
+         FEES.REALISED = @TRUE ;* CI_10054890 E 
+      END
+   END ;* BG_100017494 E
+   
+   RETURN
+   
+END

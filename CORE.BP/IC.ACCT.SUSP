@@ -1,0 +1,690 @@
+*---------------------------------------------------------------------
+*-----------------------------------------------------------------------------
+* <Rating>2478</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE IC.ACCT.SUSP(Y.ASS.ID)
+*----------------------------------------------------------------------
+*
+* This program is used to settle suspense amounts accrued for
+* Charges, Credit, Credit2, Debit, Debit2 using the data from
+* F.ACCT.SUSP.SETTLE at end of day.
+*
+*-----------------------------------------------------------------------
+* 15/05/02 - EN_10000701
+*            Modification done to update the ACCT.SUSP.ENTRIES files
+*            while settling the suspended amounts.
+*
+* 15/08/02 = EN_10000853
+*            Multi threading of EOD.ACCT.SUSP
+*
+* 18/10/02 - GLOBUS_EN_10001417
+*          Conversion Of all Error Messages to Error Codes
+*
+* 30/09/03 - CI_10013081
+*            In this routine, the variable BATCH.DETAILS is being
+*            initialized directly to 3 at the initial stage. Hence even when the
+*            routine runs successfully, this value is carried over to
+*            B.PROCESS.CONTROL. Hence the end of day has crashed over.
+*
+* 28/03/05 - BG_100008446
+*            Changes done to update the position work file correctly.
+*
+* 26/09/05 - EN_10002659
+*            Get the value of CONSOL.KEY and OPEN.ASSET.TYPE from EB.CONTRACT.BALANCES
+*            file instead of ACCOUNT. Raise CRF entries and Call EB.ACCOUNTING
+*
+* 07/03/07 - EN_10003246
+*            Modified to call DAS to select data.
+*
+* 19/07/07 - BG_100014671
+*            Removed obsolete work files.
+*            Deleted ACCT.SUSP.SETTLE record after processing.
+*
+* 22/07/09 - CI_10064720
+*            When the suspended charges for an account are settled,
+*            fields in account record is update properly so as to allow
+*            the closure of account.
+*
+*---------------------------------------------------------------------
+* INSERT Routines
+*
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.ACCT.SUSP.SETTLE
+    $INSERT I_F.ACCOUNT
+    $INSERT I_F.CATEG.ENTRY
+    $INSERT I_F.USER
+    $INSERT I_F.TAX
+    $INSERT I_F.ACCT.SUSP.ENTRIES
+    $INSERT I_F.STMT.ENTRY
+    $INSERT I_IC.ACCT.SUSP.COMMON
+    $INSERT I_BATCH.FILES
+    $INSERT I_F.EB.CONTRACT.BALANCES
+    $INSERT I_DAS.COMMON
+    $INSERT I_DAS.ACCT.SUSP.ENTRIES
+
+*-----------------------------------------------------------------------
+*
+MAIN.PARA:
+*=========
+*
+* Initialise necessary store parameters
+*
+    GOSUB INITIALISE.PARAMS
+*
+* Process each account to settle suspense amounts
+*
+    GOSUB READ.ACCT.SUSP.SETTLE
+    Y.AC.ID = Y.ASS.ID
+    GOSUB READU.ACCOUNT
+*
+* Find charges and interest ccy markets
+*
+    GOSUB FIND.MKTS
+*
+* Raise category entries for amounts to be settled
+*
+    GOSUB SETTLE.SUSP.CATEGORIES
+
+    IF SUM(Y.AC.REC<AC.ACCR.CHG.SUSP>)+0=0 AND SUM(Y.AC.REC<AC.ACCR.CR.SUSP>)+0=0 AND SUM(Y.AC.REC<AC.ACCR.CR2.SUSP>)+0=0 AND SUM(Y.AC.REC<AC.ACCR.DR.SUSP>)+0=0 AND SUM(Y.AC.REC<AC.ACCR.DR2.SUSP>)+0=0 THEN
+        IF Y.AC.REC<AC.POSTING.RESTRICT> GE "90" THEN       ;* If closing stop suspense
+            Y.AC.REC<AC.INT.NO.BOOKING>=""        ;* Clear the field and update suspense today file
+*
+** Update the ACCT.SUSP.ACT record
+*
+            CALL F.READ("F.ACCT.SUSP.ACT",Y.AC.ID,YACT.SUSP.REC,F.ACCT.SUSP.ACT,"")
+            IF YACT.SUSP.REC<1> THEN    ;* Added today already
+                CALL F.DELETE("F.ACCT.SUSP.ACT",Y.AC.ID)
+            END ELSE
+                YACT.SUSP.REC<2> = Y.AC.REC<AC.CURR.NO>
+                CALL F.WRITE("F.ACCT.SUSP.ACT",Y.AC.ID,YACT.SUSP.REC)
+            END
+        END
+    END
+********
+    GOSUB WRITE.ACCOUNT
+    IF STMT.ENTRY THEN
+        ENTRY.TABLE<-1> = STMT.ENTRY
+    END
+    CALL EB.ACCOUNTING("AC","SAO",ENTRY.TABLE,"")
+
+* Delete ACCT.SUSP.SETTLE record
+    CALL F.DELETE(FN.ACCT.SUSP.SETTLE, Y.ASS.ID)
+
+*
+    RETURN
+*
+*------------------------------------------------------------------------
+*******************   END OF MAIN ROUTINE   *********************
+*------------------------------------------------------------------------
+*
+INITIALISE.PARAMS:
+*=================
+*
+    BATCH.DETAILS<1> = ''
+    YONE = 1
+    YACCT.SUSP.IDS = ""
+    YBASE.KEYS = ""
+    REC.YPOSITIONS = ""
+    YKEY.CON = ""
+    YAMOUNTS = ""
+    YLAMOUNTS = ""
+    YFAMT = ""
+    YLAMT = ""
+    YTYPES = ""
+    YKEY.CON.CURR = ''
+    Y.AC.REC = '' ; YPREV.AC.REC = ''
+    YSTMT.ENTRY = '' ; STMT.ENTRY = '' ; EXCH.RATE = ''
+    ENTRY.TABLE = ''
+*
+* Set dimensional array for use by EOD.ACCOUNTING
+*
+    V = AC.AUDIT.DATE.TIME
+    DIM YR.ACCOUNT(AC.AUDIT.DATE.TIME)
+    MAT YR.ACCOUNT = ""
+*
+*
+    RETURN
+*
+*------------------------------------------------------------------------
+READU.ACCOUNT:
+*=============
+
+    R.ACCOUNT = ""
+    YERR = ''
+    RETRY = ""      ;* prompt the user after a lock
+    CALL F.READU(FN.ACCOUNT, Y.AC.ID,Y.AC.REC,F.ACCOUNT,YERR,RETRY)
+    IF YERR THEN
+        E ="AC.RTN.REC.MISS.AC.FILE":FM:Y.AC.ID
+        GOTO FATAL.ERROR
+    END
+    CALL F.READ(FN.EB.CONTRACT.BALANCES,Y.AC.ID,R.EB.CONTRACT.BALANCES,F.EB.CONTRACT.BALANCES,ER)
+    RETURN
+*
+*------------------------------------------------------------------------
+*
+READ.ACCT.SUSP.SETTLE:
+*=====================
+    Y.ASS.REC = ""
+    CALL F.READ(FN.ACCT.SUSP.SETTLE,Y.ASS.ID,Y.ASS.REC,F.ACCT.SUSP.SETTLE,ERR.MSG)
+    IF ERR.MSG # '' THEN
+        E ="AC.RTN.ERROR.SELECTING.RECORDS.F.ACCT.SUSP.SETTLE"
+        GOTO FATAL.ERROR
+    END
+    RETURN
+*
+*-----------------------------------------------------------------------
+BUILD.ENTRY.DR.REMAIN:
+*----------------------
+    GOSUB BUILD.ENTRY.TAX.COMMON
+    YSTMT.ENTRY<AC.STE.AMOUNT.LCY> = LCY.AMOUNT * (-1)
+    IF FCY.AMOUNT THEN
+        YSTMT.ENTRY<AC.STE.AMOUNT.FCY> = FCY.AMOUNT * (-1)
+    END
+    YSTMT.ENTRY<AC.STE.TRANSACTION.CODE> = TAX.DR
+    IF TAX.AT.SETTLE THEN
+        YSTMT.ENTRY<AC.STE.ACCOUNT.NUMBER> = Y.AC.ID
+        YSTMT.ENTRY<AC.STE.CUSTOMER.ID> = Y.AC.REC<AC.CUSTOMER>
+    END ELSE
+        YSTMT.ENTRY<AC.STE.ACCOUNT.NUMBER> = TAX.SUSP.ACCT
+    END
+
+    STMT.ENTRY<-1> = LOWER(YSTMT.ENTRY)
+    RETURN
+
+*------------------------------------------------------------------------
+BUILD.ENTRY.CR.REMAIN:
+*----------------------
+    GOSUB BUILD.ENTRY.TAX.COMMON
+    YSTMT.ENTRY<AC.STE.AMOUNT.LCY> = LCY.AMOUNT
+    YSTMT.ENTRY<AC.STE.AMOUNT.FCY> = FCY.AMOUNT
+    YSTMT.ENTRY<AC.STE.TRANSACTION.CODE> = TAX.CR
+    YSTMT.ENTRY<AC.STE.ACCOUNT.NUMBER> = TAX.INT.ACCT
+    CONVERT VM TO SM IN YSTMT.ENTRY
+    CONVERT FM TO VM IN YSTMT.ENTRY
+    STMT.ENTRY<-1> = YSTMT.ENTRY
+    RETURN
+
+*------------------------------------------------------------------
+BUILD.ENTRY.TAX.COMMON:
+*--------------------------
+    VALUE.DATE = TODAY
+    CALL CDT("",VALUE.DATE,"+01C")
+    YSTMT.ENTRY<AC.STE.COMPANY.CODE> = ID.COMPANY
+    YSTMT.ENTRY<AC.STE.EXCHANGE.RATE> = EXCH.RATE
+    YSTMT.ENTRY<AC.STE.ACCOUNT.OFFICER> = Y.AC.REC<AC.ACCOUNT.OFFICER>
+    YSTMT.ENTRY<AC.STE.PRODUCT.CATEGORY> = Y.AC.REC<AC.CATEGORY>
+    YSTMT.ENTRY<AC.STE.VALUE.DATE> = VALUE.DATE
+    YSTMT.ENTRY<AC.STE.OUR.REFERENCE> = Y.AC.ID
+    YSTMT.ENTRY<AC.STE.CURRENCY.MARKET> = YCCY.MKT
+    YSTMT.ENTRY<AC.STE.TRANS.REFERENCE> = YASE.ID
+    YSTMT.ENTRY<AC.STE.SYSTEM.ID> = Y.SYS.ID
+    YSTMT.ENTRY<AC.STE.BOOKING.DATE> = TODAY
+
+    RETURN
+*********************************************************************
+READ.TAX.DETAILS:
+*--------------
+    YTAX.REC = ''
+    CALL F.READ(FN.TAX,SUSP.TAX.KEY,YTAX.REC,F.TAX,TX.ERR)
+    IF TX.ERR THEN
+        TEXT = "ERROR IN SELECTING RECORDS FROM FN.TAX"
+        GOTO FATAL.ERROR
+    END
+    TAX.CR = YTAX.REC<EB.TAX.TR.CODE.CR>
+    TAX.DR = YTAX.REC<EB.TAX.TR.CODE.DR>
+
+    RETURN
+
+****************************************************************************
+SETTLE.SUSP.CATEGORIES:
+*======================
+*
+* Build up array of category entries for charge, credit, credit2,
+* debit, debit2 categories to be settled
+*
+* Suspense Charge categories
+*
+*
+*** Multi-Market. Charges market
+*
+    ENTRY.TABLE = ""
+*
+    YTYPE.MKT = YCHARGE.MKT
+    PASS.CURRENCY = Y.AC.REC<AC.CURRENCY>
+    IF Y.AC.REC<AC.CON.CHARGE.ACCR> THEN
+        YKEY.CON = Y.AC.REC<AC.CON.CHARGE.ACCR>
+        PASS.CURRENCY = Y.AC.REC<AC.CHARGE.CCY>
+        YTYPE.MKT = Y.AC.REC<AC.CHARGE.MKT>
+    END ELSE
+        YKEY.CON = R.EB.CONTRACT.BALANCES<ECB.CONSOL.KEY>
+    END
+    YKEY.PREV = YKEY.CON
+    PASS.CURRENCY.PREV = PASS.CURRENCY
+    YTYPE.MKT.PREV = YTYPE.MKT
+    YASS.CATEG.NO = AC.SUS.CHARGE.CATEG
+    YASS.TAX.NO = AC.SUS.CHARGE.TAX.AMT
+    YASS.CHG.NAME = AC.SUS.CHARGE.KEY
+    YASS.AMOUNT.NO = AC.SUS.AMOUNT.CHARGE
+    YAC.CATEG.NO = AC.ACCR.CHG.CATEG
+    YAC.AMOUNT.NO = AC.ACCR.CHG.SUSP
+    GOSUB PROCESS.SUSP.CATEGORIES
+*
+* Suspense Credit categories
+*
+*** Multi-Market. Interest market
+*
+    YTYPE.MKT = YINT.MKT
+    PASS.CURRENCY = Y.AC.REC<AC.CURRENCY>
+*
+    IF Y.AC.REC<AC.CON.INTEREST.ACCR> THEN
+        YKEY.CON = Y.AC.REC<AC.CON.INTEREST.ACCR>
+        PASS.CURRENCY = Y.AC.REC<AC.INTEREST.CCY>
+        YTYPE.MKT = Y.AC.REC<AC.INTEREST.MKT>
+    END ELSE
+        YKEY.CON = R.EB.CONTRACT.BALANCES<ECB.CONSOL.KEY>
+    END
+    YKEY.CON.CUR = YKEY.CON
+
+
+    YASS.CATEG.NO = AC.SUS.CREDIT.CATEG
+    YASS.AMOUNT.NO = AC.SUS.AMOUNT.CREDIT
+    YASS.TAX.NO = AC.SUS.CR.TAX.AMT
+    YAC.CATEG.NO = AC.ACCR.CR.CATEG
+    YAC.AMOUNT.NO = AC.ACCR.CR.SUSP
+    GOSUB PROCESS.SUSP.CATEGORIES
+*
+* Suspense Credit2 categories
+*
+    YASS.CATEG.NO = AC.SUS.CREDIT2.CATEG
+    YASS.TAX.NO = AC.SUS.CR2.TAX.AMT
+    YASS.AMOUNT.NO = AC.SUS.AMOUNT.CREDIT2
+    YAC.CATEG.NO = AC.ACCR.CR2.CATEG
+    YAC.AMOUNT.NO = AC.ACCR.CR2.SUSP
+    GOSUB PROCESS.SUSP.CATEGORIES
+*
+* Suspense Debit categories
+*
+    YASS.CATEG.NO = AC.SUS.DEBIT.CATEG
+    YASS.AMOUNT.NO = AC.SUS.AMOUNT.DEBIT
+    YASS.CHG.NAME = AC.SUS.DR.CHARGE.KEY
+    YASS.TAX.NO = AC.SUS.DR.TAX.AMT
+    YAC.CATEG.NO = AC.ACCR.DR.CATEG
+    YAC.AMOUNT.NO = AC.ACCR.DR.SUSP
+    GOSUB PROCESS.SUSP.CATEGORIES
+*
+* Suspense Debit2 categories
+*
+    YASS.CATEG.NO = AC.SUS.DEBIT2.CATEG
+    YASS.AMOUNT.NO = AC.SUS.AMOUNT.DEBIT2
+    YASS.TAX.NO = AC.SUS.DR2.TAX.AMT
+    YAC.CATEG.NO = AC.ACCR.DR2.CATEG
+    YAC.AMOUNT.NO = AC.ACCR.DR2.SUSP
+    GOSUB PROCESS.SUSP.CATEGORIES
+    YKEY.CON = YKEY.CON.CUR
+
+
+    RETURN
+*
+
+******************************************************************
+*
+PROCESS.SUSP.CATEGORIES:
+*=======================
+*
+* Raise categ.entries and accumulate amounts
+*
+    YV = 1
+    LOOP
+        YT.CATEG = Y.ASS.REC<YASS.CATEG.NO,YV>
+    UNTIL YT.CATEG = ""
+*
+*
+        YT.AMOUNT = Y.ASS.REC<YASS.AMOUNT.NO,YV>
+        CATEG.POS = 0
+        Y.POS = DCOUNT(Y.AC.REC<YAC.CATEG.NO>,VM)
+*
+* Amount gets subtracted according to the ascending order of multi value set
+*
+        FOR YLOC = 1 TO Y.POS
+            IF YT.CATEG EQ Y.AC.REC<YAC.CATEG.NO,YLOC> THEN
+                IF Y.AC.REC<YAC.AMOUNT.NO,YLOC> < 0 THEN
+                    YT.AMOUNT = YT.AMOUNT * (-1)
+                END
+*
+                IF Y.AC.REC<YAC.AMOUNT.NO,YLOC> THEN
+                    IF NOT(CATEG.POS) THEN
+                        Y.AC.REC<YAC.AMOUNT.NO,YLOC> = Y.AC.REC<YAC.AMOUNT.NO,YLOC> - YT.AMOUNT
+                    END ELSE
+                        Y.AC.REC<YAC.AMOUNT.NO,CATEG.POS> = Y.AC.REC<YAC.AMOUNT.NO,CATEG.POS> * (-1)
+                        Y.AC.REC<YAC.AMOUNT.NO,YLOC> = Y.AC.REC<YAC.AMOUNT.NO,YLOC> - Y.AC.REC<YAC.AMOUNT.NO,CATEG.POS>
+                        Y.AC.REC<YAC.AMOUNT.NO,CATEG.POS> = 0
+                    END
+                    CATEG.POS = YLOC
+                END
+            END
+        NEXT YLOC
+*
+*** Multi-Market
+*
+        YT.TYPE = YT.CATEG:"SP"
+*
+* YT.TYPE is the type used for updating consol.files
+        GOSUB ACCUM.CATEG.ENTRIES
+
+
+* Process Settlement of Suspended tax.
+        GOSUB PROCESS.TAX.SETTLE
+        YV += 1
+    REPEAT
+*
+    RETURN
+*
+* EN_10000701 S
+*------------------------------------------------------------------------
+PROCESS.TAX.SETTLE:
+*------------------
+*
+    YASE.ID = '' ; ENTRY.TAX.AMT = 0 ; SUSP.TAX.KEY = ''
+    SUSP.SET.INT = 0 ; SUSP.SET.TAX = 0 ; SUSP.SET.CHG = 0
+    YTOT.TXN.AMT = YT.AMOUNT  ;* Settled Charge/Interest amount
+    YTOT.TAX.AMT = Y.ASS.REC<YASS.TAX.NO,YV>
+    IF NOT(YTOT.TXN.AMT) THEN YTOT.TXN.AMT = 0
+    IF NOT(YTOT.TAX.AMT) THEN YTOT.TAX.AMT = 0
+    YSUSP.REC = '' ; SUSP.TAX.BASE.AMT = ''
+
+    ASE.LIST     = dasAcctSuspEntriesIdLike
+    THE.ARGS     = Y.AC.ID : '...'
+    TABLE.SUFFIX = ''
+    CALL DAS('ACCT.SUSP.ENTRIES',ASE.LIST,THE.ARGS,TABLE.SUFFIX)
+
+    IF ASE.LIST THEN
+        LOOP
+            REMOVE YASE.ID FROM ASE.LIST SETTING AS.POS
+            IF YASE.ID THEN
+                CALL F.READ(FN.ACCT.SUSP.ENTRIES,YASE.ID,YSUSP.REC,F.ACCT.SUSP.ENTRIES,SET.ERR)
+                IF SET.ERR THEN
+                    YSUSP.REC = ''
+                    TEXT = "ERROR IN SELECTING RECORDS FROM FN.TAX.SUSP.ENTRIES"
+                    GOTO FATAL.ERROR
+                END
+*
+                INT.CHG = ''
+                BEGIN CASE
+                CASE YASS.CATEG.NO = AC.SUS.CREDIT.CATEG
+                    YSUSP.CATEGORY = ASE.CR.CATEGORY
+                    INT.CHG = 'I' ; Y.SYS.ID = 'IC2'
+                    YCCY.MKT = YINT.MKT ; YTYPE = 'CR'
+                CASE YASS.CATEG.NO = AC.SUS.CREDIT2.CATEG
+                    YSUSP.CATEGORY = ASE.CR2.CATEGORY
+                    INT.CHG = 'I' ; YTYPE = 'CR2'
+                    YCCY.MKT = YINT.MKT ; Y.SYS.ID = 'IC3'
+                CASE YASS.CATEG.NO = AC.SUS.DEBIT.CATEG
+                    YSUSP.CATEGORY = ASE.DR.CATEGORY
+                    INT.CHG = 'I' ; YTYPE = 'DR'
+                    YCCY.MKT = YINT.MKT ; Y.SYS.ID = 'IC4'
+                CASE YASS.CATEG.NO = AC.SUS.DEBIT2.CATEG
+                    YSUSP.CATEGORY = ASE.DR2.CATEGORY
+                    INT.CHG = 'I' ; YTYPE = 'DR2'
+                    YCCY.MKT = YINT.MKT ; Y.SYS.ID = 'IC5'
+                CASE YASS.CATEG.NO = AC.SUS.CHARGE.CATEG
+                    YSUSP.CATEGORY = ASE.CH.CATEGORY
+                    INT.CHG = 'C' ; Y.SYS.ID = 'IC1'
+                    YCCY.MKT = YCHARGE.MKT ; YTYPE = 'CH'
+                    Y.SYS.ID = 'IC5'
+                END CASE
+* Check in next suspense file if the category is not suspended
+* on the currenct processing capitalisation.
+                IF YSUSP.REC<YSUSP.CATEGORY> = '' THEN GOTO NEXT.ACCT.SUSP
+            END
+        UNTIL YTOT.TXN.AMT LE 0 AND YTOT.TAX.AMT LE 0
+            LOCATE Y.ASS.REC<YASS.CATEG.NO,YV> IN YSUSP.REC<YSUSP.CATEGORY,1> SETTING MV.POS ELSE GOTO NEXT.ACCT.SUSP
+            IF INT.CHG = 'I' THEN
+                BEGIN CASE
+                CASE YSUSP.CATEGORY = ASE.DR.CATEGORY
+                    DR.CH = 0
+* Check whether it is a charge.
+                    IF Y.ASS.REC<YASS.CHG.NAME,YV> THEN
+                        DR.CH = 1
+                        LOCATE Y.ASS.REC<YASS.CHG.NAME,YV> IN YSUSP.REC<ASE.DR.CHARGE.NAME,1> SETTING DR.CH.POS ELSE DR.CH.POS = 0
+                    END ELSE
+                        DR.CH = 0
+                    END
+* Allow processing only when interest is settled or Valid charge
+* gets settled.
+*
+                    IF NOT(DR.CH) OR (DR.CH AND DR.CH.POS) THEN
+                        SUSP.SET.INT = SUM(YSUSP.REC<YSUSP.CATEGORY+8,MV.POS>)
+                        SUSP.SET.TAX = SUM(YSUSP.REC<YSUSP.CATEGORY+9,MV.POS>)
+                        SUSP.TAX.AMT = YSUSP.REC<YSUSP.CATEGORY+4,MV.POS>
+                        SUSP.TAX.AMT = SUSP.TAX.AMT - SUSP.SET.TAX
+                        SUSP.TAX.KEY = YSUSP.REC<YSUSP.CATEGORY+3,MV.POS>
+                        SUSP.TAX.BASE.AMT = YSUSP.REC<YSUSP.CATEGORY+1,MV.POS>
+                        SUSP.TAX.BASE.AMT = SUSP.TAX.BASE.AMT - SUSP.SET.INT
+                        TAX.INT.ACCT = YSUSP.REC<YSUSP.CATEGORY+6,MV.POS>
+                        TAX.SUSP.ACCT = YSUSP.REC<YSUSP.CATEGORY+5,MV.POS>
+                    END
+                CASE OTHERWISE
+                    SUSP.TAX.BASE.AMT = YSUSP.REC<YSUSP.CATEGORY+1,MV.POS>
+                    SUSP.SET.INT = SUM(YSUSP.REC<YSUSP.CATEGORY+7,MV.POS>)
+                    SUSP.SET.TAX = SUM(YSUSP.REC<YSUSP.CATEGORY+8,MV.POS>)
+                    SUSP.TAX.BASE.AMT = SUSP.TAX.BASE.AMT - SUSP.SET.INT
+                    SUSP.TAX.KEY = YSUSP.REC<YSUSP.CATEGORY+2,MV.POS>
+                    SUSP.TAX.AMT = YSUSP.REC<YSUSP.CATEGORY+3,MV.POS>
+                    SUSP.TAX.AMT = SUSP.TAX.AMT - SUSP.SET.TAX
+                    TAX.SUSP.ACCT = YSUSP.REC<YSUSP.CATEGORY+4,MV.POS>
+                    TAX.INT.ACCT = YSUSP.REC<YSUSP.CATEGORY+5,MV.POS>
+                END CASE
+            END ELSE
+                LOCATE Y.ASS.REC<YASS.CHG.NAME,YV> IN YSUSP.REC<ASE.CH.NAME,1> SETTING CH.POS ELSE CH.POS = 0
+                IF CH.POS THEN
+                    SUSP.SET.CHG = SUM(YSUSP.REC<ASE.CH.SET.CHG,CH.POS>)
+                    SUSP.SET.TAX = SUM(YSUSP.REC<ASE.CH.SET.TAX,CH.POS>)
+                    SUSP.TAX.AMT = YSUSP.REC<ASE.CH.TAX.AMT,CH.POS>
+                    SUSP.TAX.AMT = SUSP.TAX.AMT - SUSP.SET.TAX
+                    SUSP.TAX.KEY = YSUSP.REC<ASE.CH.TAX.KEY,CH.POS>
+                    SUSP.TAX.BASE.AMT = YSUSP.REC<ASE.CH.AMT,CH.POS>
+                    SUSP.TAX.BASE.AMT = SUSP.TAX.BASE.AMT - SUSP.SET.CHG
+                    TAX.INT.ACCT = YSUSP.REC<ASE.CH.TX.ORG.CAT,CH.POS>
+                    TAX.SUSP.ACCT = YSUSP.REC<ASE.CH.TX.SUS.CAT,CH.POS>
+                END
+            END
+            TAX.KEY = SUSP.TAX.KEY
+
+            IF SUSP.TAX.KEY THEN
+                GOSUB RAISE.TAX.ENTRIES
+            END
+            YID.ASE = YASE.ID
+            TAX.AMT = ENTRY.TAX.AMT
+            CHG.KEY = Y.ASS.REC<YASS.CHG.NAME,YV>
+            TAX.CATEG = YT.CATEG
+            MODE = "SETTLE"
+* Check total Interest/Charge amount.
+            IF YTOT.TXN.AMT < SUSP.TAX.BASE.AMT THEN
+                TXN.AMT = YTOT.TXN.AMT ; YTOT.TXN.AMT = 0
+            END ELSE
+                TXN.AMT = SUSP.TAX.BASE.AMT ; YTOT.TXN.AMT -= SUSP.TAX.BASE.AMT
+            END
+            CALL UPDATE.ACCT.SUSP.ENTRIES(YID.ASE,YTYPE,CHG.KEY,TXN.AMT,TAX.KEY,TAX.CATEG,TAX.AMT,'','',MODE)
+NEXT.ACCT.SUSP:
+        REPEAT
+    END
+    RETURN
+*
+*------------------
+RAISE.TAX.ENTRIES:
+*------------------
+    TAX.AT.SETTLE = 0
+    CALC.TAX.AMT = 0
+* Call CALCULATE.CHARGE when only TAX.KEY is present in the live file.
+    IF NOT(SUSP.TAX.AMT) THEN
+        TA.DATA = ''
+        TAX.AT.SETTLE = 1 ; YCUST = Y.AC.REC<AC.CUSTOMER>
+        YAMT = SUSP.TAX.BASE.AMT ; YCCY = Y.AC.REC<AC.CURRENCY>
+        TA.DATA<1,1> = FIELD(SUSP.TAX.KEY,'.',1):'.':TODAY  ;* Latest Tax key
+        TA.DATA<2,1> = 'TAX'
+        CALL CALCULATE.CHARGE(YCUST,YAMT,YCCY,'','','','',TA.DATA,'','','')
+        CALC.TAX.AMT = TA.DATA<4,1> ; SUSP.TAX.KEY = TA.DATA<1,1>
+        TAX.KEY = SUSP.TAX.KEY:'*':CALC.TAX.AMT   ;* Pass tax amount
+        IF Y.AC.REC<AC.CURRENCY> NE LCCY THEN
+            CALC.TAX.AMT = TA.DATA<5,1>
+        END
+        TAX.INT.ACCT = TA.DATA<3,1>
+* Take the Net tax amt.
+        SUSP.TAX.AMT = CALC.TAX.AMT - SUSP.SET.TAX
+    END
+    IF YTOT.TAX.AMT THEN
+        IF YTOT.TAX.AMT < SUSP.TAX.AMT THEN
+            ENTRY.TAX.AMT = YTOT.TAX.AMT ; YTOT.TAX.AMT = 0
+        END ELSE
+            ENTRY.TAX.AMT = SUSP.TAX.AMT ; YTOT.TAX.AMT -= SUSP.TAX.AMT
+        END
+
+        IF Y.AC.REC<AC.CURRENCY> EQ LCCY THEN
+            FCY.AMOUNT = '' ; LCY.AMOUNT = ENTRY.TAX.AMT
+        END ELSE
+            FCY.AMOUNT = ENTRY.TAX.AMT ; LCY.AMOUNT = ''
+            YFCCY = Y.AC.REC<AC.CURRENCY>
+            CALL MIDDLE.RATE.CONV.CHECK(FCY.AMOUNT,YFCCY,EXCH.RATE,'1',LCY.AMOUNT,'','')
+            CALL EB.ROUND.AMOUNT(LCCY,LCY.AMOUNT,"","")
+        END
+        GOSUB READ.TAX.DETAILS
+*
+* Raise ACCT entries for DR entry *
+        GOSUB BUILD.ENTRY.DR.REMAIN
+* Raise ACCT entries for CR entry *
+        GOSUB BUILD.ENTRY.CR.REMAIN
+* Raise Entries *
+
+
+    END
+    RETURN
+*******************************************************************
+ACCUM.CATEG.ENTRIES:
+*===================
+*
+    YENTRY = ""
+    YENTRY<AC.CAT.COMPANY.CODE> = ID.COMPANY
+    IF YT.AMOUNT < 0 THEN
+        YENTRY<AC.CAT.TRANSACTION.CODE> = "379"
+    END ELSE
+        YENTRY<AC.CAT.TRANSACTION.CODE> = "378"
+    END
+*
+    YENTRY<AC.CAT.PL.CATEGORY> = YT.CATEG
+    YENTRY<AC.CAT.CUSTOMER.ID> = Y.AC.REC<AC.CUSTOMER>
+    YENTRY<AC.CAT.ACCOUNT.OFFICER> = Y.AC.REC<AC.ACCOUNT.OFFICER>
+    YENTRY<AC.CAT.PRODUCT.CATEGORY> = Y.AC.REC<AC.CATEGORY>
+*
+    IF PASS.CURRENCY <> LCCY THEN
+        YENTRY<AC.CAT.CURRENCY> = PASS.CURRENCY
+        YENTRY<AC.CAT.AMOUNT.FCY> = YT.AMOUNT
+        YENTRY<AC.CAT.POSITION.TYPE> = Y.AC.REC<AC.POSITION.TYPE>
+*
+*** Multi-Market. Pass market for fcy entries
+*
+        YENTRY<AC.CAT.CURRENCY.MARKET> = YTYPE.MKT
+*
+        YFAMT = YT.AMOUNT
+        YFCY = YENTRY<AC.CAT.CURRENCY>
+        YRATE = ""
+*
+*** Multi-Market. Pass relevant market to conversion routine
+*
+        YMARKET = YTYPE.MKT
+*
+        YLAMT = ""
+        YDIF.AMT = ""
+        YDIF.PCT = ""
+        CALL MIDDLE.RATE.CONV.CHECK(YFAMT,YFCY,YRATE,YMARKET,YLAMT,YDIF.AMT,YDIF.PCT)
+*
+        YENTRY<AC.CAT.AMOUNT.LCY> = YLAMT
+        YENTRY<AC.CAT.EXCHANGE.RATE> = YRATE
+
+*
+    END ELSE
+        YENTRY<AC.CAT.AMOUNT.LCY> = YT.AMOUNT
+        YFAMT = YT.AMOUNT
+        YLAMT = ""
+*
+        YRATE = ""
+*
+* variables YLAMT & YFAMT will also be used in TYPEwise accumulation later
+*
+    END
+*
+    YENTRY<AC.CAT.OUR.REFERENCE> = Y.AC.ID
+    YENTRY<AC.CAT.TRANS.REFERENCE> = Y.AC.ID
+    YENTRY<AC.CAT.SYSTEM.ID> = "ICSP"
+    YENTRY<AC.CAT.BOOKING.DATE> = TODAY
+*
+    ENTRY.TABLE<-1> = LOWER(YENTRY)
+
+*     ---------------------------------------------------     *
+***   Build special entry to move the amount to SP bucket   ***
+*     ---------------------------------------------------     *
+
+    YENTRY<AC.STE.PL.CATEGORY> = ''
+    YENTRY<AC.STE.TRANSACTION.CODE> = ''
+    YENTRY<AC.STE.SYSTEM.ID> = 'AC'
+    YENTRY<AC.STE.CONSOL.KEY> = YKEY.CON
+
+    YENTRY<AC.STE.CRF.TXN.CODE> = "SSS"
+
+    YENTRY<AC.STE.CRF.TYPE> = YT.TYPE
+    IF PASS.CURRENCY NE LCCY THEN
+        YENTRY<AC.STE.AMOUNT.FCY> = YT.AMOUNT * -1
+        YENTRY<AC.STE.AMOUNT.LCY> = YLAMT * -1
+    END ELSE
+        YENTRY<AC.STE.AMOUNT.LCY> = YT.AMOUNT * -1
+    END
+    ENTRY.TABLE<-1> = LOWER(YENTRY)
+
+    RETURN
+*
+*------------------------------------------------------------------------
+*
+FIND.MKTS:
+*========
+*
+*** Multi-Market
+*** Find ccy market for interest and for charges
+*
+    YCHARGE.MKT = '' ; YINT.MKT = '' ; CCY.MKTS = ''
+    APP.ID = 'AC' ; CALL.TYPE = 4 ; CCY.MKTS = ''
+    MVMT.ID = 'INTEREST' ; RETURN.CODE = '' ; ERROR.MESSAGE = ''
+    DEFAULT.MKT = Y.AC.REC<AC.CURRENCY.MARKET>
+    CALL FIND.CCY.MKT(APP.ID,CALL.TYPE,MVMT.ID,CCY.MKTS,DEFAULT.MKT,RETURN.CODE,ERROR.MESSAGE)
+    IF RETURN.CODE THEN
+        E = ERROR.MESSAGE
+        GOTO FATAL.ERROR
+    END
+    YINT.MKT = CCY.MKTS
+*
+    CCY.MKTS = '' ; MVMT.ID = 'COMM.CHRG'
+    CALL FIND.CCY.MKT(APP.ID,CALL.TYPE,MVMT.ID,CCY.MKTS,DEFAULT.MKT,RETURN.CODE,ERROR.MESSAGE)
+    IF RETURN.CODE THEN
+        E = ERROR.MESSAGE
+        GOTO FATAL.ERROR
+    END
+    YCHARGE.MKT = CCY.MKTS
+*
+    RETURN
+*
+*------------------------------------------------------------------------
+*
+WRITE.ACCOUNT:
+*=============
+*
+    CALL F.WRITE(FN.ACCOUNT,Y.AC.ID,Y.AC.REC)
+    RETURN
+*
+*------------------------------------------------------------------------
+*
+FATAL.ERROR:
+*===========
+    TEXT = E
+    CALL FATAL.ERROR("IC.ACCT.SUSP")
+*
+*------------------------------------------------------------------------
+END

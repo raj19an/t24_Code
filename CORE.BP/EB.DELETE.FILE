@@ -1,0 +1,511 @@
+*
+*-----------------------------------------------------------------------------
+* <Rating>3842</Rating>
+*-----------------------------------------------------------------------------
+    PROGRAM EB.DELETE.FILE
+*
+*************************************************************************
+*
+* Routine to delete files in the main data account. The data account
+* pathname is taken from the SYSTEM record in the F.SPF file. If the
+* current account is not the main data account, then the file will be
+* created locally, copied to the main data account and the local file
+* deleted.
+*
+*
+*************************************************************************
+*
+*
+*
+*   MODIFICATIONS
+*   -------------
+*
+* 22/09/09 - EN_10004355
+*            Replace Globus.BP with T24.BP in T24 Server Code
+*
+* 25/11/2009- BG_100025913
+*             Soft code the folder named T24.BP
+*
+*------------------------------------------------------------------------
+*
+    EQUATE RDBMS.MAX.TABLENAME TO 29
+
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.SPF
+    $INSERT I_F.FILE.CONTROL
+    $INSERT I_F.COMPANY
+    $INSERT I_F.PGM.FILE
+    $INSERT I_F.COMPANY.CHECK
+*
+*------------------------------------------------------------------------
+*
+    FILE.TO.CREATE = CHANGE(TRIM(SENTENCE())," ",@AM)
+    DEL FILE.TO.CREATE<1>     ;* Delete program name
+    IF INDEX(FILE.TO.CREATE<1>,"-v",1) THEN DEL FILE.TO.CREATE<1> ; verbose = 1 ELSE verbose = 0
+    coCode = FILE.TO.CREATE<2>          ;* Pick up optional company mnemonic
+    FILE.TO.CREATE = FILE.TO.CREATE<1>  ;* Only want file name now
+    ERROR.MSG = ""
+
+    useCompanySchema = 0 ;    ;* Use the Company name for RDBMS Schema names
+    checkXSDSchema = 0 ;      ;* Check for XSD Schemas for RDBMS file creation
+
+    GOSUB INITIALISATION
+    GOSUB CHECK.FILE.CONTROL
+    GOSUB DETERMINE.PRODUCT.DIRECTORY
+
+    OPEN 'F.LOCKING' TO F.LOCKING.FILE ELSE
+        ERROR.MSG = "Unable to open 'F.LOCKING'"
+        GOTO PROGRAM.ERROR
+    END
+
+    READU dummy FROM F.LOCKING.FILE ,'CREATING.FILE' ELSE NULL        ;* Take lock while creating file
+
+    GOSUB DELETE.FILES
+
+    RELEASE F.LOCKING.FILE,'CREATING.FILE'        ;* Release lock for file creation
+
+    CLOSE F.LOCKING.FILE
+
+    RETURN
+*
+*------------------------------------------------------------------------
+*
+INITIALISATION:
+
+* Miscallenous indicator to preserve stub file rather than delete
+
+    DB.SCHEMA.NAME = ""
+    DIM R.FILE.CONTROL(10)
+    SCRN.FULL.PROMPT = @(0,0) ;* Turn off screen full prompt
+    ERROR.MSG = ''  ;*   Null error msg
+    ARCHIVE = 0 ; HELPTEXT = 0
+    useCompanySchema = 0
+    fnCompanyCheck = 'F.COMPANY.CHECK'
+    fvCompanyCheck = ''
+    CompanyCheckRec = ''
+    HUSH ON
+    CALL OVERLAY.EX
+    HUSH OFF
+    CALL OPF(fnCompanyCheck,fvCompanyCheck)
+    CALL F.READ(fnCompanyCheck,'MASTER',CompanyCheckRec,fvCompanyCheck,'')
+    MasterCoCode = CompanyCheckRec<EB.COC.COMPANY.CODE>
+    fnLocking = 'F.LOCKING'
+    fvLocking = ''
+    CALL OPF(fnLocking,fvLocking)
+    CALL F.READ(fnLocking,'COMPANY.SCHEMA',recLocking,fvLocking,'')
+    IF recLocking THEN
+        LOCATE coCode IN recLocking<1> SETTING POS THEN
+            useCompanySchema = 1
+        END
+    END
+    CALL LOAD.COMPANY(coCode)
+* IF R.COMPANY(EB.COM.COMPANY.SCHEMA) EQ 'YES' THEN
+* useCompanySchema = 1
+*   END
+    fnSpf= 'F.SPF'
+    fvSpf = ''
+    CALL OPF(fnSpf,fvSpf)
+    STATUS rSpfStatus FROM fvSpf ELSE rSpfStatus = ''
+    DB.TYPE = rSpfStatus<21>
+    OPEN 'DICT',fnSpf TO fvSpfDict THEN
+        STATUS rSpfStatus FROM fvSpfDict ELSE rSpfStatus = ''
+        DICT.DB.TYPE = rSpfStatus<21>
+        CLOSE fvSpfDict
+    END ELSE
+        DICT.DB.TYPE = DB.TYPE          ;* Default to data type
+    END
+
+    preserveOption = ""
+    IF GETENV("RDBMS_PRESERVE_STUBS",preserveOption) ELSE preserveOption = ""
+    IF preserveOption NE "" THEN
+        IF verbose THEN CRT " PRESERVE_STUBS configured"
+    END
+
+* Miscallenous remote file indicators
+
+    remoteHostOption = ""
+    IF GETENV("RDBMS_REMOTE_HOSTNAME",remoteHostOption) ELSE remoteHostOption = ""
+    IF remoteHostOption NE "" THEN
+        IF verbose THEN CRT " REMOTE_HOSTNAME configured to " : remoteHostOption
+    END
+
+    remoteAccountOption = ""
+    IF GETENV("RDBMS_REMOTE_ACCOUNT",remoteAccountOption) ELSE remoteAccountOption = ""
+    IF remoteAccountOption NE "" THEN
+        IF verbose THEN CRT " REMOTE_ACCOUNT configured to " : remoteAccountOption
+    END
+
+    remoteStubsOnly = ""
+    IF GETENV("RDBMS_REMOTE_STUBSONLY",remoteStubsOnly) ELSE remoteStubsOnly = ""
+    IF remoteStubsOnly NE "" THEN
+        IF verbose THEN CRT " STUBSONLY configured"
+    END
+
+    DIM R.FILE.CONTROL(10)
+    SCRN.FULL.PROMPT = @(0,0) ;* Turn off screen full prompt
+    ERROR.MSG = ''  ;*   Null error msg
+    ARCHIVE = 0 ; HELPTEXT = 0
+
+*
+* Strip out fields 2, 3 and 4 of FILE.TO.CREATE
+* as these could be the pathname, type and modulo for an archive file
+*
+    ARC.PATHNAME = FILE.TO.CREATE<2>
+    ARC.TYPE = FILE.TO.CREATE<3>
+    ARC.MODULO = FILE.TO.CREATE<4>
+
+    FILE.TO.CREATE = FILE.TO.CREATE<1>
+*
+    OPEN 'VOC' TO F.VOC ELSE
+        ERROR.MSG = 'Unable to open VOC '
+        GOTO PROGRAM.ERROR
+    END
+
+    READ invalidTableNames FROM F.VOC,"INVALIDTABLENAMES" ELSE invalidTableNames = ""
+    invalidTableNames<-1> = "SYNONYM"   ;* Append known reserved words
+
+    READ vocRecord FROM F.VOC,'F.SPF' ELSE vocRecord = ""
+
+    IF vocRecord<1>[1,1] NE "F" THEN
+        vocTableIdentifier = vocRecord<1>         ;* Using STUB or TABLE voc identifiers not F pointers
+        createTableEntry = 1  ;* Flag to create table entries in voc from stub files
+        useRealFiles = 0      ;* Not using real files or stub files but table entries
+        vocDataField = vocRecord<4>     ;* Pick up data field from F pointer
+    END ELSE
+        vocTableIdentifier = ""         ;* Not using STUB or TABLE voc identifiers but F pointers
+        useRealFiles = 1
+        vocDataField = vocRecord<2>     ;* Pick up data field from F pointer
+        createTableEntry = 0  ;* Flag NOT to skip table entries in voc from stub files
+    END
+
+    IF INDEX(vocDataField,"F_SPF",1) THEN
+        useVocName = 1        ;* Flag to use Voc Name for Path and Table naming whereever possible
+    END ELSE
+        useVocName = 0        ;* Default to use eld naming convention
+    END
+
+*
+* Attempt to determine if using Company Schema
+* and Real or Stub files from FBNK.ACCOUNT
+*
+
+    useVocName = 1  ;* Using voc id as basis for table names
+
+* Open Schema file
+
+    OPEN 'F.SCHEMA' TO F.SCHEMA.FILE THEN
+
+        checkXSDSchema = 1    ;* Schema file exists so check for schemas
+
+    END ELSE
+
+        checkXSDSchema = 0
+
+    END
+
+* Open F.SPF and read SYSTEM record
+
+* Open F.PGM.FILE for file type check
+
+    OPEN 'F.PGM.FILE' TO F.PGM.FILE ELSE
+        ERROR.MSG = "Unable to open 'F.PGM.FILE'"
+        GOTO PROGRAM.ERROR
+    END
+
+*
+* Open dictionary path specified in F.SPF, SYSTEM to determine dictionary path
+*
+    DICTIONARY.DIRECTORY = TRIM(R.SPF.SYSTEM<SPF.DICT.ACC.NAME>)
+
+    OPEN DICTIONARY.DIRECTORY TO DICTIONARY.DIRECTORY.FILE ELSE
+        ERROR.MSG = "Unable to open dictionary directory path ":DICTIONARY.DIRECTORY
+        GOTO PROGRAM.ERROR
+    END
+
+*
+* Check whether the file is a special file.  If it is, it will be created in the top level directory (e.g. BNK).
+* For special files, allow name to be F., as this is how it is currently done in PERFORM.GLOBUS.RELEASE.
+* However, if the file is created through DELETE.FILES, it must be without the F. prefix.
+*
+    SPECIAL.FILES = 'C.PROGS':@FM:'CPL.PROGS':@FM:'F.PROGS':@FM:'F.PGM.DATA.CONTROL':@FM:'F.RELEASE.DATA':@FM
+    SPECIAL.FILES := 'F.DL.DATA':@FM:'PGM.DATA.CONTROL':@FM:'RELEASE.DATA':@FM:'DL.DATA':@FM:'DL.BP':@FM:'DL.BP.O':@FM
+    SPECIAL.FILES := T24$BP:@FM:'PATCH.BP':@FM:'PATCH.BP.O':@FM:'DIM.TEMP'
+
+    SPECIAL = 0
+    LOCATE FILE.TO.CREATE IN SPECIAL.FILES<1> SETTING SPECIAL THEN
+
+        SPECIAL.FILE.NAME = FILE.TO.CREATE
+
+        IF FILE.TO.CREATE[1,2] = 'F.' THEN
+            FILE.NAME = FILE.TO.CREATE[3,99]      ;* Remove "F." prefix for reading of file.control file
+        END ELSE
+            FILE.NAME = FILE.TO.CREATE
+        END
+
+        PRODUCT.DIRECTORY = '..'
+
+    END ELSE
+
+        FILE.NAME = FILE.TO.CREATE      ;* Copied from argument - it could be changed.
+        SPECIAL = 0
+
+    END
+*
+* Determine if the file is a helptext file, create in xxxx.help
+
+*
+    IF FILE.TO.CREATE[1,8] = 'HELPTEXT' OR FILE.TO.CREATE = 'F.HELPTEXT' THEN HELPTEXT = 1
+*
+* Determine if the file is an archive file  the archive pathname or in xxx.arc
+*
+    IF FILE.TO.CREATE[4] = '$ARC' THEN ARCHIVE = 1
+*
+    RETURN
+*
+*------------------------------------------------------------------------
+*
+CHECK.FILE.CONTROL:
+*
+* Input to this routine is FILE.NAME
+* Output variables for data files are DELETE.NAME and DELETE.OPTIONS
+* Output variables for dictionary file is FILE.NAME
+*
+* The file name passed should reference a record on F.FILE.CONTROL.
+* If not, the file name be the file name used to create the file
+*
+    OPEN 'F.FILE.CONTROL' TO F.FILE.CONTROL.FILE ELSE
+        ERROR.MSG = "Uable to open 'F.FILE.CONTROL' "
+        GOTO PROGRAM.ERROR
+    END
+
+    RECORD.EXISTS = 1
+    MATREAD R.FILE.CONTROL FROM F.FILE.CONTROL.FILE,FILE.NAME ELSE RECORD.EXISTS = 0 ; MAT R.FILE.CONTROL = ''
+*
+    IF RECORD.EXISTS THEN
+        FILE.DESCRIPTION = R.FILE.CONTROL(EB.FILE.CONTROL.DESC)
+        PRODUCT = OCONV(R.FILE.CONTROL(EB.FILE.CONTROL.APPLICATION),'MCL')      ;* Lower case for directory name
+        IF R.FILE.CONTROL(EB.FILE.CONTROL.APPLICATION) = "" THEN
+            PRODUCT = 'zz'
+        END ELSE
+            IF (INDEX(R.COMPANY(EB.COM.APPLICATIONS),R.FILE.CONTROL(EB.FILE.CONTROL.APPLICATION),1)) = 0 THEN
+                IF R.COMPANY(EB.COM.CONSOLIDATION.MARK) # "R" THEN
+                    ERROR.MSG = 'APPLICATION NOT ON COMPANY FOR ':FILE.NAME
+                    GOTO PROGRAM.ERROR
+                END
+            END
+        END
+        FILE.CLASSIFICATION = R.FILE.CONTROL(EB.FILE.CONTROL.CLASS)
+
+        Y.FILE.NAME = FILE.NAME
+        $INSERT I_MNEMONIC.CALCULATION
+        IF NOT(CLASS.OK) THEN
+            ERROR.MSG = "Classification error from MNEMONIC.CALCULATION ":FILE.NAME
+            GOTO PROGRAM.ERROR
+        END
+
+*
+        IF C$MULTI.BOOK THEN
+            IF MNEMONIC AND MNEMONIC <> R.COMPANY(EB.COM.FINANCIAL.MNE) AND FILE.CLASSIFICATION <> 'FRP' THEN
+                GOTO PROGRAM.ABORT
+            END
+        END ELSE
+            IF MNEMONIC AND MNEMONIC # R.COMPANY(EB.COM.MNEMONIC) THEN
+                GOTO PROGRAM.ABORT      ;* Get out of here - no error
+            END
+        END
+*
+        DELETE.NAME = "F": MNEMONIC: ".": FILE.NAME
+*
+    END ELSE
+
+        FILE.DESCRIPTION = ''
+        PRODUCT = 'zz'        ;* Default directory when not a GLOBUS file.
+        IF FILE.NAME MATCHES T24$BP:VM:'PATCH.BP':VM:'PATCH.BP.O' THEN        ;* File control record does not exist (not copied over yet)
+            R.FILE.CONTROL(EB.FILE.CONTROL.TYPE) = 19
+            R.FILE.CONTROL(EB.FILE.CONTROL.MODULO) = ''
+        END ELSE
+            R.FILE.CONTROL(EB.FILE.CONTROL.TYPE) = 2        ;* Default type
+            R.FILE.CONTROL(EB.FILE.CONTROL.MODULO) = 13     ;* & Modulo. PIF GB9100055
+        END
+        DELETE.NAME = FILE.NAME         ;* The name that was passed
+        IF FILE.NAME[1,4]= "F":R.COMPANY(EB.COM.MNEMONIC) THEN
+            FILE.NAME = FILE.NAME[6,99] ;* Remove FXXX. for dictionary creation.
+        END ELSE
+* Extra check insert onsite to check for whethe F. passed or not 11-02-92
+            IF FILE.NAME[1,2]= "F." THEN
+                FILE.NAME = FILE.NAME[3,99]       ;* Remove F. prefix for dictionary creation
+            END ELSE
+                DELETE.NAME = "F": R.COMPANY(EB.COM.MNEMONIC):".":FILE.NAME
+            END
+        END
+    END
+*
+    IF SPECIAL THEN DELETE.NAME = SPECIAL.FILE.NAME
+*
+    DELETE.OPTIONS = R.FILE.CONTROL(EB.FILE.CONTROL.TYPE):" ":R.FILE.CONTROL(EB.FILE.CONTROL.MODULO)
+
+    CLOSE F.FILE.CONTROL.FILE ;* Close Control file
+*
+    RETURN
+*
+*************************************************************************
+*
+DELETE.FILES:
+*
+* Check the dictionary exist .. always F.FILE.NAME - delete if necessary
+*
+    IF SPECIAL THEN DICT.FILE.NAME = SPECIAL.FILE.NAME ELSE DICT.FILE.NAME = "F.": FILE.NAME        ;* Always F.aaaaaaaa
+*
+*
+* Now delete the file(s) live, hist & nau- Take care FT has file control
+* entries with $HIS in the ID - not in the suffix list.
+*
+    SUFFIX = ""     ;* Live file first
+    SUFFIX.LIST = TRIMF(R.FILE.CONTROL(EB.FILE.CONTROL.SUFFIXES))     ;* List of files to open
+    LIVE.NAME = DELETE.NAME   ;* Fmmm.XXXXX without $HIS/$NAU
+*
+    LOOP
+        DELETE.NAME = LIVE.NAME: SUFFIX ;* + $HIS or $NAU
+
+        OPEN '',DELETE.NAME TO F.DUM.FILE THEN
+CLOSE F.DUM.FILE
+	    IF verbose THEN CRT "Deleting data file ":DELETE.NAME
+            EXECUTE "DELETE-FILE DATA ":DELETE.NAME 
+            DELETE F.VOC, DELETE.NAME   ;* Remove voc entry - if present
+        END
+
+        SUFFIX = REMOVE(SUFFIX.LIST,D)
+
+    UNTIL SUFFIX = ""
+
+    REPEAT
+*
+    RETURN
+*
+*------------------------------------------------------------------------
+*
+DETERMINE.PRODUCT.DIRECTORY:
+*
+    PRODUCT.DIRECTORY = ""    ;* Final resting place
+
+    DOT.DIRECTORY = R.SPF.SYSTEM<SPF.DATA.ACC.NAME>
+    DOTS = COUNT(DOT.DIRECTORY,'.')
+    DOTS = INDEX(DOT.DIRECTORY,'.',DOTS)
+*
+    BEGIN CASE
+*
+    CASE SPECIAL
+*
+* Special files should be created in the top level directory, e.g. bnk
+* If a special file, reset FILE.NAME to the actual file name
+*
+        FILE.NAME = DELETE.NAME
+        PRODUCT.DIRECTORY = '..'
+*
+    CASE HELPTEXT
+
+* If file is a helptext file, create it in the helptext directory
+
+        PRODUCT.DIRECTORY = DOT.DIRECTORY[1,DOTS]:'help'
+
+    CASE ARCHIVE
+
+* If file is an archive file, create it in the specified archive
+* directory or in xx.arc if that is null
+
+        PRODUCT.DIRECTORY = ARC.PATHNAME
+        IF PRODUCT.DIRECTORY EQ "" THEN
+            PRODUCT.DIRECTORY = DOT.DIRECTORY[1,DOTS]:'arc'
+        END
+*
+* If the file is an archive file, get the type and modulo from the
+* live record (rather than from FILE.CONTROL), unless the required type
+* and modulo have been passed from the application
+*
+        IF ARC.TYPE EQ "" OR ARC.MODULO EQ "" THEN
+
+            LIVE.FILE = FILE.TO.CREATE[1,LEN(FILE.TO.CREATE)-4]
+
+            OPEN LIVE.FILE TO F.LIVE.FILE THEN
+
+                STATUS LIVE.STATUS FROM F.LIVE.FILE THEN
+
+                    IF ARC.TYPE EQ "" THEN
+                        ARC.TYPE = LIVE.STATUS<21>
+                    END
+
+                    IF ARC.MODULO EQ "" THEN
+                        ARC.MODULO = LIVE.STATUS<22>
+                    END
+
+                END
+                CLOSE F.LIVE.FILE
+            END
+        END
+        DELETE.OPTIONS = ARC.TYPE:' ':ARC.MODULO
+*
+    CASE OTHERWISE
+*
+* If the pathname was passed, use this
+*
+        PRODUCT.DIRECTORY = ARC.PATHNAME
+        IF PRODUCT.DIRECTORY EQ "" THEN
+
+            PRODUCT.ACCOUNT.LIST = R.SPF.SYSTEM<SPF.PRODUCT.ACCOUNT>
+
+            LOOP
+                PATH = REMOVE(PRODUCT.ACCOUNT.LIST,D)
+            UNTIL PATH EQ"" OR PRODUCT.DIRECTORY NE "" DO
+                UFD = OCONV(PATH[3],"MLC")        ;* Last bit eg /fx (in lower case)
+                IF UFD = "/":PRODUCT OR UFD = "\":PRODUCT THEN
+                    PRODUCT.DIRECTORY = PATH
+                END
+            REPEAT
+        END
+*
+        IF PRODUCT.DIRECTORY EQ "" THEN ;* Check if we require individual
+
+            READ R.VOC FROM F.VOC, "F.SPF" ELSE R.VOC = ""
+
+            IF R.VOC<2>[9] NE "/eb/F.SPF" THEN    ;* product directories
+                PRODUCT.DIRECTORY = R.SPF.SYSTEM<SPF.DATA.ACC.NAME>   ;* Put file in top level directory
+            END
+
+            IF PRODUCT.DIRECTORY EQ "" THEN       ;* Set up default
+                PRODUCT.DIRECTORY = R.SPF.SYSTEM<SPF.DATA.ACC.NAME>:"/":PRODUCT
+            END
+
+        END
+    END CASE
+*
+    OPEN PRODUCT.DIRECTORY TO F.PRODUCT.DIRECTORY ELSE
+
+        IF SPECIAL THEN
+            ERROR.MSG = "Unable to open product directory ":PRODUCT.DIRECTORY
+            GOTO PROGRAM.ERROR
+        END
+
+        EXECUTE "CREATE-FILE DATA ":PRODUCT.DIRECTORY:" TYPE=UD"  CAPTURING VIEW
+
+        OPEN PRODUCT.DIRECTORY TO F.PRODUCT.DIRECTORY ELSE
+            ERROR.MSG = "Unable to open product directory ":PRODUCT.DIRECTORY
+            GOTO PROGRAM.ERROR
+        END
+        CLOSE PRODUCT.DIRECTORY
+    END
+*
+    RETURN
+*
+*------------------------------------------------------------------------
+*
+PROGRAM.ERROR:
+*
+    GOTO PROGRAM.ABORT
+*
+*------------------------------------------------------------------------
+*
+PROGRAM.ABORT:
+    CRT "ERRMSG ":ERROR.MSG
+*
+    STOP

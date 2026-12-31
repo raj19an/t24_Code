@@ -1,0 +1,195 @@
+* Version 7 22/05/01  GLOBUS Release No. G12.0.00 29/06/01
+*-----------------------------------------------------------------------------
+* <Rating>110</Rating>
+*-----------------------------------------------------------------------------
+      SUBROUTINE CUSTOMER.AL.POS.SC(CUSTOMER.ID,ASSET.LIABILITY,TYPE,CURRENCY,BALANCE,UNPLEDGED,PLEDGED)
+*
+*     CUSTOMER ASSET/LIABILITY POSITION (SECURITIES)
+*     ==============================================
+*
+*     RepGen/Enquiry subroutine to return securities or portfolio/collat-
+*     eral details for customer position reporting.
+*
+*     IN
+*     --
+*     CUSTOMER ID     = customer id
+*     ASSET.LIABILITY = not used
+*     TYPE            = not used
+*     CURRENCY        = currency of figures requested
+*
+*     OUT
+*     ---
+*     BALANCE         = market value
+*     UNPLEDGED       = margin value if not collateral
+*     PLEDGED         = margin value if collateral
+*
+*--------------------------------------------------------------------------------
+*
+* 28/04/10 - defect 35149 / task 44702
+*            READ replaced with F.READ
+*--------------------------------------------------------------------------------
+$INSERT I_COMMON
+$INSERT I_EQUATE
+$INSERT I_COLLATERAL.COMMON
+$INSERT I_F.COLLATERAL
+$INSERT I_F.COMPANY
+$INSERT I_F.SC.POS.ASSET
+$INSERT I_F.SEC.ACC.MASTER
+*
+      EQUATE SC.VAL.POSITIONS.ID TO SEC.ACC.MASTER.ID, SECURITY.CURRENCY TO SECURITY.CCY
+*
+      IF COL$ID.COMPANY#ID.COMPANY THEN CALL COLLATERAL.COMMON
+*
+ 	  FN.SC.VAL.POSITIONS = 'F.SC.VAL.POSITIONS'	 
+      F.SC.VAL.POSITIONS=''
+      CALL OPF(FN.SC.VAL.POSITIONS,F.SC.VAL.POSITIONS)
+      
+      FN.SEC.ACC.MASTER = 'F.SEC.ACC.MASTER'
+      F.SEC.ACC.MASTER='' 
+      CALL OPF(FN.SEC.ACC.MASTER,F.SEC.ACC.MASTER)
+      
+      FN.SEC.ACC.CUST = 'F.SEC.ACC.CUST'
+      F.SEC.ACC.CUST='' 
+      CALL OPF(FN.SEC.ACC.CUST,F.SEC.ACC.CUST)
+      
+      FN.SC.POS.ASSET = 'F.SC.POS.ASSET'
+      F.SC.POS.ASSET='' 
+      CALL OPF(FN.SC.POS.ASSET,F.SC.POS.ASSET)
+      
+      FN.COLLATERAL = 'F.COLLATERAL'
+      F.COLLATERAL='' 
+      CALL OPF(FN.COLLATERAL,F.COLLATERAL)
+      
+      SECURITY.CURRENCIES=''; COLLATERAL.CURRENCIES=''
+      BALANCES=''; UNPLEDGEDS=''; PLEDGEDS=''
+      BALANCE=''; UNPLEDGED=''; PLEDGED=''
+      SECACCUST.ERR = ''
+      SCVAL.ERR = ''
+      SCPOS.ERR = ''
+      SECACC.ERR = ''
+      COLLAT.ERR = ''
+      COMPANY=R.COMPANY(EB.COM.MNEMONIC)
+      ER=''
+*
+*=====MAIN CONTROL========================================================
+*
+	  CALL F.READ(FN.SEC.ACC.CUST,CUSTOMER.ID,SEC.ACC.CUST,F.SEC.ACC.CUST,SECACCUST.ERR)
+	  IF NOT(SECACCUST.ERR) THEN
+         GOSUB SEC.ACC.MASTER.ID
+         GOSUB CURRENCY.TOTAL
+      END
+      RETURN
+*
+*-----SEC ACC MASTER ID---------------------------------------------------
+*
+SEC.ACC.MASTER.ID: 
+      LOOP
+         REMOVE SEC.ACC.MASTER.ID FROM SEC.ACC.CUST SETTING SEC.ACC.CUST.REMOVE
+         GOSUB SC.VAL.POSITIONS
+      WHILE SEC.ACC.CUST.REMOVE DO
+      REPEAT
+      RETURN
+*
+*-----SC VAL POSITIONS----------------------------------------------------
+*
+SC.VAL.POSITIONS: 
+ 	  CALL F.READ(FN.SC.VAL.POSITIONS,SC.VAL.POSITIONS.ID,SC.VAL.POSITIONS,F.SC.VAL.POSITIONS,SCVAL.ERR)
+	  IF NOT(SCVAL.ERR) THEN
+         LOOP
+            REMOVE SC.POS.ASSET.ID FROM SC.VAL.POSITIONS SETTING SC.VAL.POSITIONS.REMOVE
+            GOSUB SC.POS.ASSET
+         WHILE SC.VAL.POSITIONS.REMOVE DO
+         REPEAT
+      END
+      RETURN
+*
+*-----SC POS ASSET--------------------------------------------------------
+*
+SC.POS.ASSET: 
+      CALL F.READ(FN.SC.POS.ASSET,SC.POS.ASSET.ID,SC.POS.ASSET,F.SC.POS.ASSET,SCPOS.ERR)	
+      IF NOT(SCPOS.ERR) THEN
+         COLLATERAL.ID=''; CALL CO.APPLICATION.COLLATERAL('SC',SC.POS.ASSET.ID,COMPANY,'SC','','','','',COLLATERAL.ID,ER) ; ER=''
+         SECURITY.NOS=SC.POS.ASSET<SC.PAS.SECURITY.NO> ; SECURITY.CCYS=SC.POS.ASSET<SC.PAS.SECURITY.CCY>
+         ESTIMATIONS=SC.POS.ASSET<SC.PAS.ESTIMATION> ; MARGIN.VALUES=SC.POS.ASSET<SC.PAS.MARGIN.VALUE>
+         LOOP
+            REMOVE SECURITY.NO FROM SECURITY.NOS SETTING SC.POS.ASSET.REMOVE
+            REMOVE SECURITY.CCY FROM SECURITY.CCYS SETTING SC.POS.ASSET.REMOVE
+            REMOVE ESTIMATION FROM ESTIMATIONS SETTING SC.POS.ASSET.REMOVE
+            REMOVE MARGIN.VALUE FROM MARGIN.VALUES SETTING SC.POS.ASSET.REMOVE
+            GOSUB SECURITY.NO
+         WHILE SC.POS.ASSET.REMOVE DO
+         REPEAT
+      END
+      RETURN
+*
+*-----SECURITY NO---------------------------------------------------------
+*
+SECURITY.NO: 
+      IF SECURITY.NO MATCHES '6N"-"3N' THEN
+         BALANCE=ESTIMATION
+         IF COLLATERAL.ID#'' THEN
+            PLEDGED=MARGIN.VALUE
+            UNPLEDGED=0
+         END ELSE
+            UNPLEDGED=MARGIN.VALUE
+            PLEDGED=0
+         END
+         GOSUB ASSET
+      END
+      RETURN
+*
+*-----SEC ACC MASTER------------------------------------------------------
+*
+SEC.ACC.MASTER: 
+  	  CALL F.READ(FN.SEC.ACC.MASTER,SEC.ACC.MASTER.ID,SEC.ACC.MASTER,F.SEC.ACC.MASTER,SECACC.ERR)	
+      IF NOT(SECACC.ERR) THEN
+         GOSUB COLLATERAL
+         SECURITY.CURRENCY=SEC.ACC.MASTER<SC.SAM.REFERENCE.CURRENCY>
+         BALANCE=SEC.ACC.MASTER<SC.SAM.VALUATION.AMT>
+         UNPLEDGED=0
+         GOSUB ASSET
+      END
+      RETURN
+*
+*-----COLLATERAL----------------------------------------------------------
+*
+COLLATERAL: 
+      CALL F.READ(FN.COLLATERAL,COLLATERAL.ID,COLLATERAL,F.COLLATERAL,COLLAT.ERR)
+      IF NOT(COLLAT.ERR) THEN
+         IF COLLATERAL<COLL.STATUS>='CUR' THEN
+            PLEDGED=COLLATERAL<COLL.EXECUTION.VALUE>-COLLATERAL<COLL.THIRD.PARTY.VALUE> ; IF PLEDGED LT 0 THEN PLEDGED=0
+            COLLATERAL.CURRENCY=COLLATERAL<COLL.CURRENCY>
+            LOCATE COLLATERAL.CURRENCY IN COLLATERAL.CURRENCIES<1> SETTING A$ THEN
+               PLEDGEDS<A$>=PLEDGEDS<A$>+PLEDGED
+            END ELSE
+               COLLATERAL.CURRENCIES<A$>=COLLATERAL.CURRENCY
+               PLEDGEDS<A$>=PLEDGED
+            END
+         END
+      END
+      RETURN
+*
+*-----ASSET---------------------------------------------------------------
+*
+ASSET: 
+      LOCATE SECURITY.CURRENCY IN SECURITY.CURRENCIES<1> SETTING A$ THEN
+         BALANCES<A$>=BALANCES<A$>+BALANCE
+         UNPLEDGEDS<A$>=UNPLEDGEDS<A$>+UNPLEDGED
+         PLEDGEDS<A$>=PLEDGEDS<A$>+PLEDGED
+      END ELSE
+         SECURITY.CURRENCIES<A$>=SECURITY.CURRENCY
+         BALANCES<A$>=BALANCE
+         UNPLEDGEDS<A$>=UNPLEDGED
+         PLEDGEDS<A$>=PLEDGED
+      END
+      RETURN
+*
+*-----CURRENCY TOTAL------------------------------------------------------
+*
+CURRENCY.TOTAL: 
+      CALL CO.CURRENCY.TOTAL(SECURITY.CURRENCIES,BALANCES,CURRENCY,BALANCE)
+      CALL CO.CURRENCY.TOTAL(SECURITY.CURRENCIES,UNPLEDGEDS,CURRENCY,UNPLEDGED)
+      CALL CO.CURRENCY.TOTAL(SECURITY.CURRENCIES,PLEDGEDS,CURRENCY,PLEDGED)
+      RETURN
+   END
+

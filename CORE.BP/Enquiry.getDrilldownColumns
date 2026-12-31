@@ -1,0 +1,285 @@
+*-----------------------------------------------------------------------------
+* <Rating>33</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE Enquiry.getDrilldownColumns(rEnq, viewXml)
+*
+* Where we have drilldowns that use enquiry fields that are not displayed
+* we want to create a column for these fields and add it into the displayed data. This means that
+* we have all the information that we need to run the drilldown at the client
+*
+* This routine then needs to be called by the meta data routines to change
+* the enquiry record, and then again when we "read" the enquiry in the
+* build process (probably ENQ.INITILISATION?!)
+*
+* Parameters:
+*    rEnq    - The enquiry record. Gets modified by this routine and is the return parameter
+*    viewXml - The xml for the view. May contain names of columns to be added to metadata / data
+*
+*----------------------------------------------------------------------------
+* Modification History :
+*
+* 17/11/10   108856 Add drill down columns if required by context links.
+* 15/01/11   126411 Search more widely in the context link document for column names to resolve
+* 23/02/11   154510 Arrange data columns correctly from presentation XML
+* 04/05/11   202758 Update addColumnsFromViewXml routine to use 'parameter' instead of 'query-criterion'
+* 24/05/11   144675: If fields are in the header section, then append ',1' to the column number when generating them.
+* 12/07/11   243349: Don't clear the ENQ.COLUMN if there is a break condition specified, or the break condition doesn't get triggered.
+* 19/07/11   246951: Simplify number format for Neo
+* 12/10/11   291050: T24: Handle multiple fields in body columns in Enquiry.getDrilldownColumns.
+* 20/10/11   295160: T24: Enquiry data should not return data columns that are not in the presentation.
+* 21/11/11   311419: T24 - Headers are not being passed back in Enquiry Data
+*
+*--------------------------------------------------------------------------------------------
+*
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.ENQUIRY
+*
+*--------------------------------------------------------------------------------------------
+*** <region name= Declare functions>
+    DEFFUN XmlUtils.xpath()
+*** </region>
+*--------------------------------------------------------------------------------------------
+*
+    GOSUB initialise
+    BEGIN CASE
+        CASE viewXml
+            GOSUB addPresentationColumnsFromViewXml
+            GOSUB addColumnsFromViewXml
+        CASE OTHERWISE
+            GOSUB addColumnsFromDrillDownDefinitions
+    END CASE
+
+    GOSUB finish
+*
+    RETURN
+*
+*--------------------------------------------------------------------------------------------
+addPresentationColumnsFromViewXml:
+* Look for column names required in the presentation xml
+
+* Clear out the old values defined for the enquiry
+    colTot = DCOUNT(rEnq<ENQ.FIELD.NAME>,@VM)
+    FOR colCount = 1 TO colTot
+        IF rEnq<ENQ.COLUMN,colCount> MATCHES "1N0X" THEN   ;* Matches at least 1 number, followed by anything, eg 16,+4.
+            rEnq<ENQ.COLUMN,colCount> = ''
+        END
+    NEXT colCount
+
+* ENQUIRY supports header and body sections only.
+* Grid parts must be in the body. Report parts must be in the header, regardless of which section they are actually displayed in presentation.
+    bodyColumns = ''
+    headerColumns = ''
+    sections = XmlUtils.xpath(viewXml, "//header | //body | //footer", err)
+    sectionTot = DCOUNT(sections, @FM)
+    FOR sectionCnt = 1 TO sectionTot
+        sectionXml = sections<sectionCnt>
+        sectionType = XmlUtils.xpath(sectionXml, "//body/@type | //header/@type | //footer/@type", err)
+        columnsXml  = XmlUtils.xpath(sectionXml, "//column", err)
+        IF INDEX(sectionType, 'report', 1) > 0 THEN
+            headerColumns:= columnsXml:@FM
+        END ELSE
+            bodyColumns:= columnsXml:@FM
+        END
+    NEXT sectionCnt
+
+* Set the columns for the header fields
+    headerTot = DCOUNT(headerColumns,@FM)
+    FOR headerCount = 1 TO headerTot
+        columnXml = headerColumns<headerCount>
+        colFields = XmlUtils.xpath(columnXml, "//field/@name", err)
+        fieldTot = DCOUNT(colFields, @FM)
+        FOR fieldCnt = 1 TO fieldTot
+            fieldName = colFields<fieldCnt>
+            LOCATE fieldName IN rEnq<ENQ.FIELD.NAME,1> SETTING found THEN
+                rEnq<ENQ.COLUMN,found> = headerCount:",":(fieldCnt - 1)
+            END
+        NEXT fieldCnt
+    NEXT headerCount
+
+* Set the columns for the body fields
+    bodyTot = DCOUNT(bodyColumns,@FM)
+    FOR bodyCount = 1 TO bodyTot
+        columnXml = bodyColumns<bodyCount>
+        colFields = XmlUtils.xpath(columnXml, "//field/@name", err)
+        fieldTot = DCOUNT(colFields, @FM)
+        FOR fieldCnt = 1 TO fieldTot
+            fieldName = colFields<fieldCnt>
+            LOCATE fieldName IN rEnq<ENQ.FIELD.NAME, 1> SETTING found THEN
+                rEnq<ENQ.COLUMN,found> = headerTot + bodyCount
+                IF fieldCnt > 1 THEN
+                    rEnq<ENQ.COLUMN,found> := ",+":(fieldCnt - 1)
+                END
+            END
+        NEXT fieldCnt
+    NEXT bodyCount
+
+    RETURN
+*
+*--------------------------------------------------------------------------------------------
+addColumnsFromViewXml:
+* Look for column names required in the view xml
+    pathsToSearch = "//assignment/@source"
+    pathsToSearch = " | //assignment/@target"
+    pathsToSearch:= " | //parameter/@value"
+    pathsToSearch:= " | //parameter/@operator"
+    pathsToSearch:= " | //parameter/@name"
+    pathsToSearch:= " | //target/@type-id"
+    pathsToSearch:= " | //target/@action"
+    pathsToSearch:= " | //target/@record-id"
+    pathsToSearch:= " | //target/@activity-id"
+    colNames = XmlUtils.xpath(viewXml, pathsToSearch, err)
+    colTot = DCOUNT(colNames,@FM)
+    FOR colCount = 1 TO colTot
+        colName = colNames<colCount>
+        * If colName enclosed in '$' (eg $CUSTOMER.ID$) then it is needed in the meta/data
+        IF colName[1,1] = "$" AND colName[LEN(colName),1] = "$" THEN
+            colName = TRIM(colName,"$","B") ;* "B" parameter means trim leading and trailing occurrences
+        END
+        IF colName THEN
+            thisDrill = colName
+            GOSUB find
+        END
+    NEXT colCount
+    RETURN
+*
+*--------------------------------------------------------------------------------------------
+addColumnsFromDrillDownDefinitions:
+* Loop through each drilldown to build up the list of enquiry fields used
+*
+    VMC = DCOUNT(rEnq<ENQ.ENQUIRY.NAME>,VM)
+    FOR i = 1 TO VMC
+        thisDrill = rEnq<ENQ.ENQUIRY.NAME,i>
+        GOSUB find
+        *
+        * Now do it for the selection criteria
+        *
+        smc = DCOUNT(rEnq<ENQ.SEL.CRIT,i>,SM)
+        FOR j = 1 TO smc
+            thisDrill = rEnq<ENQ.SEL.CRIT,i,j>
+            GOSUB find
+        NEXT j
+    NEXT i
+    RETURN
+*
+*--------------------------------------------------------------------------------------------
+find:
+*
+    GOSUB workOutDrilldownType
+
+    LOOP
+        REMOVE thisField FROM thisDrill SETTING thisMark
+    WHILE thisField : thisMark
+
+        LOCATE thisField IN rEnq<ENQ.FIELD.NAME,1> SETTING found THEN
+            IF rEnq<ENQ.COLUMN,found>='' THEN
+                IF badFields='' THEN
+                    badFields = found
+                END ELSE
+                    badFields<-1> = found
+                END
+            END
+        END
+    REPEAT
+*
+    RETURN
+
+*
+*--------------------------------------------------------------------------------------------
+*
+* Work out if this is a contract, enquiry or other drilldown and then convert the delimeter as appropriate
+*
+workOutDrilldownType:
+*
+    noOfAngleBrackets = ''
+    noOfSpaces = ''
+
+    noOfAngleBrackets = COUNT(thisDrill, '>')
+    noOfSpaces = COUNT(thisDrill, ' ')
+
+    BEGIN CASE
+        CASE noOfAngleBrackets    ;* Contract drill down eg. AA.ACTIVITY>ACVITITY - so we want to send back the ACTIVITY "field" as a column to the client so they can extract the data fromt his column for the drill down
+            CONVERT '>' TO FM IN thisDrill
+        CASE noOfSpaces = 0       ;* just a single field on its own - this is already resolved in the core enq data routines
+            NULL
+        CASE noOfSpaces > 0       ;* eg. REF.NO EQ SEC.ACC
+            CONVERT ' ' TO FM IN thisDrill
+
+    END CASE
+
+*
+    RETURN
+*
+*--------------------------------------------------------------------------------------------
+*
+finish:
+*
+*   We now have a list of the multi values that have not got a column but we need it
+* Now we need to find the highest column number, stick this in and give it a field label
+*
+    high=0
+    actualCol = ''
+    VMC = DCOUNT(rEnq<ENQ.FIELD.NAME>,VM)
+
+    FOR i=1 TO VMC
+        IF rEnq<ENQ.COLUMN,i> = '' OR NOT(NUM(rEnq<ENQ.COLUMN,i>)) THEN       ;* this could be a virtual field so could contain ',' or 'P'
+            CONTINUE
+        END ELSE
+            IF rEnq<ENQ.COLUMN,i> > high THEN
+                high = rEnq<ENQ.COLUMN,i>
+            END
+        END
+    NEXT i
+    high+=1
+
+    LOOP
+        REMOVE pointer FROM badFields SETTING badMark
+    WHILE pointer:badMark
+        GOSUB ensureColNotPopulated
+        IF addCol THEN        ;* if this field already has a column number then dont change it !
+            rEnq<ENQ.COLUMN,pointer> = high
+        END
+        rEnq<ENQ.SECTION, pointer> = 'NODISPLAY'
+        high +=1
+    REPEAT
+*
+    RETURN
+*
+*--------------------------------------------------------------------------------------------
+*
+ensureColNotPopulated:
+*
+* If the column doesnt already have a column number then populate it with our new one.
+* But the column number field could also contain P or 10,1 - a relative column number - if it contains either of
+* these then replace it with the new column number
+
+    addCol = ''
+    commasExist = ''
+
+    actualCol =  rEnq<ENQ.COLUMN,pointer>
+    commasExist = COUNT(actualCol, ',')
+
+    IF actualCol = '' OR actualCol = 'P' OR commasExist  THEN
+        addCol = 1
+    END
+
+*
+    RETURN
+*
+*--------------------------------------------------------------------------------------------
+*
+initialise:
+*
+    badFields=''
+
+* Yes, we want to clear out all the masks as when the data is build up in ENQ.BUILD.DATA this mask is being
+* used to truncate the data and then this truncation is being displayed in the UI
+*
+    CALL Enquiry.preprocessNeo(rEnq)
+*
+    RETURN
+*
+*--------------------------------------------------------------------------------------------
+*
+    END
+

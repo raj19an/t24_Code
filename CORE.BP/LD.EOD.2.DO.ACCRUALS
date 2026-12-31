@@ -1,0 +1,237 @@
+*-----------------------------------------------------------------------------
+* <Rating>113</Rating>
+*-----------------------------------------------------------------------------
+* Version 18 31/05/01  GLOBUS Release No. G12.0.00 29/06/01
+*
+*************************************************************************
+*
+    SUBROUTINE LD.EOD.2.DO.ACCRUALS(YLD.CONTRACT.REF,LD.REC,EOD.ERROR)
+*
+*************************************************************************
+*
+* Depending on L.OR.F do accruals for local, foreign or all ccy's.  ***
+* If there is an error, dont process anything else for that contract **
+* ( syndicated loans in particular ), but go on to next contract.   ***
+*                 M.Yoxall 10/9/85                                  ***
+*
+* 03/03/92 - HY9200669
+*            Replace READLIST with call to EB.READLIST
+*
+* 25/03/92 - HY9200737
+*            Replace LMM.CURRENCY with select.
+*
+* 29/04/97 - GB9700358
+*            Remove WHT accrual processing
+*
+* 17/05/00 - GB0001257
+*            Keywoords used as variables should be prefixed with V$
+*
+* 16/02/04 - BG_100006191
+*            READ/READV Changed to F.READ/F.READV and Release changed to
+*            F.RELEASE. Replacement of LD.AUTH.RECORD.WRITE with
+*            LD.AUTH.AND.HIST.WRITE
+*
+* 28/09/04 - CI_10023474
+*            Accrual stopped for liquidated contracts.
+*
+* 08/04/10 - Defect # 30928
+*   	     Task # 37684        
+*            Performance issue in LD.LOANS.AND.DEPOSITS$HIS
+*
+* 28/12/10 - 123649
+*            Performance issue in LD.END.OF.DAY.2
+*
+*
+*************************************************************************
+*
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+*
+    $INSERT I_F.DATES
+    $INSERT I_F.COMPANY
+    $INSERT I_F.ACCOUNT
+    $INSERT I_F.LMM.INSTALL.CONDS
+    $INSERT I_F.LMM.ACCOUNT.BALANCES
+    $INSERT I_F.LD.LOANS.AND.DEPOSITS
+    $INSERT I_LD.END.OF.DAY.2.COMMON
+*
+*************************************************************************
+*
+    GOSUB INITIALISE
+
+*
+    GOSUB PERFORM.ACCRUALS.400
+*
+    RETURN          ;* To calling program
+*
+*************************************************************************
+*
+INITIALISE:
+*
+* Variables ***
+*
+    DIM SAVE.R.NEW(500)
+    F.LMM.ACCOUNT.BALANCES="F.LMM.ACCOUNT.BALANCES"
+    F.ACCBAL=""
+    CALL OPF(F.LMM.ACCOUNT.BALANCES,F.ACCBAL)
+    ID.LIST=""
+    V$ERROR=""
+    LOCAL.CCY=R.COMPANY(EB.COM.LOCAL.CURRENCY)
+
+    R.INSTALL = CONDITIONS
+
+    LOC.FRQ=R.INSTALL<LD30.LD.ACC.CYCLE.L.CCY>
+    FOR.FRQ=R.INSTALL<LD30.LD.ACC.CYCLE.F.CCY>
+*
+    MATPARSE R.NEW FROM LD.REC
+    RETURN
+*
+*************************************************************************
+*
+PERFORM.ACCRUALS.400:
+*
+* Do the actual accruals by calling LD.PERFORM.ACCRUALS.
+*
+
+    CONTRACT.ID = YLD.CONTRACT.REF
+
+    V$ERROR=""      ;* Error set for each contract
+    IF CONTRACT.ID[1,2] = "LD" THEN
+        CONT.STATUS = R.NEW(LD.STATUS)  ;* BG_100006191
+        IF NOT(CONT.STATUS MATCHES "FWD":VM:"LIQ") THEN     ;* CI_10023474 S/E
+            GOSUB LD.ACCRUALS.600
+        END
+    END
+
+
+    RETURN
+*
+*************************************************************************
+*
+LD.ACCRUALS.600:
+*
+* Do ld accruals. Note, some contracts will require accruals to be  ***
+* done for each participant, and some for witholding tax.           ***
+*
+*     R.NEW is used here in case of call to LD.EOD.2.AMORT
+*
+    R.NEW(LD.OVERRIDE) = ""
+*
+    ACCRUE.LIST="00"
+*
+    NUM.TO.ACCRUE=COUNT(ACCRUE.LIST,VM)+1
+    FOR J = 1 TO NUM.TO.ACCRUE UNTIL V$ERROR
+        MAT SAVE.R.NEW = MAT R.NEW
+        CALL LD.PERFORM.ACCRUALS(CONTRACT.ID,"",
+        "IC",ACCRUE.LIST<1,J>,"","")
+        MAT R.NEW = MAT SAVE.R.NEW
+        GOSUB READ.ACCBAL.605
+        GOSUB LD.AMORT.700
+        IF V$ERROR THEN
+            EOD.ERROR=1
+        END
+    NEXT J
+
+    RETURN
+*
+*************************************************************************
+*
+UPDATE.ACCOUNTING.602:
+*
+* Update account entries and write R.NEW with new stmt number.
+*
+    TYPE = R.INSTALL<LD30.FWD.ACCT.MODE>
+    V=LD.AUDIT.DATE.TIME
+
+    CALL EB.ACCOUNTING("LD",TYPE,MULT.ENTRY,'')
+
+    ID.NEW=CONTRACT.ID
+    
+    IF R.INSTALL<LD30.LD.WRITE.SCH.HISTORY> EQ 'NO' THEN
+        CALL F.MATWRITE(LOANS.AND.DEPOSITS.FILE, ID.NEW, MAT R.NEW, V)
+    END ELSE
+    	ID.OLD=ID.NEW:";":R.NEW(LD.CURR.NO)-1
+    	CALL LD.AUTH.AND.HIST.WRITE
+	END
+	 
+    RETURN
+*
+*************************************************************************
+*
+READ.ACCBAL.605:
+*
+* Open and read accbal rec to pass to wht accrue routine.
+*
+    ACCBAL.ID=CONTRACT.ID:ACCRUE.LIST<1,J>
+    IO.ERR = ''     ;* BG_100006191 S/E
+    CALL F.READ('F.LMM.ACCOUNT.BALANCES',ACCBAL.ID,R.ACCBAL,F.ACCBAL,IO.ERR)    ;* BG_100006191 S/E
+    IF IO.ERR THEN  ;* BG_100006191 S/E
+        ERROR.FILE=F.LMM.ACCOUNT.BALANCES
+        ERROR.KEY=ACCBAL.ID
+        TEXT="FATAL - cant read ":ERROR.FILE:" with ":ERROR.KEY
+        GOSUB CALL.FATAL.ERROR:
+    END
+
+    RETURN
+*
+*************************************************************************
+*
+LD.AMORT.700:
+*
+* Check if amortisation is applicable to this contract.
+* We only amortise fess/charges at the month end. This date is
+* defined by the local/foreign frequency cycle date on install conds.
+*
+    IF V$ERROR THEN
+        RETURN
+    END
+    IF NOT(R.ACCBAL<LD27.FEE.PAID.IN.ADV>) THEN
+        RETURN
+    END   ;* Nothing to amortise
+
+    IF R.ACCBAL<LD27.CURRENCY> = R.COMPANY(EB.COM.LOCAL.CURRENCY) THEN
+        FRQ.TO.CHECK=LOC.FRQ
+    END ELSE
+        FRQ.TO.CHECK=FOR.FRQ
+    END
+
+    IF FRQ.TO.CHECK[9,1] = "M" THEN
+        END.OF.MONTH = FRQ.TO.CHECK[12,2]
+    END ELSE
+        END.OF.MONTH = 31
+    END
+
+*** This end of month day may not be a valid date for this month
+
+    CHECK.DATE = R.DATES(EB.DAT.TODAY)
+    CHECK.DATE = CHECK.DATE[1,6]:END.OF.MONTH
+    CHECK.DATE = CHECK.DATE[7,2]:'/':CHECK.DATE[5,2]:'/':CHECK.DATE[1,4]
+    LOOP
+        CHECK.DATE = END.OF.MONTH:CHECK.DATE[3,8]
+        DUMMY.DATE=ICONV(CHECK.DATE,"D4/E")
+    UNTIL STATUS() = 0
+        END.OF.MONTH -= 1
+    REPEAT
+
+*** If today is the end of month then do it.
+
+    IF END.OF.MONTH = R.DATES(EB.DAT.TODAY)[7,2] THEN
+        CALL LD.EOD.2.AMORT(R.ACCBAL,ACCBAL.ID,R.INSTALL<LD30.FWD.ACCT.MODE>,V$ERROR)
+    END
+
+    RETURN
+*
+*************************************************************************
+*
+CALL.FATAL.ERROR:
+*
+* Log all eod errors to file.
+*
+    CALL FATAL.ERROR ("LD.EOD.2.DO.ACCRUALS")
+
+    RETURN
+*
+*************************************************************************
+*
+END
+

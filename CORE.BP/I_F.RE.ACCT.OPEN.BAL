@@ -1,0 +1,7 @@
+* Version PRD 1 21/07/87  CBM 7.32.1 24/07/87
+* File Layout for RE.ACCT.OPEN.BAL Created 07 JUL 87 at 05:30PM by MORALI
+*      PREFIX[RE.AOB.]      SUFFIX[]
+EQU RE.AOB.BAL.DATE TO 1,
+    RE.AOB.CURRENCY TO 2,
+    RE.AOB.OPEN.BAL TO 3
+

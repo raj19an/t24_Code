@@ -1,0 +1,465 @@
+* Version 11 29/09/00  GLOBUS Release No. G11.0.00 29/06/00
+*-----------------------------------------------------------------------------
+* <Rating>50</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE EOD.RE.ACCT.SUSP.TODAY(ACCT.SUSP.ACT.ID)
+*
+** This routine will move account balances from the old DEBIT and CREDIT
+** buckets to the new SUSPENS bucket if an account is SUSPENSED today
+** For those accounts with the SUSPENSE removed the opposite action will
+** be taken.
+** A file ACCT.SUSP.ACT will be written when the INT.NO.BOOKING field
+** is set to SUSPENSE or changed from SUSPENSE.
+*
+* 03/03/92 - HY9200669
+*            Replace READLIST with call to EB.READLIST
+*
+* 02/02/98 - GB9800003
+*            Add the Account Number to the call to
+*            EOD.RE.ACCT.SUSP.TODAY
+*
+* 09/07/99 - GB9900918
+*            Clear the ACCT.SUSP.TODAY file here rather than in EOD.CLEAR
+*            FILE
+*
+* 06/01/2003 - EN_10001563
+*            I_RE.INIT.CON insert routine is made obsolete
+*            modifications are done to make a call to
+*            RE.INIT.CON
+*
+* 17/02/03 - GLOBUS_BG_100003429
+*            Bug Fixes for CRB Customised Definitions
+* 22/01/04 - CI_10016690
+*            Double entries genereted in the CRF
+* 27/10/04 - EN_10002358
+*            Remove use of different currency markets for an account
+*
+* 22/12/04 - BG_100007811
+*            YOPEN.TYPE variable is not set properly when the
+*            OPEN.ACTUAL.BAL for the account is null
+*
+* 16/02/05 - BG_100008104
+*            Chnage to a multi-thread cob job.
+*
+* 07/03/05 - BG_100008284
+*            Chnage call to RE.UPDATE.LINK.FILE
+*
+* 18/05/05 - EN_10002517
+*            Suspension of interest for accounts. Raise transactions
+*            to move interest from PL to SP bucket when account is
+*            suspended. Move interest from SP bucket to PL when
+*            suspension is removed.
+*
+* 11/08/05 - EN_10002627
+*            CCY.MKT is assigned to CURRENCY. The same has been corrected now.
+*
+* 05/01/06 - BG_100009974 - BG_100009975
+*            System raises zero spec and categ entires when account is
+*            auto settled.
+*
+* 16/01/06 - EN_10002659
+*            Get the value of CONSOL.KEY and OPEN.ASSET.TYPE from EB.CONTRACT.BALANCES
+*            file instead of ACCOUNT.
+*
+* 17/06/06 - EN_10002948
+*            Tidy up link file updates for accounts
+*            Ref : SAR-2006-05-09-0001
+*
+* 21/08/06 - EN_10002998
+*            Core routine to return EB.CONTRACT.BALANCE
+*
+* 22/02/07 - GLOBUS_BG_100013101
+*            Changes done not to move the bal to SUSPENS from NILOPEN
+*            on the day when the balance hits the account first time.
+*
+* 09/04/07 - CI_10048315
+*            Changes through BG_100013101 reversed.
+*            Fix done to resolve the previous issue and the current issue.
+*            Mismatch in the SUSPENS asset type of AZ loan account is generated
+*            during the second COB because RE.CONSOL.ACCOUNT was not updated
+*            with the SUSPENSE asset type.When an account is marked to SUSPENSE
+*            all the processing takes place here itself.So it needn't be processed
+*            again in EB.RE.SIGN.CHANGE.Hence nullifying the flag POSS.SIGN.CHANGE
+*            This is done only when the open asset type is not NILOPEN.
+*
+*==================================================================
+
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.ACCOUNT
+    $INSERT I_F.CONSOLIDATE.COND
+    $INSERT I_RE.INIT.COMMON  ;* EN_10001563 s/e
+    $INSERT I_EOD.RE.ACCT.SUSP.TODAY.COMMON
+    $INSERT I_F.ACCOUNT.ACCRUAL
+    $INSERT I_F.ACCT.GROUP.CONDITION
+    $INSERT I_F.STMT.ENTRY
+    $INSERT I_F.EB.CONTRACT.BALANCES    ;* EN_10002659
+*
+    GOSUB INITIALISE
+
+    IF CHECK.DATE > TODAY THEN
+        RETURN
+    END
+
+    GOSUB READ.ACCOUNT
+    GOSUB READ.ACCT.GRP.COND
+    GOSUB PROCESS.SIGN.CHANGE
+    AUTO.SETTLE = 0
+    BEGIN CASE
+    CASE R.ACCT.GROUP.CONDITION<ACCT.GRP.AUTO.SETTLE>[1,1] = 'Y'
+        AUTO.SETTLE = 1
+    CASE R.ACCT.GROUP.CONDITION<ACCT.GRP.AUTO.SETTLE>[1,1] = 'N'
+        AUTO.SETTLE = 0
+    CASE R.ACCOUNT.ACCRUAL<AC.ACR.AUTO.SETTLE>[1,1] ='Y'
+        AUTO.SETTLE = 1
+    END CASE
+    IF AUTO.SETTLE THEN
+        GOSUB PROCESS.SUSPENSION
+
+    END
+    GOSUB WRITE.ACCOUNT
+    IF ENTRY.TABLE # '' THEN
+        CALL EB.ACCOUNTING('AC','SAO',ENTRY.TABLE,'')
+    END
+    CALL F.DELETE(FN.ACCT.SUSP.ACT,ACCT.SUSP.ACT.ID)
+
+    RETURN
+
+*---------*
+INITIALISE:
+*---------*
+
+    CHECK.DATE = ACCT.SUSP.ACT.ID["*",2,1]
+    ACCOUNT.ID = ACCT.SUSP.ACT.ID["*",1,1]
+    DIM R.ACCOUNT(AC.AUDIT.DATE.TIME)
+    MAT R.ACCOUNT = ''
+    UPDATE.ACCT = 0
+    UPDATE.ECB = 0  ;* EN_10002659
+    ENTRY.REC = ''
+    ENTRY.TABLE = ''
+    SETTLE.ACCOUNT = ''
+
+    RETURN
+
+*-----------*
+READ.ACCOUNT:
+*-----------*
+
+    MAT R.ACCOUNT = ""
+    YERR = ''
+    RETRY = ""
+    SIZE = AC.AUDIT.DATE.TIME
+    CALL F.MATREADU(FN.ACCOUNT, ACCOUNT.ID,MAT R.ACCOUNT,SIZE,F.ACCOUNT,YERR,RETRY)
+
+    IF YERR THEN
+        TEXT = "MISSING ACCOUNT RECORD &":FM:ACCOUNT.ID
+        GOSUB FATAL.ERROR
+    END
+    R.EB.CONTRACT.BALANCES = ""
+    YERR = ''
+    RETRY = ""      ;* prompt the user after a lock
+    CALL F.READU(FN.EB.CONTRACT.BALANCES, ACCOUNT.ID,R.EB.CONTRACT.BALANCES,FV.EB.CONTRACT.BALANCES,YERR,RETRY)
+
+    IF YERR THEN
+        R.EB.CONTRACT.BALANCES = ""
+    END
+
+
+    YBAL.MKT = R.ACCOUNT(AC.CURRENCY.MARKET)
+    RETURN
+
+*-----------------*
+READ.ACCT.GRP.COND:
+*-----------------*
+
+    AGC.ID = R.ACCOUNT(AC.CONDITION.GROUP):R.ACCOUNT(AC.CURRENCY)
+    R.ACCT.GROUP.CONDITION = ''
+    CALL CACHE.READ('F.ACCT.GROUP.CONDITION',AGC.ID,R.ACCT.GROUP.CONDITION,'')
+
+    RETURN
+
+*------------------*
+PROCESS.SIGN.CHANGE:
+*------------------*
+
+*
+    CONSOL.KEY = R.EB.CONTRACT.BALANCES<ECB.CONSOL.KEY>     ;* EN_10002659
+    CURRENCY = R.ACCOUNT(AC.CURRENCY)
+    CCY.MKT = R.ACCOUNT(AC.CURRENCY.MARKET)
+    SYSTEM.ID = 'AC'
+
+    GOSUB INIT.ENTRY.REC
+
+    YOPEN.TYPE = R.EB.CONTRACT.BALANCES<ECB.OPEN.ASSET.TYPE>          ;* EN_10002659/S
+    NEW.BAL = ''
+
+
+    CALL AC.GET.ECB.BALANCE(ACCOUNT.ID,YOPEN.TYPE,"","", NEW.BAL,"")  ;* EN_10002998 routine to return ECB.BALACE
+
+***   Determine closing ASSET.TYPE ***
+
+    MATBUILD ACCT.REC FROM R.ACCOUNT
+    ACCT.ID = ACCOUNT.ID
+    INIT.TYPE = YOPEN.TYPE
+    CALL AC.DETERMINE.INIT.ASSET.TYPE(ACCT.ID,ACCT.REC,INIT.TYPE,NEW.BAL)
+    YCLOSE.TYPE = INIT.TYPE
+    R.EB.CONTRACT.BALANCES<ECB.OPEN.ASSET.TYPE> = YCLOSE.TYPE
+
+    IF R.ACCOUNT(AC.INT.NO.BOOKING) = "SUSPENSE" THEN       ;* Added
+        ENTRY.REC<AC.STE.CRF.TXN.CODE> = "NSP"    ;* New suspense
+    END ELSE        ;* Removed
+        ENTRY.REC<AC.STE.CRF.TXN.CODE> = "OSP"    ;* Old suspense
+        SETTLE.ACCOUNT = 1
+    END
+*
+    IF YOPEN.TYPE THEN        ;* If null no bal
+*
+        GOSUB CHANGE.CURR.ASSET.TYPE
+        R.EB.CONTRACT.BALANCES<ECB.OPEN.ASSET.TYPE> = YCLOSE.TYPE     ;* EN_10002659
+        UPDATE.ECB = 1
+
+        IF YOPEN.TYPE[1,7] NE 'NILOPEN' THEN
+            IF R.ACCOUNT(AC.INT.NO.BOOKING) = "SUSPENSE" THEN
+                R.EB.CONTRACT.BALANCES<ECB.POSS.SIGN.CHANGE> = ""
+            END
+            IF NEW.BAL THEN   ;* EN_10002659
+
+                YBAL.AMT = NEW.BAL      ;* EN_10002659
+*
+** Convert foreign into local
+*
+                YLAMT = "" ; YRATE = ""
+                IF CURRENCY NE LCCY THEN
+                    CALL MIDDLE.RATE.CONV.CHECK(YBAL.AMT,CURRENCY,YRATE,CCY.MKT,YLAMT,"","")
+                    ENTRY.REC<AC.STE.AMOUNT.FCY> = YBAL.AMT * -1
+                    ENTRY.REC<AC.STE.AMOUNT.LCY> = YLAMT * -1
+                    ENTRY.REC<AC.STE.EXCHANGE.RATE> = YRATE
+                END ELSE
+                    ENTRY.REC<AC.STE.AMOUNT.LCY> = YBAL.AMT * -1
+                END
+*
+** reverse old amount
+*
+                ENTRY.REC<AC.STE.CRF.TYPE> = YOPEN.TYPE
+
+                ENTRY.TABLE<-1> = LOWER(ENTRY.REC)
+*
+** Add to SUSPENS bucket
+*
+                ENTRY.REC<AC.STE.CRF.TYPE> = YCLOSE.TYPE
+                IF R.ACCOUNT(AC.CURRENCY) NE LCCY THEN
+                    ENTRY.REC<AC.STE.AMOUNT.FCY> = YBAL.AMT
+                    ENTRY.REC<AC.STE.AMOUNT.LCY> = YLAMT
+                END ELSE
+                    ENTRY.REC<AC.STE.AMOUNT.LCY> = YBAL.AMT
+                END
+
+                ENTRY.TABLE<-1> = LOWER(ENTRY.REC)
+
+            END
+        END
+    END
+
+    RETURN
+*---------------------*
+CHANGE.CURR.ASSET.TYPE:
+*---------------------*
+
+    IF YOPEN.TYPE[1,7] EQ 'NILOPEN' THEN
+        ASSET.TYPE = YOPEN.TYPE:'-':TODAY
+        LOCATE ASSET.TYPE IN R.EB.CONTRACT.BALANCES<ECB.TYPE.SYSDATE,1> SETTING ASSET.POS THEN
+            R.EB.CONTRACT.BALANCES<ECB.CURR.ASSET.TYPE,ASSET.POS> = YCLOSE.TYPE
+        END
+    END
+    RETURN
+*-----------------*
+PROCESS.SUSPENSION:
+*-----------------*
+
+    IF R.ACCOUNT(AC.CON.INTEREST.ACCR) THEN
+        CONSOL.KEY = R.ACCOUNT(AC.CON.INTEREST.ACCR)
+    END ELSE
+        CONSOL.KEY = R.EB.CONTRACT.BALANCES<ECB.CONSOL.KEY> ;* EN_10002659
+    END
+    CURRENCY = R.ACCOUNT(AC.INTEREST.CCY)
+*   CCY.MKT = R.ACCOUNT(AC.INTEREST.CCY)  ;*EN_10002627 S
+    CCY.MKT = R.ACCOUNT(AC.INTEREST.MKT)          ;*EN_10002627 E
+
+    SYSTEM.ID = 'IC'
+    ACCR.AMOUNT.FLD = AC.ACCR.DR.AMOUNT
+    ACCR.SUSP.FLD = AC.ACCR.DR.SUSP
+    ACCR.CATEG.FLD = AC.ACCR.DR.CATEG
+    ACCR.TRANS.FLD = AC.ACCR.DR.TRANS
+    GOSUB BUILD.SUSP.ENTRY
+
+    SYSTEM.ID = 'IC'
+    ACCR.AMOUNT.FLD = AC.ACCR.DR2.AMOUNT
+    ACCR.SUSP.FLD = AC.ACCR.DR2.SUSP
+    ACCR.CATEG.FLD = AC.ACCR.DR2.CATEG
+    ACCR.TRANS.FLD = AC.ACCR.DR2.TRANS
+    GOSUB BUILD.SUSP.ENTRY
+
+    SYSTEM.ID = 'IC'
+    ACCR.AMOUNT.FLD = AC.ACCR.CR.AMOUNT
+    ACCR.SUSP.FLD = AC.ACCR.CR.SUSP
+    ACCR.CATEG.FLD = AC.ACCR.CR.CATEG
+    ACCR.TRANS.FLD = AC.ACCR.CR.TRANS
+    GOSUB BUILD.SUSP.ENTRY
+
+    SYSTEM.ID = 'IC'
+    ACCR.AMOUNT.FLD = AC.ACCR.CR2.AMOUNT
+    ACCR.SUSP.FLD = AC.ACCR.CR2.SUSP
+    ACCR.CATEG.FLD = AC.ACCR.CR2.CATEG
+    ACCR.TRANS.FLD = AC.ACCR.CR2.TRANS
+    GOSUB BUILD.SUSP.ENTRY
+
+    IF R.ACCOUNT(AC.CON.CHARGE.ACCR) THEN
+        CONSOL.KEY = R.ACCOUNT(AC.CON.CHARGE.ACCR)
+    END ELSE
+        CONSOL.KEY = R.EB.CONTRACT.BALANCES<ECB.CONSOL.KEY>
+    END
+    CURRENCY = R.ACCOUNT(AC.CHARGE.CCY)
+*    CCY.MKT = R.ACCOUNT(AC.CHARGE.CCY)  ;*EN_10002627 S
+    CCY.MKT = R.ACCOUNT(AC.CHARGE.MKT)  ;*EN_10002627 E
+
+    SYSTEM.ID = 'IC'
+    ACCR.AMOUNT.FLD = AC.ACCR.CHG.AMOUNT
+    ACCR.SUSP.FLD = AC.ACCR.CHG.SUSP
+    ACCR.CATEG.FLD = AC.ACCR.CHG.CATEG
+    ACCR.TRANS.FLD = AC.ACCR.CHG.TRANS
+    GOSUB BUILD.SUSP.ENTRY
+
+    RETURN
+
+*---------------*
+BUILD.SUSP.ENTRY:
+*---------------*
+
+    NO.OF.SUSP = DCOUNT(R.ACCOUNT(ACCR.CATEG.FLD),VM)
+    FOR I = 1 TO NO.OF.SUSP
+
+        IF SETTLE.ACCOUNT THEN
+            YAMT = R.ACCOUNT(ACCR.SUSP.FLD)<1,I> + 0        ;* BG_100009974
+        END ELSE
+            YAMT = R.ACCOUNT(ACCR.AMOUNT.FLD)<1,I> + R.ACCOUNT(ACCR.SUSP.FLD)<1,I> + 0    ;* BG_100009974
+        END
+        IF YAMT # 0 THEN
+
+*     ------------------------------------     *
+***   Build CATEG.ENTRY to reverse from PL   ***
+*     ------------------------------------     *
+
+            GOSUB INIT.ENTRY.REC
+            GOSUB BUILD.CATEG.ENTRY
+            ENTRY.TABLE<-1> = LOWER(ENTRY.REC)
+
+*     ---------------------------------------------------     *
+***   Build special entry to move the amount to SP bucket   ***
+*     ---------------------------------------------------     *
+            GOSUB BUILD.SPEC.ENTRY
+            ENTRY.TABLE<-1> = LOWER(ENTRY.REC)
+
+*     ----------------------------------     *
+***   Move amounts on the account record   ***
+*     ----------------------------------     *
+
+            R.ACCOUNT(ACCR.SUSP.FLD)<1,I> = R.ACCOUNT(ACCR.SUSP.FLD)<1,I> + (YAMT * -1)
+            UPDATE.ACCT = 1
+        END
+
+    NEXT I
+
+    RETURN
+*------------*
+WRITE.ACCOUNT:
+*------------*
+
+    IF UPDATE.ECB THEN        ;* EN_10002659/S
+        CALL F.WRITE(FN.EB.CONTRACT.BALANCES,ACCOUNT.ID,R.EB.CONTRACT.BALANCES)
+    END ELSE
+        CALL F.RELEASE(FN.EB.CONTRACT.BALANCES,ACCOUNT.ID,FV.EB.CONTRACT.BALANCES)
+    END   ;* EN_10002659/E
+    IF UPDATE.ACCT THEN
+        SIZE = AC.AUDIT.DATE.TIME
+        CALL F.MATWRITE(FN.ACCOUNT,ACCOUNT.ID,MAT R.ACCOUNT, SIZE)
+    END ELSE
+        CALL F.RELEASE(FN.ACCOUNT,ACCOUNT.ID,F.ACCOUNT)
+    END
+
+    RETURN
+
+*-------------*
+INIT.ENTRY.REC:
+*-------------*
+
+    ENTRY.REC = ''
+    ENTRY.REC<AC.STE.POSITION.TYPE> = R.ACCOUNT(AC.POSITION.TYPE)
+    ENTRY.REC<AC.STE.CONSOL.KEY> = CONSOL.KEY
+    ENTRY.REC<AC.STE.CURRENCY> = CURRENCY
+    ENTRY.REC<AC.STE.CURRENCY.MARKET> = CCY.MKT
+    ENTRY.REC<AC.STE.SYSTEM.ID> = SYSTEM.ID
+    ENTRY.REC<AC.STE.CUSTOMER.ID> = R.ACCOUNT(AC.CUSTOMER)
+    ENTRY.REC<AC.STE.PRODUCT.CATEGORY> = R.ACCOUNT(AC.CATEGORY)
+    ENTRY.REC<AC.STE.OUR.REFERENCE> = ACCOUNT.ID
+    ENTRY.REC<AC.STE.VALUE.DATE> = TODAY
+    ENTRY.REC<AC.STE.BOOKING.DATE> = TODAY
+    ENTRY.REC<AC.STE.COMPANY.CODE> = ID.COMPANY
+    ENTRY.REC<AC.STE.ACCOUNT.OFFICER> = R.ACCOUNT(AC.ACCOUNT.OFFICER)
+
+    RETURN
+
+*----------------*
+BUILD.CATEG.ENTRY:
+*----------------*
+
+    ENTRY.REC<AC.STE.PL.CATEGORY> = R.ACCOUNT(ACCR.CATEG.FLD)<1,I>
+    BEGIN CASE
+    CASE SETTLE.ACCOUNT AND YAMT < 0
+        ENTRY.REC<AC.STE.TRANSACTION.CODE> = "379"
+    CASE SETTLE.ACCOUNT
+        ENTRY.REC<AC.STE.TRANSACTION.CODE> = "378"
+    CASE 1
+        ENTRY.REC<AC.STE.TRANSACTION.CODE> = R.ACCOUNT(ACCR.TRANS.FLD)<1,I>
+    END CASE
+
+    YAMT.LCY = "" ; YRATE = ""
+    IF CURRENCY NE LCCY THEN
+        CALL MIDDLE.RATE.CONV.CHECK(YAMT,CURRENCY,YRATE,CCY.MKT,YAMT.LCY,"","")
+        ENTRY.REC<AC.STE.AMOUNT.FCY> = YAMT
+        ENTRY.REC<AC.STE.AMOUNT.LCY> = YAMT.LCY
+        ENTRY.REC<AC.STE.EXCHANGE.RATE> = YRATE
+    END ELSE
+        ENTRY.REC<AC.STE.AMOUNT.LCY> = YAMT
+    END
+
+    RETURN
+*---------------*
+BUILD.SPEC.ENTRY:
+*---------------*
+
+    ENTRY.REC<AC.STE.PL.CATEGORY> = ''
+    ENTRY.REC<AC.STE.TRANSACTION.CODE> = ''
+    ENTRY.REC<AC.STE.SYSTEM.ID> = 'AC'
+    IF SETTLE.ACCOUNT THEN
+        ENTRY.REC<AC.STE.CRF.TXN.CODE> = "SSS"
+    END ELSE
+        ENTRY.REC<AC.STE.CRF.TXN.CODE> = "SUS"
+    END
+    ENTRY.REC<AC.STE.CRF.TYPE> = R.ACCOUNT(ACCR.CATEG.FLD)<1,I>:"SP"
+    IF R.ACCOUNT(AC.CURRENCY) NE LCCY THEN
+        ENTRY.REC<AC.STE.AMOUNT.FCY> = YAMT * -1
+        ENTRY.REC<AC.STE.AMOUNT.LCY> = YAMT.LCY * -1
+    END ELSE
+        ENTRY.REC<AC.STE.AMOUNT.LCY> = YAMT * -1
+    END
+
+    RETURN
+*
+*-----------------------------------------------------------------------
+FATAL.ERROR:
+*===========
+*
+    CALL FATAL.ERROR("EOD.RE.ACCT.SUSP.TODAY")
+    RETURN
+*
+END

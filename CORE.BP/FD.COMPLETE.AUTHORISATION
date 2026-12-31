@@ -1,0 +1,494 @@
+*-----------------------------------------------------------------------------
+* <Rating>1549</Rating>
+*-----------------------------------------------------------------------------
+* Version 6 29/05/01  GLOBUS Release No. 200511 31/10/05
+*
+      SUBROUTINE FD.COMPLETE.AUTHORISATION(CONTRACT.ID)
+*
+** This routinewill select the FD.FIDUCIARY$NAU file with a FID ORDER
+** number present. This means that the system crashed whilst the assoc.
+** orders were being updated from the placement. This happens because
+** each order update is journalled individually to avoid blowing the
+** cash. This routine will complete the authorisation process for the
+** FIDUCIARY contract and the linked orders. Normally in this situation
+** the contract should be completed when the system comes back online
+** so any contracts found will be reported.
+** The final phase of the update for the placement will need to be
+** generated. This includes Accounting (aut), delivery and update of the
+** FD.ENT.TODAY file
+*
+* 07/06/93 - GB9300927
+*            Maintain FD.POOL.GROUP correctly when the placement is
+*            reversed
+*
+* 23/10/93 - GB9301454
+*            Maintain the locla equivalent link between placement and
+*            orders
+*
+* 25/10/93 - GB9301487
+*            Cater for removal of orders at authorisation
+*
+* 22/07/94 - GB9400917
+*            Ensure that back valued changes are updated 'online' then
+*            removed from the record
+*
+* 02/05/97 - GB9700534
+*            Modifications for additional pooling fields
+*
+* 23/05/02 - EN_10000731
+*            Multi Threading this job
+*            Selection of the base file is moved to FD.COMPLETE.AUTHORISATION.SELECT
+*
+* 16/03/05 - EN_10002456
+*            Non Stop processing for FD
+*
+****************************************************************************************
+*
+$INSERT I_COMMON
+$INSERT I_EQUATE
+$INSERT I_F.FD.FID.ORDER
+$INSERT I_F.FD.FIDUCIARY
+$INSERT I_F.FD.PARAMETER
+$INSERT I_F.CUSTOMER
+$INSERT I_F.ACCOUNT
+$INSERT I_F.FD.POOL.GROUP
+$INSERT I_F.FD.BALANCES
+$INSERT I_FD.ACTIVITY.CODES
+$INSERT I_F.COMPANY
+$INSERT I_F.CURRENCY
+$INSERT I_F.FD.TXN.CODES
+$INSERT I_FID.COMMON
+$INSERT I_FD.ACCT.DATA
+$INSERT I_FD.COMPLETE.AUTHORISATION.COMMON
+*
+      PLCMT.ID = CONTRACT.ID
+      CALL NS.CONTRACT.CHECK(PLCMT.ID, NS.CONTRACT)          ; * EN_10002456 S
+      IF NS.CONTRACT THEN RETURN         ; * EN_10002456 E
+      IF PLCMT.ID THEN
+         CRT "Processing Placement ":PLCMT.ID
+         GOSUB READ.PLACEMENT.RECORDS
+         GOSUB DETERMINE.ACTION
+         GOSUB PROCESS.ORDERS
+         GOSUB FINISH.PLACEMENT.UPDATE
+         EXCEPT.CODE = "120"
+         EXCEPT.MESSAGE = EXCEPT.MSG
+         GOSUB RAISE.EXCEPTION
+      END
+*
+      RETURN
+*
+*-----------------------------------------------------------------------
+READ.PLACEMENT.RECORDS:
+*======================
+** Read the Placement record, the $NAU version and the BALANCES records.
+** The Balances record will be updated by accounting
+*
+      YERR = ''
+      CALL F.MATREAD("F.FD.FIDUCIARY", PLCMT.ID, MAT R.OLD.PLACEMENT, FD.AUDIT.DATE.TIME, F.FD.FIDUCIARY, YERR)
+      IF YERR THEN
+***!         TEXT = "MISSING FIDUCIARY CONTRACT &":FM:PLCMT.ID
+***!         GOTO FATAL.ERROR
+      END
+*
+      CALL F.MATREAD("F.FD.FIDUCIARY$NAU", PLCMT.ID, MAT FD$R.PLACEMENT, FD.AUDIT.DATE.TIME, F.FD.FIDUCIARY$NAU, YERR)
+      IF YERR THEN
+         TEXT = "MISSING UNATHORISED FIDUCIARY &":FM:PLCMT.ID
+         GOTO FATAL.ERROR
+      END
+*
+      MAT FD$R.BALANCES = "" ; MAT FD$R.BALANCES.SAVE = ""
+      CALL F.MATREAD("F.FD.BALANCES", PLCMT.ID, MAT FD$R.BALANCES, FD.BAL.ENTRY.IDS, F.FD.BALANCES, YERR)
+      IF YERR THEN
+         TEXT = "MISSING FD.BALANCES RECORD &":PLCMT.ID
+         GOTO FATAL.ERROR
+      END
+*
+      CALL F.MATREAD("F.FD.BALANCES.SAVE", PLCMT.ID, MAT FD$R.BALANCES.SAVE, FD.BAL.ENTRY.IDS, F.FD.BALANCES.SAVE, YERR)
+      IF YERR AND FD$R.PLACEMENT(FD.CURR.NO) GT 1 THEN
+         TEXT = "MISSING FD.BALANCES.SAVE RECORD &":PLCMT.ID
+         GOTO FATAL.ERROR
+      END
+*
+** Store the local equivalent data
+*
+      MAT FD$ACCT.DATA.LINK = ""
+      FD$ACCT.DATA.LINK(FD.DAL.LOC.EQU.PRIN) = FD$R.BALANCES(FD.BAL.LATEST.PRIN.LCL)
+      FD$ACCT.DATA.LINK(FD.DAL.EXCH.RATE.PRIN) = FD$R.BALANCES(FD.BAL.PRIN.EXCH.RATE)
+*
+      MAT R.BALANCES.STORE = MAT FD$R.BALANCES
+      FD$TYPE = FD$R.PLACEMENT(FD.FID.TYPE)
+*
+      RETURN
+*
+*-----------------------------------------------------------------------
+DETERMINE.ACTION:
+*================
+** Decide whether the Placement is being amended, authorised for the 1st
+** time or reversal is being authorised
+*
+      EXCEPT.MSG = ""                    ; * Used for write to Exception
+      BEGIN CASE
+         CASE FD$R.PLACEMENT(FD.CURR.NO) = 1 AND FD$R.PLACEMENT(FD.RECORD.STATUS)[1,3] NE "RNA"
+            YACTION = "NEW"
+            EXCEPT.MSG = "Complete Authorisation of NEW contract"
+         CASE FD$R.PLACEMENT(FD.RECORD.STATUS)[1,3] = "RNA"
+            YACTION = "REVERSE"
+            EXCEPT.MSG = "Complete Authorisation of REVERSAL"
+         CASE 1
+            YACTION = "AMEND"
+            EXCEPT.MSG = "Complete Authorisation of AMENDMENT"
+      END CASE
+*
+      RETURN
+*
+*------------------------------------------------------------------------
+PROCESS.ORDERS:
+*==============
+** Process each remaining order.
+*
+      ORDER.NOS = FD$R.PLACEMENT(FD.ORDER.NOS)
+      ORDER.CNT = ""
+      LOOP
+         REMOVE ORDER.ID FROM ORDER.NOS SETTING YD
+         ORDER.CNT += 1
+         YERR = ""
+         CALL F.MATREAD("F.FD.FID.ORDER", ORDER.ID, MAT FD$R.ORDER, FD.ORD.AUDIT.DATE.TIME, F.FD.FID.ORDER, YERR)
+         MAT OLD.FD.ORDER.REC = MAT FD$R.ORDER     ; * Current disk version
+         IF YERR THEN
+            TEXT = "MISSING FD.FID.ORDER &":FM:ORDER.ID
+            GOTO FATAL.ERROR
+         END ELSE
+*
+** Read the Balances record
+*
+            MAT FD$R.BALANCES = ""
+            CALL F.MATREAD("F.FD.BALANCES", ORDER.ID, MAT FD$R.BALANCES, FD.BAL.ENTRY.IDS, F.FD.BALANCES, "")
+*
+            IF ORDER.ID GT FD$R.PLACEMENT(FD.LAST.UPDATED.ORD) THEN    ; * Okay not processed already
+*
+               CRT "Processing Order ":ORDER.ID
+               BEGIN CASE
+                  CASE YACTION = "REVERSE"
+                     ORDER.ACTION = YACTION
+                  CASE FD$R.PLACEMENT(FD.ORDER.ACTION)<1,ORDER.CNT> = "REMOVE"
+                     ORDER.ACTION = "REMOVE.ORDER"
+                  CASE 1
+                     ORDER.ACTION = YACTION
+               END CASE
+               CALL FD.UPDATE.FID.ORDER(ORDER.ID, MAT OLD.FD.ORDER.REC, ID.NEW, MAT R.OLD, ORDER.ACTION)
+               IF YACTION MATCHES "NEW":VM:"AMEND" THEN      ; * Update interest amt
+                  FD$R.PLACEMENT(FD.ORDER.INT)<1,ORDER.CNT> = FD$R.ORDER(FD.ORD.COMMITTED.INT)       ; * Store on Plcmt
+               END
+*
+** Update the Balances record
+*
+               IF FD$R.BALANCES(FD.BAL.CONTRACT.TYPE) THEN
+                  IF YACTION NE "REVERSE" THEN
+                     CALL F.MATWRITE("F.FD.BALANCES", ORDER.ID, MAT FD$R.BALANCES, FD.BAL.ENTRY.IDS)
+                  END ELSE
+                     CALL F.DELETE("F.FD.BALANCES", ORDER.ID)
+                  END
+               END
+*
+               IF YACTION = "REVERSE" THEN
+                  YERR = "" ; 
+                  CALL F.READV("F.FD.ORD.ENT.TODAY", ORDER.ID, "", 0, F.FD.ORD.ENT.TODAY, YERR)
+                  IF YERR THEN
+                     CALL F.MATWRITE("F.FD.ORD.ENT.TODAY", ORDER.ID, MAT OLD.FD.ORDER.REC, FD.ORD.AUDIT.DATE.TIME)
+                  END
+               END
+*
+** Write the history and update the live record
+*
+               CALL FD.AUTH.AND.HIST.WRITE("FD.FID.ORDER", ORDER.ID, MAT OLD.FD.ORDER.REC, "")
+*
+               FD$R.PLACEMENT(FD.LAST.UPDATED.ORD) = ORDER.ID          ; * Since NOTICE has 1 order only
+*
+            END
+*
+            FD$ACCT.DATA.LINK(FD.DAL.LOC.PRIN.ORDER.TOT) += FD$R.BALANCES(FD.BAL.LATEST.PRIN.LCL)
+*
+         END
+*
+      WHILE YD
+      REPEAT
+*
+** Check that the total interest due to each order = the total interest
+** due to the contract. If not a difference entry must be posted
+** This amount will only be taken at interest payament to the category
+** on FD$R.PARAMETER at end of day
+*
+      IF SUM(FD$R.PLACEMENT(FD.ORDER.INT)) NE FD$R.PLACEMENT(FD.INTEREST.AMT) THEN
+         FD$R.PLACEMENT(FD.INT.AMT.DIFF) = FD$R.PLACEMENT(FD.INTEREST.AMT) - SUM(FD$R.PLACEMENT(FD.ORDER.INT))
+      END ELSE
+         FD$R.PLACEMENT(FD.INT.AMT.DIFF) = ""
+      END
+*
+      MAT FD$R.BALANCES = MAT R.BALANCES.STORE     ; * Restore the Placement
+*
+      RETURN
+*
+*-----------------------------------------------------------------------
+FINISH.PLACEMENT.UPDATE:
+*=======================
+** Complete the update of the Placement record. This includes calling
+** accounting with authorisation, updateing the balances file, calling
+** delivery and writing the ENT.TODAY record.
+*
+      BEGIN CASE
+         CASE YACTION = "NEW"
+            IF FD$R.PLACEMENT(FD.MATURITY.DATE) NE FD$R.PLACEMENT(FD.ORIG.MAT.DATE) THEN
+               GOSUB READ.POOL.GROUP
+               FD.POOL.GROUP.REC<FD.PG.MATURITY.DATE> = FD$R.PLACEMENT(FD.MATURITY.DATE)
+               GOSUB WRITE.POOL.GROUP
+            END
+*
+** Remove the details of the REMOVEd orders
+*
+            YCNT = DCOUNT(FD$R.PLACEMENT(FD.ORDER.NOS),VM)
+            FOR YI = 1 TO YCNT
+               IF FD$R.PLACEMENT(FD.ORDER.ACTION)<1,YI> = "REMOVE" THEN
+                  FOR YF = FD.ORDER.NOS TO FD.ORDER.ACTION
+                     DEL FD$R.PLACEMENT(YF)<1,YI>
+                  NEXT YF
+                  YCNT -= 1
+               END
+            NEXT YI
+*
+         CASE YACTION MATCHES "AMEND":VM:"REVERSE"
+            GOSUB UPDATE.POOLING.DETAILS
+*
+      END CASE
+*
+** Remove back valued rate changes which have been effected online
+** from the multi value set
+*
+      YI = 1
+      LOOP WHILE FD$R.PLACEMENT(FD.RATE.EFF.DATE)<1,YI>
+         IF FD$R.PLACEMENT(FD.BACK.VAL.CHG)<1,YI> = "Y" THEN           ; * remove
+            FOR YFLD = FD.NEW.INT.RATE TO FD.BACK.VAL.CHG ; DEL FD$R.PLACEMENT(YFLD)<1,YI> ; NEXT YFLD
+         END ELSE
+            YI += 1
+         END
+      REPEAT
+*
+      ACCT.FUNC = "AUTHORISE"
+      CALL FD.ACCOUNTING("", ACCT.FUNC, "", "", "FD.FIDUCIARY", PLCMT.ID)
+*
+      IF FD$R.PLACEMENT(FD.VALUE.DATE) GT TODAY THEN
+         FD$R.PLACEMENT(FD.FID.STATUS) = "FWD"
+      END ELSE
+         FD$R.PLACEMENT(FD.FID.STATUS) = "CUR"     ; * Already drawndown
+      END
+*
+      IF FD$R.PLACEMENT(FD.INTEREST.RATE) NE R.OLD(FD.INTEREST.RATE) AND FD$R.PLACEMENT(FD.CURR.NO) GT 1 THEN
+         ACTIVITIES.NOW<-1> = FD.ACT.CON.CHG       ; * Rate change on FIXED contract
+      END
+      GOSUB GENERATE.FID.DELIVERY
+*
+      IF FD$R.PLACEMENT(FD.RECORD.STATUS)[1,1] = "R" THEN
+         CALL F.DELETE("F.FD.BALANCES", PLCMT.ID)
+      END
+      CALL F.DELETE("F.FD.BALANCES.SAVE", PLCMT.ID)
+*
+** Update FD.ENT.TODAY with a copy of R.OLD for static change processing
+** if a record exists already, then don't bother
+*
+      YERR = ""
+      CALL F.READV("F.FD.ENT.TODAY", ID.NEW, "", 0, F.FD.ENT.TODAY, YERR)
+      IF YERR THEN
+         CALL F.MATWRITE("F.FD.ENT.TODAY", ID.NEW, MAT R.OLD, FD.AUDIT.DATE.TIME)
+      END
+*
+      IF FD$R.PLACEMENT(FD.OVERRIDE) THEN
+         EXCEPT.CODE = "110"
+         EXCEPT.MESSAGE = "OVERRIDE CONDITION"
+         GOSUB RAISE.EXCEPTION
+      END
+*
+** Update the FD.ENT.TODAY file here
+*
+      FD$R.PLACEMENT(FD.LAST.UPDATED.ORD) = ""
+*
+** Write the record away
+*
+      IF FD$R.PLACEMENT(FD.RECORD.STATUS)[1,1] NE "R" THEN
+         FD$R.PLACEMENT(FD.CURR.NO) -= 1           ; * Will add 1 in next part
+         CALL FD.AUTH.AND.HIST.WRITE("FD.FIDUCIARY", PLCMT.ID, MAT R.OLD.PLACEMENT, "FINISH.AUTH")
+      END ELSE
+         FD$R.PLACEMENT(FD.RECORD.STATUS) = "REVE"
+         CALL F.MATWRITE("F.FD.FIDUCIARY$HIS", PLCMT.ID:";":FD$R.PLACEMENT(FD.CURR.NO), MAT FD$R.PLACEMENT, FD.AUDIT.DATE.TIME)
+         CALL F.DELETE("F.FD.FIDUCIARY", PLCMT.ID)
+      END
+      CALL F.DELETE("F.FD.FIDUCIARY$NAU", PLCMT.ID)
+*
+      RETURN
+*
+*-----------------------------------------------------------------------
+RAISE.EXCEPTION:
+*==============
+** Record the fact that the placement has been completed
+*
+      CALL EXCEPTION.LOG("U",
+         "FD",
+         "FD.COMPLETE.AUTHORISATION",
+         "FD.COMPLETE.AUTHORISATION",
+         EXCEPT.CODE,
+         "",
+         FD.FIDUCIARY.FILE,
+         PLCMT.ID,
+         FD$R.PLACEMENT(FD.CURR.NO),
+         EXCEPT.MESSAGE,
+         "")
+*
+      RETURN
+*
+*-----------------------------------------------------------------------
+UPDATE.POOLING.DETAILS:
+*======================
+** If a placement is being reversed or deleted at first input, the
+** pooling group details should be reopened so that the orders
+** can be re-pooled.
+** This must be called after PROCESS.ORDERS
+*
+      GOSUB READ.POOL.GROUP
+      IF YACTION = "REVERSE" THEN        ; * Only at reversal
+         FD.POOL.GROUP.REC<FD.PG.GROUP.STATUS> = "OPEN"      ; * Re-open
+         FD.POOL.GROUP.REC<FD.PG.FIDUCIARY.NO> = ""
+         FOR YI = 1 TO ORDER.CNT         ; * Returned from PROCESS orders
+            FD.POOL.GROUP.REC<FD.PG.ORDER.STATUS,YI> = "OPEN"          ; * Should be in same position
+         NEXT YI
+      END
+*
+      IF FD$TYPE = "FIXED" THEN
+         YXREF.REC = ""
+         YXREF.ID = FD.POOL.GROUP.REC<FD.PG.CURRENCY>:"-":FD.POOL.GROUP.REC<FD.PG.VALUE.DATE>:"-":FD.POOL.GROUP.REC<FD.PG.MATURITY.DATE>
+*
+* Add the evaluated extra field if applicable
+*
+         NO.OF.FIELDS = DCOUNT(FD.POOL.GROUP.REC<FD.PG.EVAL.POOL.FLDS>, VM)
+         FOR I = 1 TO NO.OF.FIELDS
+            YXREF.ID := '*' : FD.POOL.GROUP.REC<FD.PG.EVAL.POOL.FLDS,I>
+         NEXT I
+*
+         CALL F.READU("F.FD.POOL.GROUP.XREF", YXREF.ID, YXREF.REC, F.FD.POOL.GROUP.XREF, "", "")
+         LOCATE R.NEW(FD.POOLED.GROUP) IN YXREF.REC<1> BY "AR" SETTING YPOS THEN
+            CALL F.RELEASE("F.FD.POOL.GROUP.XREF", YXREF.ID, F.FD.POOL.GROUP.XREF)         ; * Odd
+         END ELSE
+            INS R.NEW(FD.POOLED.GROUP) BEFORE YXREF.REC<YPOS>
+            CALL F.WRITE("F.FD.POOL.GROUP.XREF", YXREF.ID, YXREF.REC)
+         END
+      END
+*
+      GOSUB WRITE.POOL.GROUP
+*
+      RETURN
+*
+*-----------------------------------------------------------------------
+READ.POOL.GROUP:
+*===============
+*
+      YERR = "" ; FD.POOL.GROUP.REC = ""
+      CALL F.READU("F.FD.POOL.GROUP", R.NEW(FD.POOLED.GROUP), FD.POOL.GROUP.REC, F.FD.POOL.GROUP, "", YERR)
+      IF YERR THEN
+         TEXT = "MISSING FD.POOL.GROUP &":FM:R.NEW(FD.POOLED.GROUP)
+         CALL FATAL.ERROR("FD.FIDUCIARY")
+      END
+*
+      RETURN
+*
+*-----------------------------------------------------------------------
+WRITE.POOL.GROUP:
+*================
+*
+      CALL F.WRITE("F.FD.POOL.GROUP", R.NEW(FD.POOLED.GROUP), FD.POOL.GROUP.REC)
+*
+      RETURN
+*
+*----------------------------------------------------------------------
+GENERATE.FID.DELIVERY:
+*=================
+** The schedules have already been raised at this point, but the list
+** activities to be performed on line will have to recalculated.
+*
+      ACTIVITIES.NOW = ""                ; * List of codes to be activated
+      IF FD$R.PLACEMENT(FD.FID.STATUS) = "FWD" THEN
+         YDATE = FD$R.PLACEMENT(FD.VALUE.DATE)
+         IF YDATE LE TODAY THEN ACTIVITIES.NOW<-1> = FD.ACT.CON.INIT
+         GOSUB CALC.PAYMENT.DATE
+         IF YDATE LE TODAY THEN ACTIVITIES.NOW<-1> = FD.ACT.PAYMENT
+      END
+*
+      IF FD$R.PLACEMENT(FD.FID.STATUS) NE "LIQ" THEN
+         YDATE = FD$R.PLACEMENT(FD.INTEREST.PAY.DATE)[1,8]
+         GOSUB CALC.PAYMENT.DATE
+         IF YDATE LE TODAY THEN ACTIVITIES.NOW<-1> = FD.ACT.RECEIVE
+*
+         YI = 1
+         LOOP UNTIL FD$R.PLACEMENT(FD.CHANGE.DATE)<1,YI> = ""
+            YDATE = FD$R.PLACEMENT(FD.CHANGE.DATE)<1,YI>
+            GOSUB CALC.PAYMENT.DATE
+            IF YDATE LE TODAY THEN
+               IF FD$R.PLACEMENT(FD.PRIN.CHANGE)<1,YI> LT 0 THEN
+                  ACTIVITIES.NOW<-1> = FD.ACT.RECEIVE
+               END ELSE
+                  ACTIVITIES.NOW<-1> = FD.ACT.PAYMENT
+               END
+            END
+            YI += 1
+         REPEAT
+*
+         YDATE = FD$R.PLACEMENT(FD.REIMBURSE.DATE)
+         GOSUB CALC.PAYMENT.DATE
+         IF YDATE LE TODAY THEN ACTIVITIES.NOW<-1> = FD.ACT.RECEIVE
+*
+         IF FD$TYPE = "FIXED" THEN
+            YDATE = FD$R.PLACEMENT(FD.MATURITY.DATE)
+            GOSUB CALC.PAYMENT.DATE
+            IF YDATE LE TODAY THEN ACTIVITIES.NOW<-1> = FD.ACT.RECEIVE
+         END
+*
+      END
+*
+** Call the delivery module now
+*
+      IF ACTIVITIES.NOW THEN
+*  CALL FD.GENERATE.DELIVERY(ACTIVITIES.NOW,
+*                            "",
+*                            PLCMT.ID,
+*                            "",
+*                            "",
+*                            MAT FD$R.PLACEMENT,
+*                            MAT R.OLD.PLACEMENT,
+*                            "",
+*                            "",
+*                            DELIVERY.REF,
+*                            YERR)
+      END
+*
+      RETURN
+*
+*-----------------------------------------------------------------------
+CALC.PAYMENT.DATE:
+*=================
+** Calculate n days from the passed date based on the days delivery
+** for the currency
+*
+      DAYS.DELIV = ""
+      CALL DBR("CURRENCY":FM:EB.CUR.DAYS.DELIVERY, FD$R.PLACEMENT(FD.CURRENCY), DAYS.DELIV)
+      RETURN.DATE = "" ; RETURN.CODE = ""
+      COUNTRY.CODE = R.COMPANY(EB.COM.LOCAL.COUNTRY)[1,2]:FM:FD$R.PLACEMENT(FD.CURRENCY)[1,2]
+      CALL WORKING.DAY("" , YDATE, "-", DAYS.DELIV, "", COUNTRY.CODE, "", RETURN.DATE, RETURN.CODE, "")
+      YDATE = RETURN.DATE
+*
+      RETURN
+*
+*-----------------------------------------------------------------------
+FATAL.ERROR:
+*===========
+*
+      CALL FATAL.ERROR("FD.COMPLETE.AUTHORISATION")
+*
+      RETURN
+*
+   END

@@ -1,0 +1,843 @@
+*-----------------------------------------------------------------------------
+* <Rating>-305</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE EB.COMM.ACCRUAL(EB.ACCRUAL.ID)
+
+*** <region name= Routine Description>
+*** <desc>Purpose of the routine and about is arguments. </desc>
+* Arguments
+*
+* 1. EB.ACCRUAL.ID
+*
+*** </region>
+
+*** <region name= Modification History>
+*** <desc> </desc>
+*
+* Modification History
+*****************************************************************
+*
+* 10/10/07 - BG_100015404
+*            Reversal of Charge Accrual/amoritsation does not happen.
+*
+* 12/11/07 - CI_10052428
+*            Update CRF.MAT.DATE with end date for non AC based entries
+*
+* 23/11/07 - CI_10052607
+*            If monthly is set dont't exit for non month end if the end date is
+*            LE accrue to date
+*            For amortise in local and adjustment then don't calcualte local equivalent
+*            just post the difference
+*
+* 17/12/07 - CI_10052986
+*            when adjusting don't clear the local equivalent fields and let eb.perform.accrual
+*            perform the calculation for the whole period
+*
+* 18/02/08 - BG_100017134
+*            SC passes the accrual amounts rather than the charge amount, handle adjustments after the end date
+*
+* 21/02/08 - GLOBUS_BG_100017234
+*            bug when adding amts by schedule of rates, jumped up the amount list
+*            before effective date reached
+*
+* 22/02/08 - GLOBUS_BG_100017265
+*            bug, end of scheduled rates passed so passed accruals adding null
+*
+* 06/03/08 - GLOBUS_BG_100017489
+*            zero entries raised from sc fee accrual when 360/360 basis is
+*            used when accruing for 31st of a month.
+*
+* 10/04/08 - BG_100018075
+*            When raising entries for EB.ACCRUAL records with action set to 'R',
+*            exchange rate is not populated for entries in foreign currency.
+*
+* 21/04/08 - BG_100018189 - dadkinson@temenos.com
+*            Reversal mechanism did not cater for 'passed accrual' mechanism
+*
+* 17/05/08 - GLOBUS_BG_100018467
+*            Problem with daily accrual when charge currency is local currency
+*
+* 19/06/08 - GLOBUS_CI_10056179
+*            Reversal entries for accrual is not raised for LD contract
+*
+* 20/05/09 - BG_100023669
+*            Set the NO.TRANS.FLG in PGM to suppress the read to TRANS.FWD in
+*            EB.ACCOUTNING
+*
+* 03/12/09 - CI_10065236(HD0926591)
+*            Load the company of EB.ACCRUAL.RECORD before calling EB.ACCOUNTING.
+*
+* 10/03/10 - Defect 25370 /  HD1008154
+*            When generic charge is set for an account,
+*            after the account is closed, mismatch occurs for the previous period's charge amount
+*
+* 23/07/10 - Defect 64669
+*            Task - 70682
+*            Update the Balance Type in the STMT.ENTRY as a CRF type.
+*
+* 26/08/10 - Task 80255 / Defect 78890
+*            When we WAIVE the charges in IC.CHARGE, products attached in it
+*            would be removed. So current accrual record's ACTION field is set
+*            as 'R' during authorisation of the record. But in this job,
+*            while locating product in IC.CHARGE record fails and so
+*            action field is set to 'R' for already capitalised accrual record.
+*            Because of this, entries are raised for old EB.ACCRUAL record.
+*
+* 16/12/10 - CI_10072265(DEFECT 116814)
+*            Don't mark the action field to "R" for old frequency accrual records in case of history restored
+*            account i.e account in live but IC.CHARGE record not in live.
+*
+* 19/01/11 - TASK 128835 // DEFECT 119865)
+*            Don't process when END.DATE is LT TODAY.
+*
+* 15/04/11 - TASK 193035 // DEFECT 189716
+*            Don't process when END.DATE is LT Last accrued date
+*****************************************************************
+
+*** </region>
+
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_EB.COMM.ACCRUAL.COMMON
+    $INSERT I_F.EB.ACCRUAL
+    $INSERT I_F.EB.CONTRACT.BALANCES
+    $INSERT I_F.EB.ACCRUAL.PARAM
+    $INSERT I_F.COMPANY
+    $INSERT I_F.EB.ACCRUAL.DATA
+    $INSERT I_F.STMT.ENTRY
+    $INSERT I_F.DATES
+    $INSERT I_F.ACCOUNT.PARAMETER
+    $INSERT I_F.IC.CHARGE
+    $INSERT I_BATCH.FILES
+*
+****************************************************************************
+
+    CALL F.READ(FN.EB.ACCRUAL,EB.ACCRUAL.ID,R.EB.ACCRUAL,F.EB.ACCRUAL,ER)
+
+    IF ER OR R.EB.ACCRUAL<EB.ACC.ACTION> = "REVERSED" THEN  ;* need to check for monthly
+        RETURN
+    END
+*
+    GOSUB INITIALISE          ;* Set up accrue to date value
+
+    GOSUB CHECK.ACTION        ;* check to see if the accruals need to be reversed or moved to suspense
+
+    IF ACCR.TO.DATE AND ACTION NE "R" THEN
+        GOSUB DO.ACCRUAL
+    END
+
+    RETURN
+
+*****************************************************************************
+INITIALISE:
+***********
+
+    ACCRUAL.COMPANY = R.EB.ACCRUAL<EB.ACC.CO.CODE>
+    SAVE.CURR.COMPANY = ''
+
+    ACCR.TO.DATE = ACCRUE.TO.DATE       ;* set to EOD or SOD
+    IF (R.EB.ACCRUAL<EB.ACC.FREQUENCY> NE "D" AND EOM = "") AND (ACCR.TO.DATE LT R.EB.ACCRUAL<EB.ACC.END.DATE>) THEN
+        ACCR.TO.DATE = ""
+        RETURN
+    END
+
+    IF R.EB.ACCRUAL<EB.ACC.CHARGE.CCY> NE LCCY THEN
+        CHARGE.AMT = R.EB.ACCRUAL<EB.ACC.CHARGE.AMT.FCY>
+    END ELSE
+        CHARGE.AMT = R.EB.ACCRUAL<EB.ACC.CHARGE.AMT.LCY>
+    END
+
+    IF R.EB.ACCRUAL<EB.ACC.OTS.AMOUNT> = CHARGE.AMT THEN    ;* finished
+        ACCR.TO.DATE = ""
+        RETURN
+    END
+
+    START.DATE = R.EB.ACCRUAL<EB.ACC.START.DATE>
+    IF ACCR.TO.DATE LT START.DATE THEN  ;* not yet
+        ACCR.TO.DATE = ""
+        RETURN
+    END
+
+    END.DATE = R.EB.ACCRUAL<EB.ACC.END.DATE>      ;* eb perform accrual will adjust the last date
+
+    IF END.DATE LT R.EB.ACCRUAL<EB.ACC.ACCR.TO.DATE,1> THEN ;*  Don't process EB.ACCRUAL record of previous charge/commission period
+        ACCR.TO.DATE = ""
+        RETURN
+    END
+
+    RETRO.FEE.ADJUSTMENT = @FALSE       ;* Check for change to fee after accrual had completed
+    IF R.EB.ACCRUAL<EB.ACC.ACC.OTS.DATE> = END.DATE AND R.EB.ACCRUAL<EB.ACC.ACC.EFF.DATE> THEN      ;* 'Passed accrual' process is complete
+        CCY = R.EB.ACCRUAL<EB.ACC.CHARGE.CCY>
+        IF CCY = LCCY THEN
+            IF R.EB.ACCRUAL<EB.ACC.ACC.OTS.AMT.LCY> NE R.EB.ACCRUAL<EB.ACC.CHARGE.AMT.LCY> THEN
+                RETRO.FEE.ADJUSTMENT = @TRUE
+            END
+        END ELSE
+            IF R.EB.ACCRUAL<EB.ACC.ACC.OTS.AMT> NE R.EB.ACCRUAL<EB.ACC.CHARGE.AMT.FCY> THEN
+                RETRO.FEE.ADJUSTMENT = @TRUE
+            END
+        END
+        IF RETRO.FEE.ADJUSTMENT = @FALSE THEN
+            ACCR.TO.DATE = ''
+            RETURN
+        END
+    END
+
+    IF ACCR.TO.DATE GT END.DATE THEN    ;* period end date after contract end date
+        ACCR.TO.DATE  = END.DATE
+    END
+
+    IF ACCR.TO.DATE EQ R.EB.ACCRUAL<EB.ACC.ACCR.TO.DATE,1> THEN       ;* we have already accrued to this date
+        GOSUB CLEAR.ACCRUAL.DATA        ;* trigger adjustment
+    END
+
+    AMORTISE.IN.LOCAL = ""
+    IF R.ACCOUNT.PARAMETER<AC.PAR.AMORT.IN.LOCAL> = "YES" AND R.EB.ACCRUAL<EB.ACC.ACCR.AMORT> = "M" AND R.EB.ACCRUAL<EB.ACC.CHARGE.AMT.FCY> THEN
+        AMORTISE.IN.LOCAL = 1
+    END
+
+    CHARGE.AMT.LCY = R.EB.ACCRUAL<EB.ACC.CHARGE.AMT.LCY>    ;* needed for adjustments and amort in local
+
+    RETURN
+
+*****************************************************************************
+CLEAR.ACCRUAL.DATA:
+*******************
+    R.EB.ACCRUAL<EB.ACC.ACCR.FROM.DATE> = R.EB.ACCRUAL<EB.ACC.START.DATE>
+    R.EB.ACCRUAL<EB.ACC.ACCR.TO.DATE> = ""
+    R.EB.ACCRUAL<EB.ACC.ACCR.DAYS>    = ""
+    R.EB.ACCRUAL<EB.ACC.ACCR.AMT>     = ""
+    R.EB.ACCRUAL<EB.ACC.ACCR.ACT.AMT> = ""
+
+    RETURN
+
+*****************************************************************************
+CHECK.ACTION:
+*************
+
+    IF R.EB.ACCRUAL<EB.ACC.APPLICATION> = "ACCOUNT" AND R.EB.ACCRUAL<EB.ACC.ACCR.AMORT> = "A" THEN
+        GOSUB CHECK.IC.CHARGE
+    END
+
+    ACTION =  R.EB.ACCRUAL<EB.ACC.ACTION>
+
+    IF ACTION = "R" THEN
+        GOSUB REVERSE.ACCRUALS
+    END
+
+    RETURN
+
+*****************************************************************************
+CHECK.IC.CHARGE:
+****************
+
+    CHARGE.NO = R.EB.ACCRUAL<EB.ACC.CHARGE.NO>
+    ACCOUNT.CLOSED = 0
+
+    IC.CHARGE.ID = FIELD(CHARGE.NO,"&",1)
+    IC.PROD = FIELD(CHARGE.NO,"&",2,99)
+
+    IF IC.CHARGE.ID[1,1] = "G" THEN
+        CALL CACHE.READ("F.IC.CHARGE",IC.CHARGE.ID,R.IC.CHARGE,ER)
+    END ELSE
+        CALL F.READ("F.IC.CHARGE",IC.CHARGE.ID,R.IC.CHARGE,F.IC.CHARGE,ER)
+    END
+    IF ER THEN
+        GOSUB CHECK.FOR.CLOSURE
+        IF NOT(ACCOUNT.CLOSED) THEN
+            IF NOT(R.EB.ACCRUAL<EB.ACC.OTS.AMOUNT> = CHARGE.AMT) THEN
+                R.EB.ACCRUAL<EB.ACC.ACTION> = "R"         ;* its gone reverse
+            END
+            RETURN
+        END
+    END
+    LOCATE IC.PROD IN R.IC.CHARGE<IC.CHG.IC.CHG.PRODUCT,1> SETTING POS THEN
+        IF R.IC.CHARGE<IC.CHG.ACCRUE.AMORT,POS> = "A"  THEN
+            RETURN  ;* its still OK
+        END
+    END ELSE
+        IF R.EB.ACCRUAL<EB.ACC.OTS.AMOUNT> = CHARGE.AMT THEN
+            RETURN
+        END
+    END
+
+
+    IF NOT(ACCOUNT.CLOSED) THEN
+        R.EB.ACCRUAL<EB.ACC.ACTION> = "R"   ;* gone or not for accrual
+    END
+
+    RETURN
+*****************************************************************************
+CHECK.FOR.CLOSURE:
+*****************
+
+    YR.ACCOUNT.CLOSED = ''
+    ERR = ''
+    ACC.NO = FIELD(EB.ACCRUAL.ID,"*",1)
+    CALL F.READ(FN.ACCOUNT.CLOSED,ACC.NO,YR.ACCOUNT.CLOSED,F.ACCOUNT.CLOSED,ERR)
+    IF NOT(ERR) AND YR.ACCOUNT.CLOSED THEN
+        ACCOUNT.CLOSED = 1
+    END
+
+    RETURN
+*****************************************************************************
+REVERSE.ACCRUALS:   * reverse the existing accrued amounts and delete the accrual record
+*****************
+
+    RATE = ''
+    CHG.CCY = ""
+    RETURN.CODE = ""
+    CHG.CCY = R.EB.ACCRUAL<EB.ACC.CHARGE.CCY>
+
+    IF R.EB.ACCRUAL<EB.ACC.ACC.EFF.DATE> THEN     ;* BG_100018189 S
+        AMT = R.EB.ACCRUAL<EB.ACC.ACC.OTS.AMT> * -1
+        AMT.LCY = R.EB.ACCRUAL<EB.ACC.ACC.OTS.AMT.LCY> * -1
+        IF CHG.CCY EQ LCCY THEN
+            AMT = AMT.LCY
+        END
+    END ELSE
+        AMT = R.EB.ACCRUAL<EB.ACC.OTS.AMOUNT> * -1
+        AMT.LCY = R.EB.ACCRUAL<EB.ACC.OTS.AMOUNT.LCY> * -1
+    END   ;* BG_100018189 E
+
+
+    IF CHG.CCY NE LCCY THEN
+
+        CCY.MKT = 1
+        BUY.AMT = AMT
+        BUY.CCY = CHG.CCY
+        SELL.AMT = AMT.LCY
+        SELL.CCY = LCCY
+        EXCHANGE.RATE = ""
+        CALL EXCHRATE(CCY.MKT,BUY.CCY,BUY.AMT,SELL.CCY,SELL.AMT,"",EXCHANGE.RATE,"","",RETURN.CODE)
+
+        RATE = EXCHANGE.RATE
+
+    END
+
+    IF AMT OR AMT.LCY THEN    ;* Raise reversal entry only if outstanding.
+        END.DATE = TODAY
+        GOSUB BASE.ENTRY
+
+        GOSUB BUILD.ENTRIES   ;* crf and P&L
+
+        GOSUB POST.ENTRIES    ;* call accounting
+    END
+
+    R.EB.ACCRUAL<EB.ACC.END.DATE> = TODAY         ;* stop any more accruals
+
+    R.EB.ACCRUAL<EB.ACC.ACTION> = "REVERSED"
+
+    GOSUB WRITE.RECORD        ;* write it back
+
+    RETURN
+
+*****************************************************************************
+DO.ACCRUAL:
+***********
+
+    GOSUB BUILD.ACCRUAL.DATA
+
+    GOSUB DO.ACCOUNTING
+
+    GOSUB PERFORM.ACCRUAL
+
+    GOSUB WRITE.RECORD
+
+    GOSUB POST.ENTRIES
+
+    RETURN
+
+******************************************************************************
+BUILD.ACCRUAL.DATA:
+*******************
+
+*
+* build PRIN.DATA, INT.DATA, R.ACCRUAL and CALC.PERIOD for EB.PERFORM.ACCRUAL
+*
+    P.DATA = "" ; INT.DATA = "" ; CALC.PERIOD = "" ; R.ACCRUAL = ""
+*
+    CCY = R.EB.ACCRUAL<EB.ACC.CHARGE.CCY>
+    DAY.BASIS = ""
+    CUS = ""
+    OT.AMT = ''
+    TMA = ''
+    PMA = ''
+    PYA = ''
+*
+    OLD.OT.AMT = R.EB.ACCRUAL<EB.ACC.OTS.AMOUNT>
+    OLD.OT.AMT.LCY = R.EB.ACCRUAL<EB.ACC.OTS.AMOUNT.LCY>
+
+    R.ACCRUAL = ""
+    R.ACCRUAL<1> = START.DATE ;* default could be cleared if adjusting
+    R.ACCRUAL<1> = R.EB.ACCRUAL<EB.ACC.ACCR.FROM.DATE>      ;* last value
+    R.ACCRUAL<2> = R.EB.ACCRUAL<EB.ACC.ACCR.TO.DATE>
+    R.ACCRUAL<3> = R.EB.ACCRUAL<EB.ACC.ACCR.DAYS>
+    R.ACCRUAL<4> = ""
+    R.ACCRUAL<5> = ""
+    R.ACCRUAL<6> = R.EB.ACCRUAL<EB.ACC.ACCR.AMT>
+    R.ACCRUAL<7> = R.EB.ACCRUAL<EB.ACC.ACCR.ACT.AMT>
+*
+    START.DATE = R.EB.ACCRUAL<EB.ACC.START.DATE>
+
+    CALC.PERIOD<EB.ACD.RECORD.START> = START.DATE
+    CALC.PERIOD<EB.ACD.ACCR.START> = START.DATE
+    CALC.PERIOD<EB.ACD.ACCR.END> = END.DATE
+    CALC.PERIOD<EB.ACD.CONTRACT.ID> = FIELD(EB.ACCRUAL.ID,"*",1)
+    CALC.PERIOD<EB.ACD.ACCRUAL.PARAM> = R.EB.ACCRUAL<EB.ACC.EB.ACCRUAL.PARAM>   ;* rounding rule on here
+
+    INT.DATA<EB.ACI.INT.EFF.DATE> = START.DATE
+    IF R.EB.ACCRUAL<EB.ACC.CHARGE.CCY> = LCCY THEN
+        INT.DATA<EB.ACI.INT.AMT> = R.EB.ACCRUAL<EB.ACC.CHARGE.AMT.LCY>
+    END ELSE
+        INT.DATA<EB.ACI.INT.AMT> = R.EB.ACCRUAL<EB.ACC.CHARGE.AMT.FCY>
+    END
+
+    RETURN
+
+****************************************************************************************
+DO.ACCOUNTING:      * start / end addtional entries
+**************
+
+    GOSUB BASE.ENTRY
+
+    RETURN
+
+****************************************************************************************
+PERFORM.ACCRUAL:
+****************
+
+    IF R.EB.ACCRUAL<EB.ACC.ACC.EFF.DATE> THEN
+
+        GOSUB PASSED.ACCRUALS ;* the source application has passed the daily accrual amounts
+
+    END ELSE        ;* we pro rata the charge amount
+
+        BEFORE.ENTRIES = DCOUNT(R.EB.ACCRUAL<EB.ACC.ACCR.AMT.LCY>,VM) ;* number of local equivalents
+
+        GOSUB DO.ACCRUAL.CALC
+
+        AFTER.ENTRIES = DCOUNT(R.ACCRUAL<1>,VM)   ;* number of accrue to dates
+
+        GOSUB UPDATE.RECORD
+
+    END
+
+    IF AMT THEN     ;* BG_100017489
+        * only generate accounting when there is something to accure
+        * may not be the case for 30/360 basis accruals
+        GOSUB BUILD.ENTRIES
+    END   ;* BG_100017489
+
+    RETURN
+
+****************************************************************************************
+PASSED.ACCRUALS:
+****************
+
+    IF RETRO.FEE.ADJUSTMENT = @TRUE THEN          ;* Use the single, passed accrual adjustment value
+
+        IF CCY = LCCY THEN
+            ACCR.AMT = R.EB.ACCRUAL<EB.ACC.CHARGE.AMT.LCY> - R.EB.ACCRUAL<EB.ACC.ACC.OTS.AMT.LCY>
+        END ELSE
+            ACCR.AMT = R.EB.ACCRUAL<EB.ACC.CHARGE.AMT.FCY> - R.EB.ACCRUAL<EB.ACC.ACC.OTS.AMT>
+        END
+
+    END ELSE
+
+        FIRST.DAY.ACCRUE = @FALSE
+        IF R.EB.ACCRUAL<EB.ACC.ACC.OTS.DATE> = "" THEN
+            R.EB.ACCRUAL<EB.ACC.ACC.OTS.DATE> = START.DATE  ;* start date of accrual period
+            FIRST.DAY.ACCRUE = @TRUE
+        END
+
+        LAST.DATE = R.EB.ACCRUAL<EB.ACC.ACC.OTS.DATE>       ;* date we last accrued to or the start date
+
+        NO.EFF = DCOUNT(R.EB.ACCRUAL<EB.ACC.ACC.EFF.DATE>,VM)
+        LOOP.CALC = ''
+        IF NO.EFF GT 1 THEN
+            GOSUB CHECK.DATES ;* check to see if there is any old daily accrual data
+        END
+
+        IF ACCR.TO.DATE = START.DATE THEN
+            ACCR.DAYS = 1
+        END ELSE
+            INT.DAY.BASIS = "INTEREST.DAY.BASIS"
+            CALL UPD.CCY(CCY, INT.DAY.BASIS)
+            CALL BD.CALC.DAYS(LAST.DATE, ACCR.TO.DATE, INT.DAY.BASIS, ACCR.DAYS)          ;* may need to add 1 at some stage
+            IF FIRST.DAY.ACCRUE THEN    ;* add 1 as we start at the begining of the period
+                ACCR.DAYS += 1
+            END
+            IF ACCR.DAYS = 0 THEN       ;* should never happen due to above lines but it does stop divide by 0
+                ACCR.DAYS = 1
+            END
+        END
+
+        IF CCY = LCCY THEN
+            ACCR.AMT = R.EB.ACCRUAL<EB.ACC.ACC.AMT.LCY,1>
+        END ELSE
+            ACCR.AMT = R.EB.ACCRUAL<EB.ACC.ACC.AMT.FCY,1>
+        END
+
+        IF LOOP.CALC THEN     ;* more than 1 amount involved
+            GOSUB ADD.ACCRUALS
+        END ELSE
+            ACCR.AMT = ACCR.AMT * ACCR.DAYS       ;* we will need to handle adjustments where second date is in accrual period
+        END
+
+    END
+
+    OLD.ACC.OTS.AMT = R.EB.ACCRUAL<EB.ACC.ACC.OTS.AMT>      ;* rounded
+
+    IF CCY = LCCY THEN
+        R.EB.ACCRUAL<EB.ACC.ACCR.OTS.AMT.LCY> += ACCR.AMT   ;* new unrounded totals
+        AMT = R.EB.ACCRUAL<EB.ACC.ACCR.OTS.AMT.LCY> - R.EB.ACCRUAL<EB.ACC.ACC.OTS.AMT.LCY>          ;* unrounded total - amount posted to date
+    END ELSE
+        R.EB.ACCRUAL<EB.ACC.ACCR.OTS.AMT> += ACCR.AMT       ;* new unrounded totals
+        AMT = R.EB.ACCRUAL<EB.ACC.ACCR.OTS.AMT> - R.EB.ACCRUAL<EB.ACC.ACC.OTS.AMT>        ;* unrounded total - amount posted to date
+    END
+
+    CALL EB.ROUND.AMOUNT(CCY,AMT,2,"")
+    IF CCY NE LCCY THEN
+        GOSUB LOCAL.EQUIVALENT
+        R.EB.ACCRUAL<EB.ACC.ACC.OTS.AMT.LCY> += AMT.LCY
+        R.EB.ACCRUAL<EB.ACC.ACC.OTS.AMT> += AMT
+    END ELSE
+        R.EB.ACCRUAL<EB.ACC.ACC.OTS.AMT.LCY> += AMT
+    END
+
+    R.EB.ACCRUAL<EB.ACC.ACC.OTS.DATE> = ACCR.TO.DATE
+
+    RETURN
+
+****************************************************************************************
+CHECK.DATES:
+************
+
+    IF ACCR.TO.DATE GE R.EB.ACCRUAL<EB.ACC.ACC.EFF.DATE,2> THEN       ;* we need to loop as there is more than 1 relevant value
+        LOOP.CALC = 1
+    END
+    ACCRUE.FROM.DATE = LAST.DATE
+    IF NOT(FIRST.DAY.ACCRUE) THEN
+        CALL CDT('',ACCRUE.FROM.DATE,'+1C')       ;* get rid of anything before the first date of the accrual period
+    END
+    FOR YI = NO.EFF TO 1 STEP -1
+        EFF.DATE = R.EB.ACCRUAL<EB.ACC.ACC.EFF.DATE,YI>
+
+        IF EFF.DATE LE ACCRUE.FROM.DATE THEN      ;* the effective date of the accrual amount is to apply from today onwards
+            EXIT
+        END
+    NEXT YI
+
+    IF YI GT 1 THEN ;* get rid of old daily data ;
+        YI -=1
+        FOR X = 1 TO YI
+            DEL R.EB.ACCRUAL<EB.ACC.ACC.EFF.DATE,1>
+            DEL R.EB.ACCRUAL<EB.ACC.ACC.AMT.FCY,1>
+            DEL R.EB.ACCRUAL<EB.ACC.ACC.AMT.LCY,1>
+            DEL R.EB.ACCRUAL<EB.ACC.ACC.AMT.CHG,1>
+        NEXT X
+    END
+
+    RETURN
+
+
+****************************************************************************************
+ADD.ACCRUALS:
+*************
+
+    ACC.DATE = LAST.DATE
+    IF FIRST.DAY.ACCRUE THEN
+        CALL CDT("",ACC.DATE,"-1C")
+    END
+    ACC.POS = 1
+    ACCR.AMT = 0
+    MAX.ACC.POS = DCOUNT(R.EB.ACCRUAL<EB.ACC.ACC.EFF.DATE>,VM)        ;* BG_100017265
+    LOOP UNTIL ACC.DATE = ACCR.TO.DATE  ;* loop throught he dates and add the relevant daily accrual amount
+        CALL CDT("",ACC.DATE,"+1C")
+        IF ACC.DATE GT R.EB.ACCRUAL<EB.ACC.ACC.EFF.DATE,ACC.POS> AND ACC.DATE GE R.EB.ACCRUAL<EB.ACC.ACC.EFF.DATE,ACC.POS+1> AND ACC.POS NE MAX.ACC.POS THEN    ;* BG_100017234 ; * BG_100017265
+            ACC.POS +=1
+        END
+        IF CCY = LCCY THEN
+            ACCR.AMT +=  R.EB.ACCRUAL<EB.ACC.ACC.AMT.LCY,ACC.POS>
+        END ELSE
+            ACCR.AMT +=  R.EB.ACCRUAL<EB.ACC.ACC.AMT.FCY,ACC.POS>
+        END
+    REPEAT
+
+    RETURN
+
+****************************************************************************************
+DO.ACCRUAL.CALC:
+****************
+
+    CALL EB.PERFORM.ACCRUAL(R.ACCRUAL,P.DATA,INT.DATA,CALC.PERIOD,CCY,CUS,DAY.BASIS,ACCR.TO.DATE, TMA, PMA, PYA, OT.AMT)
+    AMT = OT.AMT - OLD.OT.AMT
+
+    AMT.LCY = 0
+
+    IF NOT(AMT) THEN
+        RETURN
+    END
+
+    IF AMORTISE.IN.LOCAL THEN ;* recalculate using the original local currency equivalent
+        OLD.OT.AMT.LCY = R.EB.ACCRUAL<EB.ACC.OTS.AMOUNT.LCY>
+        CCY = LCCY
+        R.ACCRUAL.LCY = ""
+        R.ACCRUAL.LCY<1> = R.EB.ACCRUAL<EB.ACC.START.DATE>
+        INT.DATA<EB.ACI.INT.AMT> = R.EB.ACCRUAL<EB.ACC.CHARGE.AMT.LCY>
+        DAY.BASIS = ""
+        CUS = ""
+        OT.AMT.LCY = ''
+        TMA.LCY = ''
+        PMA.LCY = ''
+        PYA.LCY = ''
+        CALL EB.PERFORM.ACCRUAL(R.ACCRUAL.LCY,P.DATA,INT.DATA,CALC.PERIOD,CCY,CUS,DAY.BASIS,ACCR.TO.DATE, TMA.LCY, PMA.LCY, PYA.LCY, OT.AMT.LCY)
+        AMT.LCY = OT.AMT.LCY - OLD.OT.AMT.LCY
+        RATE = R.EB.ACCRUAL<EB.ACC.ORIGINAL.RATE>
+    END ELSE
+        IF FCCY THEN
+            GOSUB LOCAL.EQUIVALENT
+        END
+    END
+
+    RETURN
+
+***************************************************************************************
+BUILD.ENTRIES:
+**************
+
+    GOSUB CHECK.ASSET.TYPE
+
+    IF FCCY THEN
+        BASE.ENTRY<AC.STE.AMOUNT.FCY> = AMT
+        BASE.ENTRY<AC.STE.AMOUNT.LCY> = AMT.LCY
+        BASE.ENTRY<AC.STE.EXCHANGE.RATE> = RATE
+    END ELSE
+        BASE.ENTRY<AC.STE.AMOUNT.LCY> = AMT
+    END
+
+    ENTRY = BASE.ENTRY
+
+* CRF entry
+
+    ENTRY<AC.STE.AMOUNT.FCY> *= -1
+
+    ENTRY<AC.STE.AMOUNT.LCY> *= -1
+    IF AMORTISE.IN.LOCAL THEN
+        ENTRY<AC.STE.AMOUNT.FCY> = ""
+        ENTRY<AC.STE.CURRENCY> = LCCY
+        ENTRY<AC.STE.CONTRACT.BAL.ID> = CONTRACT.ID:"-LOCAL"
+    END
+
+    IF R.EB.ACCRUAL<EB.ACC.CRF.TYPE> THEN
+        ENTRY<AC.STE.CRF.TYPE> = R.EB.ACCRUAL<EB.ACC.CRF.TYPE>        ;* from AA
+        ENTRY<AC.STE.BALANCE.TYPE> = R.EB.ACCRUAL<EB.ACC.CRF.TYPE>
+    END ELSE
+        ENTRY<AC.STE.CRF.TYPE> = R.EB.ACCRUAL<EB.ACC.PL.CATEGORY>     ;* normal accrual
+        IF CONTINGENT THEN    ;* move this in here for now
+            ENTRY<AC.STE.CRF.TYPE> := "OFF"
+        END
+    END
+
+
+    ENTRY<AC.STE.CRF.TXN.CODE> = "ACC"
+
+    IF CRF.SYSTEM.ID THEN     ;* so that no consol ent today is written
+        ENTRY<AC.STE.SYSTEM.ID> = CRF.SYSTEM.ID
+    END
+
+    IF ENTRY<AC.STE.SYSTEM.ID>[1,2] NE "AC" THEN
+        ENTRY<AC.STE.CRF.MAT.DATE> = END.DATE
+    END
+
+    ENTRIES<-1> = LOWER(ENTRY)
+
+* P&L entry
+
+    ENTRY = BASE.ENTRY
+
+    IF SUSPENSE THEN          ;* check for suspense
+        ENTRY<AC.STE.CRF.TXN.CODE> = "SUS"
+        IF CONTINGENT THEN
+            ENTRY<AC.STE.CRF.TYPE> := R.EB.ACCRUAL<EB.ACC.PL.CATEGORY>:"OFFSP"
+        END ELSE
+            ENTRY<AC.STE.CRF.TYPE> := R.EB.ACCRUAL<EB.ACC.PL.CATEGORY>:"SP"
+        END
+        ENTRY<AC.STE.PL.CATEGORY> = ""
+        IF CRF.SYSTEM.ID THEN ;* so that no consol ent today is written
+            ENTRY<AC.STE.SYSTEM.ID>[1,2] = CRF.SYSTEM.ID
+        END
+        IF ENTRY<AC.STE.SYSTEM.ID>[1,2] NE "AC" THEN
+            ENTRY<AC.STE.CRF.MAT.DATE> = END.DATE
+        END
+    END ELSE
+        ENTRY<AC.STE.PL.CATEGORY> = R.EB.ACCRUAL<EB.ACC.PL.CATEGORY>
+        ENTRY<AC.STE.ACCOUNT.NUMBER> = ""
+        ENTRY<AC.STE.CRF.TYPE> = ""
+        ENTRY<AC.STE.CRF.TXN.CODE> = ""
+        ENTRY<AC.STE.CONSOL.KEY> = ""
+    END
+
+    ENTRIES<-1> = LOWER(ENTRY)
+
+    RETURN
+
+****************************************************************************************
+LOCAL.EQUIVALENT:
+*****************
+
+    CCY.MKT = 1
+    AMT.LCY = ''
+    DIFFERENCE = ''
+    RATE = ''
+    YDIFF.PCT = ''
+    CHARGE.CCY =  R.EB.ACCRUAL<EB.ACC.CHARGE.CCY>
+    CALL MIDDLE.RATE.CONV.CHECK(AMT,CHARGE.CCY,RATE,CCY.MKT,AMT.LCY,DIFFERENCE,YDIFF.PCT)
+
+
+    RETURN
+
+
+****************************************************************************************
+CHECK.ASSET.TYPE:
+*****************
+
+    SUSPENSE = ""   ; CONTINGENT = ""
+
+    CRF.TXN.CODE = "ACC"
+
+    IF CRF.SYSTEM.ID THEN     ;* AC so get open asset type
+
+        CALL F.READ(FN.EB.CONTRACT.BALANCES,CONTRACT.ID,R.ECB,F.EB.CONTRACT.BALANCES,ER)
+        ASSET.TYPE = R.ECB<ECB.OPEN.ASSET.TYPE>
+        CONTINGENT.TYPES = "*ALL.C" ; CONTINGENT = ""
+        CALL AC.CHECK.ASSET.TYPE(ASSET.TYPE, CONTINGENT.TYPES, CONTINGENT)
+
+        BEGIN CASE
+            CASE ASSET.TYPE = "SUSPENS"
+                SUSPENSE = 1
+            CASE ASSET.TYPE = "OFFSUSP"
+                SUSPENSE = 1
+        END CASE
+        IF SUSPENSE THEN
+            CRF.TXN.CODE = "SUS"
+        END
+    END
+
+    RETURN
+
+****************************************************************************************
+UPDATE.RECORD:
+**************
+
+    R.EB.ACCRUAL<EB.ACC.ACCR.FROM.DATE> = R.ACCRUAL<EB.AC.FROM.DATE>
+    R.EB.ACCRUAL<EB.ACC.ACCR.TO.DATE> = R.ACCRUAL<EB.AC.TO.DATE>
+    R.EB.ACCRUAL<EB.ACC.ACCR.DAYS> = R.ACCRUAL<EB.AC.NO.DAYS>
+    R.EB.ACCRUAL<EB.ACC.ACCR.AMT> = R.ACCRUAL<EB.AC.ACCR.AMT>
+    R.EB.ACCRUAL<EB.ACC.ACCR.ACT.AMT> = R.ACCRUAL<EB.AC.ACCR.ACT.AMT>
+
+    R.EB.ACCRUAL<EB.ACC.OTS.AMOUNT> = OT.AMT
+    IF R.EB.ACCRUAL<EB.ACC.CHARGE.CCY> NE LCCY THEN
+        R.EB.ACCRUAL<EB.ACC.OTS.AMOUNT.LCY> = OLD.OT.AMT.LCY + AMT.LCY
+
+        IF AFTER.ENTRIES GT BEFORE.ENTRIES THEN   ;* we have gone over a month end could also be adjusting so lccy stays the same
+            INS 0 BEFORE R.EB.ACCRUAL<EB.ACC.ACCR.AMT.LCY,1>
+        END
+        R.EB.ACCRUAL<EB.ACC.ACCR.AMT.LCY,1> += AMT.LCY      ;* Always update the first item, could have month/year end
+    END
+
+    RETURN
+
+***************************************************************************************
+WRITE.RECORD:
+*************
+
+    CALL F.WRITE(FN.EB.ACCRUAL,EB.ACCRUAL.ID,R.EB.ACCRUAL)
+
+    RETURN
+
+****************************************************************************************
+POST.ENTRIES:
+*************
+
+    IF ENTRIES THEN
+        V = EB.ACC.OTS.AMOUNT.LCY
+        ID.NEW = EB.ACCRUAL.ID
+        SYSTEM.ID = R.EB.ACCRUAL<EB.ACC.SYSTEM.ID>
+        SYSTEM.ID<4> = 1
+        GOSUB SAVE.CURR.COMPANY
+        CALL EB.ACCOUNTING(SYSTEM.ID,"SAO",ENTRIES,"")
+        GOSUB RESTORE.CURR.COMPANY
+    END
+
+    RETURN
+
+******************************************************************************************
+SAVE.CURR.COMPANY:
+******************
+    IF ACCRUAL.COMPANY NE ID.COMPANY THEN
+        SAVE.CURR.COMPANY = ID.COMPANY
+        CALL LOAD.COMPANY(ACCRUAL.COMPANY)        ;*Load the company in EB.ACCRUAL record
+    END
+
+    RETURN
+******************************************************************************************
+RESTORE.CURR.COMPANY:
+********************
+    IF SAVE.CURR.COMPANY THEN
+        CALL LOAD.COMPANY(SAVE.CURR.COMPANY)      ;*Restore the current company
+    END
+
+    RETURN
+******************************************************************************************
+BASE.ENTRY:
+***********
+
+    ACCRUE.AMORT = R.EB.ACCRUAL<EB.ACC.ACCR.AMORT>
+    CONTRACT.ID = FIELD(EB.ACCRUAL.ID,"*",1)
+
+    FCCY = ""
+    IF R.EB.ACCRUAL<EB.ACC.CHARGE.CCY> NE LCCY THEN
+        FCCY = 1
+    END
+
+    ENTRY = ""
+    BASE.ENTRY = ""
+    ENTRIES = ""
+
+    BASE.ENTRY<AC.STE.COMPANY.CODE> = ACCRUAL.COMPANY
+
+    BASE.ENTRY<AC.STE.CURRENCY> = R.EB.ACCRUAL<EB.ACC.CHARGE.CCY>
+
+    IF R.EB.ACCRUAL<EB.ACC.CHARGE.AMT.LCY> GE 0 THEN        ;* For CRF entry
+        BASE.ENTRY<AC.STE.TRANSACTION.CODE> = R.EB.ACCRUAL<EB.ACC.TXN.CR>
+    END ELSE
+        BASE.ENTRY<AC.STE.TRANSACTION.CODE> = R.EB.ACCRUAL<EB.ACC.TXN.DR>
+    END
+
+    BASE.ENTRY<AC.STE.CUSTOMER.ID> = R.EB.ACCRUAL<EB.ACC.CUSTOMER>
+    BASE.ENTRY<AC.STE.PRODUCT.CATEGORY> = R.EB.ACCRUAL<EB.ACC.PRODUCT.CATEGORY>
+    BASE.ENTRY<AC.STE.ACCOUNT.OFFICER> = R.EB.ACCRUAL<EB.ACC.ACCOUNT.OFFICER>
+    BASE.ENTRY<AC.STE.DEALER.DESK> = R.EB.ACCRUAL<EB.ACC.DEALER.DESK>
+    BASE.ENTRY<AC.STE.OUR.REFERENCE>   = CONTRACT.ID
+    BASE.ENTRY<AC.STE.TRANS.REFERENCE>   = "EB.COMM.ACCRUAL*":EB.ACCRUAL.ID
+    BASE.ENTRY<AC.STE.POSITION.TYPE> = "TR"
+    BASE.ENTRY<AC.STE.SYSTEM.ID> = R.EB.ACCRUAL<EB.ACC.SYSTEM.ID>
+    BASE.ENTRY<AC.STE.CONTRACT.BAL.ID> = R.EB.ACCRUAL<EB.ACC.CONTRACT.BAL.ID>
+    BASE.ENTRY<AC.STE.BOOKING.DATE> = TODAY
+    BASE.ENTRY<AC.STE.CURRENCY.MARKET> = 1
+
+    SYSTEM.ID = BASE.ENTRY<AC.STE.SYSTEM.ID>
+    CRF.SYSTEM.ID = ""
+    IF SYSTEM.ID[1,2] = "IC" OR SYSTEM.ID[1,2] = "SC" THEN
+        CRF.SYSTEM.ID = "AC":SYSTEM.ID
+    END
+
+
+    RETURN
+
+****************************************************************************************
+
+    END
+

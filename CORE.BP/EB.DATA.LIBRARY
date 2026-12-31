@@ -1,0 +1,804 @@
+* Version n dd/mm/yy  GLOBUS Release No. 200508 30/06/05
+*-----------------------------------------------------------------------------
+* <Rating>-527</Rating>
+*-----------------------------------------------------------------------------
+      SUBROUTINE EB.DATA.LIBRARY(THE.REQUEST, THE.RESPONSE, RESPONSE.TYPE, STYLE.SHEET)
+********************************************************************************************
+*
+* This is the main handling routine for the Data Library ToolBox Plugin.  This handles ALL
+* requests (THE.REQUEST) sent from the Data Library Plugin and replies in THE.RESPONSE.
+*
+********************************************************************************************
+* CHANGE HISTORY
+*
+* 12/07/04 - GLOBUS_EN_10002306
+*            Created as part of the PW Import/Export functionality but is
+*            generic enough to be used for any other GLOBUS record.
+*            Essentially this is a Front-End to the DL.DEFINE application.
+*
+* 11/10/06 - GLOBUS_BG_100012211
+*            Various Bug fixes & Mods inculding:
+*              - General Code tidy-up
+*              - All Items transfered are encoded into BASE64 (if the ToolBox version supports it)
+*              - Added new action of LIST.BP to return the dir contents (supports Object Code)
+*              - Will now Post ALL OFS messages using OFS.PROCESS.MANAGER (if the ToolBox version supports it)
+*              - Sets the attributes in OFS$SOURCE.REC as required instead of relying on the OFS.SOURCE record
+*                to be configured correctly as these are often modifed.
+*              - Now Handles reading and writing of Binary Files (OBJECT CODE)
+*              - After writing OBJECT CODE it can now be CATALOGED using the 'CATALOG' command
+*
+* 10/11/06 - GLOBUS_BG_100012417
+*            When uploading a FILE.CONTROL we should not do the check if the file is there as it won't be.
+*            We should write the record on F.FILE.CONTROL then call EBS.CREATE.FILE.
+*            EBS.CREATE.FILE should only be called if the OFS message was sucessful.
+*            Also so that this program EB.DATA.LIBRARY can be itself can be uplaoded we need to construct the
+*            '<-!-F-M-!->' placeholder from several variables so it is not converted twice during the upload!
+*
+* 13/12/06 - GLOBUS_BG_100012577
+*            The 'Run Definitons' plug-in should only display data library units that have a save format of XML
+*
+* 14/12/06 - GLOBUS_BG_100012596
+*            During uploading of records and using OFS.PROCESS.MANAGER in certain situations ETEXT is not being set.
+*            Logic has been modified to analyse the OFS.RESPONSE rather than rely on ETEXT.
+*
+* 08/01/07 - GLOBUS_BG_100012714
+*            Removed reference to OFS.SRC.SAME.AUTHORISER as this is not available in R05.
+
+* 23/03/07 - GLOBUS_BG_100013574
+*            Part of consolidated patch & ETEXT must be cleared so that <saveresponse> is returned to ToolBox
+*
+* 07/10/07 - GLOBUS_BG_100015363
+*            Due to change mabe for the OFS BULK functionality.  OFS$REQUEST.TYPE must be saved and restored.
+*
+* 04/01/08 - GLOBUS_BG_100016550 (TTS0753814)
+*            Read DL.DATA.DIR from the VOC instead of hard coding it as it can vary.
+*
+* 14/02/08 - CI_10053563
+*            The routine OFS.BULK.MANAGER is called instead of OFS.PROCESS.MANAGER
+*            for all Transactions through OFS
+*            Ref: HD0801163
+*
+* 28/04/08 - CI_10055025
+*            Reverting the call for OFS.BULK.MANAGER
+*            Ref: TTS0801598
+*
+********************************************************************************************
+$INSERT I_COMMON
+$INSERT I_EQUATE
+$INSERT I_F.DL.DEFINE
+$INSERT I_F.OFS.SOURCE
+$INSERT I_GTS.COMMON
+
+INCLUDE JBC.h
+
+********************************************************************************************
+      HUSH OFF
+
+      GOSUB INITIALISE
+      GOSUB CALCULATE.TASK
+      THE.RESPONSE := PART.RESPONSE
+      THE.RESPONSE := FULL.TAG.CLOSE
+
+      RETURN
+
+********************************************************************************************
+INITIALISE:
+*
+      TAG.O = '<'
+      TAG.C = '>'
+      TAG.S = '/'
+      TAG.NAME = 'txdatalibrary'
+      FULL.TAG.OPEN = TAG.O : TAG.NAME : TAG.C           ;* Constructs the <-txdatalibray-> tag
+      FULL.TAG.CLOSE = TAG.O : TAG.S : TAG.NAME : TAG.C  ;* Constructs the <-/-txdatalibrary-> tag
+      
+      THE.RESPONSE = FULL.TAG.OPEN
+      TASK = ''
+      CRITERIA = ''
+      DL.DEFINE.ID = ''
+      RECORD = ''
+      OFS.SOURCE.ID = ''
+      THE.DIR = ''
+      THE.FILE = ''
+      FILE.CONTROL = ''
+      OVERWRITE = ''
+      USE.PROCESS.MANAGER = ''
+      USE.BASE64 = ''
+      CATALOG.OBJECT.CODE = ''
+
+      CALL OS.GET.TAG.VALUE( THE.REQUEST, 'action', TASK)
+      TASK=UPCASE(TASK)                  ; * Just to make sure everything is upper case!
+      CALL OS.GET.TAG.VALUE( THE.REQUEST, 'crit', CRITERIA)
+      CALL OS.GET.TAG.VALUE( THE.REQUEST, 'dldefineid', DL.DEFINE.ID)
+      CALL OS.GET.TAG.VALUE( THE.REQUEST, 'record', RECORD)
+      CALL OS.GET.TAG.VALUE( THE.REQUEST, 'ofssourceid',OFS.SOURCE.ID)
+      CALL OS.GET.TAG.VALUE( THE.REQUEST, 'dir', THE.DIR)
+      CALL OS.GET.TAG.VALUE( THE.REQUEST, 'fileid', THE.FILE)
+      CALL OS.GET.TAG.VALUE( THE.REQUEST, 'filecontrol', FILE.CONTROL)
+      CALL OS.GET.TAG.VALUE( THE.REQUEST, 'overwrite', OVERWRITE)
+      CALL OS.GET.TAG.VALUE( THE.REQUEST, 'useprocessmanager', USE.PROCESS.MANAGER)
+      CALL OS.GET.TAG.VALUE( THE.REQUEST, 'useBase64', USE.BASE64)
+      CALL OS.GET.TAG.VALUE( THE.REQUEST, 'catalog', CATALOG.OBJECT.CODE)
+
+      CR = CHARX(13)
+      
+      * GLOBUS_BG_100012417 -s
+      FM.DELIMITER.O = '<!'
+      FM.DELIMITER = 'FM'
+      FM.DELIMITER.C = '!>'
+      * Construct the real Delimiter
+      THE.FM.DELIMITER = FM.DELIMITER.O : FM.DELIMITER : FM.DELIMITER.C
+      * GLOBUS_BG_100012417 -e
+
+      * Get the F.DL.DATA directory from the VOC. BG_100016550 /S
+      CALL CACHE.READ("VOC", "F.DL.DATA", VocRec, ER)
+      DL.DATA.DIR = VocRec<2>:"/"
+      IF ER THEN
+         DL.DATA.DIR = "../F.DL.DATA/"
+      END                                      ;* BG_100016550 /E
+     
+      RETURN
+
+********************************************************************************************
+CALCULATE.TASK:
+* Determines what task needs to be called
+*
+********************************************************************************************
+      BEGIN CASE
+         CASE TASK = "OPEN.XML"
+            GOSUB OPEN.RECORD.XML
+         CASE TASK = "OPEN.OFS"
+            GOSUB OPEN.RECORD.OFS
+         CASE TASK = "SAVE.RECORD"
+            GOSUB SAVE.RECORD
+         CASE TASK = "SAVE.PROG"
+            GOSUB SAVE.PROG
+         CASE TASK = "APP.LIST"
+            GOSUB APPLICATION.LIST
+         CASE TASK = "PROD.LIST"
+            GOSUB PRODUCT.LIST
+         CASE TASK = "GET.ID.LIST"
+            GOSUB ID.LIST
+         CASE TASK = "GET.SAVE.LIST"
+            GOSUB SAVE.LIST
+         CASE TASK = "LIST.XML.DIRS"
+            GOSUB LIST.XML.DIRS
+         CASE TASK = "LIST.XML.FILES"
+            GOSUB LIST.XML.FILES
+         CASE TASK = "GET.FILE"
+            GOSUB GET.FILE
+         CASE TASK = "LOAD.DEF"
+            GOSUB LOAD.DEFINITION
+         CASE TASK = "RUN.DEF"
+            GOSUB RUN.DEFINITION
+         CASE TASK ="LIST.BP"
+            GOSUB LIST.BP
+         CASE TASK = "GET.ENCODING"
+            PART.RESPONSE = '<currenc>BASE64</currenc>'
+      END CASE
+
+      RETURN
+
+********************************************************************************************
+ID.LIST:
+* Returns a list of IDs depending on the Search Cirteria
+*
+********************************************************************************************
+      CALL OS.GET.TAG.VALUE( CRITERIA, 'file', FILE.NAME)
+      CALL OS.GET.TAG.VALUE( CRITERIA, 'op', OPPERAND)
+      CALL OS.GET.TAG.VALUE( CRITERIA, 'val', ID.VALUE)
+      CALL OS.GET.TAG.VALUE( CRITERIA, 'sort',ID.SORT)
+
+      FILE.NAME = 'F.':FILE.NAME
+      F.DUMMY = ''
+      CALL OPF(FILE.NAME,'')
+
+      IF OPPERAND EQ 'LK' THEN
+         OPPERAND = 'LIKE'
+      END
+
+      IF OPPERAND NE "" THEN
+         MY.CMD = 'SELECT ' : FILE.NAME : ' WITH @ID ' : OPPERAND : ' "' : ID.VALUE : '"'  ; * SAMPLE 1000' ; * Only a max of 1000!
+         THE.FILES = ''
+         PART.RESPONSE = ''
+         CALL EB.READLIST (MY.CMD,THE.IDS, '', '', '')
+         LOOP
+            REMOVE ID.ITEM FROM THE.IDS SETTING ID.MARK
+         WHILE ID.ITEM : ID.MARK
+* Clean the XML before insert it
+            CALL CLEAN.XML.TEXT(ID.ITEM,"REPLACE.CHARS","FALSE")
+            PART.RESPONSE :='<id>':ID.ITEM:'</id>'
+
+         REPEAT
+      END ELSE
+         MY.CMD = 'SELECT ' : FILE.NAME
+         THE.FILES = ''
+         PART.RESPONSE = ''
+         CALL EB.READLIST (MY.CMD,THE.IDS, '', '', '')
+         LOOP
+            REMOVE ID.ITEM FROM THE.IDS SETTING ID.MARK
+         WHILE ID.ITEM : ID.MARK
+* Clean the XML before insert it
+            CALL CLEAN.XML.TEXT(ID.ITEM,"REPLACE.CHARS","FALSE")
+            PART.RESPONSE :='<id>':ID.ITEM:'</id>'
+
+         REPEAT
+
+      END
+
+      RETURN
+      
+********************************************************************************************
+LIST.BP:
+
+* This sub returns a list of programs within the specified file.
+* If a Selection Criteria is passed then it will apply it otherwise it will just
+* return the first 1000 items.
+
+      THE.BP = ''
+      SHOW.OBJECT.CODE = ''
+      CALL OS.GET.TAG.VALUE( THE.REQUEST, 'bp', THE.BP)
+      CALL OS.GET.TAG.VALUE( THE.REQUEST, 'showob', SHOW.OBJECT.CODE)
+      
+      IF SHOW.OBJECT.CODE = 'TRUE' THEN
+         SHOW.OC = ' WITH @ID LIKE "$..."'
+      END ELSE
+         SHOW.OC = ' WITH @ID UNLIKE "$..."'
+      END
+
+      IF SEL.CRIT = "" THEN
+         MY.CMD = 'SELECT ' : THE.BP : SHOW.OC : ' SAMPLE 1000'     ; * Only a max of 1000!
+      END ELSE
+
+* Extract the criteria elements and construct the selection string
+         CALL OS.GET.TAG.VALUE( SEL.CRIT, 'op', OPPERAND)
+         CALL OS.GET.TAG.VALUE( SEL.CRIT, 'val', ID.VALUE)
+
+         IF OPPERAND EQ 'LK' THEN
+            OPPERAND = 'LIKE'
+         END
+
+         MY.CMD = 'SELECT ' : THE.BP : ' WITH @ID ' : OPPERAND : ' "' : ID.VALUE : '"'
+      END
+
+      THE.FILES = ''
+      PART.RESPONSE = ''
+      CALL EB.READLIST (MY.CMD,THE.FILES, '', '', '')
+      LOOP
+         REMOVE PROGRAM.ID FROM THE.FILES SETTING PROGRAM.MARK
+      WHILE PROGRAM.ID : PROGRAM.MARK
+         PART.RESPONSE :='<item>':PROGRAM.ID:'</item>'
+
+      REPEAT
+
+      RETURN
+      
+********************************************************************************************      
+SAVE.LIST:
+* Returns a list of IDs from DL.DEFINE that have an operation of 'S'
+*
+********************************************************************************************
+      CALL OS.GET.TAG.VALUE( CRITERIA, 'file', FILE.NAME)
+      FILE.NAME = 'F.':FILE.NAME
+      F.DUMMY = ''
+      CALL OPF(FILE.NAME,'')
+      * GLOBUS_BG_100012577
+      MY.CMD = 'SELECT ' : FILE.NAME : ' WITH OPERATION EQ "S" AND SAVE.FORMAT EQ "XML"' 
+      THE.FILES = ''
+      PART.RESPONSE = ''
+      CALL EB.READLIST (MY.CMD,THE.IDS, '', '', '')
+      LOOP
+         REMOVE ID.ITEM FROM THE.IDS SETTING ID.MARK
+      WHILE ID.ITEM : ID.MARK
+* Clean the XML before insert it
+         CALL CLEAN.XML.TEXT(ID.ITEM,"REPLACE.CHARS","FALSE")
+         PART.RESPONSE :='<id>':ID.ITEM:'</id>'
+      REPEAT
+
+      RETURN
+      
+********************************************************************************************
+APPLICATION.LIST:
+* Returns the list of all the Applications available in the current system
+*
+********************************************************************************************
+      CALL S.LOAD.APPLICATIONS('',DETAILS)
+*
+      CHANGE @IM TO '|' IN DETAILS
+      CHANGE @FM TO '~' IN DETAILS
+*
+* Clean the DATA before we send it
+      CALL CLEAN.XML.TEXT(DETAILS,"REPLACE.CHARS","FALSE")
+      PART.RESPONSE = '<applications>':DETAILS:'</applications>'
+
+      RETURN
+      
+********************************************************************************************
+PRODUCT.LIST:
+* Returns the list of installed product codes with the description
+*
+********************************************************************************************
+      DETAILS = ''
+      CALL S.PRODUCT.LIST('',DETAILS)
+      CHANGE @FM TO '~' IN DETAILS
+      CHANGE @VM TO '|' IN DETAILS
+
+* Clean the DATA before we send it
+      CALL CLEAN.XML.TEXT(DETAILS,"REPLACE.CHARS","FALSE")
+      PART.RESPONSE := '<products>':DETAILS:'</products>'
+
+      RETURN
+
+********************************************************************************************
+OPEN.RECORD.XML:
+* Reads a Record from DL.DEFINE and returns it to the
+* T24 Data Library Plugin using the DL.DEFINE ID passed in
+*
+********************************************************************************************
+***************** XML FORMAT *********************
+      APP.NAME = 'DL.DEFINE'
+      XMLFUNCT = 'I'
+      PROCESS = 'PROCESS'
+      XMLVERSION = APP.NAME
+      TRANSACTION.ID = DL.DEFINE.ID
+      FN.FILENAME = 'F.':APP.NAME
+      F.FILE.VAR = ''
+      CALL OPF(FN.FILENAME,F.FILE.VAR)
+      R.FILENAME = ''
+      YERR = ''
+      CALL F.READ(FN.FILENAME,TRANSACTION.ID,R.FILENAME,F.FILE.VAR,YERR)
+      RECORD = R.FILENAME
+      CALL XML.DL.RECORD(APP.NAME,XMLFUNCT,PROCESS,XMLVERSION,TRANSACTION.ID,RECORD,XMLRECORD)
+      PART.RESPONSE = '<dldrecord>':XMLRECORD:'</dldrecord>'
+
+      RETURN
+
+********************************************************************************************
+OPEN.RECORD.OFS:
+* Reads a Record from DL.DEFINE and returns it to the
+* T24 Data Library Plugin using the DL.DEFINE.ID passed in
+*
+********************************************************************************************
+*****************  OFS FORMAT *******************
+      APP.NAME = 'DL.DEFINE'
+      OFSFUNCT = 'I'
+      PROCESS = 'PROCESS'
+      OFSVERSION = APP.NAME
+      GTSMODE = 1
+      NO.OF.AUTH = 1
+      TRANSACTION.ID = DL.DEFINE.ID
+      FN.FILENAME = 'F.':APP.NAME
+      F.FILE.VAR = ''
+      CALL OPF(FN.FILENAME,F.FILE.VAR)
+      R.FILENAME = ''
+      YERR = ''
+      CALL F.READ(FN.FILENAME,TRANSACTION.ID,R.FILENAME,F.FILE.VAR,YERR)
+      RECORD = R.FILENAME
+      CALL OFS.BUILD.RECORD(APP.NAME,OFSFUNCT,PROCESS,OFSVERSION,GTSMODE,NO.OF.AUTH,TRANSACTION.ID,RECORD,OFSRECORD)
+* Clean the XML before insert it
+      CALL CLEAN.XML.TEXT(OFSRECORD,"REPLACE.CHARS","FALSE")
+      PART.RESPONSE = '<dldrecord>':OFSRECORD:'</dldrecord>'
+
+      RETURN
+      
+*******************************************************************************************
+SAVE.RECORD:
+* Saves any record using the OFS passed in
+*
+      * GLOBUS_BG_100012417 -s
+      IF FILE.CONTROL THEN
+         * It's a File Control so it won't exist so skip the check!
+         EXISTS = 1
+         * GLOBUS_BG_100012417 -e
+      END ELSE
+         * Before we send the OFS message we need to check if the program
+         * exists/is compiled.  If it is then send via OFS normally
+         CALL CHECK.ROUTINE.EXIST(THE.FILE, EXISTS, INFO)
+      END
+      
+      IF EXISTS = 1 THEN
+
+         IF OFS.SOURCE.ID NE '' THEN
+            * Read it & Load it
+            ER = ''
+            R.OFS.SOURCE = ''
+            CALL CACHE.READ('F.OFS.SOURCE', OFS.SOURCE.ID, R.OFS.SOURCE, ER)
+            IF ER = '' THEN
+               
+               * Check if we should OFS.PROCESS.MANAGER or OFS.GLOBUS.MANAGER
+               * This depends on the version of ToolBox
+               IF USE.PROCESS.MANAGER THEN
+                  OFS.MESSAGE = RECORD
+                  GOSUB USE.OFS.PROCESS.MANAGER
+                  
+                  IF SUCCESS.FLAG = '0' THEN
+                     GOSUB GET.NEW.ID.AND.AUDIT
+                  END
+                  
+               END ELSE
+                  OFS.MESSAGE = RECORD
+                  GOSUB USE.OFS.GLOBUS.MANAGER               
+               END
+            END ELSE
+               PART.RESPONSE = '<errormsg>ERROR READING OFS.SOURCE: ': OFS.SOURCE.ID : '::': ER :'</errormsg>'
+            END
+         END ELSE
+            PART.RESPONSE = '<errormsg>No OFS.SOURCE.ID Specified</errormsg>'
+         END
+
+      END ELSE
+         * Program MUST be compiled, tell the user!
+         PART.RESPONSE = '<errormsg>Un-able to send OFS Message to ':THE.FILE: ' file. Ensure that this file exists and has been compiled.</errormsg>'
+      END
+
+      IF FILE.CONTROL THEN
+         * GLOBUS_BG_100012417 -s
+         * If it's a FILE.CONTROL create the file
+         
+         * We should only create the file if the OFS message went through OK
+         * Check for the error flag then create if OK
+         IF INDEX(PART.RESPONSE, '/-1/',1) EQ 0 THEN
+            CALL EBS.CREATE.FILE(THE.FILE,'',ERROR.MSG)
+            IF ERROR.MSG THEN
+               PART.RESPONSE = '<errormsg>':ERROR.MSG:'</errormsg>'
+            END
+         END
+         * GLOBUS_BG_100012417 -E
+      END
+
+      RETURN
+      
+********************************************************************************************      
+USE.OFS.PROCESS.MANAGER:
+* Send the OFS Message
+      
+      * Save the OFS$SOURCE.REC
+      OFS.SOURCE.REC.ORI = OFS$SOURCE.REC
+      OFS.SOURCE.ID.ORI = OFS$SOURCE.ID
+      OFS$SOURCE.ID = OFS.SOURCE.ID
+      
+      OFS.REQUEST.TYPE.ORI = OFS$REQUEST.TYPE         ;* GLOBUS_BG_100015363
+
+      * Ensure that this Source Record is correct by
+      * overwiting values that may have changed
+      R.OFS.SOURCE<OFS.SRC.FIELD.VAL> = ''
+      R.OFS.SOURCE<OFS.SRC.SOURCE.TYPE> = 'GLOBUS'    ;* just in case
+      R.OFS.SOURCE<OFS.SRC.SYNTAX.TYPE> = 'OFS'
+      OFS$SOURCE.REC = R.OFS.SOURCE
+
+      OFS.RESPONSE = ''
+      * Save the original message
+      OFS.MESSAGE.SAVE = OFS.MESSAGE
+
+      * Post the OFS Message
+      CALL OFS.PROCESS.MANAGER(OFS.MESSAGE, OFS.RESPONSE)
+      *Revert the call to OFS.BULK.MANAGER
+
+      * An Error message will be held in ETEXT so clear it as we
+      * send it back the OFS error message in the saveresponse
+      * (if any)
+      ETEXT = ''              ;* GLOBUS_BG_100013574
+
+      * Restore the source record
+      OFS$SOURCE.REC = OFS.SOURCE.REC.ORI
+      OFS$SOURCE.ID = OFS.SOURCE.ID.ORI
+      
+      OFS$REQUEST.TYPE = OFS.REQUEST.TYPE.ORI         ;* GLOBUS_BG_100015363
+
+      FAILED = 'FALSE'
+      * Check the OFS.RESPONSE to determine success or failure GLOBUS_BG_100012596
+      OFS.RESP = OFS.RESPONSE
+      CHANGE '/' TO @FM IN OFS.RESP
+      
+      IF OFS.RESP<3> EQ '-1' THEN
+         FAILED = 'TRUE'
+         OFS.MESSAGE = OFS.RESPONSE
+      END
+
+      IF OFS.MESSAGE NE OFS.MESSAGE.SAVE THEN
+         FAILED = 'TRUE'
+      END
+
+      * Examine the reply
+      IF FAILED = 'TRUE' THEN
+         * Message returned is different so we have a failure
+         * report it
+         SUCCESS.FLAG = '-1'
+      END ELSE
+         * Success
+         SUCCESS.FLAG = '0'
+      END
+      
+      CALL CLEAN.XML.TEXT(OFS.MESSAGE,"REPLACE.CHARS","FALSE")
+      PART.RESPONSE = '<saveresponse>':OFS.SOURCE.ID:'///':SUCCESS.FLAG:'/':OFS.MESSAGE: '</saveresponse>'
+
+      RETURN
+
+********************************************************************************************      
+USE.OFS.GLOBUS.MANAGER:
+* Send the OFS Message
+
+      CALL OFS.GLOBUS.MANAGER(OFS.SOURCE.ID,OFS.MESSAGE)
+      CALL CLEAN.XML.TEXT(OFS.MESSAGE,"REPLACE.CHARS","FALSE")
+      PART.RESPONSE = '<saveresponse>':OFS.SOURCE.ID:'/':OFS.MESSAGE:'</saveresponse>'
+
+      RETURN
+
+********************************************************************************************
+GET.NEW.ID.AND.AUDIT:
+
+      NEW.RECORD = ''
+
+      IF THE.FILE EQ 'DL.DEFINE' THEN
+         * Re-send the ID (as it may have changed)
+         * and all the audit details and send back
+         
+         NEW.RECORD = '<recdetails>'
+         NEW.RECORD := '<newid>': ID.NEW :'</newid>'
+         
+         FN.DL.DEFINE = 'F.DL.DEFINE'
+         F.DL.DEFINE.VAR = ''
+         CALL OPF(FN.DL.DEFINE,F.DL.DEFINE.VAR)
+         R.RECORD = ''
+         YERR = ''
+         CALL F.READ(FN.DL.DEFINE, ID.NEW ,R.RECORD, F.DL.DEFINE.VAR, YERR)
+         NEW.RECORD := '<newaudit>'
+         IF YERR EQ '' THEN
+            NEW.RECORD := '<datetime>':R.RECORD<DL.DEF.DATE.TIME> : '</datetime>'
+            NEW.RECORD := '<authoriser>':R.RECORD<DL.DEF.AUTHORISER> : '</authoriser>'
+            NEW.RECORD := '<cocode>':R.RECORD<DL.DEF.CO.CODE> : '</cocode>'
+            NEW.RECORD := '<recstat>':R.RECORD<DL.DEF.RECORD.STATUS> : '</recstat>'
+            NEW.RECORD := '<currno>':R.RECORD<DL.DEF.CURR.NO> : '</currno>'
+            NEW.RECORD := '<inputter>':R.RECORD<DL.DEF.INPUTTER> : '</inputter>'
+         END ELSE
+            NEW.RECORD := '<error>Unable to Read Audit Info: ': YERR : '</error>'
+         END
+   
+         NEW.RECORD := '</newaudit>'
+         NEW.RECORD := '</recdetails>'
+         
+         PART.RESPONSE := NEW.RECORD
+      END
+
+      RETURN
+      
+********************************************************************************************
+SAVE.PROG:
+* Saves to program to the target Directory
+*
+* Check if Dir exits if not then tell the user!
+*
+      SAVE.FILE = 'FALSE'
+      BP.OPENED = 1
+      OPEN '',THE.DIR TO BP ELSE
+         BP.OPENED = 0
+      END
+
+      IF BP.OPENED THEN
+         
+         * Decode it from Base64 if necessary
+         IF USE.BASE64 THEN
+            RECORD = DECRYPT(RECORD, "", JBASE_CRYPT_BASE64 )
+         END
+         
+         * Check if we are dealing with OBJECT Code
+         IF THE.FILE[1,1] NE '$' THEN
+            OBJECT.CODE = 'FALSE'
+            CONVERT CR TO FM IN RECORD
+            CHANGE THE.FM.DELIMITER TO FM IN RECORD     ; * Was tagged for easy transport
+         END ELSE
+            OBJECT.CODE = 'TRUE'
+         END
+
+         * Check if File already exists if YES then check the OVERWRITE flag
+         * it determine if it should be written out.
+         READ ITEM FROM BP, THE.FILE THEN
+            * Found an existing record so check overrite flag
+            IF OVERWRITE = 'True' THEN
+               *WRITE RECORD TO BP, THE.FILE
+               PART.RESPONSE = '<saveresponse>':THE.FILE:'|':THE.DIR:'|':OVERWRITE:'</saveresponse>'
+               SAVE.FILE = 'TRUE'
+            END ELSE
+               PART.RESPONSE = '<saveresponse>FAIL|Item ':THE.FILE: ' already exists in ':THE.DIR: ' and overwrite flag set to FLASE':'|':OVERWRITE:'</saveresponse>'
+               SAVE.FILE = 'FALSE'
+            END
+         END ELSE
+            * No Existing record found so just write it
+            *WRITE RECORD TO BP, THE.FILE
+            PART.RESPONSE = '<saveresponse>':THE.FILE:'|':THE.DIR:'|FALSE</saveresponse>'
+            SAVE.FILE = 'TRUE'
+         END
+      END ELSE
+         * Directory does not exist!
+         PART.RESPONSE = '<saveresponse>FAIL|Target Directory ':THE.DIR:' does NOT exist on host. Please create and re-try':'|':OVERWRITE:'</saveresponse>'
+      END
+      
+      IF SAVE.FILE = 'TRUE' THEN
+  
+         IF OBJECT.CODE NE 'TRUE' THEN
+            * Normal type file so just WRITE it
+            WRITE RECORD TO BP, THE.FILE
+         END ELSE
+
+            * Tell jBASE that we are dealing with a Binary file
+            IF IOCTL(BP, JIOCTL_COMMAND_CONVERT, 'RB,WB' ) THEN
+               * Now we can write to it
+               WRITE RECORD TO BP, THE.FILE
+            END
+
+            IF CATALOG.OBJECT.CODE THEN
+               * We need to Catalog this Object Code
+               THE.CMD = 'CATALOG ':THE.DIR: ' ':THE.FILE
+               EXECUTE THE.CMD CAPTURING CATALOG.OUTPUT
+               PART.RESPONSE := '<catoutput>':CATALOG.OUTPUT:'</catoutput>'
+            END
+         END
+      END
+     
+      RETURN
+      
+********************************************************************************************
+LIST.XML.DIRS:
+* Returns the list of Directories within the DL.DATA location
+
+      MY.CMD = 'SELECT F.DL.DATA'
+      THE.DIRS = ''
+      PART.RESPONSE = ''
+      CALL EB.READLIST (MY.CMD,THE.DIRS, '', '', '')
+      LOOP
+         REMOVE DIR.ID FROM THE.DIRS SETTING DIR.MARK
+      WHILE DIR.ID : DIR.MARK
+         *
+         * Clean the XML before insert it
+         CALL CLEAN.XML.TEXT(DIR.ID,"REPLACE.CHARS","FALSE")
+         PART.RESPONSE :='<item>':DIR.ID:'</item>'
+      REPEAT
+
+      RETURN
+
+********************************************************************************************
+LIST.XML.FILES:
+* Returns the list of Files within the Directory Selected by the User
+
+      MY.CMD = 'SELECT ' : DL.DATA.DIR : THE.DIR    ;* BG_100016550 S/E
+      THE.FILES = ''
+      PART.RESPONSE = ''
+      CALL EB.READLIST (MY.CMD,THE.FILES, '', '', '')
+      LOOP
+         REMOVE FILE.ID FROM THE.FILES SETTING FILE.MARK
+      WHILE FILE.ID : FILE.MARK
+         CALL CLEAN.XML.TEXT(FILE.ID,"REPLACE.CHARS","FALSE")
+         PART.RESPONSE :='<item>':FILE.ID:'</item>'
+
+      REPEAT
+
+      RETURN
+
+********************************************************************************************
+GET.FILE:
+* Opens the selected file and returns the contents to the client
+
+      OPEN '', DL.DATA.DIR : THE.DIR TO F.DOWN.FILE THEN
+
+         * Check if we are dealing with OBJECT Code
+         OBJECT.CODE = 0
+         READ.OK = 0
+         ITEM.NAME = FIELD(THE.FILE,'_',3)
+         IF ITEM.NAME[1,1] EQ '$' THEN
+            OBJECT.CODE = 1
+            * Tell jBASE that we are dealing with a Binary file
+            IF IOCTL(F.DOWN.FILE, JIOCTL_COMMAND_CONVERT, 'RB,WB' ) THEN
+               * Now we can read it
+               READ XML FROM F.DOWN.FILE,THE.FILE THEN
+                  READ.OK = 1
+               END
+            END
+         END ELSE
+            * Just read it
+            READ XML FROM F.DOWN.FILE,THE.FILE THEN
+               READ.OK = 1
+            END
+         END
+  
+         IF READ.OK THEN
+            IF OBJECT.CODE EQ 0 THEN
+               CONVERT FM TO CR IN XML
+            END
+            
+            * If ToolBox has requested it be encoded then
+            * do it!
+            IF USE.BASE64 THEN
+               XML = ENCRYPT(XML, "", JBASE_CRYPT_BASE64 )   
+            END
+            
+            DL.DATA.ITEM = '<![CDATA[':XML:' ]':']':'>'
+            PART.RESPONSE = '<dlitem>':DL.DATA.ITEM:'</dlitem>'
+            
+            * It's encoded so tell ToolBox about it
+            IF USE.BASE64 THEN
+               PART.RESPONSE := '<encoding>BASE64</encoding>'
+            END
+            
+         END ELSE
+            PART.RESPONSE = '<dlitem><error>ERROR! UN-ABLE TO READ FILE: ':THE.FILE:' INWARDS REQUEST: ':THE.REQUEST:'</error></dlitem>'
+         END
+      END ELSE
+         PART.RESPONSE = '<dlitem><error>ERROR! UN-ABLE TO OPEN FILE: ':THE.DIR:' INWARDS REQUEST: ':THE.REQUEST:'</error></dlitem>'
+      END
+
+      RETURN
+
+********************************************************************************************
+LOAD.DEFINITION:
+* Opens the selected Definition file and sends it back to the client in XML format for opening
+
+      OPEN '', DL.DATA.DIR : THE.DIR TO F.DOWN.FILE THEN
+         READ R.REC FROM F.DOWN.FILE,THE.FILE THEN
+            APP.NAME = 'DL.DEFINE'
+            XMLFUNCT = 'I'
+            PROCESS = 'PROCESS'
+            XMLVERSION = APP.NAME
+            TRANSACTION.ID = THE.DIR
+            RECORD = R.REC
+            CALL XML.BUILD.RECORD(APP.NAME,XMLFUNCT,PROCESS,XMLVERSION,TRANSACTION.ID,RECORD,XMLRECORD)
+            PART.RESPONSE = '<dldrecord>':XMLRECORD:'</dldrecord>'
+         END ELSE
+            PART.RESPONSE = '<xml><error>ERROR! UN-ABLE TO READ FILE: ':THE.FILE:' INWARDS REQUEST: ':THE.REQUEST:'</error></xml>'
+         END
+      END ELSE
+         PART.RESPONSE = '<xml><error>ERROR! UN-ABLE TO OPEN FILE: ':THE.DIR:' INWARDS REQUEST: ':THE.REQUEST:'</error></xml>'
+      END
+
+      RETURN
+
+********************************************************************************************
+RUN.DEFINITION:
+* This sub will VERIFY the DL.DEFINE ID Passed.
+* The Verify action will initiate the DL.DEFINE.RUN process and
+* produce the files.
+* Need to read the ID from DL.DEFINE and return the record in OFS format.
+      APP.NAME = 'DL.DEFINE'
+      OFSFUNCT = 'V'
+      PROCESS = 'PROCESS'
+      OFSVERSION = APP.NAME:','
+      GTSMODE = 1
+      NO.OF.AUTH = 1
+      TRANSACTION.ID = DL.DEFINE.ID
+      FN.FILENAME = 'F.':APP.NAME
+      F.FILE.VAR = ''
+      CALL OPF(FN.FILENAME,F.FILE.VAR)
+      R.FILENAME = ''
+      YERR = ''
+      CALL F.READ(FN.FILENAME,TRANSACTION.ID,R.FILENAME,F.FILE.VAR,YERR)
+
+      RECORD = R.FILENAME
+      CALL OFS.BUILD.RECORD(APP.NAME,OFSFUNCT,PROCESS,OFSVERSION,GTSMODE,NO.OF.AUTH,TRANSACTION.ID,RECORD,OFSRECORD)
+
+* Now we have the record in OFS Format send it for Verification!
+
+      IF OFS.SOURCE.ID NE '' THEN
+         * Read it & Load it
+         ER = ''
+         R.OFS.SOURCE = ''
+         CALL CACHE.READ('F.OFS.SOURCE', OFS.SOURCE.ID, R.OFS.SOURCE, ER)
+         IF ER = '' THEN
+            * Check if we should OFS.PROCESS.MANAGER or OFS.GLOBUS.MANAGER
+            * This depends on the version of ToolBox
+            IF USE.PROCESS.MANAGER THEN
+               OFS.MESSAGE = OFSRECORD
+               GOSUB USE.OFS.PROCESS.MANAGER
+               
+            END ELSE
+               SAVE.OFSRECORD = OFSRECORD
+               CALL OFS.GLOBUS.MANAGER(OFS.SOURCE.ID,OFSRECORD)
+               PART.RESPONSE = '<saveresponse>':OFS.SOURCE.ID:'/':OFSRECORD:'</saveresponse><ofsmessage>':OFS.SOURCE.ID:'/':SAVE.OFSRECORD:'</ofsmessage>'
+            END
+         END ELSE
+            PART.RESPONSE = '<errormsg>ERROR READING OFS.SOURCE: ': OFS.SOURCE.ID : '::': ER :'</errormsg>'
+         END
+      END ELSE
+         PART.RESPONSE = '<errormsg>No OFS.SOURCE.ID Specified</errormsg>'
+      END
+
+      RETURN
+*-----------------------------------------------------------------------------
+      RETURN

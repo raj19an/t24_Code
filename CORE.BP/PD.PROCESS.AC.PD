@@ -1,0 +1,491 @@
+*-----------------------------------------------------------------------------
+* <Rating>-42</Rating>
+*-----------------------------------------------------------------------------
+* Version n dd/mm/yy  GLOBUS Release No. G13.1. 27/05/02
+************************************************************************
+*
+    SUBROUTINE PD.PROCESS.AC.PD(AC.ID)
+*
+************************************************************************
+*
+** This program is part the PD.PROCESS.AC.PD suite for multi threaded
+** batch applications.
+*
+************************************************************************
+*
+** This is the main routine that does the work.
+*
+*************************************************************************
+
+*-----------------------------------------------------------------------------
+* DESCRIPTION :
+* 15/02/02 - EN_10000434
+* Initial Version
+*------------------------------------------------------------------------
+***** MODIFICATION LOGS *****
+*
+* 16/12/02 - CI_10005542
+*            PD record created is corrupted.
+*
+*06/01/2003 - EN_10001563
+*             I_RE.INIT.CON insert routine is made obsolete
+*             modifications are done to make a call to
+*             RE.INIT.CON
+*
+* 14/02/03  - CI_10006825
+*             Instead of raising fatal error write exception
+*             log file and  pd should repaid once account has
+*             been closed.
+*
+* 09/02/04  - CI_10017208
+*             Multi-book changes. Direct read to PD.PARAMETER changed
+*             to EB.READ.PARAMETER
+*
+* 12/05/05 -  CI_10030125
+*             RE.CONSOL.PD not updated for PDAC records
+*
+* 31/08/06 - EN_10003056
+*            LD/PD to update EB.CONTRACT.BALANCES
+*
+* 13/02/07 - CI_10046821/Ref: TTS0705492
+*            PD is not moved to history even though the underlying AZ contract has
+*            moved to history
+*
+* 16/04/08 - CI_10054758
+*            Performance issue -code changes done to overcome
+*            locate done in SELECT routine.
+*
+* 08/01/09 - BG_100021543
+*            Raise the accounting entry formed in PD.ACCOUNTING for repayment
+*            of PDAC contract when the account is no more overdrawn.
+*
+* 03/02/09 - BG_100021915
+*            Link file RE.CONSOL.CONTRACT not updated when PDAC was created
+*            again after it had moved to history.
+*
+* 14/03/09 - CI_10061314
+*            CALL PD.READ.PARAMETER instead of EB.READ.PARAMETER
+*
+* 05/01/10 - CI_10068568
+*            Performance problem in the COB job PD.PROCESS.AC.PD
+*
+**********************************************************************
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_PD.PROCESS.AC.PD.COMMON
+    $INSERT I_F.PD.PARAMETER
+    $INSERT I_F.OD.ACCT.ACTIVITY
+    $INSERT I_F.ACCOUNT
+    $INSERT I_F.PD.PAYMENT.DUE
+    $INSERT I_PD.COMMON
+    $INSERT I_F.DATES
+    $INSERT I_F.USER
+    $INSERT I_F.STMT.ENTRY
+    $INSERT I_F.CONSOLIDATE.COND
+    $INSERT I_F.CATEG.ENTRY
+    $INSERT I_RE.INIT.COMMON  ;* EN_10001563  S/E
+    $INSERT I_F.ACCOUNT.CLOSURE         ;* CI_10006825 s/e
+************************************************************************
+
+    GOSUB INITIALISE
+
+    GOSUB GET.ACCOUNT.DETAILS ;* Get the Account related details
+    IF EXIT.STAGE THEN
+        GOSUB EXIT
+    END
+    GOSUB CHECK.FOR.VALID.AC  ;* Check  for category
+    IF EXIT.STAGE THEN
+        GOSUB EXIT
+    END
+    GOSUB GET.PARAMETER.RECORD          ;* Get the PD.PARAMETER record.
+
+    GOSUB GET.OD.ACCT.ACTIVITY.RECORD   ;* Get the OD.ACCT.ACTIVITY record
+    GOSUB CHECK.PD.EXIST      ;* check if we have to create PD or not
+    IF EXIT.STAGE THEN
+        GOSUB EXIT
+    END
+    GOSUB GET.INCR.OD.AMOUNT  ;* get the Incremental amount
+    IF EXIT.STAGE THEN
+        GOSUB EXIT
+    END
+    GOSUB PROCESS.ACCOUNT     ;* Process PD
+    IF EXIT.STAGE THEN
+        GOSUB EXIT
+    END
+
+EXIT:
+    RETURN TO EXIT
+    RETURN
+*
+************************************************************************
+**                          INTERNAL ROUTINES
+************************************************************************
+
+
+*-------------
+INITIALISE:
+*-------------
+
+    EXIT.STAGE = 0  ;* Initiallise existing stage .
+    PD.STMT.ENTRIES = ""      ;* Stmt entry array
+    V = PD.AUDIT.DATE.TIME    ;* Set for EB.ACCOUNTING.
+    SIGN = 1        ;* Sign for entries
+    PD.DOES.EXIST = 1         ;* set to 0 if there is no existing PD
+    CHECK.CB = 0    ;* If we are to check for CB category then this will be set  to 1
+    EXIT.CTR = ''   ;* This will be used for checking Valid categories.
+
+    DO.PD.REPAYMENT = ""      ;* CI_10006825 s/e
+    RETURN
+*
+*-------------------
+GET.ACCOUNT.DETAILS:
+*-------------------
+
+** Read the ACCOUNT record and get the required details.
+    CALL F.READ(FN.ACCOUNT, AC.ID, R.ACCOUNT, F.ACCOUNT, FAT.ERROR)
+*
+
+
+    IF R.ACCOUNT <> '' THEN
+        CUSTOMER = R.ACCOUNT<AC.CUSTOMER>
+        CATEGORY = R.ACCOUNT<AC.CATEGORY>
+        AC.CCY = R.ACCOUNT<AC.CURRENCY>
+        AC.CCY.MKT = R.ACCOUNT<AC.CURRENCY.MARKET>
+        AC.OFFICER = R.ACCOUNT<AC.ACCOUNT.OFFICER>
+        AC.POS.TYPE = R.ACCOUNT<AC.POSITION.TYPE>
+        DEPT.CODE = R.ACCOUNT<AC.DEPT.CODE>
+        LIQ.MODE = R.ACCOUNT<AC.LIQUIDATION.MODE>
+        GOSUB CHECK.ACCOUNT.CLOSURE     ;* CI_10006825 s/e
+    END ELSE
+** Could not read the ACCOUNT record.
+*
+        FAT.ERROR.ID =AC.ID
+        FAT.ERROR = 'COULD NOT READ THE ACCOUNT.'
+        EL.FILENAME = "F.ACCOUNT"       ;* CI_10006825 s/e
+        GOTO FATAL.ERROR
+    END
+    IF LIQ.MODE = 'AUTOMATIC' OR LIQ.MODE EQ '' THEN        ;* CI_10005542 S
+        EXIT.STAGE = 1
+    END ELSE
+        LIQ.MODE = 'MANUAL'
+    END
+    RETURN
+* SENTHIL s
+*------------------
+CHECK.ACCOUNT.CLOSURE:
+*------------------
+* Check Account has been closed or not
+    ACCT.CLOSED.DATE = ""
+    CALL DBR("ACCOUNT.CLOSURE":FM:AC.ACL.CAPITAL.DATE,AC.ID,ACCT.CLOSED.DATE)
+    IF ACCT.CLOSED.DATE AND ACCT.CLOSED.DATE LE TODAY THEN
+        GOSUB CHECK.PD.EXIST
+        IF PD.DOES.EXIST THEN
+            DO.PD.REPAYMENT = 1
+        END
+    END
+    RETURN
+* SENTHIL e
+*-------------------
+CHECK.FOR.VALID.AC:
+*-------------------
+
+* If the Category of the Account lies in the contingent range then the
+* Pd process will be carried out by PD.EOD.AC.OD . So we need not od it again.
+    PD.PAR.ID = 'AC' ; PD.PAR.ERR = ''  ;* CI_10017208-S
+    CALL PD.READ.PARAMETER(FN.PD.PARAMETER, 'N', '', R$PARAMETER, PD.PAR.ID, F.PD.PARAMETER, PD.PAR.ERR)      ;* CI_10017208 -E
+
+    IF R$PARAMETER = '' THEN
+        FAT.ERROR.ID = 'AC'
+        FAT.ERROR = 'COULD NOT READ PARAMETER RECORD'
+        EL.FILENAME = "F.PD.PARAMETER"  ;* CI_10006825 s/e
+        GOTO FATAL.ERROR
+    END
+    CB.CTR = DCOUNT(R$PARAMETER<PD.PAR.AC.CB.CATEG.FR>, @VM)
+    CP.CTR = DCOUNT(R$PARAMETER<PD.PAR.AC.CP.CATEG.FR>, @VM)
+
+
+* Check for CB Category .
+    CB.CHECK = 1
+    EXIT.CTR = CB.CTR
+    FOR NO.REP = 1 TO CB.CTR
+        GOSUB CHECK.CP.CB.CATEGORY
+    NEXT NO.REP
+* Check for CP Category if the account's category is not in CB range.
+    IF NOT(EXIT.STAGE) THEN
+        NO.REP = 0
+        EXIT.CTR = CP.CTR
+        CB.CHECK = 0
+        FOR NO.REP = 1 TO CP.CTR
+            GOSUB CHECK.CP.CB.CATEGORY
+        NEXT NO.REP
+    END
+    RETURN
+
+CHECK.CP.CB.CATEGORY:
+* Dont create PDs for ac.cb.categ.fr and ac.cb.categ.to and also
+* the ones in the range of ac.cp.categ.fr and ac.cp.categ.fr.
+
+* If CB.CHECK = 1 , then we are going to check for the CB category.
+* Otherwise we have to check for CP category .
+    IF CB.CHECK THEN
+        CP.CB.CATEG.FR = R$PARAMETER<PD.PAR.AC.CB.CATEG.FR, NO.REP>
+        CP.CB.CATEG.TO = R$PARAMETER<PD.PAR.AC.CB.CATEG.TO, NO.REP>
+    END ELSE
+        CP.CB.CATEG.FR = R$PARAMETER<PD.PAR.AC.CP.CATEG.FR,NO.REP>
+        CP.CB.CATEG.TO = R$PARAMETER<PD.PAR.AC.CP.CATEG.TO,NO.REP>
+    END
+    IF (CATEGORY GE CP.CB.CATEG.FR) THEN
+        IF CP.CB.CATEG.TO THEN
+            IF (CATEGORY LE CP.CB.CATEG.TO) THEN
+                EXIT.STAGE = 1
+            END ELSE
+                EXIT.STAGE = 0
+            END
+        END ELSE
+            EXIT.STAGE = 1
+        END
+    END ELSE
+        EXIT.STAGE = 0
+    END
+    IF EXIT.STAGE THEN
+        NO.REP = EXIT.CTR +1
+    END
+    RETURN
+
+*--------------------
+GET.PARAMETER.RECORD:
+*--------------------
+* Get the parameter record. This may be in the format of
+* AC-1000 .If there is no record for this category , then read the
+* AC record .
+
+    PD.PAR.ID = 'AC-':R.ACCOUNT<AC.CATEGORY>
+    CALL PD.READ.PARAMETER(FN.PD.PARAMETER, 'N', '', R$NEW.PARAMETER, PD.PAR.ID, F.PD.PARAMETER, PD.PAR.ERR)  ;* CI_10017208 -S/E
+    IF R$NEW.PARAMETER THEN
+        R$PARAMETER = R$NEW.PARAMETER
+    END
+
+*----------------------------
+GET.OD.ACCT.ACTIVITY.RECORD:
+*----------------------------
+    CALL PD.FIND.DATE.FIRST.OD(AC.ID,TODAY,DATE.FIRST.OD)
+    OD.ACCT.ACTIVITY.ID = AC.ID:'-':TODAY[1,6]
+    CALL F.READ(FN.OD.ACCT.ACTIVITY,OD.ACCT.ACTIVITY.ID,R.OD.ACCT.ACTIVITY,F.OD.ACCT.ACTIVITY,OD.ACCT.ACTIV.ERR)
+    RETURN
+
+
+*-------------
+CHECK.PD.EXIST:
+*-------------
+    R$PD.RECORD = ''
+    FAT.ERROR = ''
+    CALL F.READ(FN.PD.PAYMENT.DUE, "PDAC":AC.ID, R$PD.RECORD, F.PD.PAYMENT.DUE, FAT.ERROR)
+    IF NOT(R$PD.RECORD) THEN
+        PD.DOES.EXIST = 0
+    END
+*
+    RETURN
+
+*----------------
+PROCESS.ACCOUNT:
+*----------------
+
+    BEGIN CASE
+    CASE DO.PD.REPAYMENT      ;* CI_10006825
+* Account has been closed. so we have to repay PD.
+        GOSUB REPAY.PD        ;* CI_10006825
+    CASE INCR.OD.AMOUNT = 0
+        RETURN
+    CASE INCR.OD.AMOUNT > 0
+* Credit movement. So we have to repay PD
+        GOSUB REPAY.PD
+    CASE INCR.OD.AMOUNT < 0
+* Debit Movement . So we have to increase PD .
+        IF NOT(PD.DOES.EXIST) THEN
+            PD.CONTRACT.ID = 'PDAC':AC.ID
+            CALL F.DELETE('F.EB.CONTRACT.BALANCES',PD.CONTRACT.ID)
+        END
+        GOSUB CREATE.PD
+    END CASE
+    RETURN
+
+*-------------------
+GET.INCR.OD.AMOUNT:
+*-------------------
+    INCR.OD.AMOUNT = 0 ; OUTSTANDING.BAL = 0
+
+    LOCATE TODAY[7,2] IN R.OD.ACCT.ACTIVITY<IC.ACT.OD.DAY.NO,1> SETTING OD.POS THEN
+        IF PD.DOES.EXIST THEN
+            INCR.OD.AMOUNT = R.OD.ACCT.ACTIVITY<IC.ACT.OD.INCR.AMT,OD.POS>
+        END ELSE
+            INCR.OD.AMOUNT = R.OD.ACCT.ACTIVITY<IC.ACT.OD.OD.IN.AC.CCY,OD.POS>
+        END
+        OUTSTANDING.BAL = R.OD.ACCT.ACTIVITY<IC.ACT.OD.OD.IN.AC.CCY,OD.POS>
+    END ELSE
+        EXIT.STAGE = 1
+    END
+* CI_10006825 s
+    IF DO.PD.REPAYMENT THEN
+        OD.POS = DCOUNT(R.OD.ACCT.ACTIVITY<IC.ACT.OD.OD.IN.AC.CCY>,VM)
+        INCR.OD.AMOUNT = R.OD.ACCT.ACTIVITY<IC.ACT.OD.OD.IN.AC.CCY,OD.POS> * (-1)
+    END
+* CI_10006825 e
+    RETURN
+
+
+*--------
+CREATE.PD:
+*---------
+** Build the base STMT.ENTRY record.
+*
+    GOSUB BUILD.PD.ENTRY
+    PD.STMT.ENTRIES<-1> = LOWER(ACCT.ENTRY)
+    GOSUB BUILD.CONTRA.ENTRY
+    PD.STMT.ENTRIES<-1> = LOWER(ACCT.ENTRY)
+    CALL EB.ACCOUNTING('PD', 'SAO', PD.STMT.ENTRIES, '')
+*
+    RETURN
+
+
+*-----
+REPAY.PD:
+*-----
+    GOSUB BUILD.PD.ENTRY
+    ACCT.ENTRY<AC.STE.REPAYMENT.DATE> = TODAY
+    ACCT.ENTRY = LOWER(ACCT.ENTRY)
+    C$PD.ID = 'PDAC':AC.ID
+    CALL PD.PROCESS.REPAY(ACCT.ENTRY)   ;* This is for PD repayment .
+
+    PD.STMT.ENTRIES = ''
+    IF C$ACCOUNTING.ENTRIES THEN
+        PD.STMT.ENTRIES<-1> = C$ACCOUNTING.ENTRIES
+    END
+
+    GOSUB BUILD.CONTRA.ENTRY
+    ACCT.ENTRY<AC.STE.CRF.TXN.CODE> = 'RPY'
+    PD.STMT.ENTRIES<-1> = LOWER(ACCT.ENTRY)
+
+    CALL EB.ACCOUNTING('PD', 'SAO',PD.STMT.ENTRIES,'')      ;* This is for contra entry
+*
+    RETURN
+************************************************************************
+*------------------   ENTRIES SECTION    ------------------------
+************************************************************************
+BUILD.PD.ENTRY:
+*----------------
+*
+** The important fields in STMT.ENTRY for pushing the
+** ACCOUNT into PD are,
+** 1. AC.STE.LIQUIDATION.MODE
+** 2. AC.STE.REPAYMENT.DATE
+** 3. AC.STE.REPAYMENT.TYPE
+** 4. AC.STE.REPAYMENT.AMT
+** 5. AC.STE.OUTSTANDING.BAL
+** 6. AC.STE.CONTRACT.INT.RATE
+** 7. AC.STE.CONTRACT.INT.KEY
+** 8. AC.STE.CYCLE.FORWARD
+*
+    ACCT.ENTRY = ''
+
+    ACCT.ENTRY<AC.STE.LIQUIDATION.MODE> = LIQ.MODE
+    ACCT.ENTRY<AC.STE.REPAYMENT.DATE> = DATE.FIRST.OD       ;* Date of First Overdraft
+    ACCT.ENTRY<AC.STE.REPAYMENT.TYPE> = 'PR'      ;* Principal Repayment  type.
+    ACCT.ENTRY<AC.STE.CONTRACT.INT.RATE> = '0.00'
+    ACCT.ENTRY<AC.STE.CONTRACT.INT.KEY> = ''
+    ACCT.ENTRY<AC.STE.OUTSTANDING.BAL> = OUTSTANDING.BAL * SIGN
+    ACCT.ENTRY<AC.STE.DEPARTMENT.CODE> =DEPT.CODE
+*
+    ACCT.ENTRY<AC.STE.TRANSACTION.CODE> = R$PARAMETER<PD.PAR.TXN.CDE.TAKEOVR.DR>
+    ACCT.ENTRY<AC.STE.ACCOUNT.NUMBER> = AC.ID
+    ACCT.ENTRY<AC.STE.REPAYMENT.AMT> = INCR.OD.AMOUNT * SIGN
+    ACCT.ENTRY<AC.STE.TRANS.REFERENCE> = 'AC':AC.ID
+    ACCT.ENTRY<AC.STE.OUR.REFERENCE> = 'AC':AC.ID
+    GOSUB BUILD.BASE.ENTRY
+
+    RETURN
+*
+
+
+*---------------
+BUILD.BASE.ENTRY:
+*---------------
+    ACCT.ENTRY<AC.STE.CUSTOMER.ID> = CUSTOMER
+    ACCT.ENTRY<AC.STE.CURRENCY> = AC.CCY
+    ACCT.ENTRY<AC.STE.CURRENCY.MARKET> = AC.CCY.MKT
+    ACCT.ENTRY<AC.STE.ACCOUNT.OFFICER> = AC.OFFICER
+    ACCT.ENTRY<AC.STE.PRODUCT.CATEGORY> = CATEGORY
+    ACCT.ENTRY<AC.STE.POSITION.TYPE> = AC.POS.TYPE
+    ACCT.ENTRY<AC.STE.COMPANY.CODE> = ID.COMPANY
+    ACCT.ENTRY<AC.STE.VALUE.DATE> = TODAY
+    ACCT.ENTRY<AC.STE.CRF.MAT.DATE> = 0
+    ACCT.ENTRY<AC.STE.SYSTEM.ID> = 'PD'
+    ACCT.ENTRY<AC.STE.BOOKING.DATE> = TODAY
+
+    IF AC.CCY = LCCY THEN
+        ACCT.ENTRY<AC.STE.AMOUNT.LCY> = INCR.OD.AMOUNT* SIGN
+        ACCT.ENTRY<AC.STE.AMOUNT.FCY> = ''
+        ACCT.ENTRY<AC.STE.EXCHANGE.RATE> = ''
+    END ELSE
+        ACCT.ENTRY<AC.STE.AMOUNT.FCY> = INCR.OD.AMOUNT* SIGN
+
+        FOR.AMT = INCR.OD.AMOUNT
+        FCCY = AC.CCY
+        MKT = AC.CCY.MKT
+        GOSUB CALC.LOCAL.EQUIV
+
+        ACCT.ENTRY<AC.STE.AMOUNT.LCY> = LOC.AMT* SIGN
+        ACCT.ENTRY<AC.STE.EXCHANGE.RATE> = EXCH.RATE
+    END
+    RETURN
+*
+*---------------
+BUILD.CONTRA.ENTRY:
+*---------------
+    ACCT.ENTRY = ''
+    SIGN = -1
+
+    ACCT.ENTRY<AC.STE.CRF.TYPE> = "CONTRAAC"
+    ACCT.ENTRY<AC.STE.TRANS.REFERENCE> = 'PDAC':AC.ID
+    ACCT.ENTRY<AC.STE.OUR.REFERENCE> = 'PDAC':AC.ID
+    ACCT.ENTRY<AC.STE.CRF.TXN.CODE> = 'CRT'
+    ACCT.ENTRY<AC.STE.TRANSACTION.CODE> = R$PARAMETER<PD.PAR.TXN.CDE.TAKEOVR.CR>
+    GOSUB BUILD.BASE.ENTRY
+    RETURN
+************************************************************************
+CALC.LOCAL.EQUIV:
+*----------------
+
+    EXCH.RATE = ''
+    LOC.AMT = ''
+    CALL MIDDLE.RATE.CONV.CHECK(FOR.AMT, FCCY, EXCH.RATE, MKT, LOC.AMT, '', '')
+    CALL EB.ROUND.AMOUNT(LCCY, LOC.AMT, '1', '')
+
+
+    RETURN
+*
+*---------------------ERROR SECTION ----------------------------------
+**********************************************************************
+*--------------
+FATAL.ERROR:
+*-------------
+* 10006825s
+* Instead of raising fatal error write exception log file
+    EL.TYPE = "S"
+    EL.APP = "PD"
+    EL.ROUTINE ="PD.PROCESS.AC.PD"
+    EL.MODULE = "PD"
+    EL.CODE = ""
+    EL.VALUE = ""
+    EL.CURR.NO = 1
+    EL.DEPT = R.USER<EB.USE.DEPARTMENT.CODE>
+    EL.KEY = FAT.ERROR.ID
+    EL.MESSAGE = FAT.ERROR
+    CALL EXCEPTION.LOG(EL.TYPE,EL.APP,EL.ROUTINE,EL.MODULE,EL.CODE,EL.VALUE,EL.FILENAME,EL.KEY,EL.CURR.NO,EL.MESSAGE,EL.DEPT)
+    EL.MESSAGE = ''
+    EXIT.STAGE = 1
+* 10006825 e
+
+    RETURN
+*
+************************************************************************
+END

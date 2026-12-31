@@ -1,0 +1,341 @@
+*-----------------------------------------------------------------------------
+* <Rating>1256</Rating>
+*-----------------------------------------------------------------------------
+* Version 2 22/06/01  GLOBUS Release No. G12.0.00 29/06/01
+
+    SUBROUTINE SC.OFS.INWARD.MAPPING
+
+*     This program is called from OFS.QUEUE.MANAGER running as a phatom
+*     This program reads incoming messages formatted by
+*     the delivery system. Delivery puts the incoming messages
+*     on the file F.DE.I.MSG.SC which is common for all messages
+*     type 5. The records are accessed by
+*     priority. Delivery will write the key to each message on
+*     to the relevent priority record on the file F.DE.I.PRI.SC,
+*     these being,
+*         U = Urgent
+*         P = Priority
+*         N = Normal.
+*     Each record on the priority file is read in turn and the
+*     message keys stored on each are used to access the message
+*     on the F.DE.I.MSG file.
+*     R.NEW is populated and then parsed to create an OFS message which
+*     is copied into the OFS input directory indicated on the OFS.SOURCE
+*     record related to the phantom process.
+*
+* 08/06/01 - GB0101720
+*            Process inward message with repetitive sequences
+*            Each sequence generates a new writing in OFS queue
+*
+* 26/08/02 - GLOBUS_BG_100001900
+*            Changed to cater for multicompany environment
+*
+*
+* 18/10/02 - GLOBUS_EN_10001419
+*          Conversion Of all Error Messages to Error Codes
+*
+* 05/12/08 - GLOBUS_CI_10059312
+*            MT564 contains depository with 10 characters in
+*            tag 97A but only 6 characters are assigned in SC.PRE.DIARY.
+*
+* 1/11/2011 - EN-185375 / Task-297323 - Logger Enhancement
+*            Switch has been introduced to decide whether to log error messages internally withing 
+*            T24 level log file directory or to TAFC level log files.
+*
+*************************************************************************
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.USER
+    $INSERT I_F.DATES
+    $INSERT I_F.DE.I.MSG.55X
+    $INSERT I_F.DE.MESSAGE
+    $INSERT I_F.COMPANY
+    $INSERT I_F.STANDARD.SELECTION
+    $INSERT I_F.OFS.SOURCE
+    $INSERT I_GTS.COMMON
+    $INSERT JBC.h
+
+    GOSUB INITIALISATION
+    GOSUB MAIN.PROCESSING
+    RETURN
+
+***************
+INITIALISATION:
+***************
+
+    TRUE = 1
+    FALSE = 0
+
+    X = ""
+    IN.REC = ""
+    ETEXT = ""
+    END.ERROR = ""
+    TEXT = ""
+
+    PROCESSED.COUNT = 0       ;* No messages processed
+    ERROR.COUNT = 0 ;* Unable to process
+    DIM TYPE.TOTALS(5), TYPE.ERR.TOT(5)
+    MAT TYPE.TOTALS = ""      ;* Total per message type
+    MAT TYPE.ERR.TOT = ""
+    TYPE.LIST = ""  ;* Message type
+
+    GOSUB OPEN.INSTALLATION.FILES
+*
+* open OFS in directory
+*
+    R.OFS.SOURCE = OFS$SOURCE.REC
+    IN.QUEUE.PATH = R.OFS.SOURCE<OFS.SRC.IN.QUEUE.DIR>
+    CONVERT '\' TO '/' IN IN.QUEUE.PATH
+    NO.SEPS = COUNT(IN.QUEUE.PATH,'/')  ;* No of path separators
+    IN.QUEUE.DIR = IN.QUEUE.PATH['/',NO.SEPS+1,1]
+    CONVERT '\' TO '/' IN IN.QUEUE.DIR
+*
+    IN.QUEUE.NAME = R.OFS.SOURCE<OFS.SRC.IN.QUEUE.NAME>     ;* Will be set if batch type
+    OPEN IN.QUEUE.DIR TO F.IN.QUEUE ELSE
+        ETEXT ='DE.RTN.CANT.OPEN':FM:IN.QUEUE.DIR
+        GOSUB WRITE.OFS.LOG
+        RETURN
+    END
+*
+* make sure user record is set to ,. amount types, this is what delivery sends
+*
+    R.USER<EB.USE.AMOUNT.FORMAT> = ',.' ;* GB9901606
+*
+    RETURN
+*
+****************
+MAIN.PROCESSING:
+****************
+
+    SAVE.ID.COMPANY = ID.COMPANY
+
+    W.PRIORITY.TYPE = ""
+    FOR W.PRIORITY = 1 TO 3
+        BEGIN CASE
+        CASE W.PRIORITY = 1
+            W.PRIORITY.TYPE = "U"
+        CASE W.PRIORITY = 2
+            W.PRIORITY.TYPE = "P"
+        CASE W.PRIORITY = 3
+            W.PRIORITY.TYPE = "N"
+        END CASE
+
+*------------------------- Read priority record for list of inward refs
+
+        R.PRIORITY = ""
+        ETEXT = ""
+        X = 1
+
+TRY.AGAIN:
+        READU R.PRIORITY FROM F.DE.I.PRI.SC, W.PRIORITY.TYPE LOCKED
+            IF X < 15 THEN
+                SLEEP 1
+                X +=1
+                GOTO TRY.AGAIN
+            END ELSE
+                ETEXT ="DE.RTN.F.DE.I.PRI.SC.REC.LOCKED":FM:W.PRIORITY.TYPE
+                GOSUB WRITE.OFS.LOG
+            END
+        END ELSE
+            IF NOT(R.PRIORITY) THEN
+                ETEXT ="DE.RTN.F.DE.I.PRI.SC.REC.NOT.FOUND" W.PRIORITY.TYPE
+            END
+        END
+        IF ETEXT THEN
+            RELEASE F.DE.I.PRI.SC, W.PRIORITY.TYPE
+            ETEXT = ""
+            GOTO NEXT.PRIORITY
+        END
+        NO.OF.RECS = DCOUNT(R.PRIORITY<1>,VM)
+
+*------------------------- For each inward ref read data records
+*                          No of recs = times round loop but all
+*                          -ways take first one as each entry is
+*                          deleted after processing so no 2 = no
+*                          1 etc.
+
+        FOR IN.REC = 1 TO NO.OF.RECS
+            ETEXT = ""
+            ID.INWARD = R.PRIORITY<1,1>
+            MSG.KEY = ID.INWARD:".1"
+            ETEXT ='DE.RTN.PROCESSING.MESSAGE':FM:MSG.KEY
+            GOSUB WRITE.OFS.LOG
+            CALL F.READU(Y.DE.I.MSG.SC,MSG.KEY,R.INWARD,F.DE.I.MSG.SC,ETEXT,"")
+            IF ETEXT THEN
+                ETEXT ="DE.RTN.INCOMING.F.DE.I.MSG.SC.NOT.FOUND":FM:MSG.KEY
+                GOSUB WRITE.OFS.LOG
+                GOTO REMOVE.ENTRY
+            END
+
+*------------------------- Build record
+*
+**  Check the DE.RECEIVED.SWIFT file. If the id is present then
+** this message has already been processed by SC, so we must have
+** recovered during the day. Ignore the message in this case
+*
+
+            YERR = "" ; RCVD.REC = ""
+            CALL F.READU("F.DE.RECEIVED.SWIFT",MSG.KEY,RCVD.REC,F.DE.RECEIVED.SWIFT,YERR,"")
+            IF NOT(YERR) THEN
+                ETEXT ="DE.RTN.DE.I.MSG.SC.ALREADY.PROCESSED":FM:MSG.KEY
+                GOSUB WRITE.OFS.LOG
+            END
+            IF YERR THEN
+* BG_100001900 S
+                IF R.INWARD<I.SC.COMPANY> THEN
+                    ID.COMPANY = R.INWARD<I.SC.COMPANY>
+                    CALL LOAD.COMPANY(ID.COMPANY)
+                END ELSE
+* BG_100001900 E
+                    IF R.INWARD<I.SC.CUS.COMPANY> THEN
+                        ID.COMPANY = R.INWARD<I.SC.CUS.COMPANY>
+                        CALL LOAD.COMPANY(ID.COMPANY)
+                    END ELSE
+                        ID.COMPANY = SAVE.ID.COMPANY
+                        CALL LOAD.COMPANY(ID.COMPANY)
+                    END
+                END ;* BG_100001900 S/E
+
+                MESSAGE.TYPE = R.INWARD<I.SC.MESSAGE.TYPE>
+                R.DE.MESSAGE = "" ; YERR = ""
+                CALL F.READ(FN.DE.MESSAGE,MESSAGE.TYPE,R.DE.MESSAGE,F.DE.MESSAGE,YERR)
+
+                IF R.DE.MESSAGE<DE.MSG.INWARD.OFS.RTN> THEN
+*
+* arguments
+* ID.IN         - DE.I.MSG.SC key less the .1 postscript
+* R.INWARD      - the mapped DE.I.MSG.SC record
+* R.SWIFT.MSG     - swift message text
+* MESSAGE.TYPE    - eg. 550,551, etc
+* R.DE.MESSAGE    - DE.MESSAGE record, can include additional parameters
+*                 returned
+* OFS.MESSAGE     - mapped OFS message passed back to load into OFS in directory
+* OFS.KEY         - mapped OFS message key passed back to load into OFS in directory
+* YERR            - any error message returned
+*
+                    R.SWIFT.MSG = ""
+                    CALL F.READ(Y.DE.I.MSG,ID.INWARD,R.SWIFT.MSG,F.DE.I.MSG,YERR)
+*
+                    OFS.MESSAGE = "" ; OFS.KEY = "" ; ID.IN = ID.INWARD
+                    ROUTINE = R.DE.MESSAGE<DE.MSG.INWARD.OFS.RTN>
+                    CALL @ROUTINE(ID.IN,R.INWARD,R.SWIFT.MSG,MESSAGE.TYPE,R.DE.MESSAGE,OFS.MESSAGE,OFS.KEY,YERR)
+*
+                    IF YERR THEN
+                        ETEXT = YERR
+                        GOSUB WRITE.OFS.LOG
+                    END
+                    IF OFS.MESSAGE THEN
+*GB0101720-S
+                        NB.KEY = DCOUNT(OFS.KEY,@VM)
+                        IF NOT(NB.KEY) THEN
+                            NB.KEY = 1
+                            CALL ALLOCATE.UNIQUE.TIME(OFS.KEY)
+                            OFS.KEY = OFS.KEY[6,99]
+                            CURRENT.DATE = DATE()
+                            OFS.KEY = CURRENT.DATE:OFS.KEY
+                        END
+                        FOR X = 1 TO NB.KEY
+                            OFS.KEY.NEW = ''
+                            OFS.MESSAGE.NEW = ''
+                            OFS.KEY.NEW = OFS.KEY<1,X>
+                            OFS.MESSAGE.NEW = OFS.MESSAGE<1,X>
+                            RCVD.REC<X,1> = OFS.KEY.NEW:"\":R.COMPANY(EB.COM.MNEMONIC)
+                            GOSUB WRITE.OFS.MESSAGE
+                        NEXT X
+*GB0101720-E
+                    END
+*                 RCVD.REC = OFS.KEY:"\":R.COMPANY(EB.COM.MNEMONIC)             ;*GB0101720
+                    CALL F.WRITE("F.DE.RECEIVED.SWIFT",MSG.KEY,RCVD.REC)
+                END
+*
+            END ELSE
+                CALL F.RELEASE("F.DE.RECEIVED.SWIFT",MSG.KEY,F.DE.RECEIVED.SWIFT)
+            END
+
+*------------------------ Delete ref from concat file after update
+*************
+REMOVE.ENTRY:
+*************
+            R.PRIORITY = DELETE(R.PRIORITY,1,1,0)
+            CALL F.WRITE(Y.DE.I.PRI.SC,W.PRIORITY.TYPE,R.PRIORITY)
+
+*------------------------- Delete delivery records from incoming files
+
+            CALL F.DELETE(Y.DE.I.MSG.SC,MSG.KEY)
+
+*------------------------- End of priority loop, write all cashed records
+
+            JOURNAL.BYPASS = ""
+            CALL JOURNAL.UPDATE(MSG.KEY)
+        NEXT IN.REC
+        RELEASE F.DE.I.PRI.SC, W.PRIORITY.TYPE
+**************
+NEXT.PRIORITY:
+**************
+*End of main loop, All priority records read
+*
+
+    NEXT W.PRIORITY
+***********
+NORMAL.END:
+***********
+    ID.COMPANY = SAVE.ID.COMPANY
+    CALL LOAD.COMPANY(ID.COMPANY)
+    RETURN
+
+
+*************************
+OPEN.INSTALLATION.FILES:
+*************************
+
+    Y.DE.I.PRI.SC = "F.DE.I.PRI.SC"
+    F.DE.I.PRI.SC = ""
+    CALL OPF(Y.DE.I.PRI.SC,F.DE.I.PRI.SC)
+
+    Y.DE.I.MSG.SC = "F.DE.I.MSG.SC"
+    F.DE.I.MSG.SC = ""
+    CALL OPF(Y.DE.I.MSG.SC,F.DE.I.MSG.SC)
+
+    F.DE.RECEIVED.SWIFT = ""
+    CALL OPF("F.DE.RECEIVED.SWIFT",F.DE.RECEIVED.SWIFT)
+
+    FN.DE.MESSAGE = "F.DE.MESSAGE"
+    F.DE.MESSAGE = ''
+    CALL OPF(FN.DE.MESSAGE,F.DE.MESSAGE)
+
+    Y.DE.I.MSG = "F.DE.I.MSG"
+    F.DE.I.MSG = ""
+    CALL OPF(Y.DE.I.MSG,F.DE.I.MSG)
+*
+    RETURN
+
+******************
+WRITE.OFS.MESSAGE:
+******************
+
+*GB0101720-S
+*     WRITE OFS.MESSAGE TO F.IN.QUEUE, OFS.KEY ON ERROR
+    WRITE OFS.MESSAGE.NEW TO F.IN.QUEUE, OFS.KEY.NEW ON ERROR
+*GB0101720-E
+        ETEXT ="DE.RTN.COULD.NOT.WRITE.OFS.DIRECTORY":FM:OFS.MESSAGE
+        GOSUB WRITE.OFS.LOG
+    END
+*
+    RETURN
+*
+**************
+WRITE.OFS.LOG:
+**************
+    IF OFS$SOURCE.REC<OFS.SRC.LOG.DETAIL.LEVEL> = 'FULL' THEN
+    	IF C$USE.T24.LOG THEN  ;* If T24 level logging is enabled
+    		WRITESEQ ETEXT TO OFS$LOG.FILE.NAME ELSE NULL ;* write to T24 log file directory
+    	END ELSE ;* else, TAFC logging enabled
+        	Category = R.DE.MESSAGE<DE.MSG.OFS.SOURCE>:'.LOG'
+  			Logger(Category, TAFC_LOG_ERROR, ETEXT)  ;* Log error messages to TAFC level log files
+  		END
+    END
+*
+    RETURN
+*
+END
+

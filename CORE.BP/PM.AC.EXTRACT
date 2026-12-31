@@ -1,0 +1,759 @@
+*-----------------------------------------------------------------------------
+* <Rating>-266</Rating>
+*-----------------------------------------------------------------------------
+* Version 7 20/07/00  GLOBUS Release No. G14.2.00 01/04/04
+*
+*           AUTHOR    : P.MOFFITT
+*           DATE      : 18 OCT 1995
+*
+*
+*-----------------------------------------------------------------------
+    SUBROUTINE PM.AC.EXTRACT(PGM,TYPE,ENTRIES,POSITION,FORWARD)
+*-----------------------------------------------------------------------
+*
+* Arguments
+* ---------
+* PGM         Calling application either product, FT, or routine
+*             name eg DATA.CAPTURE.
+*
+* TYPE        CHG       Change previous entries
+*             DEL       Delete previous entries
+*             VAL       Input entries
+*             VALAUT    Input & authories entries
+*             REV       Reverse authorised entries
+*             SAO       Input & Authorise - store overrides
+*             RSAO      Reversal - store overrides
+*             SNP       Suspense on override
+*             ADD       Input entries
+*             AUT       Authorise entries
+*             ADD.AUT   Input & authorise entries
+*
+* ENTRIES     Dynamic array of entries.
+*             Format as per STMT.ENTRY but separators are lowered
+*
+*  EB.ACCOUNTING generates an array of the net position
+*  movement called POSITION this is used here to generate Forex
+*  Entries
+*
+*This subroutine is used to determine whether PM updates should be passed
+*to EB.PM.CONTROL, it extracts the relevant data from the statement
+*entries passed to it
+*This routine is called by EB.ACCOUNTING
+*This routine in turn calls EB.PM.CONTROL to do the processing for
+*position updates
+*
+*
+* Only generate a forex position if there is a net position stored
+* in the position array
+*
+***********************************************************************
+*
+* 19/06/96 - GB9600818
+*            If the calling PGM is not set up for PM then return
+*
+*
+* 24/06/96 - GB9600839
+*            Add forward Flag to parameters passed
+*
+* 19/03/03 - EN_10001648
+*            Generic Processing for Position Management.
+*
+* 17/04/03 - BG_100003980
+*            Instead of checking if the product is defined in
+*            PM.PC.PARAM,it should be checked for the application.
+*            While calling EB.PM.CONTROL,the first value of the
+*            parameter PGM should be the application.Correction for
+*            AL.CODE.
+*
+* 13/06/03 - BG_100004468
+*  When FXP entries are raised for forward positions they
+*  have to obviously be raised with the date of the entry
+*  not today - so deleted the portion of code which was looking
+*   at value dated accounting flag on account parameter and
+*   if the system is not value dated assigning it to today
+*
+* 14/08/03 - EN_10001961
+*            To raise the Online FX PM Movements for the Local Currency
+*            half of any implied Forex transaction (done mainly for FT,
+*            DC and TT).
+*
+* 30/09/03 - BG_100005241
+*            On RNAU Deletion PM not updated properly.Also DC does not
+*            update PM correctly.
+*            Also, CCY is assigned to LCCY if null(this is only for txns between
+*            LCCY a/cs)
+*
+* 1/03/04  - BG_100005783(EN1961)
+*            Changes made to fix RNAU deletion of FT,TT not updating
+*            PMTA and PMDPC records. PM.NAU.PROCESS para rewritten.
+* 01/07/04 - EN_10002295
+*            Cache read the parameter record
+*
+* 09/07/04 - BG_100006936
+*            FT crashes when doing cache read.
+*
+* 15/10/04 - BG_100007495
+*            Changed file descriptor in F.READ of CTA.
+*
+* 03/11/04 - BG_100007572
+*            If The Transaction Is In Future Date And BUILD.LCY.POSN
+*            Is Set As 'Y' Then System Was Not Generating The Correct
+*            FTFFT Record For Local Currency.
+*
+* 09/09/05 - CI_10034471
+*            The variable "Rate" is previously undefined.
+*
+* 06/10/05 - CI_10035390
+*            FTFFT classes generated for LCY even if its not set in BUILD.LCY.POSN
+*            in PM.PARAMETER for STOs.
+*
+* 10/11/05 - CI_10036014
+*            check the DC key before prefixing DC
+*
+* 13/11/07 - BG_100011332
+*            PM.TRAN.ACTIVITY  not updated with correct dealer desk for a
+*            cross currency FT, when the transaction holds dealer.desk other than 00.
+*
+* 21/08/08 - EN_1003726 / B_10019651
+*            high volume processing
+*
+* 22/10/08 - CI_10058429
+*            loading a generic application into PM
+*            we need to build the fx data
+***********************************************************************
+    $INSERT I_COMMON
+    $INSERT I_PM.COMMON
+    $INSERT I_PM.AC.COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.PM.PARAMETER
+    $INSERT I_PM.ENTRY
+    $INSERT I_F.STMT.ENTRY
+    $INSERT I_F.PM.PC.PARAM
+    $INSERT I_F.ACCOUNT.PARAMETER
+    $INSERT I_F.PM.DLY.POSN.CLASS
+    $INSERT I_F.PM.TRAN.ACTIVITY
+    $INSERT I_PM.MAT.ACTIVITY
+    $INSERT I_F.PGM.FILE
+
+*----------------------------------------------------------------------
+* MAIN SECTION
+*----------------------------------------------------------------------
+    IF TYPE  = "AUT" THEN
+        RETURN
+    END
+    GOSUB INIT.RTN
+
+    GOSUB PM.NAU.PROCESS
+
+    IF PM.COMM.CTRL THEN
+        RETURN
+    END
+*
+    IF NOT(PGM.ACTIVE) THEN
+        RETURN
+    END
+*
+    IF ETEXT THEN
+        RETURN
+    END
+*
+    IF PGM[1,2] = 'PD' AND NOT(FORWARD) THEN
+        RETURN
+    END
+*
+    GOSUB MAIN.RTN
+*
+    IF PGM[1,2] <> 'PD' AND FORWARD THEN          ;* For PD the existing Processing remains as such
+* This processing happens when the FORWARD Flag is set - in such a situa-
+* tion the POSITION Array will not be built - so we build this array here
+* in order to generate the PM entries for FORWARD entries.
+
+        IF FORWARD.2 = 'NO' THEN
+            POSITION = ''
+        END ELSE
+            BUILD.POSITION = 1
+        END
+    END
+
+    IF BUILD.POSITION OR PM.CALLING.PROGRAM = "PM.ACTIVITY.ONITE" THEN
+        GOSUB BUILD.POSITION.RECORD
+    END
+
+    GOSUB CHECK.FX.CHANGE
+
+    IF POSITION THEN
+        IF FX.CHG THEN        ;* net postion updates for PMD for change on change
+            FX.CHG = "PMD"
+        END
+        GOSUB PROCESS.POSITION
+    END
+
+    IF FX.CHG THEN
+        FX.CHG = "PMT"        ;* fx amounts to update PMT
+        POSITION = PMT.POSITION
+        GOSUB PROCESS.POSITION
+    END
+
+* If there are any entries generated then call EB.PM.CONTROL
+
+    IF PM.NAU THEN
+        PM.NEXT.WKG.DAY<2> = PM.NAU     ;* Frig to keep nau data in PM
+    END
+*
+    IF PM.ENTRY THEN
+        PGM<-1> = FORWARD
+*-- Append the FORWARD Flag to this Parameter
+        PGM<-1> = TYPE
+        IF HVL THEN
+            PGM<-1> = HVL
+        END
+
+        CALL EB.PM.CONTROL(V$COMMIT,PGM,PM.ENTRY,RETURN.CODE)
+    END
+
+    RETURN
+*
+*---------------------------------------------------------------------
+INIT.RTN:
+*----------------------------------------------------------------------
+*
+    IF PGM[1,2] <> 'PD' THEN
+        IF FORWARD THEN
+            DEAL.ID = ID.NEW:"*FWD"
+        END ELSE
+            DEAL.ID = ID.NEW:"*REAL"
+        END
+    END ELSE
+        DEAL.ID = ID.NEW
+    END
+    PM.AC.ACTION = ""
+    PMT.POSITION = POSITION   ;* the amounts to update PMT if change on change
+    POSITION = PM.POSN.ENTRIES          ;* the net position amount to update PMD
+
+    FORWARD.2 = FORWARD<2>
+    FORWARD = FORWARD<1>
+
+    BUILD.POSITION  = ""   ; PM.NAU = ""
+    IF PM.CALLING.PROGRAM = "PM.NAU.PROCESS"  THEN          ;* we need to build it from the original entries
+        BUILD.POSITION = 1
+        FORWARD.2 = "YES"     ;* force build of position data
+        PM.NAU = 1
+    END
+    SWITCH.SIGN = ""
+    ACTION = ""
+
+    BEGIN CASE
+    CASE TYPE = "DEL" AND R.NEW(V-8) = "RNAU"     ;* Clear backout and switch the sign on the entries
+        SWITCH.SIGN = 1
+        IF ENTRIES = "" AND PM.DEL.ENTRIES AND FORWARD THEN
+            ENTRIES = PM.DEL.ENTRIES
+            SWITCH.SIGN = ""
+        END
+        PM.DEL.ENTRIES = ""   ;* Both sets of entries populated but with reversed amounts
+        ACTION = "N"
+    CASE TYPE = "DEL"         ;* normal deletion so use entry hold data
+        ENTRIES = ""
+    END CASE
+
+    BACKOUT.ENTRIES = PM.DEL.ENTRIES
+
+    IF PGM[1,2] = 'DC' AND DEAL.ID[1,2] NE 'DC' THEN
+        DEAL.ID = 'DC':DEAL.ID
+    END
+    PM.COMM.CTRL = 0
+
+* Called PM.SETUP.PARAM to open files.
+
+    CALL PM.SETUP.PARAM
+
+
+    TRAN.FOUND = ''
+    PROCEED = ''
+    REF = ''
+    R.PM.DPC = ''
+
+    Y.BUILD.LCY.POS = PM.PARAM.REC<PM.PP.BUILD.LCY.POSN>
+
+    V$COMMIT=''
+    PM.ENTRY = ''
+    ACO = "" ; AL.CODE = ""
+*
+    PGM.ACTIVE = '' ; APPN = '' ; PM.APPNS = '' ; APPL.NAME = ''
+    PM.APPNS = PM.PARAM.REC<PM.PP.APPLN.INC>
+    IF PGM[1,2] MATCHES "PD":VM:"TT":VM:"DC":VM:"FT" THEN
+        APPN = PGM[1,2]
+        PM.PC.PARAM.ID = APPN
+    END ELSE
+        PM.PC.PARAM.ID = APPLICATION
+        CALL CACHE.READ("F.PGM.FILE",PM.PC.PARAM.ID,R.PGM,ER)
+        APPN = R.PGM<EB.PGM.PRODUCT>
+    END
+    LOCATE APPN IN PM.APPNS<1,1> SETTING PGM.ACTIVE ELSE
+        PGM.ACTIVE = ''
+    END
+    IF PGM.ACTIVE THEN
+        ERR = ''
+        FN.PM.PC.PARAM = 'F.PM.PC.PARAM'
+        CALL CACHE.READ(FN.PM.PC.PARAM,PM.PC.PARAM.ID,R.PM.PC.PARAM,ERR)
+        IF ERR THEN
+            PGM.ACTIVE = ''
+        END
+    END
+    NEW.ENTRIES = ''
+    LOCATE APPN IN PM.PARAM.REC<PM.PP.HVL.APP,1> SETTING HVL ELSE     ;* no PMT for high volume applications
+        HVL = ""
+    END
+
+*    IF HVL = "" AND FORWARD AND TYPE NE "DEL" THEN
+*        BACKOUT.ENTRIES = "" ; * it will pick up old data from the PMT for now (in future will set ACTION to N or D)
+* EB.PM.CONTROL will set the flag to A(mend) by calling pm.determine.action in future we can get rid of this call
+*    END
+*
+    RETURN
+*
+*----------------------------------------------------------------------
+MAIN.RTN:
+*----------------------------------------------------------------------
+*
+* we can now parse the entries array and extract the PM data
+*
+
+
+    BACKOUT = 1
+    I = 0
+    EWE = 0
+    LOOP I+=1
+        ENTRY = BACKOUT.ENTRIES<I>
+    WHILE ENTRY AND ENTRY # "NONE"
+        GOSUB LOAD.PM.ENTRY
+    REPEAT
+
+
+    BACKOUT = 0
+    I = 0
+    LOOP I+=1
+        ENTRY = ENTRIES<I>
+    WHILE ENTRY AND ENTRY # "NONE"
+        GOSUB LOAD.PM.ENTRY
+    REPEAT
+
+    RETURN
+
+******************************************************************************
+LOAD.PM.ENTRY:
+**************
+
+* If there is either a PM.TYPE or a TRANSACTION.CODE in the STMT.ENTRY
+* which matches the values in the PM.PC.PARAM Record only then proceed.
+
+    IF PGM[1,2] <> 'PD' THEN
+        GOSUB CHECK.NON.PD.ENTRY
+        IF PROCESS.ENTRY = "" THEN
+            RETURN
+        END
+    END ELSE        ;*For PD Preserve the same Processing as before.
+        IF ENTRY<1,AC.STE.PM.TYPE> = '' THEN
+            RETURN
+        END
+    END
+*
+* If the entry is a PD generated at authorisation then take in only
+* the PD entries
+*
+    IF PGM = 'PDA' OR PGM = 'PDN' AND (ENTRY<1,AC.STE.SYSTEM.ID>[1,2] NE 'PD') THEN
+        RETURN
+    END
+
+    GOSUB ADD.ENTRY
+
+    RETURN
+
+************************************************************************
+CHECK.NON.PD.ENTRY:
+*******************
+
+    PROCESS.ENTRY = 1
+    TRAN.FOUND = ''
+    POSN.TYPE = ENTRY<1,AC.STE.PM.TYPE>
+    STE.TRAN.CODE = ENTRY<1,AC.STE.TRANSACTION.CODE>
+    IF ENTRY<1,AC.STE.ACCOUNT.NUMBER> = '' THEN   ;* no account
+        PROCESS.ENTRY = ""
+        RETURN
+    END
+
+    IF POSN.TYPE = '' AND STE.TRAN.CODE = '' THEN
+        PROCESS.ENTRY = ""
+        RETURN
+    END
+
+    IF POSN.TYPE THEN
+        GOSUB CHECK.POSN.TYPE
+    END ELSE        ;* PE should be present if entries are to be generated.
+        GOSUB CHECK.TRAN.FOUND
+        IF NOT(TRAN.FOUND) THEN
+            PROCESS.ENTRY = ""
+            RETURN
+        END
+    END
+
+    RETURN
+
+*******************************************************************
+CHECK.POSN.TYPE:
+****************
+
+    POSN.TYPES = R.PM.PC.PARAM<PM.PC.PAR.POSN.TYPE>
+    LOCATE POSN.TYPE IN POSN.TYPES<1,1> SETTING POS ELSE
+        POS = ''
+    END
+    IF NOT(POS) THEN
+        IF ENTRY<1,AC.STE.TRANSACTION.CODE> = '' THEN
+            PROCESS.ENTRY = ""
+            RETURN
+        END ELSE
+            GOSUB CHECK.TRAN.FOUND
+            IF NOT(TRAN.FOUND) THEN
+                PROCESS.ENTRY = ""
+                RETURN
+            END
+        END
+    END
+
+    RETURN
+
+************************************************************************
+ADD.ENTRY:
+**********
+
+    EWE += 1
+    PM.ENTRY<EWE,PM.EN.ACCT> = 'Y'
+    PM.ENTRY<EWE,PM.EN.FX> = ''
+    PM.ENTRY<EWE,PM.EN.POSN.TYPE> = ENTRY<1,AC.STE.PM.TYPE>
+    PM.ENTRY<EWE,PM.EN.ACCOUNT.NUMBER> = ENTRY<1,AC.STE.ACCOUNT.NUMBER>
+    PM.ENTRY<EWE,PM.EN.VALUE.DATE> = ENTRY<1,AC.STE.VALUE.DATE>
+    GOSUB PM.AMOUNTS
+    PM.ENTRY<EWE,PM.EN.RATE> = ENTRY<1,AC.STE.EXCHANGE.RATE>
+    PM.ENTRY<EWE,PM.EN.CURRENCY.MARKET> = ENTRY<1,AC.STE.CURRENCY.MARKET>
+    PM.ENTRY<EWE,PM.EN.TRANSACTION.CODE> = ENTRY<1,AC.STE.TRANSACTION.CODE>
+
+* If CCY is null then assign it to LCCY.
+    IF ENTRY<1,AC.STE.CURRENCY> NE "" THEN
+        PM.ENTRY<EWE,PM.EN.CURRENCY> = ENTRY<1,AC.STE.CURRENCY>
+    END ELSE
+        PM.ENTRY<EWE,PM.EN.CURRENCY> = LCCY
+    END
+
+    IF PGM[1,2] <> 'PD' THEN
+        PM.ENTRY<EWE,PM.EN.TXN.REF> = DEAL.ID
+    END ELSE
+        PM.ENTRY<EWE,PM.EN.TXN.REF> = ENTRY<1,AC.STE.OUR.REFERENCE>
+    END
+
+    PM.ENTRY<EWE,PM.EN.DEALER.DESK> = ENTRY<1,AC.STE.DEALER.DESK>
+    PM.ENTRY<EWE,PM.EN.ACCOUNT.OFFICER> = ENTRY<1,AC.STE.ACCOUNT.OFFICER>
+    ACO = ENTRY<1,AC.STE.ACCOUNT.OFFICER>
+    IF PM.ENTRY<EWE,PM.EN.DEALER.DESK> = '' THEN
+        PM.ENTRY<EWE,PM.EN.DEALER.DESK> = '00'
+    END
+    PM.ENTRY<EWE,PM.EN.FREQUENCY> = ''
+    PM.ENTRY<EWE,PM.EN.END.DATE> = ''
+    PM.ENTRY<EWE,PM.EN.ACTIVITY.CODE> = ''
+    IF BACKOUT OR TYPE = "REV" THEN
+        PM.ENTRY<EWE,PM.EN.ACTIVITY.CODE> = 'D'
+    END
+    PM.ENTRY<EWE,PM.EN.ASSET.LIAB> = AL.CODE
+
+    RETURN
+
+*************************************************************************
+PM.AMOUNTS:
+***********
+
+    IF PGM[1,2] EQ 'PD' THEN
+        PM.ENTRY<EWE,PM.EN.AMOUNT.LCY> = ABS(ENTRY<1,AC.STE.AMOUNT.LCY>)
+    END ELSE
+        IF PM.AC.ACTION = "D" AND ENTRY<1,AC.STE.REVERSAL.MARKER> = "R" THEN
+            SWITCH.SIGN = 1
+            BACKOUT = 1
+        END
+        IF (TYPE = "REV" AND NOT(FORWARD)) OR SWITCH.SIGN THEN        ;* Flag for a deletion of the original amounts
+            ENTRY<1,AC.STE.AMOUNT.LCY> *= -1      ;* Put back to the original sign
+            ENTRY<1,AC.STE.AMOUNT.FCY> *= -1
+        END
+        PM.ENTRY<EWE,PM.EN.AMOUNT.LCY> = ABS(ENTRY<1,AC.STE.AMOUNT.LCY>)
+    END
+
+    PM.ENTRY<EWE,PM.EN.AMOUNT.FCY> = ABS(ENTRY<1,AC.STE.AMOUNT.FCY>)
+
+
+    IF ENTRY<1,AC.STE.AMOUNT.LCY> < 0 THEN
+        AL.CODE = 1
+    END ELSE
+        AL.CODE = 2
+    END
+
+
+    RETURN
+
+*************************************************************************
+CHECK.FX.CHANGE:
+****************
+
+    FX.CHG = ""
+    IF PM.CHG AND HVL = "" AND PMT.POSITION AND POSITION THEN         ;* updating PMT and processing change on change so need to update pmt fx
+        IF PMT.POSITION NE POSITION THEN
+            FX.CHG = 1
+        END
+    END
+
+    RETURN
+
+*************************************************************************
+PROCESS.POSITION:
+*****************
+* Process the position array just like in EB.ACCOUNTING
+*
+*
+* Load position now contains array of:
+*     <1> ccy.mkt.value
+*     <2> foreign
+*     <3> local
+* Call currency positions for each entry (always against local).
+*
+    I = 0
+    LOOP I+=1
+        CCY.INDEX = POSITION<1,I>
+    WHILE CCY.INDEX
+        CCY = CCY.INDEX[".",1,1]        ;* Currency
+        MKT = CCY.INDEX[".",2,1]        ;* Market
+        VAL = CCY.INDEX[".",3,1]        ;* Value date
+        ACT = CCY.INDEX[".",4,1]        ;* Action Marker
+        D.DESK = CCY.INDEX[".",6,1]     ;* Dealer desk
+        IF D.DESK = "" THEN
+            D.DESK = "00"
+        END
+        FGN = POSITION<2,I>   ;* Foreign amount
+        LCL = POSITION<3,I>   ;* Local equivalent
+        RATE=""
+*
+
+        IF FGN OR LCL THEN
+            IF CCY NE LCCY THEN
+                CALL CALC.ERATE.LOCAL(LCL,CCY,FGN,RATE)
+            END
+            GOSUB ADD.FX.ENTRY
+            IF Y.BUILD.LCY.POS = 'YES' THEN
+                FGN = LCL
+                CCY = LCCY
+                GOSUB ADD.FX.ENTRY
+            END
+        END
+    REPEAT
+
+    RETURN
+
+***********************************************************************************
+ADD.FX.ENTRY:
+*************
+
+* SET up the forex position entries
+    EWE += 1
+    PM.ENTRY<EWE,PM.EN.ACCT> = ''
+    PM.ENTRY<EWE,PM.EN.FX> = 'Y'
+    IF FX.CHG THEN
+        PM.ENTRY<EWE,PM.EN.FX> = FX.CHG
+    END
+    PM.ENTRY<EWE,PM.EN.POSN.TYPE> = 'FXP'
+    PM.ENTRY<EWE,PM.EN.ACCOUNT.NUMBER> = ''
+    PM.ENTRY<EWE,PM.EN.VALUE.DATE> = VAL
+    PM.ENTRY<EWE,PM.EN.RATE> = RATE
+    PM.ENTRY<EWE,PM.EN.CURRENCY.MARKET> = MKT
+    PM.ENTRY<EWE,PM.EN.TRANSACTION.CODE> = ''
+    PM.ENTRY<EWE,PM.EN.CURRENCY> = CCY
+*
+* Be careful as there could be more than one account officer per F5
+*
+    PM.ENTRY<EWE,PM.EN.ACCOUNT.OFFICER> = ACO
+    IF PGM[1,2] <> 'PD' THEN
+        IF FORWARD THEN
+            DEAL.ID = ID.NEW:"*FWD"
+        END ELSE
+            DEAL.ID = ID.NEW:"*REAL"
+        END
+    END ELSE
+        DEAL.ID = ID.NEW
+    END
+    IF PGM[1,2] = 'DC' AND DEAL.ID[1,2] NE 'DC' THEN
+        DEAL.ID = 'DC':DEAL.ID
+    END
+
+    PM.ENTRY<EWE,PM.EN.TXN.REF> = DEAL.ID
+    PM.ENTRY<EWE,PM.EN.DEALER.DESK> = D.DESK
+    PM.ENTRY<EWE,PM.EN.FREQUENCY> = ''
+    PM.ENTRY<EWE,PM.EN.END.DATE> = ''
+    PM.ENTRY<EWE,PM.EN.ACTIVITY.CODE> = ''
+    IF PM.AC.ACTION = "D" THEN          ;* we need to work out what the original sign was
+        PM.ENTRY<EWE,PM.EN.ACTIVITY.CODE> = 'D'
+    END
+    IF SWITCH.SIGN THEN
+        LCL *= -1
+        FGN *= -1
+    END
+    IF LCL < 0 THEN
+        AL.CODE = 1
+    END ELSE
+        AL.CODE = 2
+    END
+    PM.ENTRY<EWE,PM.EN.AMOUNT.LCY> = ABS(LCL)
+    PM.ENTRY<EWE,PM.EN.AMOUNT.FCY> = ABS(FGN)
+    IF Y.BUILD.LCY.POS = 'YES' THEN
+        IF AL.CODE = 1 THEN
+            AL.CODE = 2
+        END ELSE
+            AL.CODE = 1
+        END
+    END
+
+    PM.ENTRY<EWE,PM.EN.ASSET.LIAB> = AL.CODE
+
+
+    RETURN
+
+**********************************************************************************************************
+CHECK.TRAN.FOUND:
+*****************
+
+    PM.TRAN.CODE.START = R.PM.PC.PARAM<PM.PC.PAR.TRAN.CODE.START>
+    PM.TRAN.CODE.END = R.PM.PC.PARAM<PM.PC.PAR.TRAN.CODE.END>
+    NO.OF.TRAN = DCOUNT(R.PM.PC.PARAM<PM.PC.PAR.TRAN.CODE.START>,VM)
+    FOR CNT = 1 TO NO.OF.TRAN
+        IF STE.TRAN.CODE = R.PM.PC.PARAM<PM.PC.PAR.TRAN.CODE.START,CNT> OR (STE.TRAN.CODE GE R.PM.PC.PARAM<PM.PC.PAR.TRAN.CODE.START,CNT> AND STE.TRAN.CODE LE R.PM.PC.PARAM<PM.PC.PAR.TRAN.CODE.END,CNT>) THEN
+            TRAN.FOUND ='Y'
+            EXIT
+        END
+    NEXT CNT
+
+    RETURN
+
+************************************************************************************************************
+BUILD.POSITION.RECORD:
+**********************
+
+* This Paragraph loops thro each ENTRY and calls LOAD.POSITION
+
+    BUILD.POSITION = ""   ; POSITION = ""
+
+    IF DTYPE AND BACKOUT.ENTRIES THEN
+        ENTRIES = BACKOUT.ENTRIES
+    END
+
+    I = 0
+    LOOP I+=1
+        ENTRY = ENTRIES<I>
+    WHILE ENTRY<1,AC.STE.ACCOUNT.NUMBER> AND ENTRY NE "NONE"
+        GOSUB LOAD.POSITION
+    REPEAT
+
+    RETURN
+
+***************************************************************************************************************************
+LOAD.POSITION:
+**************
+*
+* Net positions by currency, mkt & value date action merker (ie '', or 'D'
+* for all entries (including
+* entries being backed out from the entry hold file (change on change).
+*
+*
+    IF ENTRY<1,AC.STE.AMOUNT.FCY> THEN
+        SYSID = ENTRY<1,AC.STE.SYSTEM.ID>
+        SUPPRESS.FORCE = ENTRY<1,AC.STE.SUPPRESS.POSITION>  ;* Y=supp C=force
+        ORIG.CCY = ENTRY<1,AC.STE.ORIGINAL.CCY>   ;* May need position anyway
+*
+        ACCNO = ENTRY<1,AC.STE.ACCOUNT.NUMBER>
+        BEGIN CASE
+
+        CASE LEN(ACCNO) GT 12 AND NOT(NUM(ACCNO[1,6]))      ;* its a position account so ignore it
+
+        CASE ACCNO AND FORWARD.2 = 'YES'
+            GOSUB LOAD.POS.AMOUNT
+
+        CASE ACCNO AND FORWARD.2 = 'IND' AND NOT(SUPPRESS.FORCE)
+            GOSUB LOAD.POS.AMOUNT
+
+        END CASE
+    END
+*
+    RETURN
+*
+********************************************************************************************************************
+LOAD.POS.AMOUNT:
+****************
+*
+    MKT = ENTRY<1,AC.STE.CURRENCY.MARKET>
+    IF MKT = "" THEN
+        MKT = 1
+    END
+
+    DD = ENTRY<1,AC.STE.DEALER.DESK>
+    IF NOT(DD) THEN
+        DD = '00'
+    END
+*
+    CCY = ENTRY<1,AC.STE.CURRENCY>
+    VAL = ENTRY<1,AC.STE.VALUE.DATE>
+    FGN = ENTRY<1,AC.STE.AMOUNT.FCY>
+    LCL = ENTRY<1,AC.STE.AMOUNT.LCY>
+*    IF DTYPE THEN
+*        FGN *= -1
+*        LCL *= -1
+*    END
+    CCY.INDEX = CCY:".":MKT:".":VAL:'.':SYSID:'.':DD
+
+    LOCATE CCY.INDEX IN POSITION<1,1> BY 'AL' SETTING POS THEN
+        POSITION<2,POS> = POSITION<2,POS> + FGN
+        POSITION<3,POS> = POSITION<3,POS> + LCL
+    END ELSE
+        INS CCY.INDEX BEFORE POSITION<1,POS>      ;* New Currency
+        INS FGN BEFORE POSITION<2,POS>  ;* new foreign amount
+        INS LCL BEFORE POSITION<3,POS>  ;* new local amount
+    END
+*
+    RETURN
+*
+**********************************************************************************************************
+PM.NAU.PROCESS:
+***************
+
+    PM.CHG = ""     ;* set to 1 for change on change
+    DEL.TYPES = "DEL":FM:"REV":FM:"RSAO":"REV.AUT"
+    LOCATE TYPE IN DEL.TYPES SETTING DTYPE ELSE
+        DTYPE = ""
+    END
+    REC.STATUS = R.NEW(V-8)
+    RETURN.CODE = ''
+    CALL PM.DETERMINE.ACTION(REC.STATUS,ACTION,READ.CODE,RETURN.CODE)
+    BEGIN CASE
+    CASE ACTION = "D"
+        PM.AC.ACTION = "D"
+        IF REC.STATUS = "MAT" THEN ; * history reversal
+            RETURN.CODE = 0
+            ETEXT = ""
+        END
+
+    CASE ACTION = "A" AND FORWARD AND DTYPE       ;* Forward is 2 calls for amendment, 1 to backout old 2 to put in new
+        PM.AC.ACTION = "D"
+    CASE ACTION = "A"         ;* Set it to N as we generate the backout entries
+        PM.CHG = 1
+        ACTION = "N"
+    END CASE
+
+*   END
+
+    RETURN
+
+
+*************************************************************************************************************
+* End of code
+*
+END

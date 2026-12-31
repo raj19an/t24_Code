@@ -1,0 +1,481 @@
+*-----------------------------------------------------------------------------
+* <Rating>197</Rating>
+*-----------------------------------------------------------------------------
+* Version 13 16/02/01  GLOBUS Release No. G11.2.00 28/03/01
+*
+    SUBROUTINE PD.LOAD.COMMON(V$LOCK)
+*
+*********************************************************************
+*                                                                   *
+*  Description :                                                    *
+*                                                                   *
+*  Common routine called to load the current past payment due       *
+*  contract details into I_PD.COMMON.                               *
+*                                                                   *
+*  The past payment due contract id will be passed in C$PD.ID.      *
+*                                                                   *
+*  One argument will be passed, 'LOCK'. Used to determine whether   *
+*  to read files with a lock or not.                                *
+*                                                                   *
+*********************************************************************
+*                                                                   *
+*  Modifications :                                                  *
+*                                                                   *
+*  04/07/96 - GB9600913                                             *
+*             Instead of trying to first read the parameter record  *
+*             with the category code, we should now first try to    *
+*             read with the new field PARAMETER.RECORD on the main  *
+*             PD.PAYMENT.DUE file.                                  *
+*                                                                   *
+*  04/09/96 - GB9601201                                             *
+*             Initialise new C$REPAYMENT.DATA array.                *
+*                                                                   *
+*  27/11/97 - GB9701385                                             *
+*             Cater for PRE                                         *
+*                                                                   *
+* 04/04/2000 - GB9901858
+*              In a multi company setup some common variables are not
+*              getting cleared, due to which the TAX rate for the first company
+*              is applied for other companies also
+*
+* 28/05/02 - CI_10002097
+*            PD.PAYMENT.DUE crashes if any changes are made INAU Status.
+*
+* 14/01/03 - CI_10006175
+*            When a PD is maintained to NAB status using Zero authorisation
+*            version, PDB status is not changed to NAB. The changes done
+*            under CI_10002097 has caused this bug and hence reversed.
+*
+* 10/05/03 - EN_10001735
+*            Enhancements for PD-AZ
+*
+* 30/01/04 - EN_10002135/EN_10002152
+*            Introduction of Company level parameters in a MB
+*            environment through EB.READ.PARAMETER
+* 06/09/04 - CI_10022886
+*            IF in COB in the online phase then build the pd record from r.new
+*
+* 21/01/05 - CI_10026576
+*            When a PD is in INAU, during EOD, EB.EOD.ERROR is set in
+*            Limit.Txns
+*
+* 14/02/05 - CI_10027367
+*            Get the correct parameter record.
+*
+* 22/07/05 - CI_10032635
+*            Do not read contract from disk during NS (COB).
+*
+* 08/02/06 - CI_10038748
+*            Always read the contract from R.NEW if APPPLICATION is
+*            set as PD.PAYMENT.DUE
+*
+* 31/08/06 - EN_10003056
+*            LD/PD to update EB.CONTRACT.BALANCES
+*
+* 21/02/07 - CI_10047341
+*            In BROWSER common variable C$REPAYMENT.DATA gets cleared when the validations
+*            happens for HOT.FIELD.
+*
+* 14/03/09 - CI_10061314
+*            CALL PD.READ.PARAMETER instead of EB.READ.PARAMETER
+*
+* 30/11/09 - EN_10004456
+*            Ref : SAR-2009-11-19-0002
+*            Performance improvement
+*
+* 13/05/10 - Defect # 43504
+*            Task # 48703
+*            Performance improvement in PD jobs.
+*
+*********************************************************************
+*
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_PD.COMMON
+    $INSERT I_F.PD.PAYMENT.DUE
+    $INSERT I_F.PD.BALANCES
+    $INSERT I_F.COMPANY       ;* EN_10002135 S
+    $INSERT I_F.COMPANY.CHECK ;* EN_10002135 E
+    $INSERT I_F.SPF
+    $INSERT I_F.PD.PARAMETER
+    $INSERT I_PD.CACHE.COMMON
+*
+*********************************************************************
+*
+*************
+MAIN.PROCESS:
+*************
+*
+*****************************************************************
+*  If C$PD.ID is null or the PD parameter record is empty,      *
+*  then initialise the common block (i.e. open all PD files     *
+*  and store the PD parameter 'SYSTEM' record in common.        *
+*****************************************************************
+*
+    C$ACCT.GEN.FLAG = ''      ;* EN_10001735 S/E ; * Generate accounting based on this flag in PD.PROCESS.SCHEDUELS
+    IF NOT(C$PD.ID) OR C$PD.FILES.OPEN NE ID.COMPANY THEN
+        GOSUB OPEN.PD.FILES
+        C$PD.AMT.TYPE.ID = '' ;*GB9901858S
+        R$PD.AMT.TYPE = ''    ;*GB9901858E
+        PD.PARAM.ID = ""      ;* EN_10002135 S/E
+        GOSUB STORE.PD.PARAM.RECORD
+        IF NOT(C$PD.ID) THEN RETURN     ;* Cannot load contract details without a contract id
+    END
+*
+*****************************************************************
+*  If the routine is called on-line and the application is      *
+*  PD then the PD contract record will be R.NEW, otherwise      *
+*  the PD contract should be read.                              *
+*  Read all other balance/save records.  (Note: read with a     *
+*  lock if LOCK is set).                                        *
+*****************************************************************
+*
+*CI_10026576 -S
+*Store R$PD.PAYMENT.DUE from R.NEW during Online or when Del function
+*is called
+    IF APPLICATION = "PD.PAYMENT.DUE" THEN        ;* Pls dont get panic to change the code  before go through the HD.
+        R$PD.PAYMENT.DUE = ""
+        MATBUILD R$PD.PAYMENT.DUE FROM R.NEW
+    END ELSE
+        GOSUB READ.PD.CONTRACT
+        ID.NEW = C$PD.ID
+        V = PD.AUDIT.DATE.TIME
+        MATPARSE R.NEW FROM R$PD.PAYMENT.DUE
+    END
+    IF R$PD.PAYMENT.DUE<PD.PARAMETER.RECORD> NE '' THEN
+        PD.PARAM.ID = R$PD.PAYMENT.DUE<PD.PARAMETER.RECORD>
+    END ELSE
+        PD.PARAM.ID = R$PD.PAYMENT.DUE<PD.CATEGORY>
+    END
+	IF UNASSIGNED(C$SKIP.SAVE.UPDATE) THEN
+        C$SKIP.SAVE.UPDATE = 0
+    END
+    GOSUB STORE.PD.PARAM.RECORD
+    GOSUB READ.ALL.BAL.SAVE.RECS
+    GOSUB READ.PD.RATES.RECORD          ;*CI_10026576 -E
+*
+* CI_10006175 - S
+* CI_10002097 - S
+*
+*      IF V$FUNCTION EQ 'I' THEN
+*         IF R$PD.BALANCES.SAVE THEN
+*            IF R.NEW(PD.CURR.NO) GE 2 THEN
+*               IF R.NEW(PD.RECORD.STATUS)[2,2] = 'NA' THEN
+*                  R$PD.BALANCES = R$PD.BALANCES.SAVE
+*               END
+*            END
+*         END
+*      END
+*
+* CI_10002097 - E
+* CI_10006175 - E
+******************************************************************
+*  Clear the dynamic arrays which hold the list of PD entries    *
+*  to post.                                                      *
+******************************************************************
+*
+    C$ACCOUNTING.ENTRIES = ""
+    C$FORWARD.ENTRIES = ""
+    C$SCHEDULE.LIST = ""
+
+*
+    RETURN
+*
+*********************************************************************
+OPEN.PD.FILES:
+*********************************************************************
+*
+    IF C$PD.FILES.OPEN NE ID.COMPANY THEN
+*
+        C$PD.FILES.OPEN = ID.COMPANY
+*
+        F$PD.PAYMENT.DUE = ""
+        F$PD.PAYMENT.DUE.FILE = "F.PD.PAYMENT.DUE"
+        CALL OPF(F$PD.PAYMENT.DUE.FILE, F$PD.PAYMENT.DUE)
+*
+        F$PD.PAYMENT.DUE$NAU = ""
+        CALL OPF("F.PD.PAYMENT.DUE$NAU", F$PD.PAYMENT.DUE$NAU)
+*
+        F$PD.PAYMENT.DUE$HIS = ""
+        CALL OPF("F.PD.PAYMENT.DUE$HIS", F$PD.PAYMENT.DUE$HIS)
+*
+        F$PD.PARAMETER = ""
+        F$PD.PARAMETER.FILE = "F.PD.PARAMETER"
+        CALL OPF(F$PD.PARAMETER.FILE, F$PD.PARAMETER)
+*
+        F$PD.BALANCES = ""
+        F$PD.BALANCES.FILE = "F.PD.BALANCES"
+        CALL OPF(F$PD.BALANCES.FILE, F$PD.BALANCES)
+*
+        F$PD.BALANCES.SAVE = ""
+        F$PD.BALANCES.SAVE.FILE = "F.PD.BALANCES.SAVE"
+        CALL OPF(F$PD.BALANCES.SAVE.FILE, F$PD.BALANCES.SAVE)
+*
+        F$EB.CONTRACT.BALANCES = ""
+        F$EB.CONTRACT.BALANCES.FILE = "F.EB.CONTRACT.BALANCES"
+        CALL OPF(F$EB.CONTRACT.BALANCES.FILE, F$EB.CONTRACT.BALANCES)
+*
+        F$PD.SCHEDULE.TYPE = ""
+        F$PD.SCHEDULE.TYPE.FILE = "F.PD.SCHEDULE.TYPE"
+        CALL OPF(F$PD.SCHEDULE.TYPE.FILE, F$PD.SCHEDULE.TYPE)
+*
+        F$PD.AMOUNT.TYPE = ""
+        F$PD.AMOUNT.TYPE.FILE = "F.PD.AMOUNT.TYPE"
+        CALL OPF(F$PD.AMOUNT.TYPE.FILE, F$PD.AMOUNT.TYPE)
+*
+        F$PD.ACTIVITY = ""
+        F$PD.ACTIVITY.FILE = "F.PD.ACTIVITY"
+        CALL OPF(F$PD.ACTIVITY.FILE, F$PD.ACTIVITY)
+*
+        F$PD.ADVICES = ""
+        F$PD.ADVICES.FILE = "F.PD.ADVICES"
+        CALL OPF(F$PD.ADVICES.FILE, F$PD.ADVICES)
+*
+        F$PD.RATES = ""
+        F$PD.RATES.FILE = "F.PD.RATES"
+        CALL OPF(F$PD.RATES.FILE, F$PD.RATES)
+*
+        F$PD.RATES.SAVE = ""
+        F$PD.RATES.SAVE.FILE = "F.PD.RATES.SAVE"
+        CALL OPF(F$PD.RATES.SAVE.FILE, F$PD.RATES.SAVE)
+*
+    END
+*
+    RETURN
+*
+*********************************************************************
+STORE.PD.PARAM.RECORD:
+*********************************************************************
+*
+TRY.AGAIN:* EN_10002135 S
+    R$PD.PARAMETER = ""
+    ETEXT = ""      ;* CI_10027367 S/E ;* Clear this, as it might have been set outside this routine
+*
+    CALL PD.READ.PARAMETER("F.PD.PARAMETER",'N','',R$PD.PARAMETER,PD.PARAM.ID,F$PD.PARAMETER,ETEXT) ;* EN_10002135 S
+*
+    IF ETEXT THEN
+        IF PD.PARAM.ID = "" THEN
+            TEXT = "MASTER RECORD MISSING FROM ":F$PD.PARAMETER.FILE
+            GOSUB FATAL.ERROR
+        END ELSE
+            PD.PARAM.ID = ""
+            ETEXT = ""
+            GOTO TRY.AGAIN
+        END         ;* EN_10002135 E
+    END ELSE
+        C$PD.PARAM.ID = PD.PARAM.ID
+    END
+*
+** Set up the order of PD status. Ie GRA to PDO, PDO to NAB etc
+*
+    C$PD.STATUS.ORDER = "RPD PRE GRA PDO NAB"
+    CONVERT " " TO FM IN C$PD.STATUS.ORDER
+*
+    RETURN
+*
+*********************************************************************
+READ.PD.CONTRACT:
+*********************************************************************
+*
+    R$PD.PAYMENT.DUE = ""
+*
+    IF V$LOCK THEN
+        CALL F.READU("F.PD.PAYMENT.DUE", C$PD.ID, R$PD.PAYMENT.DUE, F$PD.PAYMENT.DUE, ETEXT, "")
+    END ELSE
+        CALL F.READ("F.PD.PAYMENT.DUE", C$PD.ID, R$PD.PAYMENT.DUE, F$PD.PAYMENT.DUE, ETEXT)
+    END
+*
+    IF ETEXT THEN
+        IF APPLICATION = "PD.PAYMENT.DUE" THEN    ;* Only in PD program
+            TEXT = "RECORD ":C$PD.ID:" MISSING FROM ":F$PD.PAYMENT.DUE.FILE
+            GOSUB FATAL.ERROR
+        END ELSE
+            ETEXT = ""
+        END
+    END
+*
+    RETURN
+*
+*********************************************************************
+READ.PD.RATES.RECORD:
+*********************************************************************
+*
+    R$PD.RATES = ""
+    R$PD.RATES.SAVE = ""
+*
+    IF V$LOCK THEN
+        CALL F.READU("F.PD.RATES",C$PD.ID,R$PD.RATES,F$PD.RATES,ETEXT, "")
+        IF ETEXT THEN
+            CALL F.RELEASE("F.PD.RATES", C$PD.ID, F$PD.RATES)
+        END
+    END ELSE
+        CALL F.READ("F.PD.RATES",C$PD.ID,R$PD.RATES,F$PD.RATES,ETEXT)
+    END
+*
+* Now read the SAVE record
+*
+	IF NOT(C$SKIP.SAVE.UPDATE) THEN     ;* No need when called from PD.EOD.CONTRACT/PD.SOD.CONTRACT
+    	IF V$LOCK THEN
+        	CALL F.READU("F.PD.RATES.SAVE",C$PD.ID,R$PD.RATES.SAVE,F$PD.RATES.SAVE,ETEXT, "")
+        	IF ETEXT THEN
+            	CALL F.RELEASE("F.PD.RATES.SAVE", C$PD.ID, F$PD.RATES.SAVE)
+        	END
+    	END ELSE
+	        CALL F.READ("F.PD.RATES.SAVE",C$PD.ID,R$PD.RATES.SAVE,F$PD.RATES.SAVE,ETEXT)
+    	END
+    END
+*
+    RETURN
+*
+*********************************************************************
+READ.ALL.BAL.SAVE.RECS:
+*********************************************************************
+*
+* Read all the balances records and one by one append them to
+* R$PD.BALANCES, having "lowered" them first. This process is
+* repeated for the balances save records using R$PD.BALANCES.SAVE.
+*
+    IF NOT(C$PD.LOAD.CACHE) OR R.SPF.SYSTEM<SPF.OP.MODE> ='O' THEN
+        GOSUB FORM.NEW.RECORDS          ;* Read from T24 Cache/ Disk
+        RETURN
+    END
+
+* CI_10056428 S
+* PD moved to history. Hence no need to return back PD.BALANCES.IDs
+    IF C$PD.LIQ.TO.HIS.CONFIRMED THEN
+        GOSUB HANDLE.LIQ.TO.HIS
+        RETURN
+    END
+
+* We are now loading from cache and hence need to loop around BALANCES.IDS to check which
+* balances IDs we need to SKIP further processing.
+    NO.BAL.RECS = DCOUNT(C$PD.BALANCES.IDS,FM)
+    FOR BAL.CNT = 1 TO NO.BAL.RECS
+        BAL.ID = C$PD.BALANCES.IDS<BAL.CNT>
+
+        R.PD.BALANCES = RAISE(R$PD.BALANCES<BAL.CNT>)
+*
+* The PDB for which OP.BASIS is set should be cleared only when
+* 1) there is a back dated repayment
+* 2) RESTORE.CALC is set to 'YES'
+*
+        CREATE.DATE = FIELD(BAL.ID,'-',2)
+        BEGIN CASE
+        CASE R.PD.BALANCES<PD.BAL.OP.BASIS.SET> EQ 'YES' AND (R$PD.PARAMETER<PD.PAR.RESTORE.CALC> NE 'YES' OR R$PD.PAYMENT.DUE<PD.STATUS> NE 'CUR')
+            DELETE.BAL =0
+
+        CASE R.PD.BALANCES<PD.BAL.OP.BASIS.SET> EQ 'YES' AND   (R$PD.PAYMENT.DUE<PD.REPAYMENT.DATE> AND CREATE.DATE GT R$PD.PAYMENT.DUE<PD.REPAYMENT.DATE>) AND R.PD.BALANCES<PD.BAL.PAYMENT.STATUS> EQ 'RPD'
+            DELETE.BAL = 1
+        CASE R.PD.BALANCES<PD.BAL.PAYMENT.STATUS> MATCHES 'WOF':VM:'RPD'
+            DELETE.BAL = 1
+        CASE 1
+            DELETE.BAL = 0
+        END CASE
+        IF DELETE.BAL THEN
+            LOCATE BAL.ID IN C$PD.BALANCES.IDS.DELETE<1> SETTING DELPOS ELSE
+                C$PD.BALANCES.IDS.DELETE<-1> = BAL.ID
+                R$PD.BALANCES.DELETE<-1> = LOWER(R.PD.BALANCES)
+            END
+            DEL C$PD.BALANCES.IDS<BAL.CNT>
+            DEL R$PD.BALANCES<BAL.CNT>
+            BAL.CNT = BAL.CNT-1 ; NO.BAL.RECS = NO.BAL.RECS-1
+        END
+
+    NEXT BAL.CNT
+*    
+    RETURN
+*    
+*********************************************************************
+FORM.NEW.RECORDS:
+*********************************************************************
+    R$PD.BALANCES = ""
+    R$PD.BALANCES.SAVE = ""
+    C$PD.BALANCES.IDS = ""
+    C$PD.BALANCES.SAVE.IDS = ""
+    NO.BAL.RECS = ""
+	C$PD.BALANCES.IDS.DELETE = ""
+    R$PD.BALANCES.DELETE =''
+*
+    NO.BAL.RECS = DCOUNT(R$PD.PAYMENT.DUE<PD.PAYMENT.DTE.DUE>,VM)
+    IF NO.BAL.RECS THEN
+        FOR BAL.CNT = 1 TO NO.BAL.RECS
+            BAL.DATE = R$PD.PAYMENT.DUE<PD.PAYMENT.DTE.DUE, BAL.CNT>
+            BAL.ID = C$PD.ID:"-":BAL.DATE
+*
+			GOSUB FORM.PD.BALANCES
+			IF NOT(C$SKIP.SAVE.UPDATE) THEN       ;* No need when called from PD.EOD.CONTRACT/PD.SOD.CONTRACT
+				GOSUB FORM.PD.BALANCES.SAVE
+			END
+*
+        NEXT BAL.CNT
+    END
+*
+    RETURN
+*    
+*********************************************************************
+FORM.PD.BALANCES:
+*********************************************************************
+*
+	BAL.REC = ""
+	IF V$LOCK THEN
+		CALL F.READU("F.PD.BALANCES", BAL.ID, BAL.REC, F$PD.BALANCES, ETEXT, "")
+		IF ETEXT THEN
+			CALL F.RELEASE("F.PD.BALANCES", BAL.ID, F$PD.BALANCES)
+        END
+	END ELSE
+		CALL F.READ("F.PD.BALANCES", BAL.ID, BAL.REC, F$PD.BALANCES, ETEXT)
+	END
+*
+	R$PD.BALANCES<-1> = LOWER(BAL.REC)
+	C$PD.BALANCES.IDS<-1> = BAL.ID
+*
+	RETURN
+*
+*********************************************************************
+FORM.PD.BALANCES.SAVE:
+*********************************************************************
+*
+	BAL.SAVE.REC = ""
+	IF V$LOCK THEN
+		CALL F.READU("F.PD.BALANCES.SAVE", BAL.ID, BAL.SAVE.REC, F$PD.BALANCES.SAVE, ETEXT, "")
+		IF ETEXT THEN
+			CALL F.RELEASE("F.PD.BALANCES.SAVE",BAL.ID,F$PD.BALANCES.SAVE)
+		END
+	END ELSE
+		CALL F.READ("F.PD.BALANCES.SAVE", BAL.ID, BAL.SAVE.REC, F$PD.BALANCES.SAVE, ETEXT)
+	END
+*
+	R$PD.BALANCES.SAVE<-1> = LOWER(BAL.SAVE.REC)
+	C$PD.BALANCES.SAVE.IDS<-1> = BAL.ID
+*
+	RETURN
+*
+*********************************************************************
+HANDLE.LIQ.TO.HIS:
+*********************************************************************
+* PD is moved to history. No Need to return back C$PD.BALANCES.IDS & R$PD.BALANCES.
+    BEGIN CASE
+    CASE C$PD.BALANCES.IDS.DELETE AND C$PD.BALANCES.IDS
+        C$PD.BALANCES.IDS.DELETE<-1> = C$PD.BALANCES.IDS
+        R$PD.BALANCES.DELETE<-1> = R$PD.BALANCES
+    CASE C$PD.BALANCES.IDS
+        C$PD.BALANCES.IDS.DELETE = C$PD.BALANCES.IDS
+        R$PD.BALANCES.DELETE = R$PD.BALANCES
+    END CASE
+
+    C$PD.BALANCES.IDS = ''
+    R$PD.BALANCES = ''
+    
+    RETURN
+    
+*********************************************************************
+FATAL.ERROR:
+*********************************************************************
+*
+    CALL FATAL.ERROR("PD.LOAD.COMMON")
+*
+    RETURN
+*
+*********************************************************************
+*
+END

@@ -1,0 +1,336 @@
+*-----------------------------------------------------------------------------
+* <Rating>-94</Rating>
+*-----------------------------------------------------------------------------
+* Version x xx/xx/02  GLOBUS Release No. G1x.x.xx xx/xx/02
+*-----------------------------------------------------------------------
+* PURPOSE: accounting functions for NDF transaction
+*
+* called from
+*   application NAU write and AUTH write
+*   application EOD processing
+*   application SOD processing
+*
+* calls
+*   CCY.POS to maintain forward FX position
+*   EB.ACCOUNTING to book accounting entries
+*
+*-----------------------------------------------------------------------
+*
+    SUBROUTINE ND.ACCOUNTING(pFunction, pParam)
+*
+*-----------------------------------------------------------------------
+* INCOMING:
+*
+* pFunction  function selector
+*               NAU  forward FX position and online accounting entries
+*               AUT  authorise online accounting entries
+*               EOD  end of day accounting entries
+*               SOD  start of day accounting entries
+*
+* pParam  parameter record
+*
+* ID.NEW  transaction ID
+* R.NEW  current transaction data
+* R.OLD  latest approved transaction (if any)
+* V$FUNCTION  user function
+*
+* OUTGOING:
+* none
+*
+* 28/10/03 - BG_100005523
+*          - System hangs on commit an ND.DEAL and forces user to exit GLOBUS
+*
+* 03/02/05 - CI_10026989
+*            LIMIT and POSITION problem when input ND.DEAL through COPY function
+*
+* 24/02/05 - CI_10027739
+*            Notional rate (Contracted Rate) of ND.DEAL is not reckoned for Revaluation
+*            resulting in incorrect Unrealised Proft/Loss.
+*
+* 09/03/05 - CI_10028094
+*            POSITION continues to exist for a reversed NDF deal
+*
+* 19/07/05 - CI_10032424
+*            Change on change of the INAU contract results in wrong
+*            updation of positional entries.
+*
+* 28/09/05 - BG_100008031
+*            Revaluation entries are not getting generated. The POSITION
+*            was being update with 'UNAUTH' in SYSTEM.DATE field even
+*            after authorisation. Authorise the position table by calling
+*            CCY.POS.
+*
+* 02/11/05 - CI_10035914
+*            Problems with reversal of deals.
+*
+* 11/11/05 - CI_10036361
+*            Revaluation not correct for ND.DEAL's because of the fix done in CI_10027739.
+*            Hence, reversing it out.
+*
+* 14/11/05 - BG_100009840
+*            Reversing the fix done for BG_100008031.
+*            The POSITION has to get authorised during UNAUTH itself.
+*            Also calls to CCY.POS while using 'R' function and 'D' fnc,
+*            has been changed so that POSITION does not get dropped.
+*
+* 14/11/05 - BG_100009865
+*            Reversal of Revaluation Entries were not happening.
+*            Positions were getting dropped when we FIX the contract.
+*            Call to CCY.POS changed such that POSITIONs are not
+*            dropped but passed with negated amounts such that sum is zeroed.
+*
+* 12/03/08 - BG_100017608
+*            Value in the field AMOUNT (with respect to LCY) does not match with LCY.AMOUNT in
+*            POSITION if ND is input with settlement CCY as local ccy. If settlement CCY is lccy
+*            populate the NOTIONAL.SETTLE.AMT otherwise populate ND.LCY.EQUIV as LCY.AMOUNT for
+*            creatiing or reversing the position.
+*
+* 09/05/08 - EN_10003660
+*            Position Accounting changes for ND Module
+*
+* 15/05/08 - CI_10055299
+*            Incorrect position update when INAU contract is fixed
+*
+* 02/06/08 - CI_10055797
+*            Reopen the IHLD record in input mode and commit. System raises
+*            the DEL entries in addition to the INP entries in the POS.MVMT.TODAY.
+*
+* 19/06/09 - CI_10063944
+*            ND.BALANCE file is not rebuilt when contract is deleted from INAU status
+*
+* 23/06/09 - EN_10004164
+*            Support Non Deliverables with Start of Day and non Stop processing.
+*
+* 17/08/09 - EN_10004287
+*            Working of cross currency NDF revaluation need to be corrected.
+*
+*-----------------------------------------------------------------------
+*
+* GLOBAL SYMBOLS:
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+*
+* FIELD DEFINITIONS:
+    $INSERT I_F.ND.DEAL
+    $INSERT I_F.DATES
+    $INSERT I_F.STMT.ENTRY
+*
+*-----------------------------------------------------------------------
+*
+    GOSUB INIT
+    BEGIN CASE
+    CASE pFunction = "NAU"
+* Update forward FX position
+        GOSUB NAU.PROCESSING
+    CASE pFunction = "AUT"
+        GOSUB AUT.PROCESSING
+    CASE pFunction = "EOD" OR pFunction = "AMR"
+* Generate EOD entries
+        GOSUB EOD.PROCESSING
+    CASE pFunction = "SOD"
+* Generate SOD accruals (if any)
+        GOSUB SOD.PROCESSING
+    END CASE
+*
+    RETURN
+*
+****
+INIT:
+****
+
+    DIM R(500)
+    Entries = ""
+    Y.UPDATE.POS = 1
+    CONT.FIXED = 0  ;* If contract status is changed to fixed from open.
+*
+    RETURN
+*
+**************
+EOD.PROCESSING:
+**************
+
+    MAT R = MAT R.NEW
+    IF R(ND.DEAL.DATE.TIME) = TODAY OR R(ND.DEAL.VALUE.DATE) >= TODAY THEN
+        CALL ND.CREATE.ENTRIES(pFunction, pParam, Entries)
+        IF Entries THEN
+            CALL EB.ACCOUNTING("ND", "SAO", Entries, 0)
+        END
+    END
+*
+    RETURN
+*
+**************
+AUT.PROCESSING:
+**************
+
+    CALL EB.ACCOUNTING("ND", "AUT", "", 0)
+    CONTRACT.ID = ID.NEW
+    CALL EB.POS.ACCOUNTING(CONTRACT.ID)
+*
+    RETURN
+*
+**************
+NAU.PROCESSING:
+**************
+
+    BEGIN CASE
+    CASE V$FUNCTION = "I" OR V$FUNCTION = "C"
+        MAT R = MAT R.NEW
+        ActionFlag = ""
+        IF R.NEW(ND.DEAL.STATUS) = "FIX" AND R.OLD(ND.DEAL.STATUS) = "OPN" THEN
+            IF R.NEW.LAST(1) AND R.NEW.LAST(ND.DEAL.STATUS) EQ "FIX" THEN       ;* No position update when already fixed contract is changed
+                Y.UPDATE.POS = 0
+            END ELSE
+                MAT R = MAT R.OLD
+                CONT.FIXED = 1
+            END
+        END
+    CASE V$FUNCTION = "D" OR V$FUNCTION = "R"
+        MAT R = MAT R.NEW
+        IF R.NEW(ND.DEAL.RECORD.STATUS)[1,3] = "RNA" THEN
+            ActionFlag = ""
+        END ELSE
+            ActionFlag = "D"
+        END
+        IF R.NEW(ND.DEAL.STATUS) = "FIX" AND R.OLD(ND.DEAL.STATUS) = "OPN" THEN
+            MAT R = MAT R.OLD
+            ActionFlag = ""
+        END
+    CASE -1
+        MAT R = ""
+    END CASE
+
+    IF R(1) AND Y.UPDATE.POS THEN
+* If modified nau contract reverse the previous position
+        IF R.NEW.LAST(1) AND R.NEW.LAST(ND.DEAL.RECORD.STATUS) = 'INAU' AND NOT(CONT.FIXED) THEN    ;* No reversal when the contract is fixed
+            GOSUB REV.PREV.POSITION
+        END
+        GOSUB UPDATE.NEW.POSITION
+    END
+* Online accounting entries
+    BEGIN CASE
+    CASE V$FUNCTION = "D"
+        CALL EB.ACCOUNTING("ND", "DEL", "", 0)
+        IF R.OLD(1) THEN
+            CALL ND.CREATE.ENTRIES('ONLINE.DELETE', pParam, Entries)
+        END
+    CASE V$FUNCTION = "I"
+        CALL ND.CREATE.ENTRIES('ONLINE.INPUT', pParam, Entries)
+        IF R.OLD(1) THEN
+            CALL ND.CREATE.ENTRIES('ONLINE.REVERSE', pParam, Entries)
+        END
+        IF Entries THEN
+            CALL EB.ACCOUNTING("ND", "VAL", Entries, 0)
+        END
+    CASE V$FUNCTION = "R"
+        IF R.OLD(1) THEN
+            CALL ND.CREATE.ENTRIES('ONLINE.REVERSE', pParam, Entries)
+        END
+        IF Entries THEN
+            CALL EB.ACCOUNTING("ND", "VAL", Entries, 0)
+        END
+    END CASE
+*
+    RETURN
+*
+*****************
+REV.PREV.POSITION:
+*****************
+
+    Sign = 1
+    IF R.NEW.LAST(ND.DEAL.BUY.SELL.IND) = "BUY" THEN
+        Sign = -1
+    END
+
+    Amount.1 = Sign * R.NEW.LAST(ND.DEAL.DEAL.AMOUNT)
+    Amount.2 = -1 * Sign * R.NEW.LAST(ND.DEAL.NOTIONAL.SETTL.AMT)
+
+    LcyAmount.1 = Sign * R.NEW.LAST(ND.DEAL.NDF.LCY.EQUIV)
+    LcyAmount.2 = -1 * LcyAmount.1
+
+    DL.ACCT.OFFICER = R.NEW.LAST(ND.DEAL.ACCOUNT.OFFICER)
+    DL.DEAL.DESK =   R.NEW.LAST(ND.DEAL.DEALER.DESK)
+    DL.CURR.MARKET = R.NEW.LAST(ND.DEAL.CURRENCY.MARKET)
+    DL.DEAL.CCY = R.NEW.LAST(ND.DEAL.DEAL.CURRENCY)
+    DL.STL.CCY = R.NEW.LAST(ND.DEAL.SETTLEMENT.CCY)
+    DL.VALUE.DATE = R.NEW.LAST(ND.DEAL.VALUE.DATE)
+
+    AFLAG = "D"
+    CAL.TYPE = ""
+
+    GOSUB CALL.CCY.POS
+*
+    RETURN
+*
+*******************
+UPDATE.NEW.POSITION:
+*******************
+
+* POSITIONS should not get dropped while reversing the contract.
+* So Update POSITION with negated amounts
+* When deleting the RNAU contract, pass the same signs/amounts, what we
+* did for the 'R' function
+* The same is true for FIXING as well. Don't drop POSITIONs.
+*
+    Sign = 1
+    IF R(ND.DEAL.BUY.SELL.IND) = "BUY" THEN
+        Sign = -1
+    END
+    BEGIN CASE
+    CASE V$FUNCTION = 'R'
+        Sign = -1 * Sign
+        ActionFlag = ""
+    CASE V$FUNCTION = "D" AND R.NEW(ND.DEAL.RECORD.STATUS)[1,3] = "RNA"
+        Sign = -1 * Sign
+        ActionFlag = "D"
+    CASE CONT.FIXED=1
+        Sign = -1 * Sign
+    END CASE
+
+    Amount.1 = Sign * R(ND.DEAL.DEAL.AMOUNT)
+    Amount.2 = -1 * Sign * R(ND.DEAL.NOTIONAL.SETTL.AMT)
+
+    LcyAmount.1 = Sign * R(ND.DEAL.NDF.LCY.EQUIV)
+    LcyAmount.2 = -1 * LcyAmount.1
+
+    AFLAG = ActionFlag
+    DL.ACCT.OFFICER = R(ND.DEAL.ACCOUNT.OFFICER)
+    DL.DEAL.DESK = R(ND.DEAL.DEALER.DESK)
+    DL.CURR.MARKET = R(ND.DEAL.CURRENCY.MARKET)
+    DL.DEAL.CCY = R(ND.DEAL.DEAL.CURRENCY)
+    DL.STL.CCY = R(ND.DEAL.SETTLEMENT.CCY)
+    DL.VALUE.DATE = R(ND.DEAL.VALUE.DATE)
+    CAL.TYPE = ""   ;* Positions are authorised at UNAUTH itself.
+    GOSUB CALL.CCY.POS
+*
+    RETURN
+*
+**************
+SOD.PROCESSING:
+**************
+
+    SPLIT.END.OF.MONTH = ""
+    IF LEFT(TODAY, 6) <> LEFT(R.DATES(EB.DAT.LAST.WORKING.DAY), 6) AND TODAY[2] <> '01' THEN
+        SPLIT.END.OF.MONTH = "SPLIT.MONTH.END"
+    END
+    IF SPLIT.END.OF.MONTH THEN
+        MAT R = MAT R.NEW
+        IF R(ND.DEAL.STATUS) = "FIX" AND R(ND.DEAL.DISCOUNT.PL) <> 0 AND R(ND.DEAL.VALUE.DATE) >= TODAY THEN
+            CALL ND.CREATE.ENTRIES('SOD', pParam, Entries)
+            IF Entries THEN
+                CALL EB.ACCOUNTING("ND", "SAO", Entries, 0)
+            END
+        END
+    END
+*
+    RETURN
+*
+************
+CALL.CCY.POS:
+************
+
+    CALL CURRENCY.POSITION("",AFLAG, "", DL.ACCT.OFFICER,ID.COMPANY, "TR", "TR", DL.DEAL.DESK,  DL.CURR.MARKET, DL.DEAL.CCY, DL.STL.CCY , Amount.1, Amount.2, DL.VALUE.DATE , DL.VALUE.DATE, ID.NEW, "RB", LcyAmount.1, LcyAmount.2, "":VM:"ND", "", RetCode)
+*
+    RETURN
+*
+END

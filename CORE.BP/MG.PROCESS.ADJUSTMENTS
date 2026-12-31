@@ -1,0 +1,585 @@
+*-----------------------------------------------------------------------------
+* <Rating>-72</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE MG.PROCESS.ADJUSTMENTS
+
+*
+* 22/02/03 - CI_10006935
+*            New routine to adjust MG.BALANCES with any payments, when the
+*            interest rate change is prior to payments.
+*
+* 26/05/03 - EN_10001713
+*            Code Restructured.
+*            Do not process adjustments if interest rate changes
+*            is not done.
+*
+* 12/08/03 - CI_10011330
+*            Variable ACCRUE.TO.DATE assinged to ACCRUE.TO.DATE.SAVE,
+*            which is uninitialised.
+* 03/04/04 - CI_10019496
+*            Correction for CI_10011330
+*
+* 07/02/07 - CI_10037859
+*            While clearing the accrual details, Susp.Amt should also be
+*            cleared.
+*
+* 05/06/08 - CI_10055712
+*              MG Principal Increase with OFS.POST.MESSAGE Fails
+*            system fatals out.
+*
+* 11/06/08 - BG_100018594
+*            Reducing compiler rating
+*
+*********************************************************************************
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.MG.PARAMETER
+    $INSERT I_F.STMT.ENTRY
+    $INSERT I_F.MG.MORTGAGE
+    $INSERT I_F.MG.BALANCES
+    $INSERT I_F.MG.PAYMENT.CONTROL
+    $INSERT I_F.MG.PAYMENT
+    $INSERT I_F.MG.ADVICES
+    $INSERT I_F.MG.SCHEDULES
+    $INSERT I_MG.COMMON
+    $INSERT I_MG.ACCT.DATA
+    $INSERT I_MG.TRANSACTION.CODES
+    $INSERT I_F.SPF ;* CI_10055712 S/E
+*
+
+    GOSUB CHECK.INT.RATE.CHANGE
+*
+    ACCT.DATA = ""
+    IF INT.CHANGES THEN
+        ACCT.DATA<AC.DT.TRANSACTION.REFERENCE> = ID.NEW
+        ACCT.DATA<AC.DT.VALUE.DATE> = R.NEW(MG.NEW.INT.EFF.DATE)
+        ACCT.DATA<AC.DT.TRANSACTION.TYPE> = "DRAWDOWN"
+        ACCT.DATA<AC.DT.INTEREST.RATE> = CONVERT(VM,SM,R.NEW(MG.NEW.INT.RATE))
+        ACCT.DATA<AC.DT.INTEREST.BAND> = CONVERT(VM,SM,R.NEW(MG.NEW.UP.TO.PRIN))
+
+        REPAYMT.ADJUST.REQD = ""
+        IF ACCT.DATA<AC.DT.VALUE.DATE> AND R$BALANCES(MG.BAL.PAYMENT.DATE) THEN
+            IF ACCT.DATA<AC.DT.VALUE.DATE,1> LT R$BALANCES(MG.BAL.PAYMENT.DATE)<1,1> THEN
+                REPAYMT.ADJUST.REQD = 1
+            END
+        END
+
+        IF REPAYMT.ADJUST.REQD THEN
+
+            IF ACCT.DATA<AC.DT.INTEREST.RATE, 1> NE "" THEN
+                INT.EFF.DATE = ACCT.DATA<AC.DT.VALUE.DATE, 1>
+                INTEREST.BAND = ACCT.DATA<AC.DT.INTEREST.BAND,1>
+                INTEREST.RATE = ACCT.DATA<AC.DT.INTEREST.RATE, 1>
+                GOSUB UPDATE.INT.RATE.DETAILS
+            END
+
+            GOSUB REMOVE.ACCRUAL.DETAILS
+
+            GOSUB REVERSE.OLD.PAYMENTS
+
+            GOSUB REPROCESS.PAYMENTS
+
+            GOSUB REPROCESS.CURRENT.ACCRUALS
+        END
+    END   ;* CI_10019496 S/E
+
+    RETURN
+
+REMOVE.ACCRUAL.DETAILS:
+*======================
+
+* First set up the end dates for the accounting periods this.month,
+* prev.month and prev.year
+
+    PREV.YEAR = TODAY[1,4] - 1
+    PREV.YEAR.END.DATE = PREV.YEAR:"1231"
+
+    DUMMY.DATE = TODAY[1,6]:"01"
+    GOSUB GET.PREVIOUS.DAY
+    PREV.MONTH.END.DATE = DUMMY.DATE
+
+* Save the accr.to.date of the latest accrual group as we have need to
+* accrue up to this date when reprocessing later
+
+    ACCRUE.TO.DATE.SAVE = R$BALANCES(MG.BAL.ACCR.TO.DATE)<1,1>
+    START.INT.PERIOD.SAVE = R$BALANCES(MG.BAL.START.INT.PERIOD)
+    END.INT.PERIOD.SAVE = R$BALANCES(MG.BAL.END.INT.PERIOD)
+
+* Set up the new START.INT.PERIOD date by looking the the repayment date
+* immediately prior to the date of the change being processed.
+
+    CHECK.DATE = ACCT.DATA<AC.DT.VALUE.DATE, 1>
+    IF R$BALANCES(MG.BAL.PAYMENT.DATE) THEN
+        MVMT.ON.REPAY.DATE = 0
+        LOCATE CHECK.DATE IN R$BALANCES(MG.BAL.PAYMENT.DATE)<1,1> BY 'DR' SETTING POS THEN
+            PAY.TYPE = R$BALANCES(MG.BAL.REPAY.TYPE)<1,POS>
+            IF PAY.TYPE MATCHES "AUTO.REPAY":VM:"AUTO.REDEM" THEN
+                MVMT.ON.REPAY.DATE = 1
+            END
+        END
+        GOSUB PROCESS.NEW.START.INT.PERIOD
+    END ELSE
+        NEW.START.INT.PERIOD = R$BALANCES(MG.BAL.RECORD.START.DATE)
+    END
+
+* Locate the NEW.START.INT.PERIOD date in the ACCR.TO.DATEs on the
+* BALANCES record and remove all accruals after this date. Save the
+* amounts accrued in the three accouting periods this.month,
+* prev.month and prev.year but only if the accrual is in the current
+* interest period.
+
+    LOCATE NEW.START.INT.PERIOD IN R$BALANCES(MG.BAL.ACCR.FROM.DATE)<1,1> SETTING POS ELSE
+        NULL
+    END
+
+    FOR XX = POS TO 1 STEP -1
+* Remove the group from R$BALANCES.
+
+        DEL R$BALANCES(MG.BAL.ACCR.FROM.DATE)<1,XX>
+        DEL R$BALANCES(MG.BAL.ACCR.TO.DATE)<1,XX>
+        DEL R$BALANCES(MG.BAL.ACCR.DAYS)<1,XX>
+        DEL R$BALANCES(MG.BAL.ACCR.PRIN)<1,XX>
+        DEL R$BALANCES(MG.BAL.ACCR.RATE)<1,XX>
+        DEL R$BALANCES(MG.BAL.ACCR.AMT)<1,XX>
+        R$BALANCES(MG.BAL.TOT.SUSP.INT) -= R$BALANCES(MG.BAL.SUSP.AMT)<1,XX>    ;*CI_10037859 -S
+        DEL R$BALANCES(MG.BAL.SUSP.AMT)<1,XX>     ;*CI_10037859 -E
+        DEL R$BALANCES(MG.BAL.ACCR.ACT.AMT)<1,XX>
+
+    NEXT XX
+
+* Reset the START.INT.PERIOD the OTS.INTEREST fields
+
+    R$BALANCES(MG.BAL.START.INT.PERIOD) = NEW.START.INT.PERIOD
+    R$BALANCES(MG.BAL.OTS.INTEREST) = 0
+
+    RETURN
+
+********************************************************************************************
+PROCESS.NEW.START.INT.PERIOD:
+********************************************************************************************
+
+    IF MVMT.ON.REPAY.DATE THEN
+        NEW.START.INT.PERIOD = CHECK.DATE
+    END ELSE
+        NO.OF.PAYMENTS = COUNT(R$BALANCES(MG.BAL.PAYMENT.DATE),@VM) + 1
+        IF POS GT NO.OF.PAYMENTS THEN
+            NEW.START.INT.PERIOD = R$BALANCES(MG.BAL.RECORD.START.DATE)
+        END ELSE
+            FOR XX = POS TO NO.OF.PAYMENTS
+                PAY.TYPE = R$BALANCES(MG.BAL.REPAY.TYPE)<1,XX>
+                IF PAY.TYPE MATCHES "AUTO.REPAY":VM:"AUTO.REDEM" THEN
+                    NEW.START.INT.PERIOD = R$BALANCES(MG.BAL.PAYMENT.DATE)<1,XX>
+                    XX = NO.OF.PAYMENTS
+                END ELSE
+                    NEW.START.INT.PERIOD = R$BALANCES(MG.BAL.RECORD.START.DATE)
+                END
+            NEXT XX
+        END
+    END
+
+    RETURN
+
+*********************************************************************************************
+REVERSE.OLD.PAYMENTS:
+*====================
+
+* This routine reverse the payments made after the value date of the
+* movement being processed. Additional payment amounts are not reversed
+* and are not removed from the mg.balances record.
+
+    REV.PAY.FLAG = 1
+    SAVED.PAYMENTS = ""
+    LOOP
+    WHILE ACCT.DATA<AC.DT.VALUE.DATE,1> LT R$BALANCES(MG.BAL.PAYMENT.DATE)<1,1>
+
+* First raise accounting entries for reversal of any principal and
+* intrerest payments for the payment date.
+
+* Set the required PAY.XXX variables and update the principal
+* balance fields and the payment balance fields.
+
+        PRIN.EFF.DATE = R$BALANCES(MG.BAL.PAYMENT.DATE)<1, 1>
+        PRIN.MVMT = R$BALANCES(MG.BAL.PRINCIPAL.RCVD)<1, 1>
+        PRIN.CCY = R$MORTGAGE(MG.CURRENCY)
+*
+        PAY.TAX = R$BALANCES(MG.BAL.TAX.RCVD)<1,1> * (-1)
+*
+        IF PRIN.MVMT THEN
+            GOSUB UPDATE.PRIN.DETAILS
+        END
+
+        PAY.TYPE = R$BALANCES(MG.BAL.REPAY.TYPE)<1,1>
+        PAY.DATE = R$BALANCES(MG.BAL.PAYMENT.DATE)<1,1>
+        PAY.NO = R$BALANCES(MG.BAL.MG.PAYMENT.NO)<1,1>
+
+        PAY.AMT = R$BALANCES(MG.BAL.REPAYMENT.AMT)<1,1> * (-1)
+        PAY.PRIN = R$BALANCES(MG.BAL.PRINCIPAL.RCVD)<1,1> * (-1)
+        PAY.INT = R$BALANCES(MG.BAL.INTEREST.RCVD)<1,1> * (-1)
+        PAY.A01 = R$BALANCES(MG.BAL.ADD.PAY.1.RCVD)<1,1> * (-1)
+        PAY.A02 = R$BALANCES(MG.BAL.ADD.PAY.2.RCVD)<1,1> * (-1)
+        PAY.A03 = R$BALANCES(MG.BAL.ADD.PAY.3.RCVD)<1,1> * (-1)
+        PAY.A04 = R$BALANCES(MG.BAL.ADD.PAY.4.RCVD)<1,1> * (-1)
+        PAY.A05 = R$BALANCES(MG.BAL.ADD.PAY.5.RCVD)<1,1> * (-1)
+
+        GOSUB UPDATE.PAYMENT.DETAILS
+
+* The REPAY.AMT variable represents the value that would have been in the
+* repayment.amount field on the contract at the time of the repayment.
+
+* removed payment details are saved in saved.payments for reprocessing
+* later.
+
+        INS PAY.A05 BEFORE SAVED.PAYMENTS<10,1>
+        INS PAY.A04 BEFORE SAVED.PAYMENTS<9,1>
+        INS PAY.A03 BEFORE SAVED.PAYMENTS<8,1>
+        INS PAY.A02 BEFORE SAVED.PAYMENTS<7,1>
+        INS PAY.A01 BEFORE SAVED.PAYMENTS<6,1>
+        INS PAY.INT BEFORE SAVED.PAYMENTS<5,1>
+        INS PAY.PRIN BEFORE SAVED.PAYMENTS<4,1>
+        INS PAY.NO BEFORE SAVED.PAYMENTS<3,1>
+        INS PAY.TYPE BEFORE SAVED.PAYMENTS<2,1>
+        INS PAY.DATE BEFORE SAVED.PAYMENTS<1,1>
+    REPEAT
+
+    REV.PAY.FLAG = ""
+
+    RETURN
+
+
+REPROCESS.PAYMENTS:
+*==================
+
+* Each of the saved.payments is now reprocessed. If the payment is a
+* repayment then accrue up to the payment date. Then based on the
+* original payment amount determine the payment split and call the
+* various internal routines to update the principal and payment balance
+* fields. If the payment was a redemption then no accrual is done but
+* principal and payment balance fields must be updated in the same way.
+
+
+    NO.OF.PAYMENTS = COUNT(SAVED.PAYMENTS<1>,@VM) + (SAVED.PAYMENTS<1> NE "")
+    LOOP
+    WHILE SAVED.PAYMENTS<1,1>
+
+        PAY.DATE = SAVED.PAYMENTS<1,1>
+        PAY.TYPE = SAVED.PAYMENTS<2,1>
+        PAY.NO = SAVED.PAYMENTS<3,1>
+*
+        PAY.A01 = SAVED.PAYMENTS<6,1> * (-1)
+        PAY.A02 = SAVED.PAYMENTS<7,1> * (-1)
+        PAY.A03 = SAVED.PAYMENTS<8,1> * (-1)
+        PAY.A04 = SAVED.PAYMENTS<9,1> * (-1)
+        PAY.A05 = SAVED.PAYMENTS<10,1> * (-1)
+
+        GOSUB CALC.PAY.AMT
+
+* Update the principal balance and payment balance fields.
+
+        IF PAY.PRIN THEN
+            PRIN.EFF.DATE = SAVED.PAYMENTS<1,1>
+            PRIN.MVMT = PAY.PRIN * (-1)
+            IF R$MORTGAGE(MG.TAX.E.I) EQ 'I' AND PAY.TYPE NE 'AUTO.REPAY' THEN
+                PRIN.MVMT = PAY.PRIN + PAY.TAX
+            END
+            PRIN.CCY = R$MORTGAGE(MG.CURRENCY)
+            GOSUB UPDATE.PRIN.DETAILS
+        END
+        GOSUB UPDATE.PAYMENT.DETAILS
+
+        IF PAY.TYPE MATCHES "AUTO.REPAY":VM:"AUTO.REDEM" THEN
+            R$BALANCES(MG.BAL.START.INT.PERIOD) = R$BALANCES(MG.BAL.END.INT.PERIOD)
+            R$BALANCES(MG.BAL.END.INT.PERIOD) = ""
+            R$BALANCES(MG.BAL.OTS.INTEREST) = ""
+        END
+
+        FOR YY = 1 TO 10
+            DEL SAVED.PAYMENTS<YY,1>
+        NEXT YY
+
+    REPEAT
+
+    RETURN
+
+**************************************************************************************
+CALC.PAY.AMT:
+**************************************************************************************
+
+    IF PAY.TYPE MATCHES "AUTO.REPAY":VM:"AUTO.REDEM" THEN
+
+        R$BALANCES(MG.BAL.END.INT.PERIOD) = PAY.DATE
+
+* Now accrue up to the end of the period.
+
+        DUMMY.DATE = PAY.DATE
+        IF R$MORTGAGE(MG.FIRST.DAY.ACCRUAL)='YES' THEN
+            GOSUB GET.PREVIOUS.DAY
+        END
+        ACCRUE.TO.DATE = DUMMY.DATE
+        THIS.MONTH.ACCR = ""
+        PREV.MONTH.ACCR = ""
+        PREV.YEAR.ACCR = ""
+        IF ACCRUE.TO.DATE GT R$BALANCES(MG.BAL.ACCR.TO.DATE)<1,1> THEN
+            GOSUB ACCRUE.TO.REQUIRED.DATE
+
+* If the accrual is in the current interest period then save the amounts
+* accrued for the posting of the accrual adjustmetn amount.
+
+        END
+
+        GOSUB PROCESS.AUTO.REDEM
+
+        PAY.AMT = REPAY.AMT + PAY.A01 + PAY.A02 + PAY.A03 + PAY.A04 + PAY.A05
+    END ELSE
+        PAY.PRIN = SAVED.PAYMENTS<4,1> * (-1)
+        IF PAY.PRIN GT R$BALANCES(MG.BAL.PRIN.BALANCE)<1,1> THEN
+            PAY.PRIN = R$BALANCES(MG.BAL.PRIN.BALANCE)<1,1>
+        END
+        PAY.INT = 0
+        PAY.AMT = 0
+    END
+
+    RETURN
+
+********************************************************************************************
+PROCESS.AUTO.REDEM:
+********************************************************************************************
+    IF PAY.TYPE = "AUTO.REDEM" THEN
+        PRIN.AMT = "" ; INT.AMT = "" ; EXTRA.AMT = ""
+        LOCATE PAY.DATE IN R$BALANCES(MG.BAL.TYPE.EFF.DATE)<1,1> BY 'DR' SETTING POS ELSE
+            NULL
+        END
+        CONTRACT.TYPE = R$BALANCES(MG.BAL.CONTRACT.TYPE)<1,POS>
+        OTS.PRIN = R$BALANCES(MG.BAL.PRIN.BALANCE)<1,1>
+        OTS.INT = R$BALANCES(MG.BAL.OTS.INTEREST)
+        OTS.TAX = OTS.INT * R$MORTGAGE(MG.TAX.RATE) / 100
+        PAY.PRIN = SAVED.PAYMENTS<4,1>
+        PAY.INT = SAVED.PAYMENTS<5,1>
+        BEGIN CASE
+        CASE CONTRACT.TYPE = "ANNUITY"
+            REPAY.AMT = PAY.PRIN + PAY.INT
+        CASE CONTRACT.TYPE = "LINEAR"
+            REPAY.AMT = PAY.PRIN
+        CASE 1
+            REPAY.AMT = 0
+        END CASE
+        IF REPAY.AMT LT 0 THEN
+            REPAY.AMT = REPAY.AMT * (-1)
+        END
+        DAY.TO.PROCESS = PAY.DATE
+        EXTRA.PRIN = 0
+        CALL MG.SPLIT.REPAYMENT(CONTRACT.TYPE, OTS.PRIN, OTS.INT,OTS.TAX, REPAY.AMT, PRIN.AMT, INT.AMT, EXTRA.AMT,DAY.TO.PROCESS,EXTRA.PRIN)          ;* GB0100074- Argument OTS.TAX left out.
+        PAY.PRIN = PRIN.AMT
+        PAY.INT = INT.AMT + EXTRA.AMT
+    END ELSE
+        REPAY.AMT = R$BALANCES(MG.BAL.OTS.INTEREST)
+        PAY.PRIN = 0
+        PAY.INT = REPAY.AMT
+    END
+
+    RETURN
+
+******************************************************************************************
+REPROCESS.CURRENT.ACCRUALS:
+*==========================
+
+* If after reprocessing the payments the prin.balance has reached zero,
+* or after processing a closure, then we must reset the end.int.period to
+* be the date on which the balance reached zero. The accrue.to.date must
+* be set to one day prior to the new end.int.period date. If however the
+* balance has not reached zero then these two dates should be reset to
+* thier original values as saved in the paragraph remove.accruals.
+
+    IF R$BALANCES(MG.BAL.PRIN.BALANCE)<1,1> GT 0 THEN
+        ACCRUE.TO.DATE = ACCRUE.TO.DATE.SAVE
+        R$BALANCES(MG.BAL.END.INT.PERIOD) = END.INT.PERIOD.SAVE
+    END ELSE
+        DUMMY.DATE = R$BALANCES(MG.BAL.PRIN.EFF.DATE)<1,1>
+        IF DUMMY.DATE GT R$BALANCES(MG.BAL.RECORD.START.DATE) THEN
+            GOSUB GET.PREVIOUS.DAY
+            ACCRUE.TO.DATE = DUMMY.DATE
+            R$BALANCES(MG.BAL.END.INT.PERIOD) = R$BALANCES(MG.BAL.PRIN.EFF.DATE)<1,1>
+        END ELSE
+            ACCRUE.TO.DATE = ""
+        END
+    END
+    IF ACCRUE.TO.DATE GT R$BALANCES(MG.BAL.ACCR.TO.DATE)<1,1> THEN
+        GOSUB ACCRUE.TO.REQUIRED.DATE
+    END
+
+    RETURN
+
+ACCRUE.TO.REQUIRED.DATE:
+*=======================
+
+    THIS.MONTH.ACCR = ""
+    PREV.MONTH.ACCR = ""
+    PREV.YEAR.ACCR = ""
+    CALL MG.PERFORM.ACCRUALS(ACCRUE.TO.DATE,THIS.MONTH.ACCR,PREV.MONTH.ACCR,PREV.YEAR.ACCR)
+
+    RETURN
+
+GET.PREVIOUS.DAY:
+*================
+
+* This routine is passed a date in DUMMY.DATE and calculates the prior
+* calender day.
+
+    DUMMY.DATE = DUMMY.DATE[7,2]:"/":DUMMY.DATE[5,2]:"/":DUMMY.DATE[1,4]
+    DUMMY.DATE = OCONV((ICONV(DUMMY.DATE, "D4/E") -1) , "D4/E")
+    DUMMY.DATE = DUMMY.DATE[7,4]:DUMMY.DATE[4,2]:DUMMY.DATE[1,2]
+
+    RETURN
+
+
+UPDATE.PRIN.DETAILS:
+*===================
+
+* This routine will update the principal balance fields whenever a
+* principal movement occurs. The variables PRIN.EFF.DATE and PRIN.MVMT
+* must be set up prior to entering this routine.
+
+* Update the principal movement in MG.BALANCES
+    LOCATE PRIN.EFF.DATE IN R$MORTGAGE(MG.PRIN.EFF.DATE)<1,1> SETTING POS1 ELSE
+        POS1 = 0
+    END
+    IF R.SPF.SYSTEM<SPF.OP.MODE> EQ "B" OR (PRIN.EFF.DATE EQ TODAY AND ID.OLD) THEN       ;* CI_10055712 S/E
+        IF POS1 THEN
+            LOCATE PRIN.EFF.DATE IN R$BALANCES(MG.BAL.PRIN.EFF.DTE)<1,1> SETTING POS ELSE
+                POS = 0
+            END
+            IF POS THEN
+                INS PRIN.EFF.DATE BEFORE R$BALANCES(MG.BAL.PRIN.EFF.DTE)<1,POS>
+                INS PRIN.MVMT BEFORE R$BALANCES(MG.BAL.PRIN.INCREASE)<1,POS>
+            END ELSE
+                INS PRIN.EFF.DATE BEFORE R$BALANCES(MG.BAL.PRIN.EFF.DTE)<1,1>
+                INS PRIN.MVMT BEFORE R$BALANCES(MG.BAL.PRIN.INCREASE)<1,1>
+            END
+        END
+    END
+
+    CALL MG.UPDATE.PRIN.BALANCES(PRIN.EFF.DATE, PRIN.MVMT, PRIN.CCY)
+
+    RETURN
+
+UPDATE.PAYMENT.DETAILS:
+*======================
+
+* The multivalue  detail payment and total payment fields are maintained
+* in the rotuine MG.UPDATE.PAYMENT.BALANCES
+
+    CALL MG.UPDATE.PAYMENT.BALANCES(PAY.DATE, PAY.AMT, PAY.PRIN, PAY.INT,PAY.TAX, PAY.A01, PAY.A02, PAY.A03, PAY.A04, PAY.A05, PAY.NO, PAY.TYPE, REV.PAY.FLAG)
+
+* Update the remaining no of terms
+*
+* Update the remaining no of terms only in case of AUTO.REDEM, and
+* in case of reversal of payments, update the no of remaining terms
+    IF R$MORTGAGE(MG.NEW.TERM) THEN
+
+* New term represents remaining no of months or weeks
+*
+
+        IF NUM(R$MORTGAGE(MG.REPAYMENT.DATE)[10,2]) THEN
+            IF R$MORTGAGE(MG.REPAYMENT.DATE)[9,1] EQ 'M' THEN
+                NEW.TERM.FQ = R.NEW(MG.REPAYMENT.DATE)[10,2]
+            END
+        END ELSE
+            NEW.TERM.FQ = R.NEW(MG.REPAYMENT.DATE)[13,1]
+        END
+
+        GOSUB PROCESS.MG.NEW.TERM
+    END
+
+    RETURN
+
+*************************************************************************************
+PROCESS.MG.NEW.TERM:
+*************************************************************************************
+
+    IF PAY.TYPE = "AUTO.REDEM" THEN
+        IF REV.PAY.FLAG THEN
+            IF PAY.DATE GE R$MORTGAGE(MG.REDEM.START.DATE) THEN
+                R$MORTGAGE(MG.NEW.TERM) += 1 * NEW.TERM.FQ
+            END
+        END ELSE
+            IF PAY.DATE GE R$MORTGAGE(MG.REDEM.START.DATE) THEN
+                R$MORTGAGE(MG.NEW.TERM) -= 1 * NEW.TERM.FQ
+            END
+        END
+    END
+
+    RETURN
+
+**************************************************************************************
+CHECK.INT.RATE.CHANGE:
+*=====================
+
+* Interest rates can be changed via the MG.INTEREST.RATE field if the
+* contract has never been authorised. Once authorised a change in
+* interest rate may only be entered via the MG.NEW.INT.RATE field.
+* This section of code will only deal with rate changes entered after
+* authorisation ie via the NEW.INTEREST.RATE  field. Future dated rate
+* changes should not be added to the MG.BALANCES record as this gives
+* problems if the future date or rate is subsequently changed.
+
+* Note: Rate changes dated TODAY are consodered to be future changes and
+* will raise a rate change SCHEDULE !!
+
+    INT.CHANGES = 0
+    IF R.NEW.LAST(MG.RECORD.STATUS)[2,2] = "NA" THEN
+        INT.CHECK = 0
+        IF R.NEW(MG.NEW.INT.EFF.DATE) THEN
+            INT.CHECK = R.NEW(MG.NEW.INT.EFF.DATE) LE TODAY
+        END
+        IF INT.CHECK THEN
+            BEGIN CASE
+            CASE R.NEW(MG.NEW.INT.EFF.DATE) NE R.OLD(MG.NEW.INT.EFF.DATE)
+                INT.CHANGES = 1         ;* also used in limit processing
+            CASE R.NEW(MG.NEW.INT.RATE) NE R.OLD(MG.NEW.INT.RATE)
+                INT.CHANGES = 1
+            CASE R.NEW(MG.NEW.UP.TO.PRIN) NE R.OLD(MG.NEW.UP.TO.PRIN)
+                INT.CHANGES = 1
+            END CASE
+        END
+    END ELSE
+        IF R.NEW(MG.NEW.INT.EFF.DATE) THEN
+            IF R.NEW(MG.NEW.INT.EFF.DATE) NE R.OLD(MG.NEW.INT.EFF.DATE) THEN
+                IF R.NEW(MG.NEW.INT.EFF.DATE) < TODAY THEN
+                    INT.CHANGES = 1
+                END
+            END
+        END
+    END
+
+    RETURN
+
+UPDATE.INT.RATE.DETAILS:
+*=======================
+
+* This routine will update the INT.EFF.DATE and INTEREST.RATE  fields
+* whenever a cahnge in the interest rate is being processed. The two
+* variables INT.EFF.DATE and INTEREST.RATE must be set before entering
+* this routine.
+* If the rate has been changed back to what it was previously ie a prior
+* change has been removed then we do not want to adjacent multivalues
+* with the same rate so remove the most recent.
+
+    LOCATE INT.EFF.DATE IN R$BALANCES(MG.BAL.INT.EFF.DATE)<1,1> BY 'DR' SETTING POS THEN
+        IF INTEREST.RATE#R$BALANCES(MG.BAL.INT.RATE)<1,POS+1> OR INTEREST.BAND#R$BALANCES(MG.BAL.INT.BAND)<1,POS+1> THEN
+            R$BALANCES(MG.BAL.INT.BAND)<1,POS> = INTEREST.BAND
+            R$BALANCES(MG.BAL.INT.RATE)<1,POS> = INTEREST.RATE
+        END ELSE
+            DEL R$BALANCES(MG.BAL.INT.EFF.DATE)<1,POS>
+            DEL R$BALANCES(MG.BAL.INT.BAND)<1,POS>
+            DEL R$BALANCES(MG.BAL.INT.RATE)<1,POS>
+        END
+    END ELSE
+        IF INTEREST.RATE#R$BALANCES(MG.BAL.INT.RATE)<1,POS> OR INTEREST.BAND#R$BALANCES(MG.BAL.INT.BAND)<1,POS> THEN
+            INS INT.EFF.DATE BEFORE R$BALANCES(MG.BAL.INT.EFF.DATE)<1,POS>
+            INS INTEREST.BAND BEFORE R$BALANCES(MG.BAL.INT.BAND)<1,POS>
+            INS INTEREST.RATE BEFORE R$BALANCES(MG.BAL.INT.RATE)<1,POS>
+        END         ;* else rate = earlier existing rate, ignore date
+    END
+
+    RETURN
+
+END

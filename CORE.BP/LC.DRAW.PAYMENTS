@@ -1,0 +1,851 @@
+*-----------------------------------------------------------------------------
+* <Rating>1917</Rating>
+*-----------------------------------------------------------------------------
+* Version 29 06/06/01  GLOBUS Release No. G12.0.00 29/06/01
+*
+*************************************************************************
+*
+    SUBROUTINE LC.DRAW.PAYMENTS
+*
+*************************************************************************
+*
+* Module No. TF01127
+*
+* This routine is called by LC.DRAWINGS for drawings requiring
+* payment by Cheque, Draft, Banker's Payment, Swift or Telex.
+* The required data is passed to the delivery system for the
+* generation of the relevant payment instrument.
+*
+* 22/04/96 - GB9600485
+*            MT202:
+*            57A ACC.WITH should be TF.DR.ACCOUNT.WITH
+*            54A REC.CORR should be TF.DR.RECEIVERS.CORR
+*            58A BENEF INST should be the bank who receive the MT400
+*            message, which is the ADVISING.BK.CUSTNO or ADVISING.BK
+*            field on the LC record
+*
+* 02/09/97 - GB9701003
+*            Corrections to problematic 100s, 202s and 210s in NOSTRO
+*            payments. Also another infamous LC tidy up required.
+*
+* 04/12/97 - GB9701435
+*            For MT100 cover cable is required when receivers bank
+*            present.
+*            Temp chnage for UGB to put Cover call back for MT100
+*            Also restored the lines lost etc by Gb9600485
+*
+* 28/05/98 - GB9800523
+*            Create new field for ERI SWIFT message.
+*
+* 17/07/99 - GB9900862
+*            Maintain for backward compantibility.
+*
+
+* 04/09/02 - EN_10001035
+*            Converting error messages to error codes.
+*
+* 05/05/09 - EN_10004084
+*            Swift 2009 - 202 Cover messages
+*            Hard delivery changes for LC
+*            Ref : SAR-2008-12-19-0009
+*
+* 19/5/09  - BG_100023683
+*            B.REC has been initialised.
+*
+* 29/05/09 - BG_100023826
+*            ACCT.CCY is wrongly assigned.
+*            Ref : SAR-2008-12-19-0009
+*
+* 17/09/09 - BG_100025253
+*            TAG 59 of 202C reflects Benificary customer of LC
+*            instead of presentor customer of DRAWINGS.
+*            REF  :  TTS0909544
+*
+* 06/09/10 - 41842: Amend Lending routines to use the Customer Service API's
+*
+*************************************************************************
+*
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.ACCOUNT
+    $INSERT I_F.LETTER.OF.CREDIT
+    $INSERT I_LC.PAY.FORMAT
+    $INSERT I_F.COMPANY
+    $INSERT I_F.AGENCY
+    $INSERT I_F.USER
+    $INSERT I_F.DRAWINGS
+    $INSERT I_LC.COMMON
+    $INSERT I_F.LC.PARAMETERS
+    $INSERT I_F.LC.TYPES
+    $INSERT I_CustomerService_Language
+    $INSERT I_CustomerService_Profile
+
+*************************************************************************
+*
+*  If the takeover flag is set then No payment advices are sent
+*
+    IF R.NEW(TF.DR.DRAW.TAKEOVER)[1,1] EQ 'Y' THEN
+        RETURN
+    END
+*
+* Payment advices already sent when paid Under Reserve
+*
+    IF R.OLD(1) THEN
+        IF R.OLD(TF.DR.DRAWING.TYPE) EQ 'CO' THEN
+            IF R.NEW(TF.DR.DRAWING.TYPE) EQ 'SP' THEN
+                IF R.NEW(TF.DR.UNDER.RESERVE)[1,1] EQ 'Y' THEN
+                    RETURN
+                END
+            END
+        END
+    END
+*
+* Delivery is required if we have got this far
+*
+    GOSUB INITIALISE
+*
+* Messages depend on the payment method
+*
+    BEGIN CASE
+    CASE PAYMENT.METHOD EQ "CH"
+        MAPPING.KEY = "1100.LC.1"
+        GOSUB SETUP.FOR.CHEQUE
+    CASE PAYMENT.METHOD EQ "BP"
+        MAPPING.KEY = "1100.LC.2"
+        GOSUB SETUP.FOR.CHEQUE
+    CASE PAYMENT.METHOD EQ "D"
+        MAPPING.KEY = "1100.LC.3"
+        GOSUB SETUP.FOR.CHEQUE
+    CASE PAYMENT.METHOD EQ "N"
+        GOSUB SETUP.FOR.NOSTRO
+    CASE PAYMENT.METHOD EQ "IT"
+        GOSUB SETUP.FOR.ACCOUNT
+    CASE OTHERWISE
+        ETEXT ="LC.RTN.INVALID.PAYMENT.METHOD" ; GOTO FATAL.ERR
+    END CASE
+*
+* Routine complete
+*
+    RETURN
+*
+*************************************************************************
+*                            SUBROUTINES                                *
+*************************************************************************
+*
+INITIALISE:
+
+    B.REC = ''      ;* Variable used to used to store B tags for 202Cover message
+    F.ACCOUNT = ""
+    CALL OPF("F.ACCOUNT",F.ACCOUNT)
+
+    DRAW.TYPE = R.NEW(TF.DR.DRAWING.TYPE)
+    PAYMENT.METHOD = R.NEW(TF.DR.PAYMENT.METHOD)
+    PAYMENT.ACCOUNT = R.NEW(TF.DR.PAYMENT.ACCOUNT)
+    DRAWDOWN.ACCOUNT = R.NEW(TF.DR.DRAWDOWN.ACCOUNT)
+    PAYMENT.AMOUNT = R.NEW(TF.DR.PAYMENT.AMOUNT)
+    DRAWDOWN.AMOUNT = R.NEW(TF.DR.REIMBURSE.AMOUNT)
+    PAYPARTY.CUST = R.NEW(TF.DR.PAYPARTY.CUST)
+    PAYPARTY = R.NEW(TF.DR.PAYPARTY)
+    CONVERT SM TO VM IN PAYPARTY
+
+    PRESENTOR.CUST = R.NEW(TF.DR.PRESENTOR.CUST)
+    PRESENTOR = R.NEW(TF.DR.PRESENTOR)
+    BEN.REFERENCE = ''
+
+    IF R.NEW(TF.DR.PRESENTOR.REF) THEN
+        EXT.REFERENCE = R.NEW(TF.DR.PRESENTOR.REF)
+        BEN.REFERENCE = EXT.REFERENCE
+    END ELSE
+        IF LC.REC(TF.LC.EXTERNAL.REFERENCE) THEN
+            EXT.REFERENCE = LC.REC(TF.LC.EXTERNAL.REFERENCE)
+        END ELSE
+            EXT.REFERENCE = 'NONREF'
+        END
+    END
+
+    IF LC.REC(TF.LC.OLD.LC.NUMBER) THEN
+        TRANS.REFERENCE = LC.REC(TF.LC.OLD.LC.NUMBER)
+    END ELSE
+        TRANS.REFERENCE = ID.NEW
+    END
+
+    CONVERT SM TO VM IN PRESENTOR
+
+    CALL LC.IMP.EXP(LC.REC(TF.LC.LC.TYPE),IMPORT.LC,EXPORT.LC,'')
+
+    DR.CCY = R.NEW(TF.DR.DRAW.CURRENCY)
+
+    VALUE.DATE = R.NEW(TF.DR.VALUE.DATE)
+    ALREADY.CHECKED.TELEX = '' ; TRUE = 1 ; FALSE = 0 ; SELF = 0
+
+    IF DRAW.TYPE MATCHES "AC":VM:"DP":VM:"MA":VM:"MD":VM:"DC" THEN
+        IF NOT(R.NEW(TF.DR.DISCOUNT.AMT)) THEN
+            VALUE.DATE = R.NEW(TF.DR.MATURITY.REVIEW)
+        END
+    END
+
+    CHECKFILE3 = "AGENCY":FM:EB.AG.NOSTRO.ACCT.NO:FM:'.A'
+    R.ACCOUNT = ''
+    CALL F.READ('F.ACCOUNT',PAYMENT.ACCOUNT,R.ACCOUNT,F.ACCOUNT,YERR)
+    ACCT.CCY = R.ACCOUNT<AC.CURRENCY>
+    COVER.TELEX = ''
+
+    RETURN
+*
+*************************************************************************
+*
+SETUP.FOR.NOSTRO:
+*
+* Nostro payments processed here. Only one message of 100, 202 and 210
+* should be produced from each "side" of the deal.
+*
+    BANK = 0
+    IF IMPORT.LC THEN
+        IF PRESENTOR.CUST EQ '' AND PRESENTOR EQ '' THEN
+            PRESENTOR.CUST = LC.REC(TF.LC.BENEFICIARY.CUSTNO)
+            PRESENTOR = LC.REC(TF.LC.BENEFICIARY)
+        END
+    END
+    IF PRESENTOR.CUST THEN
+        CUST.NO = PRESENTOR.CUST
+    END
+*
+    R.ACCOUNT = ''
+    CALL F.READ('F.ACCOUNT',PAYMENT.ACCOUNT,R.ACCOUNT,F.ACCOUNT,YERR)
+    DR.CUSTOMER.NO = R.ACCOUNT<AC.CUSTOMER>
+*
+* Payment side will generate a 100 or a 202
+*
+    GOSUB TEST.IF.CUST
+    IF CUST THEN
+        GOSUB SETUP.MT100
+    END ELSE
+        GOSUB TEST.IF.BANK
+        IF BANK THEN
+            GOSUB SETUP.MT202
+        END ELSE
+            IF CUST THEN
+                GOSUB SETUP.MT100
+            END
+        END
+    END
+*
+* GB9701435
+* Reinstate the cover cable call to be for all MT100
+* this a temporay fix as need to still stop dup messages
+* when no reciver bank
+*
+    GOSUB COVER.CABLE.202
+*
+* Then the drawdown will create a 210
+*
+    GOSUB ADVICE.TO.RECEIVE.210
+*
+* Nostro processing complete.
+*
+    RETURN
+*
+*************************************************************************
+COVER.CABLE.202:
+
+    GOSUB CHECK.FOR.COVER.TELEX
+    IF COVER.TELEX THEN
+        SENDING.COVER=TRUE
+        SENT.100.OR.200.OR.202 = TRUE
+        CUSTOMER.NO = ''
+        R.ACCOUNT = ''
+        CALL F.READ('F.ACCOUNT',PAYMENT.ACCOUNT,R.ACCOUNT,F.ACCOUNT,YERR)
+        CUSTOMER.NO = R.ACCOUNT<AC.CUSTOMER>
+        ACCT.CCY    = R.ACCOUNT<AC.CURRENCY>
+
+        REC1 = ''
+
+        REC1<1> = TRANS.REFERENCE       ;* Trans Ref
+        REC1<2> = VALUE.DATE  ;* Value Date
+        REC1<3> = ACCT.CCY    ;* Currency
+        REC1<4> = PAYMENT.AMOUNT        ;* Amount
+        REC1<7> = CUSTOMER.NO ;* Customer
+        REC1<8> = R.COMPANY(EB.COM.CUSTOMER.COMPANY)
+        REC1<9> = ID.COMPANY
+
+        GOSUB GetCustomerLanguage ;* via service API
+        REC1<10> = LANGUAGE
+
+        REC1<11> = R.USER<EB.USE.DEPARTMENT.CODE>
+        REC1<12> = 'OURSELVES'          ;* Ordering Bank
+        REC1<15> = R.NEW(TF.DR.INTERMED.BANK)     ;* Intermed
+
+        REC1<16> = R.NEW(TF.DR.RECEIVERS.CORR)
+        REC1<29> = R.NEW(TF.DR.RECEIVERS.BANK)
+
+        REC1<17> = REC1<29>
+
+        REC1<19> = R.NEW(TF.DR.202.BK.TO.BK)
+
+        REC1<24> = EXT.REFERENCE        ;* Related Ref
+*
+* If Receivers bank is null then Beneficiary Institution
+* 58A is the bank who receive the message MT400 for LC's
+* and Collections that is ADVISING.BK.CUSTNO or ADVISING.BK
+
+        IF REC1<29> = '' THEN
+            IF LC.REC(TF.LC.ADVISING.BK.CUSTNO) THEN
+                REC1<17> = LC.REC(TF.LC.ADVISING.BK.CUSTNO)
+                REC1<29> = LC.REC(TF.LC.ADVISING.BK.CUSTNO)
+            END
+            IF LC.REC(TF.LC.ADVISING.BK) THEN
+                REC1<17> = LC.REC(TF.LC.ADVISING.BK)
+                REC1<29> = LC.REC(TF.LC.ADVISING.BK)
+            END
+        END
+
+* GB9800523 Add new field to REC for Payment account
+        REC1<32> = PAYMENT.ACCOUNT
+* End of GB9800523
+
+        IF LC.REC(TF.LC.APPLICANT.CUSTNO) THEN
+            REC1<33> = LC.REC(TF.LC.APPLICANT.CUSTNO)       ;* TAG50
+        END ELSE
+            REC1<33> = LC.REC(TF.LC.APPLICANT)
+        END
+        IF LC.REC(TF.LC.ISSUING.BANK.NO) THEN
+            REC1<34> = LC.REC(TF.LC.ISSUING.BANK.NO)        ;* TAG52
+        END ELSE
+            REC1<34> = LC.REC(TF.LC.ISSUING.BANK)
+        END
+        REC1<37> = R.NEW(TF.DR.PRESENTOR.CUST)    ;*TAG59
+        REC1<35> = R.NEW(TF.DR.INTERMED.BANK)     ;* TAG56
+        REC1<36> = R.NEW(TF.DR.ACCOUNT.WITH)      ;* TAG57
+        REC1<38> = B.REC<12>  ;* TAG70
+        REC1<39> = R.NEW(TF.DR.BANK.TO.BANK)      ;* TAG72
+*
+        MAPPING.KEY = '202C.LC.1'
+        ERROR.MESSAGE = ""
+        DELIVERY.REF = ""
+
+*
+        CALL EB.STORE.HANDOFF(REC1,'','','','','','','','',MAPPING.KEY)
+    END
+    RETURN
+************************************************************************
+ADVICE.TO.RECEIVE.210:
+*
+* Receiving funds come from the drawdown account
+*
+
+    RET.CODE=""
+    ACCT = R.NEW(TF.DR.DRAWDOWN.ACCOUNT)
+    CALL GET.NOSTRO("","LC",ACCT,'',"","","","","",RET.CODE,"")
+    IF RET.CODE NE 1 AND RET.CODE NE 0 THEN
+        ETEXT = ''
+        RETURN      ;* Do not produce if NOT NOSTRO
+    END
+*
+    SEND.FLAG = ''
+    CALL VERIFY.MESSAGE(210,R.NEW(TF.DR.DRAW.CURRENCY),DR.CUSTOMER.NO,R.NEW(TF.DR.PAYMENT.AMOUNT),SEND.FLAG)
+    IF SEND.FLAG THEN
+*
+        GOSUB SETUP.MT210
+    END
+    RETURN
+
+    RETURN
+************************************************************************
+TEST.IF.SELF:
+    SELF=FALSE
+    RET.CODE=""
+    ACCT = R.NEW(TF.DR.PAYMENT.ACCOUNT)
+    CALL GET.NOSTRO("","LC",ACCT,'',"","","","","",RET.CODE,"")
+    IF RET.CODE=1 OR RET.CODE=0 THEN
+        ACCT = R.NEW(TF.DR.DRAWDOWN.ACCOUNT)
+        CALL GET.NOSTRO("","LC",ACCT,'',"","","","","",RET.CODE,"")
+        IF RET.CODE=1 OR RET.CODE=0 THEN
+            SELF=TRUE
+        END
+    END
+    IF RET.CODE=-2 THEN
+        NULL
+    END ELSE
+        ETEXT=""
+    END
+    RETURN
+*************************************************************************
+*** Test if cable to cust.                                            ***
+*************************************************************************
+TEST.IF.CUST:
+    CUST=FALSE
+    IF R.NEW(TF.DR.PRESENTOR.CUST) THEN
+        SAVE.CUSTOMER = DR.CUSTOMER.NO
+        DR.CUSTOMER.NO = R.NEW(TF.DR.PRESENTOR.CUST)
+        GOSUB TEST.IF.BANK
+        DR.CUSTOMER.NO = SAVE.CUSTOMER
+        SAVE.CUSTOMER = ''
+        IF NOT(BANK) THEN
+            CUST=TRUE
+        END
+    END ELSE
+        CUST = TRUE
+    END
+    RETURN
+*************************************************************************
+*** Test if cable to bank.                                            ***
+*************************************************************************
+TEST.IF.BANK:
+    BANK=FALSE
+    RETURN.CODE=""
+    IF DR.CUSTOMER.NO THEN
+        IF NUM(DR.CUSTOMER.NO) THEN
+            CALL CHECK.ACCOUNT.CLASS("BANK","",DR.CUSTOMER.NO,"",RETURN.CODE)
+        END
+    END
+    BEGIN CASE
+    CASE RETURN.CODE="YES" ; BANK=TRUE
+    CASE RETURN.CODE="NO" ; CUST=TRUE ; ETEXT=""
+    CASE RETURN.CODE="FATAL"  ;* Error - no use
+    CASE NOT(DR.CUSTOMER.NO) ; CUST=TRUE
+    CASE NOT(NUM(DR.CUSTOMER.NO))
+    END CASE
+    RETURN
+******************************************************************
+*=======================================================================
+*
+* Subroutine to check if a cover telex is required
+*
+*=======================================================================
+*
+* If residence of RECEIVER BANK and RECEIVER CORRESPONDENT BANK
+* are the same and they are the same global customer and the first two
+* digits of the currency agree with the residence and the credit account
+* is a nostro account specified on the RECEIVER BANK agency record then
+* do not send cover telex as the RECEIVER BANK must be a branch
+* of the RECEIVER CORRESPONDENT BANK
+*
+CHECK.FOR.COVER.TELEX:
+    IF ALREADY.CHECKED.TELEX THEN RETURN
+    IF R.NEW(TF.DR.RECEIVERS.CORR) THEN
+        COVER.TELEX = TRUE
+        IF R.NEW(TF.DR.INTERMED.BANK) THEN RETURN
+        RB.NOSTRO = ""
+        YERR.IND = ""
+        IF R.NEW(TF.DR.RECEIVERS.BANK)[1,3] <> "SW-" THEN
+        
+            customerKey = R.NEW(TF.DR.RECEIVERS.BANK)
+            customerProfile = ''
+            CALL CustomerService.getProfile(customerKey,customerProfile)
+            IF ETEXT = '' THEN   
+               REC.BK.RESIDENCE = customerProfile<Profile.residence>
+               REC.BK.GLOBAL = customerProfile<Profile.globalCustomer>
+            END ELSE
+               REC.BK.RESIDENCE = ''
+               REC.BK.GLOBAL = ''
+               ETEXT ="LC.RTN.RECEIVER.BANK.CU.MISS" ;* pre-service functionality
+               RETURN
+            END  
+                   
+            CALL DBR(CHECKFILE3,R.NEW(TF.DR.RECEIVERS.BANK),RB.NOSTRO) ;* Agency table
+            IF ETEXT THEN RETURN
+        END
+*
+* If REC.CORR.BANK has more than 1 value or is longer than 11 chars
+* it must be a narrative, therefore do not do F.READ or DBR
+*
+        IF COUNT(R.NEW(TF.DR.RECEIVERS.CORR), VM) +1 GT 1 THEN
+            RETURN
+        END ELSE
+            IF LEN(R.NEW(TF.DR.RECEIVERS.CORR)) > 11 THEN
+                RETURN
+            END ELSE
+                IF R.NEW(TF.DR.RECEIVERS.BANK)[1,3] = "SW-" THEN
+                    RETURN
+                END
+            END
+        END
+        
+        customerKey = R.NEW(TF.DR.RECEIVERS.CORR)
+        customerProfile = ''
+        CALL CustomerService.getProfile(customerKey,customerProfile)
+        IF ETEXT = '' THEN   
+           CORR.BK.RESIDENCE = customerProfile<Profile.residence>
+           CORR.BK.GLOBAL = customerProfile<Profile.globalCustomer>
+        END ELSE
+           CORR.BK.RESIDENCE = ''
+           CORR.BK.GLOBAL = ''
+           ETEXT ="LC.RTN.REC.CORR.BANK.CU.MISS" ;* pre-service functionality
+           RETURN
+        END
+        
+        IF REC.BK.RESIDENCE = CORR.BK.RESIDENCE THEN
+            IF R.NEW(TF.DR.DRAW.CURRENCY)[1,2] = REC.BK.RESIDENCE THEN
+                IF REC.BK.GLOBAL = CORR.BK.GLOBAL THEN
+                    IF REC.BK.GLOBAL THEN
+                        LOCATE R.NEW(TF.DR.PAYMENT.ACCOUNT) IN RB.NOSTRO<1> SETTING IND ELSE IND = ""
+                        IF IND THEN COVER.TELEX = FALSE
+                    END
+                END
+            END
+        END
+    END
+    ALREADY.CHECKED.TELEX=TRUE
+    RETURN
+    
+SETUP.FOR.ACCOUNT:
+*
+    IF IMPORT.LC THEN
+
+    END ELSE
+
+        IF LC.REC(TF.LC.ADVISE.THRU.ACC) EQ PAYMENT.ACCOUNT THEN
+            RETURN
+        END
+
+    END
+
+    RETURN
+*
+*************************************************************************
+*
+SETUP.FOR.CHEQUE:
+*
+    DEL.REC = ""
+    DEL.REC<LC.PAY.REFERENCE> = TRANS.REFERENCE
+    DEL.REC<LC.PAY.DATE> = TODAY
+    DEL.REC<LC.PAY.CURRENCY> = R.NEW(TF.DR.DRAW.CURRENCY)
+    DEL.REC<LC.PAY.AMOUNT> = R.NEW(TF.DR.PAYMENT.AMOUNT)
+*
+    BEGIN CASE
+    CASE PAYPARTY.CUST NE ""
+        CUSTNO = PAYPARTY.CUST
+        DEL.REC<LC.PAY.PARTY> = CUSTNO
+    CASE PAYPARTY NE ""
+        DEL.REC<LC.PAY.PARTY> = PAYPARTY
+    CASE PRESENTOR.CUST NE ""
+        CUSTNO = PRESENTOR.CUST
+        DEL.REC<LC.PAY.PARTY> = CUSTNO
+    CASE PRESENTOR NE ""
+        DEL.REC<LC.PAY.PARTY> = PRESENTOR
+    CASE LC.REC(TF.LC.BENEFICIARY.CUSTNO) NE ""
+        CUSTNO = LC.REC(TF.LC.BENEFICIARY.CUSTNO)
+        DEL.REC<LC.PAY.PARTY> = CUSTNO
+    CASE LC.REC(TF.LC.BENEFICIARY) NE ""
+        DEL.REC<LC.PAY.PARTY> = LC.REC(TF.LC.BENEFICIARY)
+    END CASE
+*
+    BEGIN CASE
+    CASE PRESENTOR.CUST NE ""
+        CUSTNO = PRESENTOR.CUST
+        DEL.REC<LC.PAY.PRESENTOR> = CUSTNO
+    CASE PRESENTOR NE ""
+        DEL.REC<LC.PAY.PRESENTOR> = PRESENTOR
+    CASE LC.REC(TF.LC.BENEFICIARY.CUSTNO) NE ""
+        CUSTNO = LC.REC(TF.LC.BENEFICIARY.CUSTNO)
+        DEL.REC<LC.PAY.PRESENTOR> = CUSTNO
+    CASE LC.REC(TF.LC.BENEFICIARY) NE ""
+        DEL.REC<LC.PAY.PRESENTOR> = LC.REC(TF.LC.BENEFICIARY)
+    END CASE
+*
+    IF IMPORT.LC THEN
+        CUSTNO = LC.REC(TF.LC.APPLICANT.CUSTNO)
+        DEL.REC<LC.PAY.BY.ORDER> = CUSTNO
+    END ELSE
+        DEL.REC<LC.PAY.BY.ORDER> = LC.REC(TF.LC.APPLICANT.CUSTNO)
+        IF NOT(DEL.REC<LC.PAY.BY.ORDER>) THEN
+            DEL.REC<LC.PAY.BY.ORDER> = LC.REC(TF.LC.APPLICANT)
+        END
+    END
+*
+    IF PAYMENT.METHOD EQ "D" THEN
+        NOSTRO.ACCOUNT = ""
+        RETURN.CODE = ""
+        CUSTNO = ""
+
+        CALL LC.AGENT.ACCOUNT(DR.CCY, NOSTRO.ACCOUNT, RETURN.CODE)
+        R.ACCOUNT = ''
+        CALL F.READ('F.ACCOUNT',NOSTRO.ACCOUNT,R.ACCOUNT,F.ACCOUNT,ETEXT)
+        CUSTNO = R.ACCOUNT<AC.CUSTOMER>
+        IF ETEXT THEN GOTO FATAL.ERR
+        DEL.REC<LC.PAY.AVAILABLE.AT> = CUSTNO
+    END
+*
+    CALL EB.STORE.HANDOFF(DEL.REC,'','','','','','','','',MAPPING.KEY)
+    RETURN
+*
+*************************************************************************
+*
+SETUP.MT100:
+*
+    GOSUB CHECK.FOR.COVER.TELEX
+    WILL.SEND.COVER.TOO = (IF COVER.TELEX THEN TRUE ELSE FALSE)
+    SENT.100.OR.200.OR.202 = TRUE       ;* To ensure only 1 is sent
+    IF R.NEW(TF.DR.RECEIVERS.BANK) THEN
+        CUST.NO = R.NEW(TF.DR.RECEIVERS.BANK)
+    END ELSE
+        R.ACCOUNT = ''
+        CALL F.READ('F.ACCOUNT',PAYMENT.ACCOUNT,R.ACCOUNT,F.ACCOUNT,YERR)
+        CUST.NO = R.ACCOUNT<AC.CUSTOMER>
+    END
+
+    REC1 = ""
+    REC1<1> = TRANS.REFERENCE ;* Trans Ref
+    REC1<2> = VALUE.DATE      ;* Value Date
+    REC1<3> = ACCT.CCY        ;* payment currency
+    REC1<4> = R.NEW(TF.DR.PAYMENT.AMOUNT)         ;* Value Amt
+
+
+    IF R$PARAMETER(LC.PARA.CUST.BY.ORDER) THEN
+        REC1<5> = R$PARAMETER(LC.PARA.CUST.BY.ORDER)
+    END ELSE
+        IF IMPORT.LC THEN
+            BEGIN CASE        ;* SWIFT Ord Cus
+            CASE LC.REC(TF.LC.APPLICANT.CUSTNO)
+                REC1<5> = LC.REC(TF.LC.APPLICANT.CUSTNO)
+            CASE LC.REC(TF.LC.APPLICANT)
+                REC1<5> = LC.REC(TF.LC.APPLICANT)
+            CASE LC.REC(TF.LC.BENEFICIARY.CUSTNO)
+                REC1<5> = LC.REC(TF.LC.BENEFICIARY.CUSTNO)
+            CASE OTHERWISE
+                REC1<5> = LC.REC(TF.LC.BENEFICIARY)
+            END CASE
+        END ELSE
+            BEGIN CASE        ;* SWIFT Ord Cus
+            CASE LC.REC(TF.LC.BENEFICIARY.CUSTNO)
+                REC1<5> = LC.REC(TF.LC.BENEFICIARY.CUSTNO)
+            CASE LC.REC(TF.LC.APPLICANT.CUSTNO)
+                REC1<5> = LC.REC(TF.LC.APPLICANT.CUSTNO)
+            CASE LC.REC(TF.LC.APPLICANT)
+                REC1<5> = LC.REC(TF.LC.APPLICANT)
+            CASE OTHERWISE
+                REC1<5> = LC.REC(TF.LC.BENEFICIARY)
+            END CASE
+
+        END
+    END
+
+    AC.TO.CHECK = PAYMENT.ACCOUNT
+    ETEXT = ''
+    CALL GET.NOSTRO.CUST(AC.TO.CHECK, CUSTOMER.NO)
+    EXT.ACC.NO = ''
+    IF ETEXT EQ '' THEN
+        AGENT.KEY = CUSTOMER.NO
+        CALL GET.EXT.ACC.NO (AGENT.KEY, R.NEW(TF.DR.PAYMENT.ACCOUNT), EXT.ACC.NO)
+    END
+
+* GB9800523 Add new field to REC for Payment account
+    REC1<32> = R.NEW(TF.DR.PAYMENT.ACCOUNT)
+* End of GB9800523
+*
+    REC1<7> = EXT.ACC.NO      ;* Senders Corres acc
+    REC1<8> = CUSTOMER.NO     ;* Senders Corres
+    REC1<22> = R.NEW(TF.DR.RECEIVERS.CORR)        ;* Recievers Corres
+    REC1<23> = R.NEW(TF.DR.RECEIVERS.BANK)        ;* Recievers Corres
+    REC1<24> = R.NEW(TF.DR.BENEFICIARY.ACCT)      ;* Ben Account
+    REC1<13> = R.NEW(TF.DR.CHARGES.FOR) ;* Charge for mt100 details 71a
+    REC1<9> = R.NEW(TF.DR.INTERMED.BANK)          ;* Intermediary
+    REC1<10> = R.NEW(TF.DR.ACCOUNT.WITH)          ;* Acc With Bank
+*
+    BEGIN CASE      ;* Beneficiary Cust
+    CASE PAYPARTY.CUST NE ""
+        CUSTNO = PAYPARTY.CUST
+        REC1<11> = CUSTNO
+    CASE PAYPARTY NE ""
+        REC1<11> = PAYPARTY
+    CASE PRESENTOR.CUST NE ""
+        CUSTNO = PRESENTOR.CUST
+        REC1<11> = CUSTNO
+    CASE PRESENTOR NE ""
+        REC1<11> = PRESENTOR
+    CASE OTHERWISE
+        BEGIN CASE
+        CASE LC.REC(TF.LC.BENEFICIARY.CUSTNO)
+            REC1<11> = LC.REC(TF.LC.BENEFICIARY.CUSTNO)
+        CASE LC.REC(TF.LC.BENEFICIARY)
+            NO.OF.LINES = DCOUNT(LC.REC(TF.LC.BENEFICIARY), VM)
+            FOR I = 1 TO NO.OF.LINES
+                IF LC.REC(TF.LC.BENEFICIARY)<1,I> NE '' THEN
+                    REC1<11,-1> = LC.REC(TF.LC.BENEFICIARY)<1,I>
+                END
+            NEXT I
+        CASE LC.REC(TF.LC.THIRD.PARTY.CUSTNO)
+            REC1<11> = LC.REC(TF.LC.THIRD.PARTY.CUSTNO)
+        CASE LC.REC(TF.LC.THIRD.PARTY)
+            REC1<11> = LC.REC(TF.LC.THIRD.PARTY)
+        CASE OTHERWISE
+            REC1<11> = LC.REC(TF.LC.ADVISING.BK.CUSTNO)
+        END CASE
+    END CASE
+*
+
+    IF R$TYPES(LC.TYP.DOC.COLLECTION) EQ 'YES' THEN
+        REC1<12> = 'PAYMENT UNDER COLLECTION':VM:TRANS.REFERENCE
+    END ELSE
+        REC1<12> = "PAYMENT UNDER DOCUMENTARY":VM:"CREDIT NO : ":TRANS.REFERENCE[1,12]
+    END
+    IF BEN.REFERENCE THEN
+        REC1<12, -1> = "THEIR REF - ": BEN.REFERENCE
+    END
+    B.REC<12> = REC1<12>      ;* TAG70
+    REC1<14> = R.NEW(TF.DR.BANK.TO.BANK)          ;* Information
+    REC1<15> = CUST.NO
+    REC1<16> = R.COMPANY(EB.COM.CUSTOMER.COMPANY)
+    REC1<17> = ID.COMPANY
+    REC1<18> = R.USER<EB.USE.DEPARTMENT.CODE>
+
+    GOSUB GetCustomerLanguage ;* via service API
+    REC1<19> = LANGUAGE
+
+    MAPPING.KEY = '100.LC.1'
+    ERROR.MESSAGE = ""
+    DELIVERY.REF = ""
+
+*
+    CALL EB.STORE.HANDOFF(REC1,'','','','','','','','',MAPPING.KEY)
+
+    RETURN
+*
+*************************************************************************
+*
+SETUP.MT202:
+*
+    GOSUB CHECK.FOR.COVER.TELEX
+    WILL.SEND.COVER.TOO = (IF COVER.TELEX THEN TRUE ELSE FALSE)
+    SENT.100.OR.200.OR.202 = TRUE       ;* To ensure only 1 is sent
+    CUSTOMER.NO = ''
+    ACCT.CCY = ''
+    R.ACCOUNT = ''
+    CALL F.READ("F.ACCOUNT",PAYMENT.ACCOUNT,R.ACCOUNT,F.ACCOUNT,YERR)
+    CUSTOMER.NO = R.ACCOUNT<AC.CUSTOMER>
+    ACCT.CCY    = R.ACCOUNT<AC.CURRENCY>
+
+    REC1 = ''
+
+    REC1<1> = TRANS.REFERENCE ;* Trans Ref
+    REC1<2> = VALUE.DATE      ;* Value Date
+    REC1<3> = ACCT.CCY        ;* Currency
+    REC1<4> = PAYMENT.AMOUNT  ;* Amount
+    REC1<7> = CUSTOMER.NO     ;* Customer
+    REC1<8> = R.COMPANY(EB.COM.CUSTOMER.COMPANY)
+    REC1<9> = ID.COMPANY
+
+    GOSUB GetCustomerLanguage ;* via service API
+    REC1<10> = LANGUAGE
+
+    REC1<11> = R.USER<EB.USE.DEPARTMENT.CODE>
+    REC1<12> = 'OURSELVES'    ;* Ordering Bank
+    REC1<15> = R.NEW(TF.DR.INTERMED.BANK)         ;* Intermed
+    REC1<16> = R.NEW(TF.DR.ACCOUNT.WITH)
+
+    BEGIN CASE      ;* Beneficiary Inst
+    CASE PAYPARTY.CUST NE ""
+        CUSTNO = PAYPARTY.CUST
+        REC1<29> = CUSTNO
+    CASE PAYPARTY NE ""
+        REC1<29> = PAYPARTY
+    CASE PRESENTOR.CUST NE ""
+        CUSTNO = PRESENTOR.CUST
+        REC1<29> = CUSTNO
+    CASE PRESENTOR NE ""
+        REC1<29> = PRESENTOR
+    CASE LC.REC(TF.LC.BENEFICIARY.CUSTNO)
+        REC1<29> = LC.REC(TF.LC.BENEFICIARY.CUSTNO)
+    CASE LC.REC(TF.LC.BENEFICIARY)
+        REC1<29> = LC.REC(TF.LC.BENEFICIARY)
+    CASE LC.REC(TF.LC.REIMBURSE.FROM) EQ 'T'
+        REC1<29> = LC.REC(TF.LC.THIRD.PARTY.CUSTNO)
+        IF REC1<29> EQ '' THEN
+            REC1<29> = LC.REC(TF.LC.THIRD.PARTY)
+        END
+    CASE OTHERWISE
+        REC1<29> = LC.REC(TF.LC.ADVISING.BK.CUSTNO)
+        IF NOT(REC1<29>) THEN
+            REC1<29> = LC.REC(TF.LC.ADVISING.BK)
+        END
+    END CASE
+
+    REC1<17> = REC1<29>
+    REC1<19> = R.NEW(TF.DR.202.BK.TO.BK)
+
+    REC1<24> = EXT.REFERENCE  ;* Related Ref
+    REC1<26> = R.NEW(TF.DR.BENEFICIARY.ACCT)      ;* Ben Account
+
+* GB9800523 Add new field to REC for Payment account
+    REC1<32> = PAYMENT.ACCOUNT
+* End of GB9800523
+
+    MAPPING.KEY = '202.LC.1'
+    ERROR.MESSAGE = ""
+    DELIVERY.REF = ""
+
+    CALL EB.STORE.HANDOFF(REC1,'','','','','','','','',MAPPING.KEY)
+
+    RETURN
+*
+*************************************************************************
+*
+SETUP.MT210:
+*
+    REC1 = ''
+*
+* Setup Customer
+*
+    R.ACCOUNT = ''
+    CUSTOMER.NO = ''
+    DRAW.ACCT.CCY = ''
+
+    CALL F.READ("F.ACCOUNT",DRAWDOWN.ACCOUNT,R.ACCOUNT,F.ACCOUNT,YERR)
+
+    CUSTOMER.NO   =  R.ACCOUNT<AC.CUSTOMER>
+    DRAW.ACCT.CCY =  R.ACCOUNT<AC.CURRENCY>
+
+    IF CUSTOMER.NO THEN
+        REC1<1> = TRANS.REFERENCE
+        REC1<2> = VALUE.DATE  ;* Date
+        REC1<3> = EXT.REFERENCE
+        REC1<4> = DRAW.ACCT.CCY
+        REC1<5> = DRAWDOWN.AMOUNT
+        REC1<6> = CUSTOMER.NO
+        REC1<8> = R.USER<EB.USE.DEPARTMENT.CODE>
+        REC1<9> = ID.COMPANY
+        REC1<10> = R.COMPANY(EB.COM.CUSTOMER.COMPANY)
+        REC1<12> = R.NEW(TF.DR.ACCOUNT.WITH)
+        REC1<13> = 'OURSELVES'
+
+        GOSUB GetCustomerLanguage ;* via service API
+        REC1<7> = LANGUAGE
+
+        MAPPING.KEY = '210.LC.1'
+        ERROR.MESSAGE = ''
+        DELIVERY.REF = ''
+*
+        CALL EB.STORE.HANDOFF(REC1,'','','','','','','','',MAPPING.KEY)
+
+    END
+    RETURN
+    
+*-----------------------------------------------------------------------------
+*** <region name= GetCustomerLanguage>
+GetCustomerLanguage:
+*** <desc>via service API</desc>
+
+    customerKey = CUSTOMER.NO
+    customerLanguage = ''
+    CALL CustomerService.getLanguage(customerKey,customerLanguage)
+    IF ETEXT = '' THEN
+       LANGUAGE = customerLanguage<Language.language>
+    END ELSE ;* Don't fatal on language retrieval
+       LANGUAGE = ''
+       ETEXT = ''
+    END
+        
+    RETURN
+
+*** </region>
+
+*************************************************************************
+*
+FATAL.ERR:
+*
+    TEXT = ETEXT ; CALL FATAL.ERROR ("LC.DRAW.PAYMENTS")
+*
+*************************************************************************
+*
+
+END

@@ -1,0 +1,855 @@
+* Version 15 31/05/01  GLOBUS Release No. G12.0.00 29/06/01
+*-----------------------------------------------------------------------------
+* <Rating>-346</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE LD.ENQ.SCH.FUT
+
+***********************************************************************
+*
+* This routine is used by the RPMNT.HSTRY enquiry to read all the schedule
+* records and assemble the required information in R.RECORD in
+*
+***********************************************************************
+*
+* 26/06/95 - GB9500241
+*            LD Early Repayments
+*            Add processing for new type N schedules.
+*
+* 29/10/96 - GB9601327 & GB9601631 & GB9601703
+*            Restructure to use LD.CYCLE.SCHEDULES
+*
+* 06/02/97 - GB9700132
+*            Pick up NAU changes online if present. Include Diary schedules
+*
+* 02/05/97 - GB9700467
+*            Liability Commitments for LDs.
+*
+* 27/11/97 - GB9701367
+*            Year 2000 changes - Extend contract keys/date field on
+*                                schedule files for century compliance
+*
+* 22/12/00 - GB0002332
+*            Total amount calculation corrected
+*
+* 10/01/01 - GB0002969
+*            An extra argument is added to LD.BUILD.FUTURE.SCHEDULES
+*            for enhancing the application of commission on the highest
+*            balance on all types of loans.
+*
+* 17/12/04 - EN_10002387
+*            Include capitalise interest for repayment enhancement
+*
+* 29/05/08 - BG_100018573
+*            reduce compiler ratings
+*
+* 15/06/09 - CI_10063854
+*            LD enquiry takes long time, since DBR is used
+*
+* 20/10/10 - Task No: 99891 & Defect No: 98276 & Ref: HD1036462
+*            Enquiry LD.TRAN.SCH.FUT executed for the LD contract which
+*            is having more number of schedules yet to be process but
+*            output of the enquiry only displaying few future schedules
+*            of that LD contract.
+*
+***********************************************************************
+
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_ENQUIRY.COMMON
+    $INSERT I_F.LMM.SCHEDULE.DATES
+    $INSERT I_F.DATES
+    $INSERT I_F.COMPANY
+    $INSERT I_F.LMM.SCHEDULES.PAST
+    $INSERT I_F.LMM.SCHEDULES
+    $INSERT I_F.LD.LOANS.AND.DEPOSITS
+    $INSERT I_F.PERIODIC.INTEREST
+    $INSERT I_F.BASIC.RATE.TEXT
+    $INSERT I_F.LMM.ACCOUNT.BALANCES
+    $INSERT I_LD.ENQ.COMMON
+
+***********************************************************************
+
+MAIN.ROUTINE:
+*------------
+
+    GOSUB INITIALISE
+    IF DISCOUNTED.COMM THEN
+        GOSUB GET.DISCOUNTED.COMM
+    END
+    IF DISCOUNTED.INT THEN
+        GOSUB GET.DISCOUNTED.INT
+    END
+
+    GOSUB PRE.PROCESS.SCHEDULES
+    GOSUB PROCESS.SCH
+
+    GOSUB FINAL.PROCESS
+
+*
+MAIN.ROUTINE.EXIT:
+*-----------------
+    RETURN
+************************************************************************
+*
+INITIALISE:
+*----------
+*
+    SCHEDULE.DETAILS = ""     ;* List of schedule records with full details
+    IF DATA.FILE.NAME = "LMM.ACCOUNT.BALANCES" THEN
+        ACCBAL.REC = R.RECORD ;* Main file is account balances
+    END ELSE
+        ACCBAL.REC = ""
+        CALL F.READ("F.LMM.ACCOUNT.BALANCES", ID, ACCBAL.REC, FV.LMM.ACCOUNT.BALANCES, "")
+    END
+    GOSUB READ.SCHEDULE.DATES
+    DATE.LIST = CONVERT(VM,"*",SCHED.DATES)
+    SCHEDULE.DATES = FIELDS(DATE.LIST,"*",1,1)    ;* Schedule dates
+    SCHEDULE.PROCESSED = FIELDS(DATE.LIST,"*",2,1)          ;* D or A flag
+    FUTURE.SCHEDULE.DATES = ""          ;* Future schedule dates
+    OTS.BALANCES = ""         ;* Array of balances on the schedule date
+    BALANCE.SUMMARY = ""      ;* Balance summary record
+
+    TOT.PAY = 0
+
+    X = 0
+    PREV.INT = 0
+    PREV.COMM = 0
+    PRINC.PAID = 0
+*
+    TOT.PAY = 0
+    V$ERROR = ''
+    VM.COUNT = ''
+    BALANCE.LIT.FLAG = 0
+    PRINC.NAB = 0
+    CURRENT.PERIOD.INT = 1
+    CURRENT.PERIOD.COM = 1
+    R.RECORD = ''
+    NO.OF.DAYS = ""
+    IF SCHED.DATES THEN
+        NO.OF.DAYS = COUNT(SCHED.DATES,FM) + 1
+    END
+    V$SEQ = ID[13,2]
+
+    PROCESS.DATE = R.DATES(EB.DAT.TODAY)
+    ACCBAL.READ = ""
+    CONTRACT.READ = ""
+    PROCESS.JULDATE = R.DATES(EB.DAT.JULIAN.DATE)
+    GOSUB READ.CONTRACT.ARRAY
+    GREG.VALUE.DATE = R.CONTRACT<LD.VALUE.DATE>
+    DISCOUNTED.INT = R.CONTRACT<LD.INT.PAYMT.METHOD> EQ "2"
+    DISCOUNTED.COMM = R.CONTRACT<LD.COMM.PAYMT.METHOD> EQ "2"
+*
+** Allow for a start and end date to be passed in to the enquiry
+*
+    LOCATE "START.DATE" IN ENQ.SELECTION<2,1> SETTING ST.POS THEN
+        START.DATE = ENQ.SELECTION<4,ST.POS>
+    END ELSE
+        START.DATE = ""
+    END
+*
+    LOCATE "END.DATE" IN ENQ.SELECTION<2,1> SETTING ST.POS THEN
+        END.DATE = ENQ.SELECTION<4,ST.POS>
+    END ELSE
+        END.DATE = ""
+    END
+*
+INITIALISE.EXIT:
+    RETURN
+************************************************************************
+*
+PRE.PROCESS.SCHEDULES:
+*====================
+** Read the Account balances record
+** Expand all future schedules to calculate the amounts
+*
+    LAST.BALANCE = 0
+*
+** Get the opening Balance
+*
+    YI = 1 ; RUNNING.BAL = ""
+    NO.BAL = DCOUNT(ACCBAL.REC<LD27.OUTS.CURR.PRINC>,VM)
+    OPEN.BAL = ""   ;* Store th estarying balance
+    LOOP
+        RUNNING.BAL = ACCBAL.REC<LD27.OUTS.CURR.PRINC,YI>
+    UNTIL ACCBAL.REC<LD27.OUTS.CURR.PRINC,YI> NE "" OR YI GT NO.BAL
+        YI += 1
+    REPEAT
+    OPEN.BAL = RUNNING.BAL
+*
+** Build a list of future schedules for processing
+*
+    SAVE.FUNCTION = V$FUNCTION
+    IF RUNNING.UNDER.BATCH THEN
+        V$FUNCTION = ""
+    END   ;* Do NOT use I. This will write in EOD
+    EXPANDED.DETAILS = "" ; FUTURE.IDX = ""
+
+* GB0002969 STARTS
+*      CALL LD.BUILD.FUTURE.SCHEDULES(ID[1,12], R.CONTRACT, ACCBAL.REC, FUTURE.SCHEDULE.DATES, EXPANDED.DETAILS, OTS.BALANCES)
+    R.EB.BALANCES = ''
+    LD.ID = ''
+    LD.ID = ID[1,12]:FM:'':FM:'ENQUIRY'
+    CALL LD.BUILD.FUTURE.SCHEDULES(LD.ID, R.CONTRACT, ACCBAL.REC, FUTURE.SCHEDULE.DATES, EXPANDED.DETAILS, OTS.BALANCES,R.EB.BALANCES)
+* GB0002969 ENDS
+
+    V$FUNCTION = SAVE.FUNCTION
+*
+    RETURN
+*
+*--------------------------------------------------------------------
+PROCESS.SCH:
+*-----------
+** Take each schedule and extract the elevant details
+*
+    NO.DAYS = DCOUNT(SCHEDULE.DATES, FM)
+    SCH.DATE.DIETER = ""
+    FOR IDX = 1 TO NO.OF.DAYS
+        SCH.DATE = SCHEDULE.DATES<IDX>
+        SCH.DATE.DIETER = ''
+        CALL JULDATE(SCH.DATE.DIETER,SCH.DATE)
+    UNTIL SCH.DATE.DIETER GT END.DATE AND END.DATE NE ""
+        IF SCH.DATE.DIETER LT PROCESS.DATE THEN
+            GOSUB PROCESS.SCH.PAST
+        END
+        IF V$ERROR THEN
+            RETURN  ;* BG_100018573 S/E
+        END
+    NEXT IDX
+*
+** Now process the future scheduled events
+*
+    NO.OF.DAYS = DCOUNT(FUTURE.SCHEDULE.DATES<1>,VM)
+    SCH.DATE.DIETER = ""
+    FOR FUTURE.IDX = 1 TO NO.OF.DAYS
+        SCH.DATE.DIETER = FUTURE.SCHEDULE.DATES<1,FUTURE.IDX>
+        SCH.DATE = ""
+        CALL JULDATE(SCH.DATE.DIETER, SCH.DATE)
+    UNTIL SCH.DATE.DIETER GT END.DATE AND END.DATE NE ""
+        GOSUB PROCESS.SCH.REST
+        IF V$ERROR THEN
+            RETURN  ;* BG_100018573 S/E
+        END
+    NEXT FUTURE.IDX
+*
+
+    RETURN
+*************************************************************************
+READ.SCHEDULE.RECORD:
+*====================
+** Read the future schedule record to be expanded later
+*
+    SCHED.REC = ""
+    CALL F.READ("F.LMM.SCHEDULES", SCH.ID, SCHED.REC, F.LMM.SCHEDULES, "")
+*
+    RETURN
+*
+*------------------------------------------------------------------------
+*
+PROCESS.SCH.PAST:
+*----------------
+    PRINC.AMT = 0 ; INTEREST.AMT = 0 ; FEE.AMOUNT = 0 ; COMM.AMT = 0 ; CAP.CHG.AMOUNT = 0
+
+    SCH.DATE = SCH.DATE       ;* GB9701367
+
+    GOSUB READ.SCH.PAST
+    GOSUB GET.PAY.DATES:
+    IF SCHEDULES.PAST.REC<LD28.FEE.DUE.AMOUNT> THEN
+        FEE.AMOUNT = SUM(SCHEDULES.PAST.REC<LD28.FEE.DUE.AMOUNT>)
+        FEE.RECEIVED = SUM(SCHEDULES.PAST.REC<LD28.FEE.RECEIVED>)
+        FEE.SCH = 1
+        LOCATE SCH.DATE.DIETER IN R.RECORD<1,1> BY 'AR' SETTING K ELSE
+            NULL
+        END
+        INS SCH.DATE.DIETER BEFORE R.RECORD<1,K>
+        INS 'FEES' BEFORE R.RECORD<2,K>
+        INS FEE.AMOUNT BEFORE R.RECORD<3,K>
+        OD.AMT = FEE.AMOUNT - FEE.RECEIVED
+        BALANCE.LIT.FLAG = 0
+        IF SCHEDULES.PAST.REC<LD28.FEE.RECEIVED> THEN
+            INS LAST.FEE.DATE BEFORE R.RECORD<5,K>
+        END ELSE
+            INS '' BEFORE R.RECORD<5,K>
+        END
+    END
+*
+    IF SCHEDULES.PAST.REC<LD28.COMM.DUE.AMOUNT> THEN
+        COMM.SCH = 1
+        LOCATE SCH.DATE.DIETER IN R.RECORD<1,1> BY 'AR' SETTING K ELSE
+            NULL
+        END
+        INS SCH.DATE.DIETER BEFORE R.RECORD<1,K>
+        INS 'COM' BEFORE R.RECORD<2,K>
+        INS SCHEDULES.PAST.REC<LD28.COMM.DUE.AMOUNT> BEFORE R.RECORD<3,K>
+        OD.AMT = R.RECORD<3,K> - ABS(SCHEDULES.PAST.REC<LD28.COMM.REC.AMOUNT>)
+        BALANCE.LIT.FLAG = 0
+        IF SCHEDULES.PAST.REC<LD28.COMM.REC.AMOUNT> THEN
+            INS LAST.COMM.DATE BEFORE R.RECORD<5,K>
+        END ELSE
+            INS '' BEFORE R.RECORD<5,K>
+        END
+    END
+*
+    IF SCHEDULES.PAST.REC<LD28.CAP.CHRG.REC> THEN
+        CAP.SCH = 1
+        LOCATE SCH.DATE.DIETER IN R.RECORD<1,1> BY 'AR' SETTING K ELSE
+            NULL
+        END
+        INS SCH.DATE.DIETER BEFORE R.RECORD<1,K>
+        INS 'CAP' BEFORE R.RECORD<2,K>
+        INS SUM(SCHEDULES.PAST.REC<LD28.CAP.CHRG.REC>) BEFORE R.RECORD<3,K>
+        OD.AMT = 0
+        INS OD.AMT BEFORE R.RECORD<4,K>
+        IF SCHEDULES.PAST.REC<LD28.CAP.CHRG.REC> THEN
+            INS SCHEDULES.PAST.REC<LD28.DATE.CAP.CHG.REC,1> BEFORE R.RECORD<5,K>
+        END
+        LAST.BALANCE += SUM(SCHEDULES.PAST.REC<LD28.CAP.CHRG.REC>)
+        RUNNING.BAL -= SUM(SCHEDULES.PAST.REC<LD28.CAP.CHRG.REC>)
+    END
+*
+    IF SCHEDULES.PAST.REC<LD28.INTEREST.DUE.AMT> THEN
+        INT.SCH = 1
+        LOCATE SCH.DATE.DIETER IN R.RECORD<1,1> BY 'AR' SETTING K ELSE
+            NULL
+        END
+        INS SCH.DATE.DIETER BEFORE R.RECORD<1,K>
+        INS 'INT' BEFORE R.RECORD<2,K>
+        INS SCHEDULES.PAST.REC<LD28.INTEREST.DUE.AMT> BEFORE R.RECORD<3,K>
+        INTEREST.AMT = SCHEDULES.PAST.REC<LD28.INTEREST.DUE.AMT>
+        IF R.CONTRACT<LD.CAPITALISATION> = "YES" AND SCH.DATE.DIETER NE R.CONTRACT<LD.FIN.MAT.DATE> THEN
+            LAST.BALANCE += INTEREST.AMT
+            RUNNING.BAL -= SCHEDULES.PAST.REC<LD28.INTEREST.DUE.AMT>
+        END
+        IF SCHEDULES.PAST.REC<LD28.INTEREST.REC.AMT> THEN
+            INS LAST.INT.DATE BEFORE R.RECORD<5,K>
+        END ELSE
+            INS '' BEFORE R.RECORD<5,K>
+        END
+    END
+    IF SCHEDULES.PAST.REC<LD28.PRINCIPAL.DUE.AMT> THEN
+        PRINC.SCH = 1
+        LOCATE SCH.DATE.DIETER IN R.RECORD<1,1> BY 'AR' SETTING K ELSE
+            NULL
+        END
+        INS SCH.DATE.DIETER BEFORE R.RECORD<1,K>
+        INS 'PRINC' BEFORE R.RECORD<2,K>
+        INS SCHEDULES.PAST.REC<LD28.PRINCIPAL.DUE.AMT> BEFORE R.RECORD<3,K>
+        PRINC.AMT = SCHEDULES.PAST.REC<LD28.PRINCIPAL.DUE.AMT>
+        LAST.BALANCE = LAST.BALANCE + PRINC.AMT
+        RUNNING.BAL -= SCHEDULES.PAST.REC<LD28.PRINCIPAL.REC.AMT>
+        IF SCHEDULES.PAST.REC<LD28.PRINCIPAL.REC.AMT> THEN
+            INS LAST.PRINC.DATE BEFORE R.RECORD<5,K>
+        END ELSE
+            INS '' BEFORE R.RECORD<5,K>
+        END
+    END
+
+*
+    GOSUB UPDATE.R.RECORD     ;* BG_100018573 S/E
+*
+
+PROCESS.SCH.PAST.EXIT:
+*---------------------
+    RETURN
+************************************************************************
+*
+UPDATE.R.RECORD:
+***************
+    IF INTEREST.AMT OR PRINC.AMT OR FEE.AMOUNT OR COMM.AMT OR CAP.CHG.AMOUNT THEN
+        IF PRINC.AMT = '' THEN
+            PRINC.AMT = 0
+        END
+
+        IF R.CONTRACT<LD.REPAY.CAP> = 'YES' THEN  ;* EN_10002327  +
+            PRINC.AMT +=  INTEREST.AMT
+        END         ;*EN_10002327 -
+*
+        LOCATE SCH.DATE.DIETER IN R.RECORD<15,1> BY 'AR' SETTING K ELSE
+            NULL
+        END
+        INS SCH.DATE.DIETER BEFORE R.RECORD<15,K>
+        INS INTEREST.AMT BEFORE R.RECORD<16,K>
+        INS PRINC.AMT BEFORE R.RECORD<17,K>
+        INS CAP.CHG.AMOUNT BEFORE R.RECORD<20,K>  ;* Capitalised charges
+        INS FEE.AMOUNT BEFORE R.RECORD<21,K>      ;* Fees
+*
+        TOT.PAY = PRINC.AMT + INTEREST.AMT + FEE.AMOUNT + COMM.AMT
+        INS TOT.PAY BEFORE R.RECORD<18,K>
+*
+        PRINC.AMT = 0 ; INTEREST.AMT = 0 ; FEE.AMOUNT = 0 ; COMM.AMT = 0
+*
+        INS RUNNING.BAL BEFORE R.RECORD<23,K>
+    END
+    RETURN
+GET.PAY.DATES:
+*=============
+*
+    LAST.COMM.DATE = ""
+    LAST.INT.DATE = ""
+    LAST.PRINC.DATE = ""
+    LAST.FEE.DATE = ""
+    IF SCHEDULES.PAST.REC<LD28.DATE.COMM.REC> THEN
+        MV.NO = COUNT(SCHEDULES.PAST.REC<LD28.DATE.COMM.REC>,VM) + 1
+        LAST.COMM.DATE = SCHEDULES.PAST.REC<LD28.DATE.COMM.REC,MV.NO>
+    END
+    IF SCHEDULES.PAST.REC<LD28.DATE.INT.REC> THEN
+        MV.NO = COUNT(SCHEDULES.PAST.REC<LD28.DATE.INT.REC>,VM) + 1
+        LAST.INT.DATE = SCHEDULES.PAST.REC<LD28.DATE.INT.REC,MV.NO>
+    END
+    IF SCHEDULES.PAST.REC<LD28.DATE.REC> THEN
+        MV.NO = COUNT(SCHEDULES.PAST.REC<LD28.DATE.REC>,VM) + 1
+        LAST.PRINC.DATE = SCHEDULES.PAST.REC<LD28.DATE.REC,MV.NO>
+    END
+    IF SCHEDULES.PAST.REC<LD28.DATE.LAST.REC> THEN
+        MV.NO = COUNT(SCHEDULES.PAST.REC<LD28.DATE.LAST.REC>,VM) + 1
+        LAST.FEE.DATE = SCHEDULES.PAST.REC<LD28.DATE.LAST.REC,MV.NO>
+    END
+*
+GET.PAY.DATES.EXIT:
+    RETURN
+*
+************************************************************************
+*
+PROCESS.SCH.REST:
+*----------------
+** Take the now complete details from the future schedule records and
+** update as required
+*
+    SCH.DATE = SCH.DATE       ;* GB9701367
+
+    SCHEDULES.REC = RAISE(EXPANDED.DETAILS<FUTURE.IDX>)     ;* Extract the expanded record
+*
+** Schedule Info For Revision
+*
+    IF SCHEDULES.REC<LD9.TYPE.R> EQ 'Y' THEN
+        LOCATE SCH.DATE.DIETER IN R.RECORD<1,1> BY 'AR' SETTING K ELSE
+            NULL
+        END
+        INS SCH.DATE.DIETER BEFORE R.RECORD<1,K>
+        INS 'REVSN' BEFORE R.RECORD<2,K>
+        INS '' BEFORE R.RECORD<3,K>
+        INS '' BEFORE R.RECORD<4,K>
+        INS '' BEFORE R.RECORD<5,K>
+    END
+*
+    PRINC.AMT = 0 ; INTEREST.AMT = 0 ; FEE.AMOUNT = 0 ; COMM.AMT = 0 ; CAP.CHG.AMOUNT = 0
+    DIARY.ACTION = ""
+*
+    IF SCHEDULES.REC<LD9.TYPE.F> EQ 'Y' THEN
+        LOCATE SCH.DATE.DIETER IN R.RECORD<1,1> BY 'AR' SETTING K ELSE
+            NULL
+        END
+        INS SCH.DATE.DIETER BEFORE R.RECORD<1,K>
+        INS 'FEES' BEFORE R.RECORD<2,K>
+        FEE.AMOUNT = SUM(SCHEDULES.REC<LD9.FEE.AMOUNT.DUE>)
+        INS FEE.AMOUNT BEFORE R.RECORD<3,K>
+        INS '' BEFORE R.RECORD<4,K>
+        INS '' BEFORE R.RECORD<5,K>
+    END
+*
+    IF SCHEDULES.REC<LD9.TYPE.C> EQ 'Y' THEN
+        LOCATE SCH.DATE.DIETER IN R.RECORD<1,1> BY 'AR' SETTING K ELSE
+            NULL
+        END
+        INS SCH.DATE.DIETER BEFORE R.RECORD<1,K>
+        INS 'COM' BEFORE R.RECORD<2,K>
+        COMM.AMOUNT = SCHEDULES.REC<LD9.COMMISSION.AMT>
+        INS COMM.AMOUNT BEFORE R.RECORD<3,K>
+        INS '' BEFORE R.RECORD<4,K>
+        INS '' BEFORE R.RECORD<5,K>
+    END
+*
+    IF SCHEDULES.REC<LD9.TYPE.I> THEN
+        LOCATE SCH.DATE.DIETER IN R.RECORD<1,1> BY 'AR' SETTING K ELSE
+            NULL
+        END
+        INS SCH.DATE.DIETER BEFORE R.RECORD<1,K>
+        INS 'INT' BEFORE R.RECORD<2,K>
+        INTEREST.AMT = SCHEDULES.REC<LD9.INTEREST.AMT>
+        INS INTEREST.AMT BEFORE R.RECORD<3,K>
+        INS '' BEFORE R.RECORD<4,K>
+        INS '' BEFORE R.RECORD<5,K>
+    END
+**
+    IF SCHEDULES.REC<LD9.TYPE.P> THEN
+        LOCATE SCH.DATE.DIETER IN R.RECORD<1,1> BY 'AR' SETTING K ELSE
+            NULL
+        END
+        INS SCH.DATE.DIETER BEFORE R.RECORD<1,K>
+        INS 'PRINC' BEFORE R.RECORD<2,K>
+        INS SCHEDULES.REC<LD9.PRIN.AMOUNT.DUE> BEFORE R.RECORD<3,K>
+        PRINC.AMT = SCHEDULES.REC<LD9.PRIN.AMOUNT.DUE>
+        INS R.RECORD<3,K> BEFORE R.RECORD<4,K>
+        INS '' BEFORE R.RECORD<5,K>
+    END
+**
+** PIF GB9500241
+**
+    IF SCHEDULES.REC<LD9.TYPE.N> EQ 'Y' THEN
+        LOCATE SCH.DATE.DIETER IN R.RECORD<1,1> BY 'AR' SETTING K ELSE
+            NULL
+        END
+        INS SCH.DATE.DIETER BEFORE R.RECORD<1,K>
+        INS 'CAP' BEFORE R.RECORD<2,K>
+        CAP.CHG.AMOUNT = SUM(SCHEDULES.REC<LD9.CHRG.AMOUNT.DUE>)
+        INS CAP.CHG.AMOUNT BEFORE R.RECORD<3,K>
+        INS R.RECORD<3,K> BEFORE R.RECORD<4,K>
+        INS '' BEFORE R.RECORD<5,K>
+    END
+*
+**
+*
+
+    GOSUB UPDATE.LD.AMT.FIELD ;* BG_100018573 S/E
+
+PROCESS.SCH.REST.EXIT:
+*
+    RETURN
+************************************************************************
+*
+UPDATE.LD.AMT.FIELD:
+    IF INTEREST.AMT OR SCHEDULES.REC<LD9.PRIN.AMOUNT.DUE> OR FEE.AMOUNT OR COMM.AMT OR CAP.CHG.AMOUNT OR DIARY.ACTION THEN
+        PRINC.AMT = SCHEDULES.REC<LD9.PRIN.AMOUNT.DUE>
+        IF PRINC.AMT = '' THEN
+            PRINC.AMT = 0
+        END
+        IF SCHEDULES.REC<LD9.TYPE.F> NE 'Y' THEN
+            FEE.AMOUNT = 0
+        END
+        IF SCHEDULES.REC<LD9.TYPE.C> NE 'Y' THEN
+            COMM.AMOUNT = 0
+        END
+        IF SCHEDULES.REC<LD9.TYPE.I> NE 'Y' THEN
+            INTEREST.AMT = 0
+        END
+        IF SCHEDULES.REC<LD9.TYPE.P> NE 'Y' THEN
+            PRINC.AMT = 0
+        END
+        IF SCHEDULES.REC<LD9.TYPE.D> NE "Y" THEN
+            DIARY.ACTION = ""
+        END
+*
+        INTEREST.AMT = INTEREST.AMT * -1
+        COMM.AMOUNT = COMM.AMOUNT * -1
+**
+** PIF GB9500241
+**
+        IF SCHEDULES.REC<LD9.TYPE.N> NE 'Y' THEN
+            CAP.CHG.AMOUNT = 0
+        END
+**
+*
+        GOSUB UPDATE.R.RECORD.AMT       ;* BG_100018573 S/E
+    END
+    RETURN
+****************************************************************************************
+UPDATE.R.RECORD.AMT:
+
+    LOCATE SCH.DATE.DIETER IN R.RECORD<15,1> BY 'AR' SETTING K ELSE
+        NULL
+    END
+    INS SCH.DATE.DIETER BEFORE R.RECORD<15,K>
+    INS INTEREST.AMT BEFORE R.RECORD<16,K>
+    INS PRINC.AMT BEFORE R.RECORD<17,K> ;* GB0002332 S/E
+    INS CAP.CHG.AMOUNT BEFORE R.RECORD<20,K>
+    INS FEE.AMOUNT BEFORE R.RECORD<21,K>          ;* Fees
+    INS DIARY.ACTION BEFORE R.RECORD<26,K>        ;* Diary details
+*
+    TOT.PAY = PRINC.AMT + INTEREST.AMT + FEE.AMOUNT + COMM.AMT        ;* GB0002332 S/E
+    INS TOT.PAY BEFORE R.RECORD<18,K>
+*
+    INS OTS.BALANCES<FUTURE.IDX> BEFORE R.RECORD<23,K>
+    RUNNING.BAL = OTS.BALANCES<FUTURE.IDX>
+*
+    PRINC.AMT = 0 ; INTEREST.AMT = 0 ; FEE.AMOUNT = 0 ; COMM.AMT = 0 ; CAP.CHG.AMOUNT = 0
+    RETURN
+FINAL.PROCESS:
+*-------------
+
+    NO.OF.LINES = COUNT(R.RECORD<1>,VM) + 1
+
+    TOT.P = ''
+    TOT.C = ''
+    TOT.I = ''
+    TOT.F = ""
+**
+** PIF GB9500241
+**
+    TOT.N = ''
+**
+    PREV.DATE = ''
+
+    FOR LINES = 1 TO NO.OF.LINES
+        TYP = R.RECORD<2,LINES>
+        GOSUB CKECK.TYP.VALUE ;* BG_100018573 S/E
+        IF R.RECORD<1,LINES> NE PREV.DATE THEN
+            PREV.DATE = R.RECORD<1,LINES>
+        END ELSE
+            R.RECORD<1,LINES> = ''
+        END
+    NEXT LINES
+
+
+    PREV.DATE = R.RECORD<1,1>
+    GOSUB INS.VALUE.R.RECORD  ;* BG_100018573 S/E
+    VM.COUNT = NO.OF.LINES
+    GOSUB READ.CONTRACT.ARRAY
+    DEPOSIT = R.CONTRACT<LD.CATEGORY> LT 21044
+    SUNDRY = R.CONTRACT<LD.CATEGORY> GE 21045 AND R.CONTRACT<LD.CATEGORY> LE 21049
+    ACCRCV = R.CONTRACT<LD.CATEGORY> GE 21090 AND R.CONTRACT<LD.CATEGORY> LE 21094
+    COMMITMENT = R.CONTRACT<LD.CATEGORY> GE 21095 AND R.CONTRACT<LD.CATEGORY> LE 21099
+    COMMITMENT = COMMITMENT OR (R.CONTRACT<LD.CATEGORY> GE 21120 AND R.CONTRACT<LD.CATEGORY> LE 21124)
+    LIAB.COMMITMENT = R.CONTRACT<LD.CATEGORY> GE 21101 AND R.CONTRACT<LD.CATEGORY> LE 21105
+    LOAN = NOT(DEPOSIT OR COMMITMENT OR LIAB.COMMITMENT)
+    AGENT = 0
+    AGENT.PARTICIPANT = AGENT AND (R.CONTRACT<LD.AMOUNT> NE '')
+    PARTICIPANT = V$SEQ NE '00' AND V$SEQ NE '99'
+
+    INT.TYPE = R.CONTRACT<LD.INT.RATE.TYPE>
+    INT.RATE = R.CONTRACT<LD.INTEREST.RATE>
+    INT.KEY = R.CONTRACT<LD.INTEREST.KEY>
+    INT.SPREAD = R.CONTRACT<LD.INTEREST.SPREAD>
+    R.RECORD<6> = R.CONTRACT<LD.CUSTOMER.ID>
+    R.RECORD<7> = R.CONTRACT<LD.CURRENCY>
+    IF NOT(COMMITMENT OR LIAB.COMMITMENT) THEN
+        R.RECORD<8> = R.CONTRACT<LD.AMOUNT>
+        R.RECORD<19> = OPEN.BAL         ;* Opening balance
+        R.RECORD<24> = RUNNING.BAL      ;* Closing balance
+        IF SCH.DATE.DIETER THEN         ;* Final date
+            R.RECORD<25> = SCH.DATE.DIETER
+        END ELSE
+            SCH.DATE.DIETER = R.CONTRACT<LD.FIN.MAT.DATE>
+        END
+    END
+    IF COMMITMENT AND V$SEQ EQ "00" THEN
+        CONTRACT.AMOUNT = R.CONTRACT<LD.AMOUNT>
+        NO.OF.AMOUNTS = COUNT(CONTRACT.AMOUNT,VM) + 1
+        HIGHEST.AMOUNT = CONTRACT.AMOUNT<1,1>
+        FOR I = 2 TO NO.OF.AMOUNTS
+            IF CONTRACT.AMOUNT<1,I> GT HIGHEST.AMOUNT THEN
+                HIGHEST.AMOUNT = CONTRACT.AMOUNT<1,I>
+            END
+        NEXT
+        R.RECORD<8> = HIGHEST.AMOUNT
+    END
+    IF LIAB.COMMITMENT AND V$SEQ EQ "00" THEN
+        R.RECORD<8> = R.CONTRACT<LD.AMOUNT>
+    END
+    R.RECORD<9> = R.CONTRACT<LD.CATEGORY>
+    R.RECORD<10> = R.CONTRACT<LD.STATUS>
+
+    IF INT.TYPE EQ 3 THEN
+        INT.RTE = ''
+        IO.ERR = ''
+        CALL LD.GET.INTEREST(R.CONTRACT<LD.INTEREST.KEY>,R.CONTRACT<LD.CURRENCY>, '', INT.RTE, IO.ERR)
+        INT.RATE = INT.RTE<1>
+    END
+
+    IF INT.SPREAD THEN
+        INT.RATE = INT.RATE:' + ':INT.SPREAD
+    END
+    R.RECORD<11> = INT.RATE
+
+    R.RECORD<12> = R.CONTRACT<LD.VALUE.DATE>
+    R.RECORD<13> = R.CONTRACT<LD.FIN.MAT.DATE>
+    LAST.MV = COUNT(ACCBAL.REC<LD27.DATE.FROM>,VM) + 1
+    R.RECORD<14> = ACCBAL.REC<LD27.OUTS.CURR.PRINC,LAST.MV> + ACCBAL.REC<LD27.OUTS.OD.PRINC,LAST.MV>
+    R.RECORD<14> = R.RECORD<14> + ACCBAL.REC<LD27.OUTS.PRINC.NAB,LAST.MV>
+    IF LOAN AND NOT(PARTICIPANT) THEN
+        R.RECORD<14> = -R.RECORD<14>
+    END ELSE
+        R.RECORD<14> = ABS(R.RECORD<14>)
+    END
+*
+
+FINAL.PROCESS.EXIT:
+*------------------
+    RETURN
+*************************************************************************
+CKECK.TYP.VALUE:
+*****************
+    BEGIN CASE
+    CASE R.RECORD<1,LINES> GE PROCESS.DATE
+        NULL
+    CASE TYP EQ 'PRINC'
+        IF NUM(R.RECORD<4,LINES>) THEN
+            TOT.P += R.RECORD<4,LINES>
+            R.RECORD<4,LINES> = TOT.P
+        END
+    CASE TYP EQ 'INT'
+        IF NUM(R.RECORD<4,LINES>) THEN
+            TOT.I += R.RECORD<4,LINES>
+            R.RECORD<4,LINES> = TOT.I
+        END
+    CASE TYP EQ 'COM'
+        IF NUM(R.RECORD<4,LINES>) THEN
+            TOT.C += R.RECORD<4,LINES>
+            R.RECORD<4,LINES> = TOT.C
+        END
+    CASE TYP EQ 'FEES'
+        IF NUM(R.RECORD<4,LINES>) THEN
+            TOT.F += R.RECORD<4,LINES>
+            R.RECORD<4,LINES> = TOT.F
+        END
+**
+** PIF GB9500241
+**
+    CASE TYP EQ 'CAP'
+        IF NUM(R.RECORD<4,LINES>) THEN
+            TOT.N += R.RECORD<4,LINES>
+            R.RECORD<4,LINES> = TOT.N
+        END
+**
+    END CASE
+    RETURN
+INS.VALUE.R.RECORD:
+******************
+    FOR LINES = 1 TO NO.OF.LINES
+        IF R.RECORD<1,LINES> NE PREV.DATE AND R.RECORD<1,LINES> NE '' THEN
+            PREV.DATE = R.RECORD<1,LINES>
+            IF R.RECORD<1,LINES> NE '' THEN
+                INS '' BEFORE R.RECORD<1,LINES>
+                INS '' BEFORE R.RECORD<2,LINES>
+                INS '' BEFORE R.RECORD<3,LINES>
+                INS '' BEFORE R.RECORD<4,LINES>
+                INS '' BEFORE R.RECORD<5,LINES>
+                LINES += 1
+                NO.OF.LINES += 1
+            END
+        END
+    NEXT LINES
+    RETURN
+GET.DISCOUNTED.INT:
+*------------------
+    FIRST.PER.DUE.DISC = ""
+    IF R.CONTRACT<LD.VALUE.DATE> = ACCBAL.REC<LD27.START.PERIOD.INT> THEN
+        FIRST.PER.DUE.DISC = ACCBAL.REC<LD27.COMMITTED.INT>
+    END ELSE
+        GOSUB GET.INT.SUM
+    END
+    IF FIRST.PER.DUE.DISC THEN
+        INT.SCH = 1
+        LOCATE GREG.VALUE.DATE IN R.RECORD<1,1> BY "AR" SETTING K ELSE
+            NULL
+        END
+        INS GREG.VALUE.DATE BEFORE R.RECORD<1,K>
+        INS "INT" BEFORE R.RECORD<2,K>
+        INS ABS(FIRST.PER.DUE.DISC) BEFORE R.RECORD<3,K>
+        INS "" BEFORE R.RECORD<4,K>
+        INS GREG.VALUE.DATE BEFORE R.RECORD<5,K>
+        INS GREG.VALUE.DATE BEFORE R.RECORD<15,K>
+        INS R.RECORD<3,K> BEFORE R.RECORD<16,K>
+    END
+    RETURN
+*
+*--------------------------------------------------------------------------
+GET.DISCOUNTED.COMM:
+*-------------------
+    FIRST.PER.DUE.COM = ""
+    IF R.CONTRACT<LD.VALUE.DATE> = ACCBAL.REC<LD27.START.PERIOD.COM> THEN
+        FIRST.PER.DUE.COM = ACCBAL.REC<LD27.COMMITTED.COMM>
+    END ELSE
+        GOSUB GET.COMM.SUM
+    END
+    IF FIRST.PER.DUE.COM THEN
+        COMM.SCH = 1
+        LOCATE GREG.VALUE.DATE IN R.RECORD<1,1> BY "AR" SETTING K ELSE
+            NULL
+        END
+        INS GREG.VALUE.DATE BEFORE R.RECORD<1,K>
+        INS "COM" BEFORE R.RECORD<2,K>
+        INS ABS(FIRST.PER.DUE.COM) BEFORE R.RECORD<3,K>
+        INS "" BEFORE R.RECORD<4,K>
+        INS GREG.VALUE.DATE BEFORE R.RECORD<5,K>
+    END
+    RETURN
+*
+*-------------------------------------------------------------------------
+GET.INT.SUM:
+*-----------
+    FIRST.INT.FLAG = 0
+    FOR INDEX.INT = 1 TO NO.OF.DAYS
+        SCH.DATE = SCHED.DATES<INDEX.INT,1>
+    WHILE SCH.DATE < PROCESS.DATE AND FIRST.INT.FLAG = 0
+
+        SCH.DATE = SCH.DATE   ;* GB9701367
+
+        GOSUB READ.SCH.PAST
+        IF SCHEDULES.PAST.REC<LD28.INTEREST.DUE.AMT> THEN
+            FIRST.INT.FLAG = 1
+            FIRST.PER.DUE.DISC = SUM(SCHEDULES.PAST.REC<LD28.CALC.INT.AMOUNT>)
+        END
+    NEXT INDEX.INT
+    RETURN
+GET.COMM.SUM:
+*------------
+    FIRST.COMM.FLAG = 0
+    FOR INDEX.COMM = 1 TO NO.OF.DAYS
+        SCH.DATE = SCHED.DATES<INDEX.COMM,1>
+    WHILE SCH.DATE < PROCESS.JULDATE AND FIRST.COMM.FLAG = 0
+
+        SCH.DATE = SCH.DATE   ;* GB9701367
+
+        GOSUB READ.SCH.PAST
+        IF SCHEDULES.PAST.REC<LD28.COMM.DUE.AMOUNT> THEN
+            FIRST.COMM.FLAG = 1
+            FIRST.PER.DUE.COM = SUM(SCHEDULES.PAST.REC<LD28.CALC.COMM.AMT>)
+        END
+    NEXT INDEX.COMM
+    RETURN
+READ.SCH.PAST:
+*-------------
+
+    SCH.PAST.ID = ID[1,12]:SCH.DATE:ID[13,2]
+    SCHEDULES.PAST.REC = ''
+**      READ SCHEDULES.PAST.REC FROM FV.LMM.SCHEDULES.PAST, SCH.PAST.ID ELSE NULL
+    READ SCHEDULES.PAST.REC FROM FV.LMM.SCHEDULES.PAST, SCH.PAST.ID ELSE
+        READ SCHEDULES.PAST.REC FROM FV.LMM.SCHEDULES, SCH.PAST.ID ELSE
+            NULL
+        END
+    END
+*
+
+READ.SCH.PAST.EXIT:
+*------------------
+    RETURN
+*************************************************************************
+*
+READ.SCHEDULE.DATES:
+*-----------------
+** Read LMM.SCHEDULE.DATES to get the past events
+*
+    READ SCHED.DATES FROM FV.LMM.SCHEDULE.DATES, ID ELSE
+        SCHED.DATES = ""
+    END
+*
+    RETURN
+*************************************************************************
+READ.CONTRACT.ARRAY:
+*------------------
+    IF CONTRACT.READ THEN
+        GO TO READ.CONTRACT.ARRAY.EXIT
+    END ELSE
+        CONTRACT.READ = 1
+        CONTRACT.NO = ID[1,12]
+*
+** Read the unauthorised record online to get the latest version
+*
+        R.CONTRACT = ''
+        IF NOT(RUNNING.UNDER.BATCH) THEN
+            READ R.CONTRACT FROM FV.LD.LOANS.AND.DEPOSITS$NAU, CONTRACT.NO ELSE
+                NULL
+            END
+        END
+        IF R.CONTRACT<LD.RECORD.STATUS>[2,2] NE "NA" THEN
+            READ R.CONTRACT FROM FV.LD.LOANS.AND.DEPOSITS, ID[1,12] ELSE
+                NULL
+            END
+        END
+    END
+*
+READ.CONTRACT.ARRAY.EXIT:
+*------------------------
+    RETURN
+*************************************************************************
+*
+END

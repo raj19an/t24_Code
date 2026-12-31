@@ -1,0 +1,744 @@
+*-----------------------------------------------------
+*-----------------------------------------------------------------------------
+* <Rating>-200</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE MD.UPDATE.FACI.BALANCES(ACTION)
+*-----------------------------------------------------
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.SL.FACI.BALANCES
+    $INSERT I_F.SL.FACI.PART.BALANCES
+    $INSERT I_F.MD.DEAL
+    $INSERT I_MD.COMMON
+    $INSERT I_SL.COMMON
+    $INSERT I_F.FACILITY
+    $INSERT I_F.SL.PARAMETER
+    $INSERT I_F.SL.FACILITY.LOANS
+*-----------------------------------------------------
+*
+* 24/02/03 - BG_100003576
+*            MD fatalling out when linked to 'SL' with all the
+*            participants removed
+* 12/01/04 - BG_100006191
+*            Use EB.READ.PARAMETER routine to load the parameter
+*            for Multibook process.
+*
+* 09/10/06 - CI_10044698
+*            FACILITY TOT.FEE.AMT gets corrupted.
+*
+* 25/07/08 - EN_10003757
+*            Allowing Principal Movements when MD contract is linked with FACILITY.
+*
+* 28/08/08 - BG_100019652
+*            System allows FACILITY premature before MD matures since SL.FACILITY.LOANS is not
+*            updated.
+*            REF : TTS0803052
+*
+* 27/09/10 - TASK: 91600
+*            SL.FACI.BALANCES and SL.FACI.PART.BALANCES were updated
+*            wrongly when FACILITY is attached with MD
+*            REF: HD1030748 / 90222
+*
+* 19/11/10 - 109574
+*            Today's movement in online fails to update facility record and facility
+*            balance files.
+*            REF  :  108741 // HD1045174
+*
+* 24/11/10 - TASK : 111577
+*            When SL is linked with multiple MD, facility balances is getting
+*            updated wrongly.
+*            REF   :    107775
+*
+* 07/04/11 - TASK: 184561
+*            SL.FACI.BALANCES and SL.FACI.PART.BALANCES were not updated properly
+*            REF: 179354
+*
+*            SL.FACI.BALANCES and SL.FACI.PART.BALANCES should be updated as,
+*
+*            ONLINE
+*                                          Update Mode
+*
+*            MD Link                            Online
+*            MD Link + Today (+) movement       Online
+*            MD Link + Today (-) movement       Online
+*            MD Link + Forward (+) movement     COB
+*            MD Link + Forward (-) movement     COB
+*
+*           End of Day
+*                                          Update Mode
+*
+*           MD Link                            Online
+*           MD Link + Today (+) movement       COB
+*           MD Link + Today (-) movement       COB
+*           MD Link + Forward (+) movement     COB
+*           MD Link + Forward (-) movement     COB
+*
+* 18/04/11 - TASK : 193734
+*            FATAL ERROR - SL.INT.CALC for SL.FACI.PART.BALANCES ID.
+*            REF : 193468
+*
+* 27/05/11 - TASK : 217316
+*            FATAL ERROR - SL.INT.CALC for SL.FACI.PART.BALANCES ID.
+*            REF : 214917
+*
+* 03/06/11 - TASK : 220988
+*            FATAL ERROR - SL.INT.CALC for SL.FACI.PART.BALANCES ID and CDT error.
+*            REF : 220831
+*
+* 08/06/11 - TASK : 223209
+*            SL.FACI.PART.BALANCES file gets updated wrongly.
+*
+* 10/06/11 - TASK : 224851
+*            CDT error while processing the back dated negative movements in MD.
+*
+* 29/06/11 - TASK : 180885
+*            Stand alone guarantee joins SL facility.
+*            REF : 120560
+*
+* 03/11/11 - TASK : 255334
+*            System is not allowing to mature the contract when linked to facility.
+*            REF : 255018
+*
+* 08/11/11 - TASK - 304794
+*            FAC.OWN.AMOUNT of  SL.FACILITY.LOANS is updated with respect to deal currency instead
+*            of facility currency.
+*            DEFECT : 304528
+*
+**************************************************************
+
+*** should update facility while doing today's movement.
+
+    IF NOT(R.NEW(MD.DEA.SL.REF.TRANCHE)) AND NOT(R.NEW.LAST(MD.DEA.SL.REF.TRANCHE)) AND NOT(R.OLD(MD.DEA.SL.REF.TRANCHE)) THEN
+        RETURN
+    END
+    IF R$FACILITY.REC<FAC.CONTRACT.STATUS> EQ 'LIQ' THEN
+        RETURN
+    END
+    GOSUB INITIALISE
+
+* Find the total number of movements - if any
+    NO.OF.MVMT = DCOUNT(R.NEW(MD.DEA.PRIN.MOVEMENT),VM)
+
+    BEGIN CASE
+        CASE ACTION = "AUT"
+            GOSUB CHECK.AND.UPDATE.FACI.BAL
+            GOSUB CHECK.AND.UPDATE.FACI.PART.BAL
+            GOSUB UPDATE.FACILITY.LOANS
+        CASE ACTION = "REV"
+            GOSUB REV.FACI.BAL
+            GOSUB REV.FACI.PARTBAL
+            GOSUB REV.FACILITY.LOANS
+    END CASE
+****Update the facility and balances file wile linking the facility with GT.
+    IF R.OLD(MD.DEA.PRINCIPAL.AMOUNT) NE R.NEW(MD.DEA.PRINCIPAL.AMOUNT) OR ACTION EQ "REV" OR FAC.WITH.GT THEN
+        GOSUB RECALC.COMMT.FEE
+        GOSUB WRITE.FILES
+    END
+    RETURN
+*-----------------------------------------------------
+*=========================
+CHECK.AND.UPDATE.FACI.BAL:
+*=========================
+
+    BEGIN CASE
+
+        CASE NEW.CONTRACT AND NOT(NO.OF.MVMT)
+            * This case is to process only the new contracts not having movement when created.
+            * This case is for both Online and End of Day Contracts
+            TMP.AMT = NEG(R.NEW(MD.DEA.PRINCIPAL.AMOUNT))
+            EFF.DATE = R.NEW(MD.DEA.VALUE.DATE)
+            GOSUB UPDATE.FACI.BAL
+
+        CASE (NEW.CONTRACT AND NO.OF.MVMT AND (NO.OF.MVMT > 0)) OR FAC.WITH.GT
+            * This case is to process only the new contracts and contract having movement when created.
+            * This case is for both Online and End of Day Contracts. For EOD Contracts only inital file
+            * creation is done and for Online conrtact file creation and if it is having movement today
+            * then the balance file is updated
+            TMP.AMT = NEG(R.NEW(MD.DEA.PRINCIPAL.AMOUNT))
+            EFF.DATE = R.NEW(MD.DEA.VALUE.DATE)
+            GOSUB UPDATE.FACI.BAL
+            GOSUB SL.FACI.AMT.FOR.MVMT
+
+        CASE NOT(NEW.CONTRACT) AND NO.OF.MVMT AND NO.OF.MVMT > 0 OR FAC.WITH.GT
+            * This case is only for online contract and when md is amended and having principal movement
+            GOSUB SL.FACI.AMT.FOR.MVMT
+
+    END CASE
+
+    RETURN
+
+*----------------------------------------------------------------------------------------------------------------------
+*====================
+SL.FACI.AMT.FOR.MVMT:
+*====================
+* Find the effective date and if it is today and online type then process the movement online itself
+    FOR MVMT.COUNT = 1 TO NO.OF.MVMT
+        EFF.DATE = R.NEW(MD.DEA.MOVEMENT.DATE)<1,MVMT.COUNT>
+        IF EFF.DATE LE TODAY AND ON.PROCESS THEN
+            TMP.AMT = NEG(R.NEW(MD.DEA.PRIN.MOVEMENT)<1,MVMT.COUNT>)
+            GOSUB UPDATE.FACI.BAL
+        END
+    NEXT MVMT.COUNT
+
+    RETURN
+
+*=============================
+CHECK.AND.UPDATE.FACI.PART.BAL:
+*=============================
+
+    BEGIN CASE
+
+        CASE NEW.CONTRACT OR FAC.WITH.GT
+            * This case is processed only for the new md contract
+            GOSUB UPDATE.PART.BAL
+
+        CASE NOT(NEW.CONTRACT) AND NO.OF.MVMT AND (NO.OF.MVMT > 0)
+            * This case is processed for the already existing md contract and now movement is given
+            GOSUB UPDATE.PART.BAL.MVMT
+        CASE 1
+            **This case is for other events in MD like ONLINE.MAT.
+            GOSUB UPDATE.PART.BAL
+    END CASE
+
+
+    RETURN
+
+*===============
+UPDATE.FACI.BAL:
+*===============
+
+    GOSUB DO.CONVERSION
+* Already if on the effective date some value are present, then update the new amount
+* else create a new multivalue set and update
+    LOCATE EFF.DATE IN R$SL.FAC.BAL<SFB.AMT.EFF.DATE,1> BY "DR" SETTING EFF.DATE.POS THEN
+        R$SL.FAC.BAL<SFB.SL.AMT.MOVED,EFF.DATE.POS> += PRIN.AMT
+        GOSUB UPDATE.OUTS.FAC.BAL.AMOUNTS
+        R$SL.FAC.BAL<SFB.SL.OUTS.AMT,EFF.DATE.POS> = INIT.AMT
+    END ELSE
+        INS PRIN.AMT BEFORE R$SL.FAC.BAL<SFB.SL.AMT.MOVED,EFF.DATE.POS>
+        INS EFF.DATE BEFORE R$SL.FAC.BAL<SFB.AMT.EFF.DATE,EFF.DATE.POS>
+        GOSUB UPDATE.OUTS.FAC.BAL.AMOUNTS
+        INS INIT.AMT BEFORE R$SL.FAC.BAL<SFB.SL.OUTS.AMT,EFF.DATE.POS>
+    END
+
+    TRANCHE.ID = R.NEW(MD.DEA.SL.REF.TRANCHE)[15,3]
+    LOCATE TRANCHE.ID IN R$SL.FAC.BAL<SFB.TRANCHE.CODE,1> SETTING TRANCHE.POS THEN
+        LOCATE EFF.DATE IN R$SL.FAC.BAL<SFB.TR.AMT.MV.DT,TRANCHE.POS,1> BY "DR" SETTING EFF.DATE.POS THEN
+            R$SL.FAC.BAL<SFB.TR.AMT.MOVED, TRANCHE.POS, EFF.DATE.POS> += PRIN.AMT
+            GOSUB UPDATE.OUTS.FAC.BAL.TRAN.AMOUNTS
+            R$SL.FAC.BAL<SFB.TR.OUTS.AMT,TRANCHE.POS,EFF.DATE.POS> = INIT.AMT
+        END ELSE
+            INS PRIN.AMT BEFORE R$SL.FAC.BAL<SFB.TR.AMT.MOVED,TRANCHE.POS,EFF.DATE.POS>
+            INS EFF.DATE BEFORE R$SL.FAC.BAL<SFB.TR.AMT.MV.DT,TRANCHE.POS,EFF.DATE.POS>
+            GOSUB UPDATE.OUTS.FAC.BAL.TRAN.AMOUNTS
+            INS INIT.AMT BEFORE R$SL.FAC.BAL<SFB.TR.OUTS.AMT,TRANCHE.POS,EFF.DATE.POS>
+        END
+    END
+
+    RETURN
+*-----------------------------------------------------
+*===================
+UPDATE.PART.BAL.MVMT:
+*===================
+* If today movement is present for a online contract then process the SL.PART.BALANCES during online itself
+    MOVMT.COUNT = 1
+    LOOP
+    WHILE R.NEW(MD.DEA.MOVEMENT.DATE)<1,MOVMT.COUNT> DO
+        PART.EFF.DATE = ''
+        NO.OF.PART.CUSTOMER = DCOUNT(R.NEW(MD.DEA.PART.CUS),SM)
+        PART.EFF.DATE = R.NEW(MD.DEA.MOVEMENT.DATE)<1,MOVMT.COUNT>
+        IF PART.EFF.DATE LE TODAY AND ON.PROCESS THEN
+            GOSUB UPDATE.FACI.BAL.PART.OWN.CUST
+        END
+        MOVMT.COUNT = MOVMT.COUNT + 1
+    REPEAT
+
+    RETURN
+
+*-----------------------------------------------------------------------------------------------------------------------
+*=============================
+UPDATE.FACI.BAL.PART.OWN.CUST:
+*=============================
+* Find the TMP.AMT and send the value to UPDATE.PART.BAL, to update the part balances
+    FOR PART.COUNT = 1 TO NO.OF.PART.CUSTOMER
+        TMP.AMT = ''
+        TMP.AMT = NEG(R.NEW(MD.DEA.PAR.PRN.MVMT)<1,MOVMT.COUNT,PART.COUNT>)
+        IF TMP.AMT THEN
+            PARTICIPATOR.ID = R.NEW(MD.DEA.PART.CUS)<1,MOVMT.COUNT,PART.COUNT>
+            GOSUB UPDATE.FACI.PARTBAL
+            GOSUB UPDATE.PART.ID ;*To update the SL.FACI.PART.BALANCES id in the array.
+        END
+    NEXT PART.COUNT
+    IF R.NEW(MD.DEA.LD.PRN.MVMT)<1,MOVMT.COUNT> THEN
+        TMP.AMT = NEG(R.NEW(MD.DEA.LD.PRN.MVMT)<1,MOVMT.COUNT>)
+        PARTICIPATOR.ID = OWN.CUST
+        GOSUB UPDATE.FACI.PARTBAL
+        GOSUB UPDATE.PART.ID ;*To update the SL.FACI.PART.BALANCES id in the array.
+    END
+
+
+    RETURN
+*------------------------------------------------------------------------------------------------------------------------
+*===============
+UPDATE.PART.BAL:
+*===============
+    SL.FAC.BAL.ID = R.NEW(MD.DEA.SL.REF.TRANCHE)[1,14]
+    NO.OF.PART = DCOUNT(R$FACILITY.REC<FAC.PARTICIPATOR>,VM)
+    PARTICIPANTS = R$FACILITY.REC<FAC.PARTICIPATOR>
+    LOCATE OWN.CUST IN PARTICIPANTS<1,1> SETTING OWN.POS ELSE
+        OWN.POS = ''
+    END
+    FOR PART.I = 1 TO NO.OF.PART
+        PARTICIPATOR.ID = R$FACILITY.REC<FAC.PARTICIPATOR,PART.I>
+        LOCATE PARTICIPATOR.ID IN R.NEW(MD.DEA.PARTICIPANT)<1,1> SETTING PARTICIPANT.POS ELSE
+            PARTICIPANT.POS = ''
+        END
+        IF PARTICIPANT.POS OR OWN.POS THEN
+            IF NOT(PARTICIPANT.POS) AND OWN.POS THEN
+                PARTICIPATOR.ID = OWN.CUST
+                IF FAC.WITH.GT THEN
+                    PRIN.AMT = NEG(R.NEW(MD.DEA.NET.PRIN.AMOUNT))
+                END ELSE
+                    PRIN.AMT = NEG(R.NEW(MD.DEA.NET.PRIN.AMOUNT) - R.OLD(MD.DEA.NET.PRIN.AMOUNT))
+                END
+                OWN.POS = ''
+            END ELSE
+                PRIN.AMT = (R.NEW(MD.DEA.AMT.PARTICIPATE)<1,PARTICIPANT.POS> - R.OLD(MD.DEA.AMT.PARTICIPATE)<1,PARTICIPANT.POS>) * (-1)
+            END
+            SL.PART.BAL.ID = SL.FAC.BAL.ID:PARTICIPATOR.ID
+            GOSUB READ.PART.BALANCES ;*Read the SL.FACI.PART.BALANCES irrespective of PRIN.AMT.
+
+            IF PRIN.AMT THEN
+                TMP.AMT = PRIN.AMT
+                PART.EFF.DATE = R.NEW(MD.DEA.VALUE.DATE)
+                GOSUB UPDATE.FACI.PARTBAL
+            END
+            GOSUB UPDATE.PART.ID ;*To update the SL.FACI.PART.BALANCES id in the array.
+        END
+    NEXT PART.I
+
+* If any movement present
+    IF NO.OF.MVMT AND NO.OF.MVMT > 0 THEN
+        GOSUB UPDATE.PART.BAL.MVMT
+    END
+    RETURN
+
+*---------------------------------------------------------------------------------------------------------------------------------------------
+*===================
+UPDATE.FACI.PARTBAL:
+*===================
+    GOSUB DO.CONVERSION
+    SL.FAC.BAL.ID = R.NEW(MD.DEA.SL.REF.TRANCHE)[1,14]
+    SL.PART.BAL.ID = SL.FAC.BAL.ID:PARTICIPATOR.ID
+*****While updating the balance file for movements should existing  SL.FAC.PART.BAL which was already updated with the share amounts.
+    LOCATE SL.PART.BAL.ID IN PART.BAL.ID<1> SETTING PART.BAL.POS THEN
+        SL.FAC.PART.BAL = RAISE(FAC.PART.BAL<PART.BAL.POS>) ;*This is for the new contracts with movements.
+    END ELSE
+        GOSUB READ.PART.BALANCES     ;*Amending the existing contracts for movements.
+    END
+
+
+    LOCATE PART.EFF.DATE IN SL.FAC.PART.BAL<SFP.PART.AMT.EFF.DT,1> BY 'DR' SETTING FOUND.POS THEN
+        SL.FAC.PART.BAL<SFP.PART.AMT.MOVED,FOUND.POS> += PRIN.AMT
+        GOSUB UPDATE.OUTS.PART.BAL.AMOUNTS
+        SL.FAC.PART.BAL<SFP.PART.OUTS.AMT,FOUND.POS> = INIT.AMT
+        GOSUB TRANCHE.ID.CHECK
+        GOSUB UPDATE.OUTS.PART.BAL.TRAN.AMOUNTS
+        SL.FAC.PART.BAL<SFP.TR.OUTS.AMT,TRANCHE.POS,FOUND.POS> = INIT.AMT
+    END ELSE
+        INS PRIN.AMT BEFORE SL.FAC.PART.BAL<SFP.PART.AMT.MOVED,FOUND.POS>
+        INS PART.EFF.DATE BEFORE SL.FAC.PART.BAL<SFP.PART.AMT.EFF.DT,FOUND.POS>
+        GOSUB UPDATE.OUTS.PART.BAL.AMOUNTS
+        INS INIT.AMT BEFORE SL.FAC.PART.BAL<SFP.PART.OUTS.AMT,FOUND.POS>
+        GOSUB TRANCHE.ID.CHECK
+        GOSUB UPDATE.OUTS.PART.BAL.TRAN.AMOUNTS
+        INS INIT.AMT BEFORE SL.FAC.PART.BAL<SFP.TR.OUTS.AMT,TRANCHE.POS,FOUND.POS>
+    END
+
+    RETURN
+***************
+UPDATE.PART.ID:
+***************
+
+    SL.FAC.PART.BAL = LOWER(SL.FAC.PART.BAL)
+    PART.ID.MD = SL.PART.BAL.ID[15,LEN(SL.PART.BAL.ID)]
+    LOCATE PART.ID.MD IN R$FACILITY.REC<FAC.PARTICIPATOR,1> SETTING PART.POS1 THEN
+        LOCATE SL.PART.BAL.ID IN PART.BAL.ID<1> SETTING AL.PART ELSE
+            PART.BAL.ID<PART.POS1> = SL.PART.BAL.ID ;*Don't update the ID's which was already there.
+        END
+        FAC.PART.BAL<PART.POS1> = SL.FAC.PART.BAL ;*Overwrite the balance file with the correct positions in array.
+    END
+
+    RETURN
+********************************
+TRANCHE.ID.CHECK:
+********************************
+
+    TRANCHE.ID = R.NEW(MD.DEA.SL.REF.TRANCHE)[15,3]
+    LOCATE TRANCHE.ID IN SL.FAC.PART.BAL<SFP.TRANCHE.CODE,1> SETTING TRANCHE.POS THEN
+        LOCATE PART.EFF.DATE IN SL.FAC.PART.BAL<SFP.AMT.EFF.DATE,1,1> BY 'DR' SETTING FOUND.POS THEN
+            SL.FAC.PART.BAL<SFP.AMT.MOVED,TRANCHE.POS,FOUND.POS> +=PRIN.AMT
+        END ELSE
+            INS PRIN.AMT BEFORE SL.FAC.PART.BAL<SFP.AMT.MOVED,TRANCHE.POS,FOUND.POS>
+            INS PART.EFF.DATE BEFORE SL.FAC.PART.BAL<SFP.AMT.EFF.DATE,TRANCHE.POS,FOUND.POS>
+        END
+    END
+
+    RETURN
+*----------------------------------------------------------------------------------------------------------
+*=====================
+UPDATE.FACILITY.LOANS:
+*=====================
+* To update SL.FACILITY.LOANS file
+* Update SL.FACILITY.LOANS for both online and eod and if movement is present
+* for online contract then that is processed here
+    LOCATE ID.NEW IN SL.FACILITY.LOANS.REC<SLFL.LOAN.ID,1> SETTING LOAN.POS THEN
+        IF ON.PROCESS THEN
+            FILE.POSITION = LOAN.POS
+            GOSUB UPDATE.SL.FACILITY.LOANS.FILE
+        END
+    END ELSE
+        FILE.POSITION = -1
+        GOSUB UPDATE.SL.FACILITY.LOANS.FILE
+    END
+    RETURN
+*----------------------------------------------------------------------------------------------------------
+*=============================
+UPDATE.SL.FACILITY.LOANS.FILE:
+*=============================
+
+    SL.FACILITY.LOANS.REC<SLFL.LOAN.ID,FILE.POSITION> = ID.NEW
+    SL.FACILITY.LOANS.REC<SLFL.LOAN.AMOUNT,FILE.POSITION> = R.NEW(MD.DEA.PRINCIPAL.AMOUNT)
+    SL.FACILITY.LOANS.REC<SLFL.DEAL.CURRENCY,FILE.POSITION> = R.NEW(MD.DEA.CURRENCY)
+* To update own customer participation amount.
+    IF R.NEW(MD.DEA.NET.PRIN.AMOUNT) THEN
+        TMP.AMT = R.NEW(MD.DEA.NET.PRIN.AMOUNT)
+        GOSUB DO.CONVERSION
+        * Update FAC.OWN.AMOUNT w.r.to facility currency
+        SL.FACILITY.LOANS.REC<SLFL.FAC.OWN.AMOUNT,FILE.POSITION> = PRIN.AMT
+    END ELSE
+        SL.FACILITY.LOANS.REC<SLFL.FAC.OWN.AMOUNT,FILE.POSITION> = 0
+    END
+    TMP.AMT = R.NEW(MD.DEA.PRINCIPAL.AMOUNT)
+    GOSUB DO.CONVERSION
+    SL.FACILITY.LOANS.REC<SLFL.BASE.CCY.AMT,FILE.POSITION> = PRIN.AMT ;*Updating the BASE.CCY.AMT field.
+    SL.FACILITY.LOANS.REC<SLFL.MATURITY.DATE,FILE.POSITION> = R.NEW(MD.DEA.MATURITY.DATE)
+
+    RETURN
+*----------------------------------------------------------------------------------------------------------
+*================
+RECALC.COMMT.FEE:
+*================
+
+    C$FACILITY.ID = SL.FACI.BAL.ID
+    C$SL.FAC.BAL.IDS = SL.FACI.BAL.ID
+    SAVE.R$FACILITY.REC = R$FACILITY.REC          ;* BG_100003576 +
+    FAC.PART.COUNT = DCOUNT(R$FACILITY.REC<FAC.PARTICIPATOR>,VM)
+    FOR FAC.PART.CNT = 1 TO FAC.PART.COUNT
+        FAC.PARTICIPANT = R$FACILITY.REC<FAC.PARTICIPATOR,FAC.PART.CNT>
+        LOCATE FAC.PARTICIPANT IN R.NEW(MD.DEA.PARTICIPANT)<1,1> SETTING PART.POS ELSE
+            PART.POS = ''
+        END
+        IF NOT(PART.POS) THEN
+            IF FAC.PARTICIPANT NE OWN.CUST THEN
+                DEL R$FACILITY.REC<FAC.PARTICIPATOR,FAC.PART.CNT>
+                FAC.PART.CNT -= 1
+                FAC.PART.COUNT -= 1
+            END
+        END
+    NEXT FAC.PART.CNT         ;* BG_100003576 -
+    R$FACILITY = R$FACILITY.REC
+    C$SL.PART.BAL.IDS = PART.BAL.ID
+    R$SL.PART.BAL = FAC.PART.BAL
+    CALL SL.INT.CALC('FACILITY',CALC.DATES,INT.AMT)
+    R$FACILITY.REC = SAVE.R$FACILITY.REC          ;* BG_100003576
+    RETURN
+*-----------------------------------------------------
+*===========
+WRITE.FILES:
+*===========
+
+    IF R$SL.FAC.BAL THEN
+        CALL F.WRITE('F.SL.FACI.BALANCES',SL.FACI.BAL.ID,R$SL.FAC.BAL)
+    END
+    NO.OF.PARTS = DCOUNT(C$SL.PART.BAL.IDS,FM)
+    FOR I = 1 TO NO.OF.PARTS
+        SL.PART.BAL = RAISE(R$SL.PART.BAL<I>)
+        CALL F.WRITE('F.SL.FACI.PART.BALANCES',C$SL.PART.BAL.IDS<I>,SL.PART.BAL)
+    NEXT I
+
+
+*// Update recalculated commt fee amt in facility
+    FEE.AMT = INT.AMT<1,1>
+    IF FEE.AMT THEN
+        R$FACILITY.REC<FAC.TOT.FEE.AMT> = FEE.AMT
+        CALL F.WRITE('F.FACILITY',R.NEW(MD.DEA.SL.REF.TRANCHE)[1,14],R$FACILITY.REC)
+    END
+
+    IF SL.FACILITY.LOANS.REC THEN
+        CALL F.WRITE(FN.SL.FACILITY.LOANS,SL.FACI.BAL.ID,SL.FACILITY.LOANS.REC)
+    END
+
+    RETURN
+*-----------------------------------------------------
+*============================
+UPDATE.OUTS.PART.BAL.AMOUNTS:
+*============================
+
+    INIT.AMT = SL.FAC.PART.BAL<SFP.PART.OUTS.AMT,1> + PRIN.AMT
+    CALL EB.ROUND.AMOUNT(R.NEW(MD.DEA.CURRENCY),INIT.AMT,"1","")
+
+    RETURN
+*-----------------------------------------------------
+*=================================
+UPDATE.OUTS.PART.BAL.TRAN.AMOUNTS:
+*=================================
+
+    INIT.AMT = SL.FAC.PART.BAL<SFP.TR.OUTS.AMT,TRANCHE.POS,1> + PRIN.AMT
+    CALL EB.ROUND.AMOUNT(R.NEW(MD.DEA.CURRENCY),INIT.AMT,"1","")
+
+    RETURN
+*-----------------------------------------------------
+*==================
+READ.PART.BALANCES:
+*==================
+
+    F.SL.FACI.PART.BALANCES = ''
+    CALL F.READ('F.SL.FACI.PART.BALANCES',SL.PART.BAL.ID,SL.FAC.PART.BAL,F.SL.FACI.PART.BALANCES,ERR)
+
+    RETURN
+*-----------------------------------------------------
+*============
+REV.FACI.BAL:
+*============
+    TMP.AMT = NEG(R.NEW(MD.DEA.PRINCIPAL.AMOUNT))
+    GOSUB DO.CONVERSION
+    EFF.DATE = R.NEW(MD.DEA.VALUE.DATE)
+
+    LOCATE EFF.DATE IN R$SL.FAC.BAL<SFB.AMT.EFF.DATE,1> BY "DR" SETTING EFF.DATE.POS THEN
+        TEMP.AMOUNT = R$SL.FAC.BAL<SFB.SL.AMT.MOVED, EFF.DATE.POS>
+        IF TEMP.AMOUNT EQ PRIN.AMT THEN
+            *DON'T delete the outstanding amount while reversing the MD.
+            DEL R$SL.FAC.BAL<SFB.SL.AMT.MOVED, EFF.DATE.POS>
+        END ELSE
+            R$SL.FAC.BAL<SFB.SL.AMT.MOVED, EFF.DATE.POS> -= PRIN.AMT
+        END
+    END
+    SAVE.PRIN.AMT = PRIN.AMT
+    PRIN.AMT = ABS(PRIN.AMT)
+    GOSUB UPDATE.OUTS.FAC.BAL.AMOUNTS
+    PRIN.AMT = SAVE.PRIN.AMT
+    R$SL.FAC.BAL<SFB.SL.OUTS.AMT,EFF.DATE.POS> = INIT.AMT
+    TRANCHE.ID = R.NEW(MD.DEA.SL.REF.TRANCHE)[15,3]
+    LOCATE TRANCHE.ID IN R$SL.FAC.BAL<SFB.TRANCHE.CODE,1> SETTING TRANCHE.POS THEN
+        LOCATE EFF.DATE IN R$SL.FAC.BAL<SFB.TR.AMT.MV.DT, TRANCHE.POS, 1> BY "DR" SETTING EFF.DATE.POS THEN
+            TEMP.AMOUNT = R$SL.FAC.BAL<SFB.TR.AMT.MOVED, TRANCHE.POS, EFF.DATE.POS>
+            IF TEMP.AMOUNT EQ PRIN.AMT THEN
+                DEL R$SL.FAC.BAL<SFB.TR.AMT.MOVED, TRANCHE.POS, EFF.DATE.POS>
+            END ELSE
+                R$SL.FAC.BAL<SFB.TR.AMT.MOVED, TRANCHE.POS, EFF.DATE.POS> -= PRIN.AMT
+            END
+        END
+    END
+    SAVE.PRIN.AMT = PRIN.AMT
+    PRIN.AMT = ABS(PRIN.AMT)
+    GOSUB UPDATE.OUTS.FAC.BAL.TRAN.AMOUNTS
+    PRIN.AMT = SAVE.PRIN.AMT
+    R$SL.FAC.BAL<SFB.TR.OUTS.AMT,TRANCHE.POS,EFF.DATE.POS> = INIT.AMT
+*
+    RETURN
+*-----------------------------------------------------
+*===========================
+UPDATE.OUTS.FAC.BAL.AMOUNTS:
+*===========================
+*** INIT amount of faci balances holds the actual facility amount but OUTS amount
+*** of faci balances contains the amount of facility after considering
+*** the movements.
+    INIT.AMT = R$SL.FAC.BAL<SFB.SL.OUTS.AMT,1> + PRIN.AMT
+    CALL EB.ROUND.AMOUNT(R.NEW(MD.DEA.CURRENCY),INIT.AMT,"1","")
+
+    RETURN
+*-----------------------------------------------------
+*================================
+UPDATE.OUTS.FAC.BAL.TRAN.AMOUNTS:
+*=================================
+
+    INIT.AMT = R$SL.FAC.BAL<SFB.TR.OUTS.AMT,TRANCHE.POS,1> + PRIN.AMT
+    CALL EB.ROUND.AMOUNT(R.NEW(MD.DEA.CURRENCY),INIT.AMT,"1","")
+
+    RETURN
+*-----------------------------------------------------
+*================
+REV.FACI.PARTBAL:
+*================
+
+    SL.FAC.BAL.ID = R.NEW(MD.DEA.SL.REF.TRANCHE)[1,14]
+    PARTICIPANTS = R$FACILITY.REC<FAC.PARTICIPATOR>
+    LOCATE OWN.CUST IN PARTICIPANTS<1,1> SETTING OWN.POS ELSE
+        OWN.POS = ''
+    END
+    NO.OF.PART = DCOUNT(R$FACILITY.REC<FAC.PARTICIPATOR>,VM)
+    FOR PART.I = 1 TO NO.OF.PART
+        PARTICIPATOR.ID = R$FACILITY.REC<FAC.PARTICIPATOR,PART.I>
+        LOCATE PARTICIPATOR.ID IN R.NEW(MD.DEA.PARTICIPANT)<1,1> SETTING PARTICIPANT.POS ELSE
+            PARTICIPANT.POS = ''
+        END
+        IF PARTICIPANT.POS OR OWN.POS THEN
+            IF NOT(PARTICIPANT.POS) AND OWN.POS THEN
+                PARTICIPATOR.ID = OWN.CUST
+                PRIN.AMT = NEG(R.NEW(MD.DEA.NET.PRIN.AMOUNT))
+                OWN.POS = ''
+            END ELSE
+                PRIN.AMT = R.NEW(MD.DEA.AMT.PARTICIPATE)<1,PARTICIPANT.POS> * (-1)
+            END
+            TMP.AMT = PRIN.AMT
+            GOSUB DO.CONVERSION
+
+            SL.PART.BAL.ID = SL.FAC.BAL.ID:PARTICIPATOR.ID
+            GOSUB READ.PART.BALANCES
+            *
+
+            PART.EFF.DATE = R.NEW(MD.DEA.VALUE.DATE)
+            LOCATE PART.EFF.DATE IN SL.FAC.PART.BAL<SFP.PART.AMT.EFF.DT,1> BY 'DR' SETTING FOUND.POS THEN
+                TEMP.AMOUNT = SL.FAC.PART.BAL<SFP.PART.AMT.MOVED,FOUND.POS>
+                GOSUB TEMP.AMOUNT.CHECK
+            END
+            *
+            SAVE.PRIN.AMT = PRIN.AMT
+            PRIN.AMT = ABS(PRIN.AMT)
+            GOSUB UPDATE.OUTS.PART.BAL.AMOUNTS
+            PRIN.AMT = SAVE.PRIN.AMT
+            SL.FAC.PART.BAL<SFP.PART.OUTS.AMT,FOUND.POS> = INIT.AMT
+            TRANCHE.ID = R.NEW(MD.DEA.SL.REF.TRANCHE)[15,3]
+            LOCATE TRANCHE.ID IN SL.FAC.PART.BAL<SFP.TRANCHE.CODE,1> SETTING TRANCHE.POS THEN
+                GOSUB PART.EFF.DATE.CHECK
+            END
+        END
+    NEXT PART.I
+    RETURN
+
+*************************
+PART.EFF.DATE.CHECK:
+*************************
+
+    LOCATE PART.EFF.DATE IN SL.FAC.PART.BAL<SFP.AMT.EFF.DATE,TRANCHE.POS,1> BY 'DR' SETTING FOUND.POS THEN
+        TEMP.AMOUNT = SL.FAC.PART.BAL<SFP.AMT.MOVED,TRANCHE.POS,FOUND.POS>
+        IF TEMP.AMOUNT EQ PRIN.AMT THEN
+            DEL SL.FAC.PART.BAL<SFP.AMT.MOVED,TRANCHE.POS,FOUND.POS>
+        END ELSE
+            SL.FAC.PART.BAL<SFP.AMT.MOVED,TRANCHE.POS,FOUND.POS> -= PRIN.AMT
+        END
+        SAVE.PRIN.AMT = PRIN.AMT
+        PRIN.AMT = ABS(PRIN.AMT)
+        GOSUB UPDATE.OUTS.PART.BAL.TRAN.AMOUNTS
+        PRIN.AMT = SAVE.PRIN.AMT
+        SL.FAC.PART.BAL<SFP.TR.OUTS.AMT,TRANCHE.POS,FOUND.POS> = INIT.AMT
+        PART.BAL.ID<-1> = SL.PART.BAL.ID
+        SL.FAC.PART.BAL = LOWER(SL.FAC.PART.BAL)
+        FAC.PART.BAL<-1> = SL.FAC.PART.BAL
+
+    END
+
+    RETURN
+**********************
+TEMP.AMOUNT.CHECK:
+**********************
+
+    IF TEMP.AMOUNT EQ PRIN.AMT THEN
+        DEL SL.FAC.PART.BAL<SFP.PART.AMT.MOVED,FOUND.POS>
+    END ELSE
+        SL.FAC.PART.BAL<SFP.PART.AMT.MOVED,FOUND.POS> -= PRIN.AMT
+    END
+
+    RETURN
+
+*----------------------------------------------------------------------------------------------------------
+*==================
+REV.FACILITY.LOANS:
+*===================
+
+    LOCATE ID.NEW IN SL.FACILITY.LOANS.REC<SLFL.LOAN.ID,1> SETTING LOAN.POS THEN
+        DEL SL.FACILITY.LOANS.REC<SLFL.LOAN.ID,LOAN.POS>
+        DEL SL.FACILITY.LOANS.REC<SLFL.LOAN.AMOUNT,LOAN.POS>
+        DEL SL.FACILITY.LOANS.REC<SLFL.DEAL.CURRENCY,LOAN.POS>
+        DEL SL.FACILITY.LOANS.REC<SLFL.FAC.OWN.AMOUNT,LOAN.POS>
+        DEL SL.FACILITY.LOANS.REC<SLFL.BASE.CCY.AMT,LOAN.POS>
+        DEL SL.FACILITY.LOANS.REC<SLFL.MATURITY.DATE,LOAN.POS>
+    END
+
+    RETURN
+*----------------------------------------------------------------------------------------------------------
+*=============
+DO.CONVERSION:
+*==============
+
+    IF R.NEW(MD.DEA.CURRENCY) # R$FACILITY.REC<FAC.SL.CURRENCY> THEN
+        CCY.MKT = R.NEW(MD.DEA.CCY.MARKET)
+        SL.CCY = R$FACILITY.REC<FAC.SL.CURRENCY>
+        MD.CCY = R.NEW(MD.DEA.CURRENCY)
+        TMP.AMT2 = ""
+        IF R.NEW(MD.DEA.BASE.CCY.CONV) THEN
+            XRATE = R.NEW(MD.DEA.BASE.CCY.CONV)
+        END ELSE
+            XRATE = ""
+        END
+        CALL EXCHRATE(CCY.MKT,MD.CCY,TMP.AMT,SL.CCY,TMP.AMT2,"",XRATE,"","",RET)
+        PRIN.AMT = TMP.AMT2
+    END ELSE
+        PRIN.AMT = TMP.AMT
+    END
+    RETURN
+*-----------------------------------------------------
+*==========
+INITIALISE:
+*==========
+
+    R$SL.FAC.BAL = ''
+    CALC.DATES = ''
+    INT.AMT = ''
+    PART.BAL.ID = ''
+    FAC.PART.BAL = ''
+    SL.FACI.PART.BAL = ''
+    F.SL.FACI.BALANCES = ''
+    SL.FACI.BAL.ID = R.NEW(MD.DEA.SL.REF.TRANCHE)[1,14]
+    R$SL.FAC.PARTBAL = ''
+    F.SL.FACI.PART.BALANCES = ''
+    CALL F.READ('F.SL.FACI.BALANCES',SL.FACI.BAL.ID,R$SL.FAC.BAL,F.SL.FACI.BALANCES,ERR)
+*
+    OWN.CUST = ''
+* Reading SL.PARAMETER using EB.READ.PARAMETER has been removed and done in MD.DEAL
+    OWN.CUST = SL.PARAMETER.REC<SL.PARAM.OWN.CUST.REF>
+
+* To update SL.FACILITY.LOANS file
+
+
+    FN.SL.FACILITY.LOANS = "F.SL.FACILITY.LOANS"
+    FV.SL.FACILITY.LOANS = ""
+    CALL OPF(FN.SL.FACILITY.LOANS,FV.SL.FACILITY.LOANS)
+
+    SL.FACILITY.LOANS.REC = ''
+    SL.FAC.LOANS.ERR = ''
+    CALL F.READ(FN.SL.FACILITY.LOANS, SL.FACI.BAL.ID, SL.FACILITY.LOANS.REC, FV.SL.FACILITY.LOANS,SL.FAC.LOANS.ERR)
+
+    LOAN.POS = ''
+    FILE.POSITION = ''
+
+    NO.OF.MVMT =''
+    NEW.CONTRACT = ''
+    IF NOT(ID.OLD) THEN
+        NEW.CONTRACT = 1
+    END
+    ON.PROCESS = ''
+    IF R.NEW(MD.DEA.EVENTS.PROCESSING) EQ 'ONLINE' THEN
+        ON.PROCESS = 1
+    END
+    FAC.WITH.GT = 0
+    IF R.NEW(MD.DEA.SL.REF.TRANCHE) AND NOT(R.OLD(MD.DEA.SL.REF.TRANCHE)) AND ID.OLD THEN
+        FAC.WITH.GT = 1
+    END
+
+    RETURN
+
+*-----------------------------------------------------
+    END
+

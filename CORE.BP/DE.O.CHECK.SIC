@@ -1,0 +1,332 @@
+* Version 8 15/05/01  GLOBUS Release No. G12.0.00 29/06/01
+*-----------------------------------------------------------------------------
+* <Rating>1585</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE DE.O.CHECK.SIC(MAT R.PARM,SEND.TO.SIC)
+*
+** INWARD SEND.TO.SIC = 0
+**        MAT R.PARM = DE.PARM record
+**
+** 08/04/92 - GB9200215
+**            Merge Hypo PIFS HY9200608 and HY9100420. Set the
+**            TO.ADDRESS correctly on resubmission of a SIC
+**            message.
+*
+** 26/07/93 - GB9301234
+**            Pass R.PARM to DE.O.DISPOSITION.CONTROL
+*
+*  30/03/01 - GB0100933
+*             For Multiple Delivery Recepients - Check for MDR Customer
+*             in COPY.NO.
+*
+* 11/08/05 - EN_10002614
+*            FORMATTING SERVICE - PART 2 - FORMAT MSG VIA SERVICE AND SEND TO INTERFACE
+*
+* 23/03/07 - CI_10047995
+*            While processing SIC messages like 1200, system doesn.t checks the DE.DISP.CONTROL.
+*            Calling the routine DE.DISP.CONTROL has been moved before checking for APPLICATION.CARRIER.
+*
+* 07/07/09 - CI_10064368
+*            Update DE.O.HEADER while resubmitting SIC messages.
+*
+* 14/04/10 - Task 40454
+*            Changed READ to F.READ
+*
+* 15/09/10 - 42147: Amend Infrastructure routines to use the Customer Service API's
+*
+**************************************************************
+*
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_DEOCOM
+    $INSERT I_SICCOM
+    $INSERT I_F.DE.HEADER
+    $INSERT I_F.FT.LOCAL.CLEARING
+    $INSERT I_F.FT.BC.PARAMETER
+    $INSERT I_F.DE.PARM
+    $INSERT I_F.COMPANY
+    $INSERT I_F.DE.MESSAGE
+    $INSERT I_DE.HANDOFF.COMMON
+    $INSERT I_DE.DETERMINE.CARRIER.COMMON
+    $INSERT I_CustomerService_AddressIDDetails
+    $INSERT I_CustomerService_OtherCarrierDetails   
+*
+    COMMON /DELC/DELC$CLEARING(FT.LC.AUDIT.DATE.TIME),
+    DELC$PARAMS(FT.BC.AUDIT.DATE.TIME),
+    DELC$READ.CLEARING
+    DIM R.PARM(DE.HDR.DIM + 9)
+
+    deliveryAddress = ''
+*
+** Set up names of positions in SIC$DIVERSION.FLDS
+*
+    EQUATE NO.DIVERT TO 6,
+    INTERMED TO 1,
+    ACCT.WITH TO 2,
+    BEN.CUST TO 3,
+    SORT.CODE TO 7
+*
+* This routine will check whether a particular message should be sent to
+* SIC, the swiss bank clearing system.
+*
+    IF V$DEBUG THEN
+       PRINT "DE.O.CHECK.SIC"
+    END
+*
+    IF SIC$FILES.OPEN NE 1 THEN         ;* We need to open the files for SIC
+        F.DE.FORMAT.SIC = ""
+        CALL OPF("F.DE.FORMAT.SIC",F.DE.FORMAT.SIC)
+        SIC$FILES.OPEN = 1    ;* Don't open each time
+*
+        SIC$DIVERSION.FLDS = ""
+        YI = 1
+        LOOP
+            YMSG = DELC$PARAMS(FT.BC.DIVERTED.MSG)<1,YI>
+        UNTIL YMSG = ""
+            FOR YY = FT.BC.INTERMED.FD TO FT.BC.NO.DIVERT.FD
+                YDL = YY - FT.BC.DIVERTED.MSG     ;* Diversion location
+                YNAMES = DELC$PARAMS(YY)<1,YI>    ;* Diversion names
+                GOSUB SET.UP.DIVERSION.DETS
+            NEXT YY
+            YI += 1
+        REPEAT
+    END
+*
+** The rules for diverting to SIC are:
+** a)currency of message = CHF
+** b)Account number is the SIC.NOSTRO for BC types
+** c) None of the fields defined in NO.DIVERT.FD are present.
+** d) The SIC MESSAGE will be sent to the ACCT.WITH.BANK if present
+** or to the beneficiary bank.
+*
+    SENT.TO.SIC.CUST = ""
+    IF R.HEAD(DE.HDR.MESSAGE.TYPE) LT 1200 OR R.HEAD(DE.HDR.MESSAGE.TYPE) GE 1300 THEN    ;* local clearing types
+        IF R.HEAD(DE.HDR.CURRENCY) = "CHF" THEN
+*
+**Check if diversion type. If so check no diversion fields
+*
+            DONT.DIVERT = ""  ;* Set if no divert present
+            LOCATE R.HEAD(DE.HDR.MESSAGE.TYPE) IN SIC$DIVERSION.TYPE<1> SETTING YPOS THEN
+*
+** Check the account/customer number
+*
+                LOCATE R.HEAD(DE.HDR.CUSTOMER.NO) IN DELC$CLEARING(FT.LC.LOCAL.CUST.NO)<1,1> SETTING YACC.POS ELSE
+                    YACC.POS = 0
+                END
+*
+                IF YACC.POS THEN        ;* Send to SIC
+                    SENT.TO.SIC.CUST = 1          ;* SIC cust
+                    GOSUB CHECK.NO.DIVERT.FLDS
+                    IF NOT(DONT.DIVERT) THEN
+                        SEND.TO.SIC = 1
+                    END
+                END
+*
+            END
+        END
+    END ELSE
+        SEND.TO.SIC = 1
+    END
+*
+    IF SEND.TO.SIC THEN
+*
+        IF V$DEBUG THEN PRINT "DIVERTED TO SIC"
+*
+* Send the message to SIC. We will need to update the header details and
+* generate the messages for the SIC queues. These messages are based on
+* the SWIFT message and will be hard coded.
+*
+        YNO.ADD = COUNT(R.HEAD(DE.HDR.CARRIER.ADDRESS.NO),VM) + (R.HEAD(DE.HDR.CARRIER.ADDRESS.NO) NE "")
+        AV = YNO.ADD          ;* Add the new set of details
+        BEGIN CASE
+        CASE YNO.ADD = 0      ;* First time through for message
+            AV = 1
+        CASE R.HEAD(DE.HDR.MSG.DISP)<1,YNO.ADD-1> = "RESUBMIT"
+            R.HEAD(DE.HDR.MSG.DISP)<1,YNO.ADD-1> = "RESUBMITTED"      ;* Resubmitted
+        CASE R.HEAD(DE.HDR.MSG.DISP)<1,YNO.ADD> = "RESUBMIT"          ;*During Resubmission
+            R.HEAD(DE.HDR.MSG.DISP)<1,YNO.ADD> = ''         ;*Clear the field contents and process the current multi-value
+        CASE 1
+        END CASE
+*
+        R.HEAD(DE.HDR.CARRIER.ADDRESS.NO)<1,AV> = "SIC"     ;* Set up the carrier and dets
+        IF R.HEAD(DE.HDR.MESSAGE.TYPE) LT 1200 OR R.HEAD(DE.HDR.MESSAGE.TYPE) GT 1300 THEN
+*
+** Obtain the address to send the message
+** The message should be sent to the ACCT.WITH.BANK if present, otherwise
+** it should go directly to the BEN.BANK. The BC CODE is held in
+** DE.ADDRESS with the kay company.C-cu.SIC.1. If this is missing the
+** message will go on the repair queue. The BC CODE will be put in the
+** OVR.DEL.ADDRESS so that it can be rekeyed if necessary directly into
+** the header.
+** The message may have already been processed but gone on the repair
+** queue so the DEL.OVR.ADD will be present. Since this could have
+** been amended, if there is a non numeric to customer, take the ovr address
+** as the new address.
+*
+            IF SENT.TO.SIC.CUST THEN    ;* Cust is SIC NOSTRO
+                YTO.CUST = ""
+                YFD = SIC$DIVERSION.FLDS<YPOS,INTERMED>
+                YTO.CUST = R.DETAIL<YFD>
+                IF NOT(YTO.CUST) THEN
+                    YFD = SIC$DIVERSION.FLDS<YPOS,ACCT.WITH>
+                    YTO.CUST = R.DETAIL<YFD>
+                    IF NOT(YTO.CUST) THEN         ;* Try the beneficiary
+                        YFD = SIC$DIVERSION.FLDS<YPOS,BEN.CUST>
+                        YTO.CUST = R.DETAIL<YFD>
+                    END
+                END
+*
+                IF YTO.CUST THEN        ;* Read the address
+                    IF NUM(YTO.CUST) THEN
+                        keyDetails = ''
+                        keyDetails<AddressIDDetails.customerKey> = YTO.CUST
+                        keyDetails<AddressIDDetails.preferredLang> = LNGG
+                        keyDetails<AddressIDDetails.companyCode> = R.HEAD(DE.HDR.CUS.COMPANY)
+                        keyDetails<AddressIDDetails.addressNumber> = 1
+                        carrier = 'SIC' 
+                        address = ''
+                        CALL CustomerService.getOtherAddress(keyDetails, carrier, address) 
+                        IF NOT(ETEXT) THEN
+                           deliveryAddress = address<OtherCarrierDetails.deliveryAddress>
+                            R.HEAD(DE.HDR.OVR.DEL.ADD) = deliveryAddress
+                            R.HEAD(DE.HDR.TO.ADDRESS)<1,AV> = deliveryAddress
+                        END ELSE
+                            R.HEAD(DE.HDR.MSG.ERROR.CODE)<1,AV> = "ERROR - No SIC address for cust ":YTO.CUST
+                            GOSUB WRITE.REPAIR
+                        END
+                    END ELSE  ;* Address will need manual entry
+                        IF R.HEAD(DE.HDR.OVR.DEL.ADD) MATCHES "6N" THEN         ;* Bc code rekeyed
+                            R.HEAD(DE.HDR.TO.ADDRESS)<1,AV> = R.HEAD(DE.HDR.OVR.DEL.ADD)
+                        END ELSE
+                            R.HEAD(DE.HDR.MSG.ERROR.CODE)<1,AV> = "ERROR - Non numeric customer for SIC payment"
+                            R.HEAD(DE.HDR.OVR.DEL.ADD) = YTO.CUST     ;* Can be rekeyed
+                            GOSUB WRITE.REPAIR
+                        END
+                    END
+                END ELSE      ;* No customer at all
+                    R.HEAD(DE.HDR.MSG.ERROR.CODE)<1,AV> = "ERROR - Cannot obtain customer for SIC payment"
+                    GOSUB WRITE.REPAIR  ;* Pretty stuffed really
+                END
+*
+            END ELSE          ;* Address record already read
+                R.HEAD(DE.HDR.OVR.DEL.ADD) = deliveryAddress
+                R.HEAD(DE.HDR.TO.ADDRESS)<1,AV> = deliveryAddress
+            END
+*
+        END ELSE    ;* Take BC CODE from Txn
+            R.HEAD(DE.HDR.TO.ADDRESS)<1,AV> = R.HEAD(DE.HDR.OVR.DEL.ADD)
+        END
+
+        IF FIELD(R.HEAD(DE.HDR.COPY.NO)<1,AV>,'-',2) THEN
+            R.HEAD(DE.HDR.COPY.NO)<1,AV> = "1":'-':FIELD(R.HEAD(DE.HDR.COPY.NO)<1,AV>,'-',2)
+        END ELSE
+            R.HEAD(DE.HDR.COPY.NO)<1,AV> = "1"
+        END
+
+        R.HEAD(DE.HDR.FRAME.NO)<1,AV> = "1"
+        R.HEAD(DE.HDR.FORMAT)<1,AV> = "1"
+        R.HEAD(DE.HDR.TRANSLATION)<1,AV> = T.LANGUAGE<R.COMPANY(EB.COM.LANGUAGE.CODE)>
+        R.HEAD(DE.HDR.MSG.PRIORITY)<1,AV> = "P"
+        R.HEAD(DE.HDR.FORM.TYPE)<1,AV> = "SIC"
+*
+        IF R.HEAD(DE.HDR.MSG.ERROR.CODE)<1,AV> = '' THEN    ;* CI_10047995 - S
+*
+* Check the parameter file to see whether disposition control is active
+*
+            IF R.PARM(DE.PAR.DISP.CONTROL) = "Y" THEN
+                CALL DE.O.DISPOSITION.CONTROL(MAT R.PARM)
+            END
+        END         ;* CI_10047995 - E
+
+        IF APPLICATION.CARRIER THEN     ;* If APPLICATION.CARRIER is set
+            IF R.HEAD(DE.HDR.MSG.ERROR.CODE)<1,AV> THEN
+                R.HEAD(DE.HDR.MSG.DISP)<1,AV> = "REPAIR"
+            END
+        END ELSE    ;* EN_10002614 - e
+
+            IF R.HEAD(DE.HDR.MSG.ERROR.CODE)<1,AV> = '' THEN
+                IF R.HEAD(DE.HDR.MSG.DISP)<1,AV> <> 'DELETED' THEN CALL DE.O.FORMAT.MESSAGE
+            END ELSE
+                R.HEAD(DE.HDR.MSG.DISP)<1,AV> = "REPAIR"
+            END
+*
+            R.HEAD(DE.HDR.DISPOSITION) = "FORMATTED"
+        END         ;* EN_10002614 - s/e
+
+        SEND.TO.SIC = 1
+        CALL F.MATWRITE('F.DE.O.HEADER', R.KEY, MAT R.HEAD, HEADER.SIZE)        ;*Update DE.O.HEADER details - especially required during resubmission of SIC messages.
+    END
+*
+PGM.EXIT:
+    RETURN
+*
+*------------------------------------------------------------------------
+SET.UP.DIVERSION.DETS:
+*=====================
+** Build up the list of ACCT with and No divert fields in
+** SIC$DIVERSION.TYPE<x> - message type eq 100, 200
+** SIC$DIVERSION.FLDS<x,1,y> - INTERMED fields
+** SIC$DIVERSION.FLDS<x,2,y> - ACCT.WITH fields
+** SIC$DIVERSION.FLDS<X,3,Y> - Ben customer / Bank field
+** SIC$DIVERSION.FLDS<X,4,Y> - Charge details
+** SIC$DIVERSION.FLDS<X,5,Y> - Bank to Bank inFO
+** SIC$DIVERSION.FLDS<x,6,y> - No diversion fields
+*
+    SIC$DIVERSION.TYPE<YI> = YMSG
+    READ.ERR = ''
+
+    IF APPLICATION.CARRIER = '1' THEN   ;* EN_10002614 -s
+* CACHE.READ De.Message record
+        YR.MESS = ''
+        CALL CACHE.READ ('F.DE.MESSAGE', YMSG, YR.MESS, READ.ERR)
+    END ELSE        ;* EN_10002614 -e
+        YR.MESS = ""
+        F.DE.MESSAGE = ""
+        CALL OPF('F.DE.MESSAGE', F.DE.MESSAGE)
+        CALL F.READ('F.DE.MESSAGE', YMSG, YR.MESS, F.DE.MESSAGE, READ.ERR)  
+    END   ;* EN_10002614 -s/e
+
+    LOOP REMOVE YFD FROM YNAMES SETTING XX UNTIL YFD = ""
+        LOCATE YFD IN YR.MESS<DE.MSG.FIELD.NAME,1> SETTING YX THEN
+            SIC$DIVERSION.FLDS<YI,YDL,-1> = YX    ;* Store position
+        END ELSE NULL
+    REPEAT
+*
+    RETURN
+*
+*-------------------------------------------------------------------------
+WRITE.REPAIR:
+*
+* Write key of record in error to the repair file
+*
+    R.REPAIR = R.KEY:".":AV
+    CALL DE.UPDATE.O.REPAIR(R.REPAIR,'')
+    RETURN
+*
+*-------------------------------------------------------------------------
+CHECK.NO.DIVERT.FLDS:
+*===================
+*
+    IF APPLICATION.CARRIER = '1' THEN   ;* EN_10002614 -s
+        R.DETAIL = DETAIL
+    END ELSE        ;* EN_10002614 -e
+        R.DETAIL = ""
+        F.DE.O.MSG = ""
+        CALL OPF("F.DE.O.MSG", F.DE.O.MSG)
+      
+        CALL F.READ("F.DE.O.MSG", R.KEY, R.DETAIL, F.DE.O.MSG, '')
+   
+    END   ;* EN_10002614 -s/e
+
+    IF SIC$DIVERSION.FLDS<YPOS,NO.DIVERT> THEN
+        YFD = SIC$DIVERSION.FLDS<YPOS,NO.DIVERT>
+        LOOP REMOVE YF FROM YFD SETTING XX UNTIL YF = ""
+            IF R.DETAIL<YF> THEN
+                DONT.DIVERT = 1 ; YFD = ""
+            END
+        REPEAT
+    END
+*
+    RETURN
+*
+END

@@ -1,0 +1,329 @@
+*=================================================
+*-----------------------------------------------------------------------------
+* <Rating>-163</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE PD.PROCESS.PROVISION(CONTRACT.ID)
+*=================================================
+* This batch routine does Provision processing for
+* all PD contracts. Process flow:
+* o Check if the contract requires provision
+* o If yes, get the prov perc and calculate prov amount
+* o Raise provision accounting entries
+* o Update the balances files and the Underlying contract
+*=====================================================
+* 17/05/04    - EN_10002267
+*               New routine-Enhancement for Provisioning
+*
+* 29/06/04    - BG_100006721
+*               Bug Fix for EN_10002267. Do not update the status
+*               in PD to NAB if the STATUS is already NAB.
+*               Reset C$ACCOUNTING.ENTRIES variable to prevent appendage.
+*
+* 09/07/04    - BG_100006901
+*               Provision enhancement- Automatic Write-off.
+*               New Exception log for Provisioning.
+*
+* 22/08/05    - CI_10033713
+*               When PD moves to NAB due to INCOME.RECOG set to NO,
+*               update the PD.BALANCES as well.
+*
+* 19/02/07    - CI_10047266/CI_10047264
+*               Underlying contract NAB.START.DATE is not updated during
+*               provisioning. Updation logic is now incorported during
+*               PD creation stage itself.
+*
+* 29/04/08 - BG_100018287
+*            Entries for Provision amount are not generated when PD is
+*            created with 'NAB' status and Provision method to Manual
+*
+* 21/11/08 - CI_10059052
+*            System does not update the relevant Asset Class in LD/MG/PD
+*            contracts, when the provision percentage is zero.
+*
+* 29/12/09 - CI_10068475
+*            AUTH.AND.HIST.WRITE should be called instead of F.MATWRITE
+*            as contract record will get overwritten if any change happened
+*
+*14/02/11 - CI_10072629
+*           When PD goes to CUR the ASSET class does not change back to better class.
+*
+*=======================================================
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.PD.PAYMENT.DUE
+    $INSERT I_F.LD.LOANS.AND.DEPOSITS
+    $INSERT I_F.MG.MORTGAGE
+    $INSERT I_F.DATES
+    $INSERT I_F.PD.PROV.EXCEPTION.LOG
+    $INSERT I_PROVISION.COMMON
+    $INSERT I_PD.COMMON
+    $INSERT I_PD.EOD.CONTRACT.COMMON
+
+*=================================================
+
+    GOSUB INITIALISE
+    GOSUB READ.CONTRACT
+    GOSUB CHECK.FOR.PROVISION
+    GOSUB GET.PROVISION.DETAILS
+
+    IF DO.PROVISION THEN
+        GOSUB CHECK.STATUS    ;* CI_10059052/E
+        GOSUB PROCESS.PROVISION
+    END
+
+    IF UPDATE.CONTRACT.DETAILS THEN     ;* CI_10059052-S
+        GOSUB UPDATE.CONTRACT
+    END   ;* CI_10059052-E
+
+    RETURN
+*=================================================
+INITIALISE:
+*==========
+
+    CALL LN.LOAD.PROV.COMMON('INIT')
+    F.PD.PAYMENT.DUE = ''
+    UPDATE.CONTRACT.DETAILS = ''        ;* new variable used as a flag to call LN.UPDATE.CONTRACT
+    IO.ERR = ''
+    ID.NEW = CONTRACT.ID
+    V = PD.AUDIT.DATE.TIME
+    DO.PROVISION = 1
+
+    RETURN
+*=================================================
+READ.CONTRACT:
+*===========
+    CALL F.MATREAD('F.PD.PAYMENT.DUE',
+    ID.NEW,
+    MAT R.NEW,
+    V ,
+    F.PD.PAYMENT.DUE,
+    IO.ERR)
+
+    MATBUILD R$PD.PAYMENT.DUE FROM R.NEW
+    RETURN
+*=================================================
+CHECK.FOR.PROVISION:
+*===================
+
+    LOAN.CATEGORY = R.NEW(PD.CATEGORY)
+    CONTRACT.CCY = R.NEW(PD.CURRENCY)
+    CALL LN.CHECK.PROVISION(LOAN.CATEGORY)
+
+    RETURN
+*=================================================
+GET.PROVISION.DETAILS:
+*=====================
+
+    IF C$PROV.REQD THEN
+        CALL LN.DETERMINE.ASSET.CLASS("")
+        GOSUB VALIDATE.PROV.REQD
+    END ELSE
+        DO.PROVISION = 0
+    END
+
+    RETURN
+*=================================================
+PROCESS.PROVISION:
+*=================
+
+    CALL LN.CALCULATE.PROVISION
+    IF C$PROV.ADJ.AMT OR C$WRITE.OFF = 'YES' THEN
+        IF C$WRITE.OFF = 'YES' THEN     ;* BG_100006901-S
+            PD.CHG.STAT = 'FWOF'
+            GOSUB PROCESS.STAT.CHG
+        END         ;* BG_100006901-E
+        GOSUB BUILD.PROVISION.ENTRIES
+        GOSUB UPDATE.BALANCES.FILE
+        UPDATE.CONTRACT.DETAILS = 1
+    END
+
+
+
+    RETURN
+*=================================================
+UPDATE.BALANCES.FILE:
+*====================
+
+    CALL LN.UPDATE.PROV.BALANCES
+
+
+    RETURN
+*=================================================
+UPDATE.CONTRACT:
+*===============
+
+    IF C$WRITE.OFF = 'YES' THEN         ;* BG_100006721
+        R$PD.PAYMENT.DUE<PD.OPERATION> = ''
+        R.NEW(PD.OPERATION) = ''
+        R$PD.PAYMENT.DUE<PD.STATUS> = PD.CHG.STAT
+        R.NEW(PD.STATUS) = PD.CHG.STAT
+        GOSUB UPDATE.PD.BAL
+    END
+    CALL LN.UPDATE.CONTRACT
+    MATBUILD R$PD.PAYMENT.DUE FROM R.NEW
+
+    SAVE.APPLICATION = APPLICATION
+    APPLICATION = 'PD.PAYMENT.DUE'
+    F.FILE = F$PD.PAYMENT.DUE
+    FULL.FNAME = 'F.PD.PAYMENT.DUE'
+    V = PD.AUDIT.DATE.TIME
+    F(1) = ""
+    CALL COMMON.SAVE
+    CALL AUTH.AND.HIST.WRITE
+    CALL COMMON.RESTORE
+    APPLICATION = SAVE.APPLICATION
+ 
+    C$PROV.ADJ.AMT = ''       ;*Reset
+
+    RETURN
+
+*================================================
+UPDATE.PD.BAL:
+*===============
+    MAX.BALANCES = COUNT(C$PD.BALANCES.IDS,FM) + (C$PD.BALANCES.IDS <> '')
+    FOR BAL.COUNT = 1 TO MAX.BALANCES
+        PD.BALANCES.ID = C$PD.BALANCES.IDS<BAL.COUNT>
+        R.PD.BALANCES = RAISE(R$PD.BALANCES<BAL.COUNT>)
+        CALL F.WRITE('F.PD.BALANCES',PD.BALANCES.ID,R.PD.BALANCES)
+    NEXT BAL.COUNT
+*
+    RETURN
+
+*=================================================
+VALIDATE.PROV.REQD:
+*==================
+
+    BEGIN CASE
+
+    CASE R.NEW(PD.STATUS) = "FWOF"
+
+        DO.PROVISION = 0
+
+    CASE R.NEW(PD.STATUS) = 'CUR' AND R.NEW(PD.PROVISION.AMOUNT) EQ ''
+
+        DO.PROVISION = 0
+
+    CASE R.NEW(PD.PROVISION.METHOD) EQ "MANUAL"
+        IF R.NEW(PD.STATUS) = 'NAB' AND R.NEW(PD.PROVISION.AMOUNT) = '' THEN
+            DO.PROVISION = 1  ;* Provisioning needs to be done when PD is created with 'NAB' status and Asset class and Provision method updated with the values of underlying LD contract
+        END ELSE
+            DO.PROVISION = 0
+        END
+
+    CASE C$WRITE.OFF EQ "YES"
+
+        GOSUB GET.UL.STATUS   ;* BG_100006901-S
+
+*================================================================
+* During WRITE.OFF, when the underlying contract is completely
+* liquidated, do the FWOF automatically. When the underlying
+* contract is not fully liquidated, just raise an EXCEPTION
+* log for the user to FWOF the contract manually.
+*================================================================
+
+        IF UL.STATUS AND UL.STATUS NE 'LIQ' THEN
+            DO.PROVISION = 0
+            GOSUB RAISE.EXCEPTION
+        END ELSE
+
+*=================================================================
+* When the contract reaches the FWOF Asset class, the Multivalue set
+* ( in ASSET.CLASS.PARAMETER) does not have Reserve and Expense
+* categories specified in them. Hence for raising the accounting
+* entries, the categs are picked from the last asset class
+* of the contract. But calling LN.DETERMINE.ASSET.CLASS will
+* overwrite the present the asset class (C$ASSET.CLASS var).
+* Hence a backup is taken and restored back after the event.
+*===================================================================
+            ASS.CLS.BCK = C$ASSET.CLASS
+            ASS.CLS = R.NEW(PD.ASSET.CLASS)
+            CALL LN.DETERMINE.ASSET.CLASS(ASS.CLS)
+            C$ASSET.CLASS = ASS.CLS.BCK
+            C$WRITE.OFF = 'YES'
+        END         ;* BG_100006901-E
+
+
+    END CASE
+
+    RETURN
+
+*=================================================
+GET.UL.STATUS:
+*=================================================
+
+    UL.STATUS = ""
+    F.UL = '' ; ERRUL = ''
+    R.UL = ''
+    BEGIN CASE
+    CASE ID.NEW[3,2] EQ "LD"
+        LD.ID = ID.NEW[3,99]
+        CALL F.READ("F.LD.LOANS.AND.DEPOSITS",LD.ID,R.UL,F.UL,ERRUL)
+        UL.STATUS = R.UL<LD.STATUS>
+    CASE ID.NEW[3,2] EQ "MG"
+        MG.ID = ID.NEW[3,99]
+        CALL F.READ("F.MG.MORTGAGE", MG.ID, R.UL, F.UL, ERRUL)
+        UL.STATUS = R.UL<MG.CONTRACT.STATUS>
+    END CASE
+
+    RETURN
+*=================================================
+PROCESS.STAT.CHG:
+*=================================================
+    REPY.STAT = R.NEW(PD.REPAID.STATUS)
+    NO.STAT = DCOUNT(REPY.STAT,VM)
+    MAT R.OLD = MAT R.NEW
+
+    FOR STAT.CNT = 1 TO NO.STAT
+        R.NEW(PD.OPERATION) = 'MAINTENANCE'       ;* BG_100006721
+        R.NEW(PD.REPAID.STATUS)<1,STAT.CNT> = PD.CHG.STAT
+        R$PD.PAYMENT.DUE<PD.OPERATION> = 'MAINTENANCE'
+        R$PD.PAYMENT.DUE<PD.REPAID.STATUS,STAT.CNT> = PD.CHG.STAT
+    NEXT STAT.CNT
+
+    CALL PD.CHECK.STATUS.CHANGE
+    RETURN
+*=================================================
+BUILD.PROVISION.ENTRIES:
+*=======================
+
+    CALL PD.BUILD.SCHEDULE.LIST
+    CALL PD.ACCOUNTING
+    GOSUB CALL.ACCOUNTING
+
+    RETURN
+*=================================================
+CALL.ACCOUNTING:
+*=============
+
+    CALL EB.ACCOUNTING("PD",'SAO',C$ACCOUNTING.ENTRIES,'')
+    C$ACCOUNTING.ENTRIES = '' ;* BG_100006721
+
+    RETURN
+*=================================================
+RAISE.EXCEPTION:
+*===============
+
+    EL.KEY = ID.NEW ;* BG_100006901-S
+    R.EL = ''
+
+    R.EL<PD.EXCEP.APPLICATION> = "PD"
+    R.EL<PD.EXCEP.BATCH.NAME> = "PD.END.OF.DAY"
+    R.EL<PD.EXCEP.ROUTINE.NAME> = "PD.PROCESS.PROVISION"
+    R.EL<PD.EXCEP.MESSAGE> = "UNDERLYING CONTRACT NOT LIQUIDATED - DO MANUAL WRITE.OFF"
+    R.EL<PD.EXCEP.FILE.NAME> = "F.PD.PAYMENT.DUE"
+    R.EL<PD.EXCEP.ACCT.OFFICER> = R.NEW(PD.DEPT.CODE)
+    R.EL<PD.EXCEP.RUN.DATE> = R.DATES(EB.DAT.TODAY)
+
+    CALL F.WRITE(FN.PD.EXCEP, EL.KEY, R.EL)       ;* BG_100006901-E
+
+
+    RETURN
+*=================================================
+CHECK.STATUS:
+*============
+    IF R.NEW(PD.ASSET.CLASS) <> C$ASSET.CLASS THEN
+        UPDATE.CONTRACT.DETAILS = 1
+    END
+    RETURN
+END
+

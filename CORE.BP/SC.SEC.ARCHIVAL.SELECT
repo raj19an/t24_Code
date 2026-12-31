@@ -1,0 +1,277 @@
+*-----------------------------------------------------------------------------
+* <Rating>-183</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE SC.SEC.ARCHIVAL.SELECT
+*----------------------------------------------------------------------------------------------
+* Select routine for the job SC.SEC.ARCHIVAL.
+* Batch : SC.ARCHIVAL
+* The routine does the following:
+* a) Selects the record from SC.ARCH.WORK,record id being the Purge Date.
+* b) Checks if there are any transactions in exception and reports them.
+* c) If no exceptions found,passes all records from TRN.CON.DATE for multi-threaded processing.
+*----------------------------------------------------------------------------------------------
+* 29/09/05 - GLOBUS_EN_10002638
+*            Archiving of TRN.CON.DATE.New program introduced.
+*
+* 28/03/06 - GLOBUS_CI_10040067
+*            Exception processing.
+*
+* 22/02/07 - EN_10003206
+*            Securities DAS Phase II (Product: SC)
+*
+* 14/03/07 - BG_100013322
+*            Corrected DAS call for ENTITLEMENT and item count in error handling
+*            Renamed SETTLEMENT DAS to SC.SETTLEMENT
+*
+* 03/04/07 - GLOBUS_EN_10003309
+*            Securities archiving as a service
+*
+* 02/02/10 - Defect - 14437, Task - 15242
+*            Compiled for new file variables introduced in common file.
+*
+* 28/12/10 - DEFECT 92235 TASK 123403
+*            Cash dividends and coupon transactions not archived.
+*
+* 15/06/11 - DEFECT:221036 TASK:227328
+*            SC.SEC.ARCHIVAL does not archive all FXXX.SEC.OPEN.ORDER$HIS records
+*----------------------------------------------------------------------------------------------
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.COMPANY
+    $INSERT I_F.SC.PARAMETER
+    $INSERT I_SC.SEC.ARCHIVAL.COMMON
+
+    $INSERT I_DAS.COMMON      ;* EN_10003206 S
+*    $INSERT I_DAS.SC.ARCH.WORK
+    $INSERT I_DAS.SEC.TRADE
+    $INSERT I_DAS.SECURITY.TRANSFER
+    $INSERT I_DAS.POSITION.TRANSFER
+    $INSERT I_DAS.SC.BOOK.COST
+    $INSERT I_DAS.SC.SETTLEMENT         ;* BG_100013322
+    $INSERT I_DAS.DIARY
+    $INSERT I_DAS.ENTITLEMENT ;* EN_10003206 E
+    $INSERT I_BATCH.FILES
+
+    SC.ARCH.SET = ''
+    SC.ARCH.SET = FIELD(CONTROL.LIST,'*',1)
+    EXCEPTION.CNT = 0
+    IF CONTROL.LIST = "" OR SC.ARCH.SET = 'SC.SEC.ARCHIVAL' THEN
+        GOSUB CHECK.TXN.EXCEPTIONS
+        IF PURGE.DATE AND EXCEPTION.CNT EQ 0 THEN
+            GOSUB UPDATE.LAST.ARCH.DATE
+            CONTROL.LIST<1> = "STOCK"
+            CONTROL.LIST<2> = "CASH"
+            CONTROL.LIST<3> = "ORDER"
+        END
+    END
+
+    IF EXCEPTION.CNT EQ 0 THEN
+        BEGIN CASE
+            CASE CONTROL.LIST<1,1> = "STOCK"
+                GOSUB BUILD.LIST
+            CASE CONTROL.LIST<1,1> = "CASH"
+                GOSUB CASH.BUILD.LIST
+            CASE CONTROL.LIST<1,1> = "ORDER"
+                GOSUB ORDER.BUILD.LIST
+        END CASE
+    END
+
+    RETURN
+
+UPDATE.LAST.ARCH.DATE:
+
+    R.SC.PARAMETER<SC.PARAM.LAST.ARCH.DATE> = PURGE.DATE    ;* Update field LAST.ARCH.DATE with the Purge date.
+    CALL F.WRITE(FN.SC.PARAMETER,ID.COMPANY,R.SC.PARAMETER) ;* Write back the record.
+
+    RETURN
+
+BUILD.LIST:
+
+    TRN.CON.LIST.PARAM = ''
+    TRN.CON.LIST.PARAM<1> = ''
+    TRN.CON.LIST.PARAM<2> = FN.TRN.CON.DATE
+    TRN.CON.ID.LIST = ''
+    CALL BATCH.BUILD.LIST(TRN.CON.LIST.PARAM,TRN.CON.ID.LIST)
+
+    RETURN
+
+******************
+CASH.BUILD.LIST:
+*******************
+
+    DAS.TABLENAME    = 'DIARY'
+    THE.ARGS         = PURGE.DATE
+    CASH.LIST = ''
+    DAS.TABLE.SUFFIX = ''
+    IF COST.BASIS = 'VALUE.DATE' THEN
+        CASH.LIST = dasDiaryValueBeforeDate
+    END ELSE
+        CASH.LIST = dasDiaryExBeforeDate
+    END
+    HIST.CASH.LIST = CASH.LIST
+    CALL DAS(DAS.TABLENAME, CASH.LIST, THE.ARGS, DAS.TABLE.SUFFIX)
+    DAS.TABLE.SUFFIX = '$HIS'
+    CALL DAS(DAS.TABLENAME,HIST.CASH.LIST,THE.ARGS,DAS.TABLE.SUFFIX)
+    LOOP
+        REMOVE DIARY.ID FROM HIST.CASH.LIST SETTING POS
+    WHILE DIARY.ID:POS DO
+        LIVE.ID = FIELD(DIARY.ID,';',1)
+        LOCATE LIVE.ID IN CASH.LIST<1> SETTING LIVE.EXISTS ELSE
+            CASH.LIST<-1> = DIARY.ID
+        END
+
+    REPEAT
+
+    LIST.PARAMETER = ''
+    CALL BATCH.BUILD.LIST(LIST.PARAMETER,CASH.LIST)
+
+    RETURN
+
+CHECK.TXN.EXCEPTIONS:
+
+    REPORT.ID = 'SC.ARCHIVAL.EXCEPTION'
+    PRT.UNIT = 0
+    CALL PRINTER.ON(REPORT.ID, PRT.UNIT)
+    GOSUB PRINT.HEADER.DETAIL
+
+    SEL.CMD = ''
+    SC.APPL.LIST = SC.APPLICATIONS : FM : 'ENTITLEMENT'
+
+* Check exception records in all applications that update TRN.CON.DATE
+* as on archival date.
+
+    SC.APPL.CNT = DCOUNT(SC.APPL.LIST,FM)
+    FOR CNT = 1 TO SC.APPL.CNT
+        SC.APPL = SC.APPL.LIST<CNT>
+
+        FN.FILE = 'F.':SC.APPL:'$NAU'
+        FV.FILE = ''
+        CALL OPF(FN.FILE, FV.FILE)
+
+        DAS.TABLENAME    = SC.APPL      ;* EN_10003206 S
+        THE.ARGS         = PURGE.DATE
+        DAS.TABLE.SUFFIX = "$NAU"
+        IF COST.BASIS = 'VALUE.DATE' THEN
+            BEGIN CASE
+                CASE SC.APPL EQ 'DIARY'
+                    EXCEPTION.LIST = dasDiaryValueBeforeDate
+                CASE SC.APPL EQ 'ENTITLEMENT'
+                    EXCEPTION.LIST = dasEntitlementValueBeforeDate        ;* BG_100013322
+                CASE OTHERWISE
+                    EXCEPTION.LIST = dasSecurityArchivingValueBeforeDate
+            END CASE
+        END ELSE
+            BEGIN CASE
+                CASE SC.APPL EQ 'DIARY'
+                    EXCEPTION.LIST = dasDiaryExBeforeDate
+                CASE SC.APPL EQ 'ENTITLEMENT'
+                    EXCEPTION.LIST = dasEntitlementValueBeforeDate
+                CASE OTHERWISE
+                    EXCEPTION.LIST = dasSecurityArchivingTradeBeforeDate
+            END CASE
+        END         ;* EN_10003206 E
+
+        GOSUB CHECK.EXCEPTION
+    NEXT CNT
+
+    GOSUB CHECK.SETTLEMENT.EXCEPTION
+
+    IF EXCEPTION.CNT GT 0 THEN
+        PRINT ; PRINT ; PRINT SPACE(35):'*** END OF REPORT ***'
+    END ELSE
+        PRINT ; PRINT ; PRINT SPACE(32):'*** NO RECORDS IN EXCEPTION ***'
+    END
+
+    CALL PRINTER.OFF ; CALL PRINTER.CLOSE(REPORT.ID,PRT.UNIT,'')
+
+    RETURN
+
+CHECK.SETTLEMENT.EXCEPTION:
+
+* Check if there are any open SC.SETTLEMENT records as on archival date
+
+    SETT.FILES    = 'SC.SETTLEMENT' : FM : 'SC.SETTLEMENT'  ;* EN_10003206 S
+    SETT.SUFFIXES = '' : FM : '$NAU'
+
+    SETT.CNT = DCOUNT(SETT.FILES,FM)
+    FOR CNT = 1 TO SETT.CNT
+        SC.SUFFIX     = SETT.SUFFIXES<CNT>
+        SC.APPL       = SETT.FILES<CNT>:SC.SUFFIX
+        DAS.TABLENAME = SETT.FILES<CNT>
+
+        FN.FILE = 'F.':SC.APPL
+        FV.FILE = ''
+        CALL OPF(FN.FILE, FV.FILE)
+
+        THE.ARGS         = PURGE.DATE
+        DAS.TABLE.SUFFIX = SC.SUFFIX
+
+        IF COST.BASIS = 'VALUE.DATE' THEN
+            EXCEPTION.LIST = dasScSettlementValueBeforeDate
+        END ELSE
+            EXCEPTION.LIST = dasScSettlementTradeBeforeDate
+        END         ;* EN_10003206 E
+
+        GOSUB CHECK.EXCEPTION
+
+    NEXT CNT
+
+    RETURN
+
+CHECK.EXCEPTION:
+
+    DAS.ITEM.COUNT = 0        ;* EN_10003206 S
+    CALL DAS(DAS.TABLENAME, EXCEPTION.LIST, THE.ARGS, DAS.TABLE.SUFFIX)
+
+    IF NOT(E) THEN
+        DAS.ITEM.COUNT = DCOUNT(EXCEPTION.LIST, @FM)
+    END
+
+    IF DAS.ITEM.COUNT > 0 THEN
+        EXCEPTION.CNT += DAS.ITEM.COUNT ;* BG_100013322 S/E
+        GOSUB PRINT.EXCEPTION.DETAIL
+    END
+
+    RETURN
+
+PRINT.HEADER.DETAIL:
+
+    DIM HEADER(6)
+    UNDERLINE = STR('=',120)
+    YDATE = '' ; CALL DIETER.DATE(PURGE.DATE,YDATE,'D4E')
+    HEADER(1)= SPACE(30): 'SECURITIES ARCHIVAL EXCEPTION REPORT AS ON ARCHIVAL DATE ' : YDATE
+    HEADER(1)[1,22] = R.COMPANY(EB.COM.COMPANY.NAME)
+    HEADER(2) = 'AREA NAME ' : R.COMPANY(EB.COM.MGMT.REP.AREA)
+    HEADER(3)= SPACE(7): 'TO' : SPACE(92) :'PRINTED AT ':TIMEDATE()
+    HEADER(3)[11,20] = R.COMPANY(EB.COM.MGMT.REP.NAME) ; HEADER(3)[33,10] = R.COMPANY(EB.COM.MGMT.REP.DELIV)
+    HEADER(4) = UNDERLINE
+    HEADER(5)= SPACE(10) : 'APPLICATION' : SPACE(30) : 'NO.OF.EXCEPTION.RECORDS'
+    HEADER(6) = UNDERLINE
+
+    HEADER.TO.PRINT = "'LL'"
+    FOR XP = 1 TO 6
+        HEADER.TO.PRINT := HEADER(XP):"'L'"
+    NEXT XP
+    HEADING HEADER.TO.PRINT
+
+    RETURN
+
+PRINT.EXCEPTION.DETAIL:
+
+    PRINT ; PRINT SPACE(10) : SC.APPL : SPACE(40) : DAS.ITEM.COUNT    ;* BG_100013322 S/E
+
+    RETURN
+****************
+ORDER.BUILD.LIST:
+****************
+    DAS.TABLENAME = 'SEC.OPEN.ORDER'
+    THE.ARGS = PURGE.DATE
+    ORDER.LIST = dasAllIds
+    TABLE.SUFFIX = '$HIS'
+    CALL DAS(DAS.TABLENAME,ORDER.LIST,THE.ARGS,TABLE.SUFFIX)
+    LIST.PARAMETER = ''
+    CALL BATCH.BUILD.LIST(LIST.PARAMETER,ORDER.LIST)
+    RETURN
+
+    END
+

@@ -1,0 +1,415 @@
+*-----------------------------------------------------------------------------
+* <Rating>561</Rating>
+*-----------------------------------------------------------------------------
+* Version n dd/mm/yy  GLOBUS Release No. 200512 09/12/05
+*
+      SUBROUTINE AC.CP.BACK.VALUE.PROCESS(R.SWEEP.ARRAY,END.DATE,BACK.VALUE.ADJ)
+************************************************************************
+* Every back valued transaction is checked to see if the new account   *
+* balance would affect a pool run on the back value date. If so then   *
+* sweep is to be run against the new balance. Check history records to *
+* do the resweep and write away any correction transactions to file    *
+* corr.group.cp.                                                       *
+*                                                                      *
+* Incoming                                                             *
+*  R.SWEEP.ARRAY    - A list of sweeps, the dr acc, cr acc and sweep   *
+*                     date.The sweeps should be in date order and all  *
+*                     are valid for back value processing.             *
+*  R.SWEEP.ARRAY<1> - Debit account                                    *
+*               <2> - Credit account                                   *
+*               <3> - Sweep date                                       *
+*               <4> - Transaction code                                 *
+*  END.DATE         - The date of the last sweep to process.           *
+*  BACK.VALUE.AMT   - Back value transaction amt                       *
+*                                                                      *
+************************************************************************
+*                                                                      *
+* 07/11/01 - EN_10000251                                               *
+*            New Program - P. Dougherty                                *
+*                                                                      *
+* 31/07/02 - EN_10000804                                               *
+*            Added parameters to AC.CP.PERFORM.SWEEP                   *
+*                                                                      *
+* 10/04/03 - CI_10008229
+*            - Crash during EOD as ID of CPSW.SOD.WORK.LIST is not built
+*            properly.
+*            - Avoid writing null record in application CORR.GROUP.CP
+*
+* 27/05/03 - CI_10009470
+*            When there are more than 1 back value transaction for the
+*            sweep acct for the same sweep date, only the last entry
+*            gets registered in the worklist, CPSW.SOD.WORK.LIST.  This
+*            is rectified now by summing up the sweep amounts.
+*
+* 07/02/04 - CI_10017197
+*            EOD crashed during back value sweep as the variable
+*           K.DR.ACCOUNT is used to read the AC.CASH.POOL account
+*           instead of DR.ACCOUNT.
+*
+* 07/07/11 - 195992 / Task - 199622
+*             New module 'PO - Corporate pooling' is introduced.
+*             The ID of the AC.ACCOUNT.SWEP.HIST is suffixed with 
+*             "-PO" for Cash pooling history records.
+*
+************************************************************************
+*
+*  Insert files.
+******************
+*
+$INSERT I_COMMON
+$INSERT I_EQUATE
+$INSERT I_F.USER
+$INSERT I_F.DATES
+$INSERT I_F.STMT.ENTRY
+$INSERT I_F.AC.SWEEP.TYPE
+$INSERT I_F.AC.CASH.POOL.LINK
+$INSERT I_F.AC.CASH.POOL
+$INSERT I_F.AC.ACCOUNT.SWEEP.HIST
+$INSERT I_F.ACCOUNT
+$INSERT I_F.CORR.GROUP.CP
+*
+*************************************************************************
+* OPEN FILES + INITALISE                                                *
+*************************************************************************
+*
+      FN.ACCOUNT.SWEEP.HIST = 'F.AC.ACCOUNT.SWEEP.HIST'
+      F.ACCOUNT.SWEEP.HIST = ''
+      CALL OPF(FN.ACCOUNT.SWEEP.HIST,F.ACCOUNT.SWEEP.HIST)
+*
+      FN.CASH.POOL = 'F.AC.CASH.POOL'
+      F.CASH.POOL = ''
+      CALL OPF(FN.CASH.POOL,F.CASH.POOL)
+*
+      FN.CASH.POOL.LINK = 'F.AC.CASH.POOL.LINK'
+      F.CASH.POOL.LINK = ''
+      CALL OPF(FN.CASH.POOL.LINK,F.CASH.POOL.LINK)
+*
+      FN.CORRECTION = 'F.CORR.GROUP.CP'
+      F.CORRECTION = ''
+      CALL OPF(FN.CORRECTION,F.CORRECTION)
+*
+      FN.CPSW.SOD.WORK.LIST = "F.CPSW.SOD.WORK.LIST"
+      F.CPSW.SOD.WORK.LIST = ""
+      CALL OPF(FN.CPSW.SOD.WORK.LIST,F.CPSW.SOD.WORK.LIST)
+*
+      PREV.ADJ.AMT = 0
+      NO.SWEEPS = DCOUNT(R.SWEEP.ARRAY<1>,VM)
+      R.NEW.CORRECT = ''
+      LAST.ACCOUNT = ''
+      LAST.MONTH = ''
+      BACK.VAL.ACCT = R.SWEEP.ARRAY<1,1>
+      BACK.VAL.DATE = R.SWEEP.ARRAY<2,1>
+      CPSW.SOD.CREDIT = 1
+      CPSW.SOD.DEBIT = 2
+      CPSW.SOD.SWEEP.AMT = 3
+      CPSW.SOD.START.BAL = 4
+      CPSW.SOD.BAL.TYPE = 5
+      CPSW.SOD.K.CP.LINK = 6
+      CPSW.SOD.C.LINK = 7
+      ORIG.ACCOUNT = R.SWEEP.ARRAY<1,1>
+      RUNNING.TOTAL.ADJ = BACK.VALUE.ADJ
+      LAST.SWEEP.DATE = R.SWEEP.ARRAY<3,1>
+*
+      ACCOUNT.CCY = ''
+      CALL DBR('ACCOUNT':FM:AC.CURRENCY,R.SWEEP.ARRAY<1,1>,ACCOUNT.CCY)
+*
+      SWEEP.AMT = 0
+      FOR C.SWEEP = 1 TO NO.SWEEPS
+*
+         DR.ACCOUNT = R.SWEEP.ARRAY<1,C.SWEEP>
+         CR.ACCOUNT = R.SWEEP.ARRAY<2,C.SWEEP>
+         SWEEP.DATE = R.SWEEP.ARRAY<3,C.SWEEP>
+         TRANSACTION.CODE = R.SWEEP.ARRAY<4,C.SWEEP>
+         SWEEP.MONTH = SWEEP.DATE[1,6]
+*
+         IF SWEEP.DATE <= END.DATE THEN
+            DATE1 = ''
+            CALL JULDATE(TODAY,DATE1)
+            DATE2 = ''
+            CALL JULDATE(SWEEP.DATE,DATE2)
+            NO.OF.DAYS = DATE1 - DATE2
+*
+            GOSUB GET.AMOUNT.REQD        ; * Work out sweep amt
+*
+            IF SWEEP.AMT > 0 THEN
+               GOSUB PERFORM.SWEEP       ; * Sweep the back value
+               GOSUB BUILD.CORRECTION.INFO         ; * Record back value details
+*
+               CALL F.WRITE(FN.ACCOUNT.SWEEP.HIST,K.HISTORY,R.HISTORY)
+*
+               IF NETTING THEN
+                  R.CPSW.SOD.WORK.LIST = ''
+* CI_10009470 - s
+                  K.CPSW.SOD = DR.ACCOUNT:CR.ACCOUNT:'*':SWEEP.DATE
+                  CALL F.READ(FN.CPSW.SOD.WORK.LIST, K.CPSW.SOD, R.CPSW.SOD.WORK.LIST,F.CPSW.SOD.WORK.LIST,ER)
+                  IF R.CPSW.SOD.WORK.LIST THEN
+                     R.CPSW.SOD.WORK.LIST<CPSW.SOD.SWEEP.AMT> += SWEEP.AMT
+                  END ELSE
+* CI_10009470 - e
+                     R.CPSW.SOD.WORK.LIST<CPSW.SOD.SWEEP.AMT> = SWEEP.AMT
+                     R.CPSW.SOD.WORK.LIST<CPSW.SOD.BAL.TYPE> = R.HISTORY<AC.SW.HIST.BALANCE.USED,HIST.DATE.POS,C.REF>
+                     R.CPSW.SOD.WORK.LIST<CPSW.SOD.K.CP.LINK> = K.CASH.POOL.LINK
+                     R.CPSW.SOD.WORK.LIST<CPSW.SOD.C.LINK> = 1
+                     R.CPSW.SOD.WORK.LIST<CPSW.SOD.CREDIT> = DR.ACCOUNT
+                     R.CPSW.SOD.WORK.LIST<CPSW.SOD.DEBIT> = CR.ACCOUNT
+                  END                    ; * CI_10009470 - s/e
+*
+                  CALL F.WRITE(FN.CPSW.SOD.WORK.LIST, K.CPSW.SOD, R.CPSW.SOD.WORK.LIST)
+               END
+*
+            END ELSE
+               RELEASE F.ACCOUNT.SWEEP.HIST, K.HISTORY
+            END
+         END
+*
+      NEXT C.SWEEP
+*
+      IF R.NEW.CORRECT NE '' THEN        ; * CI_10008229 -s/e
+         CALL F.WRITE(FN.CORRECTION,K.NEW.CORRECT,R.NEW.CORRECT)
+      END                                ; * CI_10008229 -s/e
+*
+      RETURN
+*
+*****************************************************************************
+GET.AMOUNT.REQD:
+*****************************************************************************
+* Read the history record and match on dates , dr acc + cr acct to get the  *
+* original percentage used. Check history records for previous corrections  *
+* and build new correction key.                                             *
+* The amount swept will be a percentage of the back value amount.           *
+*****************************************************************************
+*
+      IF LAST.ACCOUNT # DR.ACCOUNT OR LAST.MONTH # SWEEP.MONTH THEN
+      * HIST id is "ACCOUNT-YYYYMM-PO for cash pool history records
+       
+         K.HISTORY = DR.ACCOUNT:'-':SWEEP.MONTH :'-PO'
+         RETRY = ''
+         CALL F.READU(FN.ACCOUNT.SWEEP.HIST, K.HISTORY, R.HISTORY, F.ACCOUNT.SWEEP.HIST, ER,RETRY)
+         IF ER THEN RETURN
+         LAST.ACCOUNT = DR.ACCOUNT
+         NETTING = ''
+         LAST.MONTH = SWEEP.MONTH
+         NO.CORRECTIONS = DCOUNT(R.HISTORY<AC.SW.HIST.CORRECTION.NO>,VM)
+*
+* Build new correction key. Get the next sequence number
+*
+         IF C.SWEEP = 1 THEN
+            K.NEW.CORRECT = R.SWEEP.ARRAY<1,1>:'-':R.SWEEP.ARRAY<3,1>:'.'
+            Y = LEN(K.NEW.CORRECT)
+            CT = 0
+            FOR I = 1 TO NO.CORRECTIONS
+               IF R.HISTORY<AC.SW.HIST.CORRECTION.NO,I>[1,Y] = K.NEW.CORRECT THEN
+                  CT += 1
+               END
+            NEXT I
+            K.NEW.CORRECT = K.NEW.CORRECT:CT+1
+         END
+      END
+*
+***********************************************************************************************
+* If we continue back values over 1 day then the amount swept will be a % of the last amount  *
+* swept + any adjustments already made that day.                                              *
+* When the sweep changes date  then the sweep amount will be a % of the previous day's        *
+* sweep. If the dr account was debited last then the sweep amount will be the balance before  *
+* the sweep - the amount swept. If the account was credited previously then the amount swept  *
+* will be a % of the previous amount swept.                                                   *
+***********************************************************************************************
+*
+      IF SWEEP.DATE # LAST.SWEEP.DATE THEN
+         BACK.VALUE.ADJ = 0
+         PREV.ADJ.AMT = 0
+         NO.PRESENT.CORRS = DCOUNT(R.NEW.CORRECT<CORR.CP.SWEEP.DATE>,VM)
+         FOR LAST.CORR = NO.PRESENT.CORRS TO 1 STEP -1 UNTIL BACK.VALUE.ADJ
+*
+            CORR.DATE = R.NEW.CORRECT<CORR.CP.SWEEP.DATE,LAST.CORR>
+            CORR.POS = 0
+            NO.CORR.REF = DCOUNT(R.NEW.CORRECT<CORR.CP.ACCOUNT.FROM,LAST.CORR>,SM)
+            FOR C.CORR.REF = NO.CORR.REF TO 1 STEP -1 UNTIL BACK.VALUE.ADJ
+               IF DR.ACCOUNT = R.NEW.CORRECT<CORR.CP.ACCOUNT.TO,LAST.CORR,C.CORR.REF> THEN
+                  BACK.VALUE.ADJ = R.NEW.CORRECT<CORR.CP.BACK.VAL.ADJ,LAST.CORR,C.CORR.REF>
+               END
+*
+               IF DR.ACCOUNT = R.NEW.CORRECT<CORR.CP.ACCOUNT.FROM,LAST.CORR,C.CORR.REF> THEN
+                  BACK.VALUE.ADJ = R.NEW.CORRECT<CORR.CP.BACK.VAL.AMT,LAST.CORR,C.CORR.REF> - R.NEW.CORRECT<CORR.CP.BACK.VAL.ADJ,LAST.CORR,C.CORR.REF>
+               END
+*
+            NEXT C.CORR.REF
+*
+         NEXT LAST.CORR
+*
+         LAST.SWEEP.DATE = SWEEP.DATE
+*
+      END ELSE
+         NEW.DATE = 0
+         IF C.SWEEP > 1 THEN
+            BACK.VALUE.ADJ = SWEEP.AMT
+            GOSUB CHECK.FOR.ADJUSTMENTS
+         END
+      END
+*
+      SWEEP.AMT = 0
+*
+      HIST.DATE.POS = 0
+      LOCATE SWEEP.DATE IN R.HISTORY<AC.SW.HIST.SWEEP.DATE,1> SETTING HIST.DATE.POS THEN
+         NO.REFS = DCOUNT(R.HISTORY<AC.SW.HIST.SWEEP.REF,HIST.DATE.POS>,SM)
+         REF.FOUND = 0
+         DATE.POSITION = HIST.DATE.POS
+         FOR C.REF = 1 TO NO.REFS UNTIL REF.FOUND
+            X = INDEX(R.HISTORY<AC.SW.HIST.SWEEP.REF,HIST.DATE.POS,C.REF>,'-',1)
+            Y = INDEX(R.HISTORY<AC.SW.HIST.SWEEP.REF,HIST.DATE.POS,C.REF>,'-',2)
+            REF.CR.ACCT = R.HISTORY<AC.SW.HIST.SWEEP.REF,HIST.DATE.POS,C.REF>[1,X-1]
+            REF.DR.ACCT = R.HISTORY<AC.SW.HIST.SWEEP.REF,HIST.DATE.POS,C.REF>[X+1,Y-(X+1)]
+            IF DR.ACCOUNT = REF.DR.ACCT AND CR.ACCOUNT = REF.CR.ACCT THEN
+               PERCENTAGE = R.HISTORY<AC.SW.HIST.PERCENTAGE,HIST.DATE.POS,C.REF>
+               NETTING = R.HISTORY<AC.SW.HIST.NETTING,HIST.DATE.POS,C.REF>
+               REF.FOUND = C.REF
+            END
+         NEXT C.REF
+      END
+*
+      BACK.VALUE.ADJ = BACK.VALUE.ADJ + PREV.ADJ.AMT
+      SWEEP.AMT = (BACK.VALUE.ADJ / 100) * PERCENTAGE
+*
+      IF SWEEP.AMT > 0 THEN
+*
+         TEMP.COMI = COMI
+         COMI = SWEEP.AMT
+         CALL SC.FORMAT.CCY.AMT(ACCOUNT.CCY,COMI)
+         SWEEP.AMT = COMI
+         COMI = TEMP.COMI
+         IF R.HISTORY<AC.SW.HIST.CORRECTION.NO,NO.CORRECTIONS> # K.NEW.CORRECT THEN
+            R.HISTORY<AC.SW.HIST.CORRECTION.NO,-1> = K.NEW.CORRECT
+         END
+*
+         K.CR.HISTORY = CR.ACCOUNT:'-':SWEEP.MONTH
+         RETRY = ''
+         CALL F.READU(FN.ACCOUNT.SWEEP.HIST, K.CR.HISTORY, R.CR.HISTORY, F.ACCOUNT.SWEEP.HIST, ER,RETRY)
+         TOT.CR.CORRS = DCOUNT(R.CR.HISTORY<AC.SW.HIST.CORRECTION.NO>,VM)
+         IF R.CR.HISTORY<AC.SW.HIST.CORRECTION.NO,TOT.CR.CORRS> # K.NEW.CORRECT THEN
+            R.CR.HISTORY<AC.SW.HIST.CORRECTION.NO,-1> = K.NEW.CORRECT
+            CALL F.WRITE(FN.ACCOUNT.SWEEP.HIST,K.CR.HISTORY,R.CR.HISTORY)
+         END ELSE
+            RELEASE F.ACCOUNT.SWEEP.HIST,K.CR.HISTORY
+         END
+*
+      END
+*
+      RETURN
+*
+************************************************************************************
+BUILD.CORRECTION.INFO:
+************************************************************************************
+*
+      IF R.NEW.CORRECT = '' THEN
+         R.NEW.CORRECT<CORR.CP.PERIOD.START.DATE> = SWEEP.DATE
+         R.NEW.CORRECT<CORR.CP.PERIOD.END.DATE> = TODAY
+         R.NEW.CORRECT<CORR.CP.PERIOD.DAYS> = NO.OF.DAYS
+         R.NEW.CORRECT<CORR.CP.GROUP.ID> = R.CASH.POOL.LINK<CP.LINK.GROUP.ID>
+         R.NEW.CORRECT<CORR.CP.TRAN.AMOUNT> = BACK.VALUE.ADJ
+      END
+*
+      SWEEP.POS = 0
+      LOCATE SWEEP.DATE IN R.NEW.CORRECT<CORR.CP.SWEEP.DATE,1> SETTING SWEEP.POS THEN NULL
+*
+      R.NEW.CORRECT<CORR.CP.SWEEP.DATE,SWEEP.POS> = SWEEP.DATE
+      R.NEW.CORRECT<CORR.CP.ACCOUNT.FROM,SWEEP.POS,-1> = DR.ACCOUNT
+      R.NEW.CORRECT<CORR.CP.BACK.VAL.AMT,SWEEP.POS,-1> = BACK.VALUE.ADJ
+
+      R.NEW.CORRECT<CORR.CP.SWEEP.REF,SWEEP.POS,-1> = R.HISTORY<AC.SW.HIST.SWEEP.REF,HIST.DATE.POS,1>
+      R.NEW.CORRECT<CORR.CP.HIST.KEY,SWEEP.POS,-1> = K.HISTORY
+      R.NEW.CORRECT<CORR.CP.ACCOUNT.TO,SWEEP.POS,-1> = CR.ACCOUNT
+      R.NEW.CORRECT<CORR.CP.NETTING,SWEEP.POS,-1> = R.HISTORY<AC.SW.HIST.NETTING,HIST.DATE.POS>
+      R.NEW.CORRECT<CORR.CP.PERCENTAGE,SWEEP.POS,-1> = PERCENTAGE
+      R.NEW.CORRECT<CORR.CP.BACK.VAL.ADJ,SWEEP.POS,-1> = SWEEP.AMT
+      R.NEW.CORRECT<CORR.CP.TRAN.CODE,SWEEP.POS,-1> = TRANSACTION.CODE
+*
+      RETURN
+*
+CHECK.FOR.ADJUSTMENTS:
+**************************************************************************************
+*
+      PREV.ADJ.FOUND = 0
+      PREV.ADJ.AMT = 0
+      NO.DATES = DCOUNT(R.NEW.CORRECT<CORR.CP.SWEEP.DATE>,VM)
+*
+      FOR C.DATE = NO.DATES TO 1 STEP -1 UNTIL PREV.ADJ.FOUND
+         IF SWEEP.DATE # R.NEW.CORRECT<CORR.CP.SWEEP.DATE,C.DATE> THEN
+            PREV.ADJ = 0
+            TOT.CR = 0
+            TOT.DR = 0
+            TOT.PREV.ADJ = DCOUNT(R.NEW.CORRECT<CORR.CP.ACCOUNT.TO,C.DATE>,SM)
+*
+
+            FOR C.PREV.ADJ = 1 TO TOT.PREV.ADJ
+*
+               IF DR.ACCOUNT = R.NEW.CORRECT<CORR.CP.ACCOUNT.TO,C.DATE,C.PREV.ADJ> THEN
+                  TOT.CR = TOT.CR + R.NEW.CORRECT<CORR.CP.BACK.VAL.ADJ,C.DATE,C.PREV.ADJ>
+                  PREV.ADJ.FOUND = 1
+               END
+               IF DR.ACCOUNT = R.NEW.CORRECT<CORR.CP.ACCOUNT.FROM,C.DATE,C.PREV.ADJ> THEN
+                  TOT.DR = TOT.DR + R.NEW.CORRECT<CORR.CP.BACK.VAL.ADJ,C.DATE,C.PREV.ADJ>
+                  PREV.ADJ.FOUND = 1
+               END
+*
+            NEXT C.PREV.ADJ
+*
+            IF PREV.ADJ.FOUND THEN
+               PREV.ADJ.AMT = TOT.CR - TOT.DR
+            END
+*
+         END
+      NEXT C.DATE
+*
+      RETURN
+*
+**************************************************************************************
+PERFORM.SWEEP:
+**************************************************************************************
+* Call AC.CP.PERFORM.SWEEP. This is the routine that does the accounting side of     *
+* cash pooling and maintains the history records.                                    *
+* We need to pass the original link record for narratives , group ids etc. This may  *
+* no longer exist if the original cash pool has been amended so the best we can do   *
+* is read the original cash pool record and try and match up the link via the sweep  *
+* type = surplus and credit account and frequency matching. If no match then make up *
+* a link                                                                             *
+**************************************************************************************
+*
+      K.CASH.POOL.LINK = R.HISTORY<AC.SW.HIST.LINK.ID,HIST.DATE.POS,REF.FOUND>
+      R.CASH.POOL.LINK = ''
+      C.LINK = ''
+      R.CASH.POOL = ''
+      CALL F.READ(FN.CASH.POOL.LINK,K.CASH.POOL.LINK,R.CASH.POOL.LINK,F.CASH.POOL.LINK,ER)
+*
+      IF NOT(R.CASH.POOL.LINK) THEN
+         FREQUENCY = R.HISTORY<AC.SW.HIST.FREQUENCY,HIST.DATE.POS,REF.FOUND>[9,99]
+
+* Variable K.DR.ACCOUNT changed to DR.ACCOUNT in CI_10017197
+
+         CALL F.READ(FN.CASH.POOL,DR.ACCOUNT,R.CASH.POOL,F.CASH.POOL,ER)
+         NO.LINKS = DCOUNT(R.CASH.POOL<AC.CP.LINK.ACCT>,VM)
+         FOR I = 1 TO NO.LINKS
+            IF R.CASH.POOL<AC.CP.LINK.ACCT,I> = CR.ACCOUNT THEN
+               CALL DBR('AC.SWEEP.TYPE':FM:AC.ST.SWEEP.STYLE,R.CASH.POOL<AC.CP.RULE,I>,SWEEP.TYPE)
+               IF SWEEP.TYPE = 'SURPLUS' AND FREQUENCY = R.CASH.POOL<AC.CP.FREQUENCY,I>[9,99] THEN
+                  K.CASH.POOL.LINK = R.CASH.POOL<AC.CP.LINKS.PRODUCED,I>
+                  I = NO.LINKS
+               END
+            END
+         NEXT I
+         CALL F.READ(FN.CASH.POOL.LINK,K.CASH.POOL.LINK,R.CASH.POOL.LINK,F.CASH.POOL.LINK,ER)
+      END
+*
+      CALL AC.CP.PERFORM.SWEEP(CR.ACCOUNT,
+         DR.ACCOUNT,
+         SWEEP.AMT,
+         0,'',
+         "",
+         K.CASH.POOL.LINK,
+         R.CASH.POOL.LINK,
+         1,
+         'BACK.VALUE':FM:SWEEP.DATE,'','')         ; * EN_10000804 - s/e (added 5th,11th,12th parameter with null value)
+*
+      RETURN
+*
+   END
+

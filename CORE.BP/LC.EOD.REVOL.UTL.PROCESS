@@ -1,0 +1,628 @@
+*-----------------------------------------------------------------------------
+* <Rating>2435</Rating>
+*-----------------------------------------------------------------------------
+* Version 5 06/06/01  GLOBUS Release No. 200511 31/10/05
+*
+*************************************************************************
+*
+      SUBROUTINE LC.EOD.REVOL.UTL.PROCESS(LC.REVOL.ID)
+*
+*************************************************************************
+*
+$INSERT I_COMMON
+$INSERT I_EQUATE
+$INSERT I_LC.COMMON
+$INSERT I_F.LETTER.OF.CREDIT
+$INSERT I_F.DRAWINGS
+$INSERT I_F.LC.PARAMETERS
+$INSERT I_F.ACCOUNT
+$INSERT I_F.LC.PARTIAL.BALANCES
+$INSERT I_F.DATES
+$INSERT I_LC.EOD.REVOL.UTL.PROCESS.COMMON
+$INSERT I_CustomerService_Parent
+*************************************************************************
+*
+* 12/02/00 - GB0000300
+*            End of day routine which will mature portion of LC Contract
+*            on each revolving period. The two types of revolving NC and
+*            CM will be processed differently.
+*            This routine should update the limits, amend the contingent
+*            liability, update the lc static fields, release provision.
+*
+* 09/02/00 - GB0000365
+*            This will handle Child's L/C revolving during the end of day
+*            process. No limit nor accounting entries will be raised.
+*
+* 22/03/00 - GB0000530
+*            Raising revolution activity at end of revolution date.
+*            LC-2406      For export Revolving L/C
+*            LC-2806      For import Revolving L/C
+*
+* 22/03/00 - GB0000508
+*            The PRO.OS.AMT is not updated correctly when the usance
+*            drawing is done under revolving.
+*
+* 17/05/00 - GB0001253/G00020068
+*            Since ADVICE.EXPIRY.DATE is conform to LC.EXPIRY.DATE, so
+*            it need not to be rolled any more.
+
+* 08/12/01 - EN_10000309
+*            For revolving LC's with partial confirmation 'MAT' entry
+*            limit updation and static field updation should be done
+*            based on cummulative or non-commulative revolving.
+*
+* 04/09/02 - EN_10001035
+*            Converting error messages to error codes.
+
+* 17/09/02 - EN_10001134
+*            New functionality of single limit in Revolving LC
+
+* 23/09/02 - BG_100002087
+*            QA fixes for Single limit in Revolving LC.
+
+* 24/10/02 - BG_100002484
+*            Fixing MT bugs
+*
+* 30/01/04 - BG_100006120
+*            Latest shipment date was getting updated with date less than
+*            ACPT.TM.BAND date (With respect to the revolving frequency date)
+*
+* 06/09/10 - 41842: Amend Lending routines to use the Customer Service API's
+*
+*************************************************************************
+*
+      EQU TRUE TO 1
+      EQU FALSE TO 0
+
+      EQU REVOL.AMEND.ACTIVITY LIT "IF IMPORT.LC THEN 'LC-2806' ELSE 'LC-2406'"
+
+!      RUNNING.UNDER.BATCH=1  ;* For testing only
+      GOSUB INITIALISE
+      GOSUB PROCESS.LC.UTILISED
+      RETURN
+*
+*************************************************************************
+*
+INITIALISE:
+*
+      UNCONFIRMED.LIMIT = R$PARAMETER(LC.PARA.UNCONFIRMED.LIMIT) EQ 'YES'
+      RETURN
+*
+*************************************************************************
+PROCESS.LC.UTILISED:
+*
+! Select all revolving lc's whose portion is expiring today
+      V.LC=TF.LC.AUDIT.DATE.TIME
+      V = V.LC
+      IF LC.REVOL.ID THEN
+         GOSUB INITIALIZE.LC
+         LOCATE LC.REVOL.ID[1,8] IN ACPT.TM.LIST<1,1> SETTING YAV ELSE RETURN
+         IF PART.CONF THEN
+            GOSUB READ.LC.PARTIAL.BALANCES
+         END
+
+         LC.YCURR.NO = R.NEW(TF.LC.OVERRIDE) NE ''
+         LC.YCURR.NO = COUNT(R.NEW(TF.LC.OVERRIDE),VM) + LC.YCURR.NO
+
+! For NC type of revolving just delete the limit exposure
+! But CM type should delete the limit exposure and also update the
+! next exposure to reflect the cummulative amount transfered.
+
+         YRV = YAV
+
+         IF NOT(PART.CONF) THEN
+            LIAB.AMT = LIAB.LIST<1,YRV>
+         END
+         IF OS.CONF.AMT THEN
+            LIAB.AMT = OS.CONF.AMT
+         END
+         OPT = 'DEL'
+         GOSUB PROC.LC.LIMITS
+
+         IF OS.UNCONF.AMT AND UNCONFIRMED.LIMIT THEN         ; *EN_10000309S
+            LIAB.AMT = OS.UNCONF.AMT
+            OPT = 'DEL'
+            GOSUB PARTIAL.CONF.LIMITS
+         END                             ; *EN_10000309E
+
+         IF REVOL.TYPE = 'CM' AND YAV # PORTION.COUNT THEN
+            YRV=YAV+1
+            LIAB.AMT=LIAB.LIST<1,YRV>
+            IF OS.CONF.AMT THEN          ; *EN_10000309S
+               LIAB.AMT = OS.CONF.AMT
+            END                          ; *EN_10000309E
+            OPT='DEL'
+            GOSUB PROC.LC.LIMITS
+
+            IF OS.UNCONF.AMT AND UNCONFIRMED.LIMIT THEN      ; *EN_10000309S
+               LIAB.AMT = OS.UNCONF.AMT
+               GOSUB PARTIAL.CONF.LIMITS
+            END                          ; *EN_10000309E
+            OPT='VAL'
+            IF PART.CONF THEN            ; *EN_10000309S
+               LIAB.AMT = NXT.RVL.CONF.AMT
+               GOSUB PROC.LC.LIMITS
+               IF UNCONFIRMED.LIMIT THEN
+                  LIAB.AMT = NXT.RVL.UNCONF.AMT
+                  GOSUB PARTIAL.CONF.LIMITS
+               END
+               R.NEW(TF.LC.PRO.OS.AMT)<1,YRV> += R.NEW(TF.LC.PRO.OS.AMT)<1,YAV> - R.NEW(TF.LC.PRO.AWAIT.AMT)<1,YAV>
+            END ELSE                     ; *EN_10000309E
+
+               R.NEW(TF.LC.PRO.OS.AMT)<1,YRV> += R.NEW(TF.LC.PRO.OS.AMT)<1,YAV> - R.NEW(TF.LC.PRO.AWAIT.AMT)<1,YAV>
+               LIAB.AMT=LIAB.LIST<1,YRV>+LIAB.LIST<1,YAV>
+               GOSUB PROC.LC.LIMITS
+            END
+         END ELSE
+
+! Creation of consol entry is only in case of Non cummulative since
+! in NC the portion liab has to become zero which is not the case
+! in CM.
+            IF REVOL.TYPE EQ 'NC' AND NOT(R.NEW(TF.LC.PARENT.LC.NO)) THEN
+               CONSOL.REC = ''
+               GOSUB PROC.LC.ACCOUNTING
+               CALL EB.ACCOUNTING("LC","SAO",CONSOL.REC,"")
+            END
+         END
+
+! Final lc liab should be reduced in case of NC only
+! Populate the Cum.trf field in case of CM only
+         IF REVOL.TYPE EQ 'NC' THEN
+            R.NEW(TF.LC.LIABILITY.AMT) -= LIAB.LIST<1,YAV>
+            R.NEW(TF.LC.LC.AMOUNT.LOCAL) -= R.NEW(TF.LC.LCY.PORT.AMT)<1,YAV>
+            R.NEW(TF.LC.PRO.OUT.AMOUNT) -= (R.NEW(TF.LC.PRO.OS.AMT)<1,YAV> - R.NEW(TF.LC.PRO.AWAIT.AMT)<1,YAV>)
+         END ELSE
+            R.NEW(TF.LC.LIAB.PORT.AMT)<1,YAV+1> += LIAB.LIST<1,YAV>
+            R.NEW(TF.LC.LCY.PORT.AMT)<1,YAV+1> += R.NEW(TF.LC.LCY.PORT.AMT)<1,YAV>
+            R.NEW(TF.LC.PORT.CUM.TRF)<1,YAV+1> = LIAB.LIST<1,YAV>
+            IF PART.CONF THEN
+               R$PARTIAL.REC<LC.PAR.PORT.CONF.AMT,FOUND+1> += OS.CONF.AMT
+               R$PARTIAL.REC<LC.PAR.PORT.UNCONF.AMT,FOUND+1> += OS.UNCONF.AMT
+            END
+         END
+         R.NEW(TF.LC.LIAB.PORT.AMT)<1,YAV> = 0
+         R.NEW(TF.LC.LCY.PORT.AMT)<1,YAV> = 0
+         R.NEW(TF.LC.PAYMENT.PCT)<1,YAV> = 0
+         R.NEW(TF.LC.PAY.PORTION)<1,YAV> = 0
+         R.NEW(TF.LC.PRO.OS.AMT)<1,YAV> = R.NEW(TF.LC.PRO.AWAIT.AMT)<1,YAV>
+         IF PART.CONF THEN
+            R$PARTIAL.REC<LC.PAR.PORT.CONF.AMT,FOUND> = 0
+            R$PARTIAL.REC<LC.PAR.PAYMENT.PCT,FOUND> = 0
+            R$PARTIAL.REC<LC.PAR.PORT.UNCONF.AMT,FOUND> = 0
+         END
+
+         IF REVOL.TYPE EQ "CM" THEN      ; *EN_10001134+
+            GOSUB READJUST.PAY.PCT
+         END                             ; *EN_10001134-
+! Change the LATEST.SHIPMENT
+         IF YAV NE PORTION.COUNT AND R.NEW(TF.LC.LATEST.SHIPMENT) THEN
+            IF ACPT.TM.LIST<1,YAV> EQ R.NEW(TF.LC.LATEST.SHIPMENT) THEN
+               R.NEW(TF.LC.LATEST.SHIPMENT)=ACPT.TM.LIST<1,YAV+1>
+            END ELSE
+               IF ACPT.TM.LIST<1,YAV> GT R.NEW(TF.LC.LATEST.SHIPMENT) THEN       ; *BG6120
+                  RET.DAYS='C'
+                  EDATE=ACPT.TM.LIST<1,YAV>
+                  CALL CDD('',R.NEW(TF.LC.LATEST.SHIPMENT),EDATE,RET.DAYS)
+                  LESS.DAYS=RET.DAYS
+                  RET.DAYS='C'
+                  EDATE=ACPT.TM.LIST<1,YAV+1>
+                  CALL CDT('',EDATE,'-':LESS.DAYS:'C')
+                  R.NEW(TF.LC.LATEST.SHIPMENT)=EDATE
+               END                       ; *BG6120
+            END
+         END
+         GOSUB PRODUCE.REVOL.ADVICES     ; * GB0000530
+!
+* Write the record away
+
+         CALL F.MATWRITE("F.LETTER.OF.CREDIT",ID.NEW,MAT R.NEW,V.LC)
+         IF R$PARTIAL.REC THEN
+            CALL F.WRITE('F.LC.PARTIAL.BALANCES',ID.NEW,R$PARTIAL.REC)
+         END
+
+      END
+
+      RETURN
+*
+*************************************************************************
+PRODUCE.REVOL.ADVICES:
+      FUNC.ACT = 'EOD'
+      R.NEW(TF.LC.ACTIVITY.CODE) = REVOL.AMEND.ACTIVITY
+      CALL LC.DELIVERY(FUNC.ACT)
+      RETURN
+
+*************************************************************************
+*
+READJUST.PAY.PCT:*EN_10001134+
+****************
+
+      FOR K = 1 TO PORTION.COUNT
+         IF R.NEW(TF.LC.LIAB.PORT.AMT)<1,K> LE 0 AND R.NEW(TF.LC.ACPT.TM.BAND)<1,K> LE TODAY THEN CONTINUE
+         IF R.NEW(TF.LC.LIABILITY.AMT) THEN
+            NEW.PCT.PORT = (R.NEW(TF.LC.LIAB.PORT.AMT)<1,K> * 100) / R.NEW(TF.LC.LIABILITY.AMT)
+         END ELSE
+            NEW.PCT.PORT = 0.00
+         END
+         R.NEW(TF.LC.PAYMENT.PCT)<1,K> = NEW.PCT.PORT
+         IF R$PARTIAL.REC THEN           ; *EN_10001134+
+            R$PARTIAL.REC<LC.PAR.PAYMENT.PCT,K> = NEW.PCT.PORT
+         END                             ; *EN_10001134-
+      NEXT K
+      RETURN                             ; *EN_10001134-
+
+******************************************************************
+INITIALIZE.LC:
+      ID.NEW = LC.REVOL.ID[9,12] ; ID.CON = ID.NEW
+      CONTRACT$ID = ID.NEW
+      PROG.NAME = 'LETTER.OF.CREDIT'
+
+      CALL F.MATREADU("F.LETTER.OF.CREDIT",ID.NEW,MAT R.NEW,
+         V.LC,F$LETTER.OF.CREDIT,ETEXT,"")
+      IF ETEXT THEN
+         ETEXT = "LC.RTN.MISS.FILE.F.LETTER.OF.CREDIT.ID":FM:ID.NEW
+         GOTO FATAL.ERROR
+      END
+
+      MAT R.OLD = MAT R.NEW              ; * GB0000530
+      LC.TYPE = R.NEW(TF.LC.LC.TYPE)
+      REVOL.TYPE = R.NEW(TF.LC.REVOLVING.TYPE)
+      NO.OF.REVOLVING = R.NEW(TF.LC.NO.OF.REVOLVING) + 1
+      ACPT.TM.LIST = R.NEW(TF.LC.ACPT.TM.BAND)
+      LIAB.LIST = R.NEW(TF.LC.LIAB.PORT.AMT)
+      LC.CCY = R.NEW(TF.LC.LC.CURRENCY)
+      MKT.CCY = R.NEW(TF.LC.CURRENCY.MARKET)
+      CONFIRMATION.AMT = R.NEW(TF.LC.CONFIRMATION.AMT)       ; *EN_10000309S
+      IF CONFIRMATION.AMT THEN
+         PART.CONF = 1
+      END ELSE
+         PART.CONF = 0
+      END
+      LIMIT.WITH.PROV = R.NEW(TF.LC.LIMIT.WITH.PROV) EQ 'YES'
+      CONF.LIAB = R.NEW(TF.LC.CONF.LIAB.AMT)
+      UNCONF.LIAB = R.NEW(TF.LC.UNCONF.LIAB.AMT)   ; *EN_10000309E
+      UTIL.CONFIRMED.AMT = 0
+      OS.CONF.AMT = 0
+      OS.UNCONF.AMT = 0
+      LIAB.AMT = 0
+
+      CALL LC.IMP.EXP(LC.TYPE, IMPORT.LC, EXPORT.LC, "")
+
+      PORTION.COUNT = DCOUNT(R.NEW(TF.LC.DRAW.TYPE),VM)
+      PROV.REL.FLG = FALSE
+      R$PARTIAL.REC = ''
+      NC.FLG = 0                         ; *EN_10001134+
+      NC.REVOL = IF R.NEW(TF.LC.LMT.FOR.REVOLVING) THEN 1 ELSE 0       ; *EN_10001134-
+
+* GB0000530 +
+*// Clear Activity and Message
+      R.NEW(TF.LC.PROVIS.AMOUNT) = ''
+      R.NEW(TF.LC.DB.PROV.AMOUNT) = ''
+      R.NEW(TF.LC.ACTIVITY.CODE) = ''
+      R.NEW(TF.LC.MESSAGE.TYPE) = ''
+      R.NEW(TF.LC.MSG.CLASS.NO) = ''
+      R.NEW(TF.LC.OVR.CARRIER) = ''
+      R.NEW(TF.LC.ADDRESSEE) = ''
+      R.NEW(TF.LC.SEND.MESSAGE) = ''
+* GB0000530 -
+      RETURN
+*
+*************************************************************************
+*
+READ.LC.PARTIAL.BALANCES:
+
+      CALL F.READ('F.LC.PARTIAL.BALANCES',ID.NEW,R$PARTIAL.REC,F.LC.PARTIAL.BALANCES,ER)
+
+      IF NOT(ER) THEN
+         ACPT.TM.BAND = R$PARTIAL.REC<LC.PAR.ACPT.TM.BAND>
+
+         LOCATE LC.REVOL.ID[1,8] IN ACPT.TM.BAND<1,1> SETTING FOUND ELSE FOUND = ''
+         OS.CONF.AMT = R$PARTIAL.REC<LC.PAR.PORT.CONF.AMT,FOUND>
+         OS.UNCONF.AMT = R$PARTIAL.REC<LC.PAR.PORT.UNCONF.AMT,FOUND>
+         IF REVOL.TYPE EQ 'CM' THEN
+            NXT.RVL.CONF.AMT = OS.CONF.AMT + R$PARTIAL.REC<LC.PAR.PORT.CONF.AMT,FOUND+1>
+            NXT.RVL.UNCONF.AMT = OS.UNCONF.AMT + R$PARTIAL.REC<LC.PAR.PORT.UNCONF.AMT,FOUND+1>
+         END
+      END
+      RETURN
+*****************************************************************
+PROC.LC.ACCOUNTING:
+*
+      IF R.NEW(TF.LC.CONFIRMATION.AMT) THEN        ; *EN_10000309S
+         GOSUB PARTIAL.CONF.ACCOUNTING
+      END ELSE                           ; *EN_10000309E
+         CRF.DR.MVMT = LIAB.LIST<1,YAV>
+         CRF.DR.MVMT.LCY = R.NEW(TF.LC.LCY.PORT.AMT)<1,YAV>
+         CRF.CR.MVMT = 0
+         CRF.CR.MVMT.LCY = 0
+         MARGIN.EXCH.PRFT = ''
+         CONSOL.REC.CTR = 0
+         CRF.TXN.CODE = "MAT"
+         EXCH.RATE = ''
+         CRF.TYPE = ''
+         CRF.DATE = 'E'
+         MAT LC.REC = ''
+         CALL LC.GET.CRF.INFO("","","",CRF.TYPE)
+         Y.DATE = R.NEW(TF.LC.ACPT.TM.BAND)<1,YAV>           ; * BG_2970
+         IF CRF.DR.MVMT THEN             ; *EN_10001134
+            GOSUB BUILD.CONSOL.REC       ; *EN_10000309
+         END
+      END
+
+
+      R.NEW(TF.LC.LIAB.PORT.AMT)<1,YAV> = 0        ; *EN_10001134+
+      IF PROV.REL.FLG THEN
+         CALL LC.MARGIN.ENTRIES("", "", ENTRIES.ARRAY, CONSOL.REC,
+            FWD.ARRAY, MARGIN.EXCH.PRFT)
+         IF CONSOL.REC THEN
+            CONSOL.REC<-1> = ENTRIES.ARRAY
+            ENTRIES.ARRAY = ''
+         END
+      END
+
+      IF NC.REVOL AND YAV LT PORTION.COUNT THEN
+         IF R.NEW(TF.LC.CONFIRMATION.AMT) THEN
+            OS.CONF.AMT = R$PARTIAL.REC<LC.PAR.PORT.CONF.AMT,FOUND+1>
+            OS.UNCONF.AMT = R$PARTIAL.REC<LC.PAR.PORT.UNCONF.AMT,FOUND+1>
+            CRF.TYPE = ''
+            CALL LC.GET.CRF.INFO("","","",CRF.TYPE)
+            LC.TYPE = CRF.TYPE
+            CRF.CR.MVMT = OS.CONF.AMT
+            CRF.CR.MVMT.LCY = 0
+            CRF.TYPE = LC.TYPE<2>        ; *CONFIRM
+            CRF.DR.MVMT = 0
+            CRF.DR.MVMT.LCY = 0
+            MARGIN.EXCH.PRFT = ''
+            CONSOL.REC.CTR = 0
+            CRF.TXN.CODE = "NEW"
+            EXCH.RATE = ''
+            CRF.DATE = 'E'
+            Y.DATE = R.NEW(TF.LC.ACPT.TM.BAND)<1,YAV>        ; * BG_2970
+            IF CRF.CR.MVMT THEN
+               GOSUB BUILD.CONSOL.REC
+            END
+            CRF.CR.MVMT = OS.UNCONF.AMT
+            CRF.CR.MVMT.LCY = 0
+            CRF.TYPE = LC.TYPE<1>        ; *ADVICE
+            CRF.DR.MVMT = 0
+            CRF.DR.MVMT.LCY = 0
+            MARGIN.EXCH.PRFT = ''
+            CONSOL.REC.CTR = 0
+            CRF.TXN.CODE = "NEW"
+            EXCH.RATE = ''
+            CRF.DATE = 'E'
+            Y.DATE = R.NEW(TF.LC.ACPT.TM.BAND)<1,YAV>        ; * BG_2970
+            IF CRF.CR.MVMT THEN
+               GOSUB BUILD.CONSOL.REC
+            END
+            OPT = "VAL"
+            YRV = YAV+1
+            NC.FLG = 1
+            LIAB.AMT = OS.CONF.AMT
+            GOSUB PROC.LC.LIMITS
+            LIAB.AMT = OS.UNCONF.AMT
+            GOSUB PARTIAL.CONF.LIMITS
+            R.NEW(TF.LC.CUR.REVOL.LIAB) = LIAB.LIST<1,YRV>
+         END ELSE
+            YNR = YAV+1
+            CRF.CR.MVMT = LIAB.LIST<1,YNR>
+            CRF.CR.MVMT.LCY = R.NEW(TF.LC.LCY.PORT.AMT)<1,YNR>
+            CRF.DR.MVMT = 0
+            CRF.DR.MVMT.LCY = 0
+            MARGIN.EXCH.PRFT = ''
+            CONSOL.REC.CTR = 0
+            CRF.TXN.CODE = "NEW"
+            EXCH.RATE = ''
+            CRF.TYPE = ''
+            CRF.DATE = 'E'
+            Y.DATE = R.NEW(TF.LC.ACPT.TM.BAND)<1,YAV>        ; * BG_2970
+            MAT LC.REC = ''
+            CALL LC.GET.CRF.INFO("","","",CRF.TYPE)
+            GOSUB BUILD.CONSOL.REC
+
+            OPT = "VAL"
+            YRV = YAV+1
+            LIAB.AMT = LIAB.LIST<1,YNR>
+            NC.FLG = 1
+            GOSUB PROC.LC.LIMITS
+            R.NEW(TF.LC.CUR.REVOL.LIAB) = LIAB.LIST<1,YRV>
+         END
+      END                                ; *EN_10001134-
+
+
+      RETURN
+*
+*************************************************************************
+*
+PROC.LC.LIMITS:
+*
+      IF R.NEW(TF.LC.PARENT.LC.NO) THEN RETURN
+      LIAB = R.NEW(TF.LC.CON.CUS.LINK)
+      IF LIAB THEN
+      
+         GOSUB GetLiability ;* via service API
+      
+         RETURN.CODE = ""
+         POS = INDEX(R.NEW(TF.LC.PORT.LIM.REF)<1,YRV>,".",1)
+         REF.NO = R.NEW(TF.LC.PORT.LIM.REF)<1,YRV>[1,POS-1]
+         SERIAL.NO = R.NEW(TF.LC.PORT.LIM.REF)<1,YRV>[POS+1,9]
+         GOSUB CALC.PROVISION
+         IF LIMIT.WITH.PROV THEN
+            LIMIT.AMT = LIAB.AMT - PROVISION.AMT
+         END ELSE
+            LIMIT.AMT = LIAB.AMT
+         END
+         YDRAW.TYPE = R.NEW(TF.LC.DRAW.TYPE)<1,YRV>
+         YTIME.BAND = ACPT.TM.LIST<1,YRV>
+
+         IF LIMIT.AMT GT 0 THEN
+            GOSUB CALL.LIMIT.CHECK       ; *EN_10000309
+         END
+      END
+      RETURN
+*
+*************************************************************************
+CALC.PROVISION:
+
+      PRO.CCY = ''
+      X.RATE.CH = '' ; PRO.REL.AMT = '' ; PRO.LCY.AMT = ''
+      CR.PRO.ACC = R.NEW(TF.LC.CREDIT.PROVIS.ACC)
+      PROVISION.AMT = R.NEW(TF.LC.PRO.OS.AMT)<1,YRV>
+      PROVISION.AMT -= R.NEW(TF.LC.PRO.AWAIT.AMT)<1,YRV>
+      CALL DBR("ACCOUNT":FM:AC.CURRENCY, CR.PRO.ACC, PRO.CCY)
+
+      IF PROVISION.AMT > 0 THEN
+         IF LC.CCY # PRO.CCY THEN
+            CALL EXCHRATE(MKT.CCY, PRO.CCY, PROVISION.AMT, LC.CCY,
+               PRO.REL.AMT,'', X.RATE.CH,'',PRO.LCY.AMT,ER)
+            PROVISION.AMT = PRO.REL.AMT
+            R.NEW(TF.LC.PROVISION.RATE) = X.RATE.CH
+         END
+         IF REVOL.TYPE = 'NC' AND NOT(NC.FLG) THEN           ; *EN_10001134         ; *SURTEST
+            GOSUB CAL.RELEASE.PROVISION
+            PROV.REL.FLG = TRUE
+         END
+      END ELSE
+         PROVISION.AMT = 0
+      END
+*
+      RETURN
+
+*************************************************************************
+CAL.RELEASE.PROVISION:
+      R.NEW(TF.LC.PROVIS.AMOUNT) = -PROVISION.AMT
+      DB.PRO.ACC = R.NEW(TF.LC.PROVIS.ACC)
+      DB.CCY = ''
+      XRATE = '' ; DB.PROV.AMT = 0
+      CALL DBR("ACCOUNT":FM:AC.CURRENCY, DB.PRO.ACC, DB.CCY)
+
+      IF PRO.CCY # DB.CCY THEN
+         CALL EXCHRATE(MKT.CCY, PRO.CCY, PROVISION.AMT, DB.CCY,
+            DB.PROV.AMT,'', XRATE,'','',ER)
+         R.NEW(TF.LC.DB.PROV.AMOUNT) = DB.PROV.AMT
+         R.NEW(TF.LC.PROV.EXCH.RATE) = XRATE
+      END ELSE
+         R.NEW(TF.LC.DB.PROV.AMOUNT) = PROVISION.AMT
+      END
+      RETURN
+
+*************************************************************************
+PARTIAL.CONF.ACCOUNTING:*EN_10000309S
+
+
+      CRF.TYPE = ''
+      CALL LC.GET.CRF.INFO("","","",CRF.TYPE)
+      LC.TYPE = CRF.TYPE
+
+      CRF.DR.MVMT = OS.CONF.AMT
+      CRF.DR.MVMT.LCY = 0
+      CRF.TYPE = LC.TYPE<2>              ; *CONFIRM
+      CRF.CR.MVMT = 0
+      CRF.CR.MVMT.LCY = 0
+      MARGIN.EXCH.PRFT = ''
+      CONSOL.REC.CTR = 0
+      CRF.TXN.CODE = "MAT"
+      EXCH.RATE = ''
+      CRF.DATE = 'E'
+      Y.DATE = TODAY                     ; *EN_10001134
+      IF CRF.DR.MVMT THEN
+         GOSUB BUILD.CONSOL.REC
+      END
+
+      CRF.DR.MVMT = OS.UNCONF.AMT
+      CRF.DR.MVMT.LCY = 0
+      CRF.TYPE = LC.TYPE<1>              ; *ADVICE
+      CRF.CR.MVMT = 0
+      CRF.CR.MVMT.LCY = 0
+      MARGIN.EXCH.PRFT = ''
+      CONSOL.REC.CTR = 0
+      CRF.TXN.CODE = "MAT"
+      EXCH.RATE = ''
+      CRF.DATE = 'E'
+      Y.DATE = TODAY                     ; *EN_10001134
+      IF CRF.DR.MVMT THEN
+         GOSUB BUILD.CONSOL.REC
+      END
+
+*Update CONF & UNCONF liab fields in LC for 'NC' revolving.
+
+      R.NEW(TF.LC.CONF.LIAB.AMT) -= OS.CONF.AMT
+      R.NEW(TF.LC.UNCONF.LIAB.AMT) -= OS.UNCONF.AMT
+
+      RETURN
+
+*
+*************************************************************************
+*
+BUILD.CONSOL.REC:
+
+      CALL LC.BUILD.CONSOL.REC(CRF.TYPE,CONSOL.REC.CTR,Y.DATE,
+         R.NEW(TF.LC.LC.CURRENCY),R.NEW(TF.LC.CURRENCY.MARKET),
+         CRF.DR.MVMT,CRF.CR.MVMT,CRF.TXN.CODE,CRF.DR.MVMT.LCY,
+         CRF.CR.MVMT.LCY,EXCH.RATE,CONSOL.REC, "" , FWD.ARRAY, CRF.DATE )
+      CRF.DATE = ''
+
+      RETURN
+*
+*************************************************************************
+*
+PARTIAL.CONF.LIMITS:
+
+      LIAB = R.NEW(TF.LC.CON.CUS.LINK)
+      IF LIAB THEN
+
+         GOSUB GetLiability ;* via service API 
+         
+         RETURN.CODE = ""
+         POS = INDEX(R.NEW(TF.LC.UNCONF.LIMIT.REF),".",1)
+         REF.NO = R.NEW(TF.LC.UNCONF.LIMIT.REF)[1,POS-1]
+         SERIAL.NO = R.NEW(TF.LC.UNCONF.LIMIT.REF)[POS+1,9]
+         LIMIT.AMT = LIAB.AMT
+         YDRAW.TYPE = R.NEW(TF.LC.DRAW.TYPE)<1,YRV>
+         YTIME.BAND = ACPT.TM.LIST<1,YRV>
+         IF LIMIT.AMT GT 0 AND REF.NO THEN
+            GOSUB CALL.LIMIT.CHECK
+         END
+      END
+      RETURN
+*
+*************************************************************************
+*
+CALL.LIMIT.CHECK:
+
+      CALL LIMIT.CHECK(LIAB.NO, LIAB, REF.NO, SERIAL.NO,
+         ID.CON: YDRAW.TYPE:YTIME.BAND, YTIME.BAND,
+         LC.CCY, -LIMIT.AMT, "","","","","","",
+         LC.YCURR.NO, "", "U", OPT, RETURN.CODE)
+
+      RETURN                             ; *EN_10000309E
+
+*-----------------------------------------------------------------------------
+*** <region name= GetLiability>
+GetLiability:
+*** <desc>via service API</desc>
+
+    customerKey = LIAB
+    customerParent = ''
+    CALL CustomerService.getParent(customerKey,customerParent)
+    IF ETEXT = '' THEN
+       LIAB.NO = customerParent<Parent.customerLiability>
+    END ELSE
+       ETEXT = ''
+       LIAB.NO = ''
+    END
+         
+    RETURN
+    
+*** </region>
+
+*************************************************************************
+*
+FATAL.ERROR:
+*
+      TEXT = ETEXT
+      CALL FATAL.ERROR("LC.EOD.REVOL.UTL.PROCESS")
+*
+*************************************************************************
+*
+
+END

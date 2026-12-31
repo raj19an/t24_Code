@@ -1,0 +1,642 @@
+*-----------------------------------------------------------------------------
+* <Rating>-29</Rating>
+*-----------------------------------------------------------------------------
+*************************************************************************
+* Version 24 29/05/01  GLOBUS Release No. G13.0.00 05/07/02
+* Version 9.1.0A released on 29/09/89
+    SUBROUTINE FT.EOD.DATES(PROCESS.FT.ID)
+*************************************************************************
+*** This program will resubmit any FT recs for which the forward date ***
+***becomes due         S MURRAY JUL 86                                ***
+*************************************************************************
+*
+* 19/01/93 - GB9300102
+*            Remove calls to FT.UPDATE.POSITIONS as positions are now
+*            maintained by EB.ACCOUNTING
+*
+* 04/11/93 - GB9301576
+*            Call to FIND.CCY.MKT introduced after end of day crash in
+*            Brazil (Pete HD9300766).
+*
+* 07/11/96 - GB9601552 - HD9602757
+*            In Non Value Dated Accounting if a FT has a process date
+*            and value date for next working day, the PM TRAN is deleted
+*            as the balance is assumed to be absorbed into the account
+*            balances. This is not the case, so special processing for
+*            FT's is required.
+*
+* 12/08/2002 - EN_10000961
+*            Initial Version.
+*            Routine to allow processing of multi-thread
+*            EOD for FT module
+*
+* 14/02/03 - BG_100003401
+*            When RATE.FIXNG is YES, then the FT should be moved to
+*             no rates concepts.
+*             Set the LOCAL8 to FT.EOD.DATES and this will used to
+*             determine the calling program in FT.COMPLETE.XVALIDATION.
+
+* 07/04/03 - CI_10008144 / G00220065
+*           The audit fields are dissorted if LIMIT.EXPIRED override
+*           is encountered .
+
+* 18/06/03 - CI_10009762
+*            Dealer Desk to work properly when RATE.FIXING = "YES"
+*
+* 07/07/03 - CI_10010548
+*            When status is norate then Delivery is called after checking
+*            Transaction type, charge code,commoission code, credit amount
+*            and NO.RATE.DELIVERY in FT.APPL.DEFAULT
+*
+* 27/08/03 - CI_10011844
+*            When Credit Amt is given with debit plus charges and
+*            RECEIVER charges present then dont call FT.DELIVERY(i.e.,
+*            dont generate delivery message for transactions having
+*            RECEIVER charges along with Credit Amt).
+*
+* 08/10/03 - BG_100005241
+*            If Generic PM is set-up then do not call the PM.CONTROL.FT
+*            Block the call from this template.
+*
+* 27/08/04 - CI_10022636
+*            FT.START.OF.DAY  JOB Hangs in FT.EOD.DATES process.
+*
+* 06/09/04 - CI_10022877
+*            Sorting accounts is not done properly.
+*
+* 24/12/04 - CI_10025836
+*            While running eod in desktop, locking occurs at FT.START.OF.DAY
+*
+* 13/12/06 - CI_10046107
+*            Sort and lock of accounts removed from this routine. accounting
+*            routine will do the sorting and locking.
+*
+* 28/02/07 - BG_100013036
+*            CODE.REVIEW changes.
+*
+* 15/06/07 - CI_10049809
+*            Call STORE.OVERRIDE to clear the override field before
+*            reprocessing the FT.
+*
+* 17/07/09 - CI_10064644
+*            Changes done to update the DATE.TIME for both LIVE and
+*            EXCEPTION records, when DATE.TIME.MV in SPF is set to 'YES'
+*
+* 19/10/09 - BG_100025530
+*            F.RELEASE should done for record that used F.READU since
+*            Lock info will be in cache , so use T24 F.RELEASE
+*
+* 24/12/09 - BG_100026381
+*            FT with future PROCESSING.DATE is put on HLD,
+*            due to the ETEXT set from  PM.DETERMINE.ACTION.
+*            In this V$FUNCTION is checked to set ETEXT.
+*            So code is changed such that V$FUNCTION is set before
+*            invoking FT.INPUT.ACCOUNTING
+*
+* 15/12/09 - BG_100025999
+*            When FTs created through BULK processing have future PROCESSING.DATE,
+*            they will be processed here in FT.EOD.DATES. So after processing FTs,
+*            status of corresponding FT.BULK.ITEM is changed to either ERROR/PROCESSED
+*
+* 05/08/11 - CI_10073838
+*            Defect 252499
+*            Performance chagnes:FT.FWD.DATE id has been changed like
+*            <AFWD>*FT ID*Processing date and added new argument to FT.BUILD.NORATES routine.
+*
+*********************************************************************
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.ACCOUNT
+    $INSERT I_F.CUSTOMER.CHARGE
+    $INSERT I_F.DATES
+    $INSERT I_F.FUNDS.TRANSFER
+    $INSERT I_F.COMPANY
+    $INSERT I_F.PM.PARAMETER
+    $INSERT I_F.CUSTOMER
+    $INSERT I_F.FT.APPL.DEFAULT
+    $INSERT I_F.FT.GROUP.CONDITION
+    $INSERT I_F.FT.TXN.TYPE.CONDITION
+    $INSERT I_F.AGENCY
+    $INSERT I_F.FT.COMMISSION.TYPE
+    $INSERT I_BATCH.FILES
+    $INSERT I_F.FT.CHARGE.TYPE
+    $INSERT I_F.FTCOM
+    $INSERT I_FT.EOD.DATES.COMMON
+    $INSERT I_F.SPF
+    $INSERT I_F.FT.BULK.ITEM
+*
+***********************************************************
+    GOSUB EXTRACT.ID
+    GOSUB INITIALISE:
+    GOSUB GET.TRANSFER.75000
+    GOSUB PROCESS.RECORD:
+    LOCAL8 = SAVE.LOCAL.8     ;* BG_100003401 S/E
+    RETURN
+***********************************************************
+EXTRACT.ID:
+    FT.ID = FIELD(PROCESS.FT.ID,"*",2)
+    RETURN
+***********************************************
+INITIALISE:
+    TRUE=1 ; FALSE=NOT(TRUE)
+    DONE.IT=FALSE
+    APPLICATION="FUNDS.TRANSFER"
+    V=FT.AUDIT.DATE.TIME      ;* Number of ft fields
+    V$EXIT=FALSE
+    REC.LOCKED=FALSE
+    V$ERROR=""
+    ERROR.APPLICATION="FT"
+    ERROR.VALUE=""
+    ERROR.ROUTINE="FT.DATES"
+    ERROR.MODULE=ERROR.ROUTINE
+    MAT CONCATFILE = ""
+    ID.CONCATFILE = ""
+    ETEXT.RESET = 0 ;* CI_10008144 S/E
+    ID.NEW = FT.ID
+* BG_100003401 S
+* Initialise the variables.
+* BG_100003401 S
+    SAVE.LOCAL.8 = LOCAL8
+    LOCAL8 = 'FT.EOD.DATES'
+* BG_100003401 E
+    POS = ''        ;* CI_10011844 S/E
+    POS1 = ''       ;* CI_10011844 S/E
+*   To update the current date and time in the field DATE.TIME
+    TIME.STAMP = TIMEDATE()
+
+    FT.BULK.PROCESS = ''
+    IF R.NEW(FT.INWARD.PAY.TYPE)[1,6] EQ 'FTBULK' THEN
+        FT.BULK.PROCESS = 1
+    END
+    FT.BULK.ERR = ''
+
+    RETURN
+***************************************
+*************************************************************************
+*** Get next funds.transfer rec in list, keeping track of locked recs. **
+*** If ok then save in r.new.last for comparison of exchange rates &   **
+*** amounts in currency position checks.                              ***
+*************************************************************************
+GET.TRANSFER.75000:
+    REC.LOCKED=FALSE
+    V$ERROR=FALSE
+    ETEXT = ""
+    CALL F.MATREADU("F.FUNDS.TRANSFER",FT.ID,MAT R.NEW,FT.AUDIT.DATE.TIME,FV.FUNDS.TRANSFER,ETEXT,1)
+    IF ETEXT THEN
+        IF ETEXT[LEN(ETEXT)-5,6]="LOCKED" THEN
+            REC.LOCKED=TRUE
+            RETURN
+        END ELSE
+            ERROR.TYPE="U"
+            ERROR.CODE=920
+            ERROR.FILE=FN.FUNDS.TRANSFER
+            ERROR.KEY=FT.ID
+            ERROR.CURR.NO=""
+            ERROR.MESSAGE="Fatal - record not on file"
+            GOSUB FATAL.ERROR.99999
+            RETURN
+        END
+    END
+    IF R.NEW(FT.PROCESSING.DATE) > R.DATES(EB.DAT.TODAY) THEN
+* Use T24 F.RELEASE to release the locked record
+        CALL F.RELEASE(FN.FUNDS.TRANSFER,FT.ID,FV.FUNDS.TRANSFER)
+        V$ERROR = TRUE
+        RETURN
+    END
+    MAT R.NEW.LAST=MAT R.NEW
+    RETURN
+**************************************************
+PROCESS.RECORD:
+    IF NOT(REC.LOCKED) AND NOT(V$ERROR) THEN
+        GOSUB PROCESS.DATE.70000
+        GOSUB PROCESS.REC     ;* BG_100013036 - S / E
+
+        IF FT.BULK.PROCESS THEN
+            GOSUB PROCESS.BULK
+        END
+    END
+    RETURN
+********************************************
+*** Process adate.                                                    ***
+*************************************************************************
+* GB9700842 reverse out the forward entries here
+*
+PROCESS.DATE.70000:
+    CALL EB.ACCOUNTING("FT", "REV.AUT", "", "1")
+    JOURNAL.BYPASS=TRUE
+    GOSUB XVAL.71500
+    IF V$EXIT THEN
+        RETURN      ;* BG_100013036 - S
+    END   ;* BG_100013036 - E
+* GB9601552
+*
+    GOSUB CALL.ACCOUNTING.72000
+    IF V$EXIT THEN
+        RETURN      ;* BG_100013036 - S
+    END   ;* BG_100013036 - E
+*
+    ETEXT.RESET = 0 ;* CI_10008144 S/E
+*GB9601552
+* CI_10025836 S
+    IF (R.NEW(FT.RATE.FIXING) = 'YES') AND (R.NEW(FT.STATUS) EQ 'INORATE') THEN
+        CALL FT.BUILD.NORATES("INORATE","INSERT",FT.ID,R.NEW(FT.PROCESSING.DATE))
+    END
+* CI_10025836 E
+* BG_100005241 - PM module is invoked from EB.ACCOUNTING iff there is a setup in generic mode.
+*      GOSUB CALL.PM
+    GOSUB CALL.AUTH.REC.WRITE.74500
+    IF V$EXIT THEN
+        RETURN      ;* BG_100013036 - S
+    END   ;* BG_100013036 - E
+    GOSUB CALL.DELIVERY.74000
+    IF V$EXIT THEN
+        RETURN      ;* BG_100013036 - S
+    END   ;* BG_100013036 - E
+    GOSUB UPDATE.STATUS.TIME.DATE.74250
+    RETURN
+*************************************************************************
+*** Call the cross val routine used by funds.transfer to set up various *
+*** fields in r.new.                                                  ***
+*************************************************************************
+XVAL.71500:
+    ETEXT = ""
+    V$EXIT=FALSE
+    V$ERROR=FALSE
+    END.ERROR = ""
+    TEXT = ""
+    CURR.NO = 0
+    CALL STORE.OVERRIDE(CURR.NO)
+    R.COMM.DEFAULT = ""
+    R.CHARGE.DEFAULT = ""
+    CALL FT.COMPLETE.XVALIDATION(CURR.NO,R.COMM.DEFAULT,R.CHARGE.DEFAULT)
+    IF TEXT AND NOT(ETEXT) THEN
+        ETEXT=TEXT
+    END
+    IF END.ERROR AND NOT(ETEXT) THEN
+        ETEXT=END.ERROR
+    END
+    IF ETEXT THEN
+        ERROR.TYPE="U"
+        ERROR.CODE="112"
+        ERROR.FILE=FN.FUNDS.TRANSFER
+        ERROR.KEY=FT.ID
+        ERROR.CURR.NO=R.NEW(FT.CURR.NO)
+        ERROR.MESSAGE=ETEXT
+        ERROR.VALUE="RETURNED BY 'FT.COMPLETE.XVALIDATION'"
+        GOSUB FATAL.ERROR.99999
+        V$EXIT=TRUE
+        RETURN
+    END
+    IF R.NEW(FT.DEBIT.AMOUNT) <> "" THEN
+        TMP.CCY = R.NEW(FT.DEBIT.CURRENCY)
+        TMP.AMT = R.NEW(FT.DEBIT.AMOUNT)
+        CALL SC.FORMAT.CCY.AMT(TMP.CCY,TMP.AMT)
+        IF ETEXT = "" THEN
+            R.NEW(FT.DEBIT.AMOUNT) = TMP.AMT
+        END
+    END
+    IF R.NEW(FT.CREDIT.AMOUNT) <> "" THEN
+        TMP.CCY = R.NEW(FT.CREDIT.CURRENCY)
+        TMP.AMT = R.NEW(FT.CREDIT.AMOUNT)
+        CALL SC.FORMAT.CCY.AMT(TMP.CCY,TMP.AMT)
+        IF ETEXT = "" THEN
+            R.NEW(FT.CREDIT.AMOUNT) = TMP.AMT
+        END
+    END
+    IF R.NEW(FT.AMOUNT.DEBITED) <> "" THEN
+        TMP.CCY = R.NEW(FT.AMOUNT.DEBITED)[1,3]
+        TMP.AMT = R.NEW(FT.AMOUNT.DEBITED)[4,22]
+        CALL SC.FORMAT.CCY.AMT(TMP.CCY,TMP.AMT)
+        IF ETEXT = "" THEN
+            R.NEW(FT.AMOUNT.DEBITED) = TMP.CCY:TMP.AMT
+        END
+    END
+*
+    IF R.NEW(FT.TOTAL.CHARGE.AMOUNT) <> "" THEN
+        TMP.CCY = R.NEW(FT.TOTAL.CHARGE.AMOUNT)[1,3]
+        TMP.AMT = R.NEW(FT.TOTAL.CHARGE.AMOUNT)[4,22]
+        CALL SC.FORMAT.CCY.AMT(TMP.CCY,TMP.AMT)
+        IF ETEXT = "" THEN
+            R.NEW(FT.TOTAL.CHARGE.AMOUNT) = TMP.CCY:TMP.AMT
+        END
+    END
+*
+    IF R.NEW(FT.TOTAL.TAX.AMOUNT) <> "" THEN
+        TMP.CCY = R.NEW(FT.TOTAL.TAX.AMOUNT)[1,3]
+        TMP.CCY = R.NEW(FT.TOTAL.TAX.AMOUNT)[4,22]
+        CALL SC.FORMAT.CCY.AMT(TMP.CCY,TMP.AMT)
+        IF ETEXT = "" THEN
+            R.NEW(FT.TOTAL.TAX.AMOUNT) = TMP.CCY:TMP.AMT
+        END
+    END
+*
+    IF R.NEW(FT.LOC.TOT.TAX.AMT) <> "" THEN
+        TMP.CCY = R.COMPANY(EB.COM.LOCAL.CURRENCY)
+        TMP.AMT = R.NEW(FT.LOC.TOT.TAX.AMT)
+        CALL SC.FORMAT.CCY.AMT(TMP.CCY,TMP.AMT)
+        IF ETEXT = "" THEN
+            R.NEW(FT.LOC.TOT.TAX.AMT) = TMP.AMT
+        END
+    END
+*
+    IF R.NEW(FT.LOC.AMT.DEBITED) <> "" THEN
+        TMP.CCY = R.COMPANY(EB.COM.LOCAL.CURRENCY)
+        TMP.AMT = R.NEW(FT.LOC.AMT.DEBITED)
+        CALL SC.FORMAT.CCY.AMT(TMP.CCY,TMP.AMT)
+        IF ETEXT = "" THEN
+            R.NEW(FT.LOC.AMT.DEBITED) = TMP.AMT
+        END
+    END
+*
+    IF R.NEW(FT.LOC.AMT.CREDITED) <> "" THEN
+        TMP.CCY = R.COMPANY(EB.COM.LOCAL.CURRENCY)
+        TMP.AMT = R.NEW(FT.LOC.AMT.CREDITED)
+        CALL SC.FORMAT.CCY.AMT(TMP.CCY,TMP.AMT)
+        IF ETEXT = "" THEN
+            R.NEW(FT.LOC.AMT.CREDITED) = TMP.AMT
+        END
+    END
+*
+    RETURN
+*************************************************************************
+*** Call input accounting                                             ***
+*************************************************************************
+CALL.ACCOUNTING.72000:
+    TEXT = ""
+    END.ERROR = ""
+
+    V$FUNCTION = 'I'
+    ID.OLD = ID.NEW
+
+    CALL FT.INPUT.ACCOUNTING("","","")
+
+    ETEXT.RESET = 1 ;* CI_10008144 S/E
+    IF TEXT AND NOT(ETEXT) THEN
+        ETEXT=TEXT
+    END
+    IF END.ERROR AND NOT(ETEXT) THEN
+        ETEXT = END.ERROR
+    END
+    IF ETEXT THEN
+        ERROR.TYPE="U"
+        ERROR.CODE="112"
+        ERROR.FILE=FN.FUNDS.TRANSFER
+        ERROR.KEY=FT.ID
+        ERROR.CURR.NO=R.NEW(FT.CURR.NO)
+        ERROR.VALUE="RETURNED FROM 'FT.INPUT.ACCOUNTING'"
+        ERROR.MESSAGE=ETEXT
+        GOSUB FATAL.ERROR.99999
+        V$EXIT=TRUE
+        RETURN
+    END
+    RETURN
+*************************************************************************
+*
+* GB9601552
+
+* BG_100005241 - Deleted the para CALL.PM and as PM module is invoked
+*                from EB.ACCOUNTING iff there is a setup in generic mode.
+
+*
+* GB9601552
+*
+*************************************************************************
+*** Call auth rec write .                                             ***
+*************************************************************************
+CALL.AUTH.REC.WRITE.74500:
+    STORED.TNO = TNO
+    STORED.OPERATOR = OPERATOR
+    X = INDEX(R.NEW(FT.AUTHORISER),"_",1)
+    TNO = R.NEW(FT.AUTHORISER)[1,X-1]
+    OPERATOR = R.NEW(FT.AUTHORISER)[X+1,99]
+*
+    V$FUNCTION="A"
+    APPLICATION="FUNDS.TRANSFER"
+    CALL AUTH.RECORD.WRITE
+    IF MESSAGE="ERROR" THEN
+        IF TEXT AND NOT(ETEXT) THEN
+            ETEXT=TEXT
+        END
+        ERROR.TYPE="U"
+        ERROR.CODE="112"
+        ERROR.FILE=FV.FUNDS.TRANSFER
+        ERROR.KEY=FT.ID
+        ERROR.CURR.NO=R.NEW(FT.CURR.NO)
+        ERROR.VALUE="RETURNED FROM 'AUTH.RECORD.WRITE'"
+        ERROR.MESSAGE=ETEXT
+        GOSUB FATAL.ERROR.99999
+        V$EXIT=TRUE
+        RETURN
+    END
+    TNO = STORED.TNO
+    STORED.TNO = ""
+    OPERATOR = STORED.OPERATOR
+    STORED.OPERATOR = ""
+*
+    RETURN
+*************************************************************************
+*** Call delivery.                                                    ***
+*************************************************************************
+CALL.DELIVERY.74000:
+* BG_10003401 S
+* If RATE.FIXING is YES, then the delivery marker will be set in
+* FT.COMPLETE.XVALIDATION. Do not modify this as it is the trigger to
+* generate no rates delivery.
+
+    IF R.NEW(FT.RATE.FIXING) = 'YES' AND R.NEW(FT.STATUS) = 'INORATE' THEN
+        NULL
+    END ELSE
+        R.NEW(FT.DELIVERY.MKR)=R.NEW.LAST(FT.DELIVERY.MKR)
+    END
+* BG_100003401 E
+* CI_10010548 - S
+    NO.RATE.DEL = ''
+    CALL DBR("FT.APPL.DEFAULT":FM:FT1.NO.RATE.DELIVERY,ID.COMPANY,NO.RATE.DEL)
+    IF R.NEW(FT.STATUS)[2,6] = "NORATE" THEN
+        IF (NO.RATE.DEL[1,1] = "Y" AND R.NEW(FT.TRANSACTION.TYPE)[1,1] <> "I") AND (R.NEW(FT.CREDIT.AMOUNT) > "") AND (R.NEW(FT.COMMISSION.CODE)[1,1] <> "C" AND R.NEW(FT.CHARGE.CODE)[1,1] <> "C") THEN
+* Check for RECEIVER charges - delivery msg should not be generated if RECEIVER charges and Credit Amt is present.
+            GOSUB CHECK.FOR.RECEIVER.CHARGES      ;* BG_100013036 - S / E
+        END
+* BG_100003401 S
+* No error. Set INORATE to ANORATE status.
+        IF R.NEW(FT.RATE.FIXING) = 'YES' AND R.NEW(FT.STATUS) = 'INORATE' THEN
+            R.NEW(FT.STATUS) = 'ANORATE'
+            CALL FT.BUILD.NORATES("INORATE","DELETE",FT.ID,R.NEW(FT.PROCESSING.DATE))
+            CALL FT.BUILD.NORATES("ANORATE","INSERT",FT.ID,R.NEW(FT.PROCESSING.DATE))
+        END
+* BG_100003401 E
+    END ELSE
+        CALL FT.DELIVERY
+        IF ETEXT THEN
+            ERROR.TYPE="U"
+            ERROR.CODE="112"
+            ERROR.FILE=FV.FUNDS.TRANSFER
+            ERROR.KEY=FT.ID
+            ERROR.CURR.NO=R.NEW(FT.CURR.NO)
+            ERROR.VALUE="RETURNED FROM 'FT.DELIVERY'"
+            ERROR.MESSAGE=ETEXT
+            GOSUB FATAL.ERROR.99999
+            V$EXIT=TRUE
+            R.NEW(FT.DELIVERY.MKR)=R.NEW.LAST(FT.DELIVERY.MKR)        ;* error hence reset back
+        END
+    END
+* CI_10010548 - E
+    RETURN
+*************************************************************************
+*** Update funds.transfer with status and time date of advices just sent*
+*************************************************************************
+UPDATE.STATUS.TIME.DATE.74250:
+* BG_100003401 S
+* Status not be made null as it will be set as ANORATE.
+    IF R.NEW(FT.RATE.FIXING) = 'YES' AND R.NEW(FT.STATUS) = 'ANORATE' THEN
+        NULL
+    END ELSE
+        R.NEW(FT.DELIVERY.MKR)=""
+        R.NEW(FT.STATUS) = ''
+    END
+    CALL F.MATWRITE("F.FUNDS.TRANSFER",FT.ID,MAT R.NEW,FT.AUDIT.DATE.TIME)
+    CALL FT.BUILD.NORATES("AFWD","DELETE",FT.ID,R.NEW(FT.PROCESSING.DATE))
+    CALL JOURNAL.UPDATE(FT.ID)
+    RETURN
+*************************************************************************
+* BG_100013036 - S
+*=============
+PROCESS.REC:
+*============
+    IF V$EXIT THEN
+        R.NEW(FT.RECORD.STATUS) = "IHLD"
+* CI_10008144 S
+* By pass any overrides raised from FT.INPUT.ACCOUNTING
+* These will be updated in EOD.ACCOUNTING itself
+        IF NOT(ETEXT.RESET) THEN
+* CI_10008144 E
+            OVERRIDE.CNT = COUNT(R.NEW(FT.OVERRIDE),VM) + 1
+            IF OVERRIDE.CNT = 1 THEN
+                R.NEW(FT.OVERRIDE)<1,1> = ETEXT
+            END ELSE
+                R.NEW(FT.OVERRIDE) = R.NEW(FT.OVERRIDE):VM:ETEXT
+            END
+        END         ;* CI_10008144 S/E
+        OVERRIDE.CNT=""
+        IF ETEXT = "RATE NOT FIXED" THEN
+            R.FLAG = 1
+        END ELSE
+            R.FLAG = ""
+        END
+        CALL FT.BUILD.NORATES("AFWD","DELETE",FT.ID,R.NEW(FT.PROCESSING.DATE))
+        IF R.FLAG = 1 THEN
+            R.NEW(FT.STATUS) = "INORATE"
+            CALL FT.BUILD.NORATES("INORATE","INSERT",FT.ID,R.NEW(FT.PROCESSING.DATE))
+        END ELSE
+            R.NEW(FT.STATUS) = ""
+        END
+* check for multi value date time
+*
+        XX = ''
+        XX = OCONV(DATE(),"D-")
+        XX = XX[9,2]:XX[1,2]:XX[4,2]:TIME.STAMP[1,2]:TIME.STAMP[4,2]
+
+        IF R.SPF.SYSTEM<SPF.DATE.TIME.MV> = 'YES' THEN
+            INS TNO:'_':OPERATOR BEFORE R.NEW(V-6)<1,1>
+            INS XX BEFORE R.NEW(V-5)<1,1>
+        END ELSE
+            R.NEW(V-6)<1,1> = TNO:'_':OPERATOR
+            R.NEW(V-5) = XX
+        END
+
+*FT is put on HLD, so corresponding FT.BULK.ITEM should be marked as ERROR.
+        IF FT.BULK.PROCESS THEN
+            FT.BULK.ERR = 1
+        END
+
+        CALL F.MATWRITE("F.FUNDS.TRANSFER$NAU",FT.ID,MAT R.NEW,FT.AUDIT.DATE.TIME)
+        CALL F.DELETE("F.FUNDS.TRANSFER",FT.ID)
+        CALL JOURNAL.UPDATE(FT.ID)
+        ETEXT=""
+        TEXT= ""
+        RELEASE FV.FUNDS.TRANSFER,FT.ID
+    END
+    RETURN
+*************************************************************************************************************
+PROCESS.BULK:
+*============
+
+    BULK.REFERENCE = ''
+    BULK.MASTER.ID = ''
+    BULK.ITEM.ID = ''
+    BULK.ERR = ''
+
+    BULK.REFERENCE = FIELD(R.NEW(FT.INWARD.PAY.TYPE),'-',2)
+    BULK.MASTER.ID = FIELD(BULK.REFERENCE,'.',1)
+    BULK.ITEM.ID = FIELD(BULK.REFERENCE,'.',2)
+
+    IF BULK.ITEM.ID THEN
+        CALL F.READU(FN.FT.BULK.ITEM,BULK.REFERENCE,R.BULK.ITEM,F.FT.BULK.ITEM,BULK.ERR,'')
+        IF NOT(BULK.ERR) THEN
+            GOSUB CHANGE.BULK.ITEM.STATUS
+        END
+        CALL F.WRITE(FN.FT.BULK.ITEM,BULK.REFERENCE,R.BULK.ITEM)
+    END
+
+    RETURN
+*************************************************************************************************************
+CHANGE.BULK.ITEM.STATUS:
+*----------------------
+
+    BEGIN CASE
+    CASE FT.BULK.ERR
+        R.BULK.ITEM<FT.BLK.IT.STATUS> = 'ERROR'
+        R.BULK.ITEM<FT.BLK.IT.ERROR.DETAILS> = R.NEW(FT.OVERRIDE)
+    CASE OTHERWISE
+*FT is created successfully. So mark the FT.BULK.ITEM status as PROCESSED
+        R.BULK.ITEM<FT.BLK.IT.STATUS> = 'PROCESSED'
+    END CASE
+    RETURN
+************************************************************************************************************** 
+*==========================
+CHECK.FOR.RECEIVER.CHARGES:
+*===========================
+    LOCATE "RECEIVER" IN R.NEW(FT.COMMISSION.FOR)<1,1> SETTING POS ELSE         ;* CI_10011844 S/E
+        LOCATE "RECEIVER" IN R.NEW(FT.CHARGE.FOR)<1,1> SETTING POS1 ELSE        ;* CI_10011844 S/E
+            CALL FT.DELIVERY
+            IF ETEXT THEN
+                ERROR.TYPE="U"
+                ERROR.CODE="112"
+                ERROR.FILE=FV.FUNDS.TRANSFER
+                ERROR.KEY=FT.ID
+                ERROR.CURR.NO=R.NEW(FT.CURR.NO)
+                ERROR.VALUE="RETURNED FROM 'FT.DELIVERY'"
+                ERROR.MESSAGE=ETEXT
+                GOSUB FATAL.ERROR.99999
+                V$EXIT=TRUE
+                R.NEW(FT.DELIVERY.MKR)=R.NEW.LAST(FT.DELIVERY.MKR)    ;* error hence reset back
+                RETURN
+            END ELSE
+                R.NEW(FT.DELIVERY.MKR) = 'S'
+            END
+        END         ;* CI_10011844 S/E
+    END   ;* CI_10011844 S/E
+    RETURN
+*************************************************************************************************************
+*************************************************************************
+*** Log all errors to file.                                           ***
+*************************************************************************
+FATAL.ERROR.99999:
+    ERROR.OFFICER.DEPT=""
+    CALL EXCEPTION.LOG(ERROR.TYPE,
+    ERROR.APPLICATION,
+    ERROR.ROUTINE,
+    ERROR.MODULE,
+    ERROR.CODE,
+    ERROR.VALUE,
+    ERROR.FILE,
+    ERROR.KEY,
+    ERROR.CURR.NO,
+    ERROR.MESSAGE,
+    ERROR.OFFICER.DEPT)
+    ERROR.VALUE=""
+    V$ERROR=TRUE
+    RETURN
+*************************************************************************************************************
+END
+

@@ -1,0 +1,838 @@
+*-----------------------------------------------------------------------------
+* <Rating>778</Rating>
+*-----------------------------------------------------------------------------
+    FUNCTION Contract.getData(tArrayForVersions)
+*
+*----------------------------------------------------------------------------
+* Modification History :
+*
+* 19/03/10   Task 30058
+*            Support text areas in Neo, by tweaking the index attribute
+*
+* 19/03/10   Task 35695
+*            Generate a unique ID for image upload fields.
+*            Also refactor slightly so System.getSimpleType() only gets called once per field.
+*
+* 16/07/10   Task 65494
+*            Add pwprocessid to response (activity-id tags)
+*
+* 20/10/10   Task 100230
+*            Do not add overrides for Bulk transactions
+*            Moved overrides and warning handling to external routine
+*
+* 27/10/10   Task 102552
+*            Format audit date time fields correctly
+*
+* 07/01/11   Task 127518
+*            Return error if ID is null. Happens when user tries to enter a key for a record
+*            and it is actually a Function.
+*
+* 20/01/11   Task 130728
+*            Pass in T Array of associated versions and return relevant for them
+*
+* 05/04/11   Task 186010
+*            Improve performance changes to code
+*
+* 11/04/11   Task 190077
+*            Fix to get enrichments back for Neo
+*
+* 26/07/11   Task 250899: T24 - Incorrect data being passed back in Contract causing XML to be wrong
+* 03/08/11   Task 253910: T24 - Rekey - Changes needed to get rekey functionality to work
+* 18/08/11 - 262185: T24 - Unable to commit the contract after keying in the re-key data.
+* 20/09/11 - 279842: T24 - Change to metadata - send up inputtable fields where previously they were no - input
+* 11/10/11 - 290144: T24 - Messages are not being displayed in Neo for SY.DCD
+* 03/11/11 - 302959: T24: Always set result-message in contract responses
+*------------------------------------------------------------------------------------
+*
+    $INSERT I_COMMON
+    $INSERT I_F.OFS.SOURCE
+    $INSERT I_EQUATE
+    $INSERT I_GTS.COMMON
+    $INSERT I_S.COMMON
+    $INSERT I_BROWSER.TAGS
+    $INSERT I_F.USER
+    $INSERT I_F.STANDARD.SELECTION
+    $INSERT I_F.OVERRIDE.CLASS
+    $INSERT I_F.LOCAL.REF.TABLE
+    $INSERT I_PW.COMMON
+    $INSERT I_System
+    $INSERT I_EB.TRANS.COMMON
+    $INSERT I_F.VERSION
+*
+*------------------------------------------------------------------------------------
+*
+*** <region name= Declare functions>
+    DEFFUN Contract.getErrorList()
+*** </region>
+
+*
+*----------------------------------------------------------------------------
+*
+* here we go........
+*
+    START.TIME = SYSTEM(12)
+    IF ID.NEW = '' THEN
+        GTSERROR = "INVALID FUNCTION CODE OR ID"
+        RETURN
+    END
+    GOSUB initialise
+    GOSUB defineGroups        ;* Defines the mv and sv associations
+    GOSUB buildFieldData
+    GOSUB processFieldErrors
+    GOSUB setResultMessage
+    GOSUB processContractMessages
+
+    IF OFS$OPERATION <> 'VALIDATE' THEN ;* When validating a contract dont return any overrides that may exist
+        IF NOT(cTxn_MultiRequests) THEN
+            * don't process overrides/warnings here with bulk transactions - this is now done in OFS.BULK.MANAGER
+            GOSUB processOverridesAndWarnings
+        END
+    END
+    returnData := '</contract-response>'
+*
+    END.TIME = SYSTEM(12)
+    CRT 'Contract.getData(':APPLICATION:PGM.VERSION:' - ':ID.NEW:') *** Time Taken = ': FIELD((END.TIME - START.TIME), '.', 1) :' mS'
+*
+    RETURN (returnData)
+*
+*----------------------------------------------------------------------------
+*
+**** <region name= buildFieldData>
+buildFieldData:
+*
+    contractAction = OFS$GET.SEE.LOCK
+
+    IF PW$ACTIVITY.TXN.ID OR contractAction = "" THEN
+        contractAction = V$FUNCTION
+    END
+
+    returnData := '<contract-action>':contractAction:'</contract-action>'
+
+    returnData := pwActivityIdTag
+    returnData := '<contract-model><contract-data>'
+    returnData := '<id name="ID">': ID.NEW : '</id>'
+
+    noOfLocalRefs  = DCOUNT(T.LOCREF, @FM)        ;* are there any local refs on the application
+
+    FOR thisField = 1 TO V    ;* or each field in the record
+        noOfMv = ''
+        iAmALocalRef = ''
+        GOSUB getFieldName
+
+        fieldType = System.getSimpleType(T(thisField))
+        GOSUB convertTextArea
+        IF fieldName = 'LOCAL.REF' AND noOfLocalRefs THEN
+            iAmALocalRef = 1
+            amMV = 1
+            noOfMv = noOfLocalRefs
+        END ELSE
+            amMV = 0
+            amSV = 0
+            noOfMv = DCOUNT(R.NEW(thisField), @VM)
+
+            IF F(thisField)[1,3]='XX<' THEN
+                noOfMvStored = noOfMv
+            END
+
+            IF F(thisField)[1,3]='XX>' THEN
+                noOfMvStored = ''
+            END
+
+            IF F(thisField)[1,2]='XX' THEN
+                amMV = 1
+            END
+            IF F(thisField)[4,2]='XX' THEN
+                amSV = 1
+            END
+            *
+            * find out if the field is a no-input field
+            *
+            GOSUB getInputDetails
+            GOSUB getUniqueIdAttribute
+        END
+
+        BEGIN CASE
+            CASE fieldName MATCHES rekeyFields AND contractAction = 'A'
+                * do not send back field if approving this contract
+            CASE NOT(R.NEW(thisField)) AND noInput
+                *
+                * There is no data but the field is no-input - then just send back this "no-input" info about the field
+                *
+                GOSUB buildFieldDetailsTag
+                returnData := ' />'
+            CASE OTHERWISE
+                *
+                * If the field does have data then we need to send that back (obviously!) and then for each mv/data we can check if there is
+                * no-input info about this field and add it into the xml as well.
+                *
+                * There are a FEW fields in T24 applications (ENQUIRY.DESIGNER and VERSION) that actually store sets of data in a single MV
+                * field delimited with....@VM..... dumb huh. If this is the case then dont loop thru each MV but convert the vm's into spaces
+                *
+                IF noOfMv > 1 AND NOT(amMV) THEN
+                    theTextToClean = R.NEW(thisField)
+                    CONVERT @VM TO ' ' IN theTextToClean
+                    noOfMv = 1
+                END
+
+                * no data in this field, we still set noOfMv to 1 in order to go into the loop to get the field
+                IF noOfMv LT 1 THEN
+                    * noOfMvStored is set if the first field in the mv group has data. This way we can add the fields from group
+                    * which may not contain data
+                    noOfMv = noOfMvStored
+                    IF noOfMv LT 1 THEN
+                        noOfMv = 1
+                    END
+                END
+
+                FOR thisMv = 1 TO noOfMv    ;* for each mv in a field
+
+                    noOfSv = DCOUNT(R.NEW(thisField)<1,thisMv>, @SM)
+
+                    BEGIN CASE
+                            *
+                            * We need to loop through each field whether there is data or not because this enables the expansion of multi value fields at the server to work.
+                            * It is possible to pre-expand a multivalue field at the server by setting a parameter field on a self defined parameter field
+                            * and then in checkfield for the application this parameter field can be checked and the field in R.NEW has the appropriate amount of @vms added
+                            * with no data
+                            *
+                        CASE iAmALocalRef
+                            * Handle the local ref fields separately as they are NOT real sv/mv fields.
+                            GOSUB getLocRefDetails
+                            IF amMV THEN        ;* just treat me as a normal FM field as this is what it looks like on the UI
+                                IF R.NEW(thisField)<1,thisMv> THEN
+                                    GOSUB buildFieldDetailsTag
+                                    returnData := '>'
+                                    theTextToClean =  R.NEW(thisField)<1,thisMv>
+                                    GOSUB addTheData
+                                END
+                            END
+                            IF amSV THEN        ;* I am actually a MV field on the UI
+                                IF noOfSv = 0 THEN noOfSv = 1
+                                FOR x = 1 TO noOfSv
+                                    IF R.NEW(thisField)<1,thisMv, x> THEN
+                                        GOSUB buildFieldDetailsTag
+                                        returnData := ' index="' : x : '">'
+                                        theTextToClean =  R.NEW(thisField)<1,thisMv, x>
+                                        GOSUB addTheData
+                                    END
+                                NEXT x
+                            END
+                            theTextToClean = ''
+                            amSV = ''
+                            amMV = ''
+                            noOfSv = 0
+                        CASE noOfSv = 0
+                            * NB If there is a field with no data BUT has multiple mv markers the DCOUNT for sv's returns zero - so in this corner case
+                            * the loop was not being initiated because zero was being returned for the DCOUNT. But if there is a field with mv's which
+                            * does contain data then the sv DCOUNT returns 1 ( even though there are NO sv's !!!)
+                            noOfSv = 1
+                        CASE (fieldName = "OVERRIDE")
+
+                            * We cant get the override message out of R.new becuase it hasnt been translated yet and the message still contains the &
+                            noOfSv = 1
+                            overridePos = thisMv
+                            GOSUB convertTheOverride
+                            theTextToClean = theOverrideDataToDisplay
+                    END CASE
+
+                    FOR thisSv = 1 TO noOfSv
+                        indexPart = '>'
+                        BEGIN CASE
+                                * Text areas need to be treated as one system level delimiter higher than
+                                * they actually are since they use system delimiters as new line markers.
+                            CASE fieldType = "BlockText"  ;* Indicates a text area.
+                                IF amSV THEN
+                                    indexPart = ' index="' : thisMv : '"':indexPart
+                                END   ;* No else statement, amMV should not have an index indication.
+
+                            CASE amSV
+                                indexPart = ' index="' : thisMv : ',' : thisSv : '"':indexPart
+                            CASE amMV
+                                indexPart = ' index="' : thisMv : '"':indexPart
+                        END CASE
+
+                        GOSUB getFieldEnrichment
+
+                        BEGIN CASE
+                            CASE R.NEW(thisField)<1,thisMv, thisSv>
+                                * there is data in this field, return this in the response as normal
+                                GOSUB buildFieldDetailsTag
+                                IF INDEX(R.SS<SSL.SYS.VAL.PROG,fieldPos>,'NOINPUT',1) AND noInput = '' THEN
+                                    returnData := overrideMetadata
+                                END
+
+                                theTextToClean =  R.NEW(thisField)<1,thisMv, thisSv>
+
+                                returnData := indexPart
+                                GOSUB formatAuditDateTimeFields
+                                GOSUB addTheData
+
+                            CASE OTHERWISE
+                                * no data here but only add the field if it was previously no input
+                                IF INDEX(R.SS<SSL.SYS.VAL.PROG,fieldPos>,'NOINPUT',1) AND noInput = '' THEN
+                                    GOSUB buildFieldDetailsTag
+                                    CHANGE '>' TO '/>' IN indexPart
+                                    returnData := overrideMetadata : indexPart
+                                END
+                        END CASE
+
+                        enrichmentTag = ''
+                        actualEnrichment = ''
+                        theTextToClean = ''
+                    NEXT thisSv
+                NEXT thisMv
+
+        END CASE
+    NEXT thisField
+*
+    GOSUB processExtraNoInputFields
+    returnData := groupNameTag
+    returnData := '</contract-data></contract-model>'
+*
+    RETURN
+*** </region>
+
+*
+*----------------------------------------------------------------------------
+*
+**** <region name= addTheData>
+addTheData:
+*
+    CALL CLEAN.XML.TEXT(theTextToClean, "REPLACE.CHARS", '')
+    textToCleanData = theTextToClean : '</field>'
+    returnData := textToCleanData
+*
+    RETURN
+*** </region>
+*
+*
+*----------------------------------------------------------------------------
+*
+**** <region name= buildFieldDetailsTag>
+buildFieldDetailsTag:
+*
+    fieldNameData = '<field name="': fieldName : '"' : enrichmentTag : noInputTag : uniqueIdAttribute
+    returnData := fieldNameData
+*
+    RETURN
+*** </region>
+*
+*----------------------------------------------------------------------------
+*
+**** <region name= getFieldEnrichment>
+getFieldEnrichment:
+*
+    enrichmentTag = ''
+    actualEnrichment = ''
+    actualEnrichment = OFS$ENRI< thisField, thisMv, thisSv >
+    IF actualEnrichment THEN
+        CALL CLEAN.XML.TEXT(actualEnrichment, "REPLACE.CHARS", '')
+        enrichmentTag = ' enrichment="' : actualEnrichment : '"'
+    END
+*
+    RETURN
+*** </region>
+*
+*----------------------------------------------------------------------------
+*
+getUniqueIdAttribute:
+* Image management file upload fields need a unique ID reference
+    uniqueIdAttribute = ''
+    IF fieldType = "ImUpload" THEN
+        CALL ALLOCATE.UNIQUE.TIME( uniqueId )
+        uniqueId = DATE():uniqueId      ;* ALLOCATE.UNIQUE.TIME could be duplicated on a different day, so add date
+        uniqueIdAttribute = ' unique-id="':uniqueId:'"'
+    END
+    RETURN
+*
+*----------------------------------------------------------------------------
+*
+**** <region name= getInputDetails>
+getInputDetails:
+*
+    noInput = ''
+    noInputTag = ''
+
+* main version T array held always in first position
+    IF tArrayForVersions<1,thisField,3> THEN
+        noInput = INDEX("NOINPUT,NV.EXTERN,EXTERN", tArrayForVersions<1,thisField,3>,1)          ;* Indicates noinput field
+    END ELSE
+        noInput = ""
+    END
+
+    IF ID.OLD AND tArrayForVersions<1,thisField,3> = "NOCHANGE" THEN
+        noInput = 1 ;* Also noinput when live record exists
+    END
+
+    IF noInput THEN
+        noInputTag = ' no-input="true"'
+    END
+*
+    RETURN
+*** </region>
+*
+*----------------------------------------------------------------------------
+*
+**** <region name= getLocRefDetails>
+getLocRefDetails:
+*
+    fieldName = T.LOCREF<thisMv, 9>
+    enrichmentTag = ''
+    noInputTag = ''
+
+    localTableId = T.LOCREF<thisMv, 8>
+
+* Now find the localTable (numerically based, per local ref field)in the local table record ( per application)
+
+    amMV = 1
+    amSV = 0
+    LOCATE localTableId IN rLocalRefTable<EB.LRT.LOCAL.TABLE.NO, 1> SETTING localRefTableIdPos ELSE
+        localRefTableIdPos = ''
+    END
+
+    IF localRefTableIdPos THEN
+        IF rLocalRefTable<EB.LRT.SUB.ASSOC.CODE, localRefTableIdPos> THEN
+            fArrayIndicatorTag = ' fArray="' : rLocalRefTable<EB.LRT.SUB.ASSOC.CODE, localRefTableIdPos> : '"'
+            amSV = 1
+            amMV = 0
+        END
+    END
+
+*
+    RETURN
+*** </region>
+*
+*----------------------------------------------------------------------------
+*
+*** <region name= getLocalRefTableRec>
+getLocalRefTableRec:
+*
+* Read the local ref table for each local reference
+*
+    fnLocalRefTable = 'F.LOCAL.REF.TABLE'
+    fLocalRefTable = ''
+    CALL OPF(fnLocalRefTable, fLocalRefTable)
+
+    localRefTableId = APPLICATION
+    rLocalRefTable = ''
+    err = ''
+    CALL F.READ(fnLocalRefTable, localRefTableId, rLocalRefTable, fLocalRefTable, err)
+*
+    RETURN
+*** </region>
+*
+*----------------------------------------------------------------------------
+*
+**** <region name= processFieldErrors>
+processFieldErrors:
+* First check if there are any errors to process
+    IF NOT(OFS$EXPANSION.FOCUS) AND (OFS$OPERATION <> "BUILD" OR OFS$HOT.FIELD) ELSE      ;* If we're only doing expansions w
+        RETURN
+    END
+
+* Get the list of errors and build up xml from it
+    errorList = Contract.getErrorList(GTSERROR,APPLICATION)
+    errorTot = DCOUNT(errorList<1>,@VM)
+    FOR errorCnt = 1 TO errorTot
+        returnData:= '<error field-name="' : errorList<1,errorCnt> :'"'
+        IF errorList<2,errorCnt> THEN
+            returnData:= ' index="' : errorList<2,errorCnt> :'"'
+        END
+        returnData:= '><message>' : errorList<3,errorCnt> : '</message></error>'
+    NEXT errorCnt
+*
+    RETURN
+*** </region>
+*
+*----------------------------------------------------------------------------
+*
+**** <region name= setResultMessage>
+setResultMessage:
+*
+    BEGIN CASE
+        CASE errorList
+            returnData := '<result-message success="false"/>'
+        CASE OTHERWISE
+            returnData := '<result-message success="true"/>'
+    END CASE
+    RETURN
+*** </region>
+*
+*----------------------------------------------------------------------------
+*
+**** <region name= processContractMessages>
+processContractMessages:
+* Get the list of messages and build up xml from it
+    CR = CHARX(13)
+
+    CONVERT CR TO FM IN OFS$BROWSER.MESSAGES
+    CALL CLEAN.XML.TEXT(OFS$BROWSER.MESSAGES, "REPLACE.CHARS", "FALSE")
+    MSG.COUNT = DCOUNT( OFS$BROWSER.MESSAGES, FM )
+    MSGS = ''
+    FOR I = 1 TO MSG.COUNT
+        returnData := '<display-message>' : OFS$BROWSER.MESSAGES<I>  : '</display-message>'
+    NEXT I
+*
+    RETURN
+*** </region>
+*
+*----------------------------------------------------------------------------
+*
+**** <region name= processOverridesAndWarnings>
+processOverridesAndWarnings:
+*
+    IF ( V$FUNCTION <> 'S' AND V$FUNCTION <> 'R') AND  ( R.NEW(V-9) ) THEN
+        CALL Contract.getOverridesAndWarnings(OVERRIDE.XML)
+        returnData := OVERRIDE.XML
+    END
+*
+    RETURN
+*** </region>
+*
+*----------------------------------------------------------------------------
+*
+**** <region name= getTheOverrideToDisplay>
+getTheMessageToDisplay:
+*
+    theTextToClean = OFS$OVERRIDES<1, overridePos>
+    CALL CLEAN.XML.TEXT(theTextToClean, "REPLACE.CHARS", '')
+    overridePos = ''
+*
+    RETURN
+*** </region>
+*
+*----------------------------------------------------------------------------
+*
+**** <region name= defineGroups>
+* New subroutine to setup the list of multi value and sub value groupings
+*
+defineGroups:
+*
+    multiMap = ''
+    subMap = ''
+    actualFieldNameList = ''
+
+    CALL BuildMvSvGroups(multiMap, subMap, actualFieldNameList)
+*
+    RETURN
+*** </region>
+*
+*----------------------------------------------------------------------------
+*
+**** <region name= convertTheOverride>
+convertTheOverride:
+*
+* For an override field the override data needs to be converted to somethign more meaningful. Currently r.new contains a convoluted
+* string of override key, message with &'s in, class detail, the data to replace the &'s with etc etc. This converts all that
+* gumph into something meaningful to put into the field to be displayed
+*
+
+    thisOverride = R.NEW(thisField)<1, thisMv>
+
+    overrideTextToConvert = thisOverride<1,1,1>
+    overrideClassText = ''
+
+    IF thisOverride<1,1,2> THEN overrideClassText := '*': thisOverride<1,1,2>
+    IF thisOverride<1,1,3> THEN overrideClassText := '*': thisOverride<1,1,3>
+
+    CONVERT '{' TO FM IN overrideTextToConvert
+    CONVERT '}' TO VM IN overrideTextToConvert
+
+    CALL TXT(overrideTextToConvert)
+    theOverrideDataToDisplay = overrideTextToConvert : overrideClassText
+*
+    RETURN
+*** </region>
+*
+*----------------------------------------------------------------------------
+*
+**** <region name= initialise>
+initialise:
+*
+    thisMv = ''
+    thisSv = ''
+    thisField = ''
+    returnData = ''
+    noInputTag = ''
+    overridePos = ''
+    theTextToClean = ''
+    enrichmentTag = ''
+    pwActivityIdTag = ''
+    noOfMvStored = ''
+
+    IF PW$ACTIVITY.TXN.ID THEN
+        pwActivityIdTag = '<activity-id>':PW$ACTIVITY.TXN.ID:'</activity-id>'
+    END
+
+    returnData = '<contract-response name="':APPLICATION:PGM.VERSION:'"'
+    returnData := ' xmlns="http://www.temenos.com/T24/contract"'
+    returnData := ' xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"'
+    returnData := ' xsi:schemaLocation="http://www.temenos.com/T24/contract contract.xsd">'
+
+    IF OFS$SOURCE.REC<OFS.SRC.SOURCE.TYPE> <> 'SESSION' THEN
+        returnData := '<internal-AA-contract value="true"/>'
+    END
+
+    SS.ID = APPLICATION
+    R.SS = ''
+    CALL GET.STANDARD.SELECTION.DETS(SS.ID, R.SS)
+*
+    GOSUB getLocalRefTableRec
+*
+    FN.VERSION = 'F.VERSION'
+    F.VERSION = ''
+    CALL OPF(FN.VERSION,F.VERSION)
+    rMainVersion = ''
+    CALL F.READ(FN.VERSION,APPLICATION:PGM.VERSION,rMainVersion,F.VERSION,err)
+*
+    groupNameTag = ''
+*  a browser routine which we can reuse to populate OFS$ENRI
+    CALL OS.BUILD.ENRICHMENTS
+
+    REKEY.XML.DATA = ''
+    CALL OS.GET.REKEY.FIELDS.XML( REKEY.XML.DATA )
+
+    rekeyError = ''
+    CALL OS.GET.TAG.VALUE( REKEY.XML.DATA, C$REKEY.FIELD.ERROR, rekeyError )
+    IF rekeyError = 'ERROR' THEN
+        GTSERROR = "Invalid Rekey Value"
+    END
+
+    rekeyFields = ''
+
+    BEGIN CASE
+        CASE OFS$REKEY.FIELDS
+            rekeyFields = OFS$REKEY.FIELDS<1>
+        CASE rMainVersion
+            rekeyFields = rMainVersion<EB.VER.REKEY.FIELD.NO>
+    END CASE
+
+    overrideMetadata = ' override-metadata="true"'
+
+    RETURN
+*** </region>
+*
+*----------------------------------------------------------------------------
+*
+**** <region name= getFieldName>
+getFieldName:
+*
+    fieldName = ''
+    LOCATE thisField IN R.SS<SSL.SYS.FIELD.NO,1> SETTING fieldPos THEN
+        fieldName = R.SS<SSL.SYS.FIELD.NAME,fieldPos>
+    END
+
+* for the PGM.FILE and possibly other fields where there is a field called TYPE as this is a reserved word the field name
+* was changed to K.TYPE - the K. now needs to be striiped off to display just TYPE on the form.
+
+    IF fieldName[1,2] = 'K.' THEN
+        fieldName = fieldName[3,999]
+    END
+*
+    RETURN
+*** </region>
+*
+*----------------------------------------------------------------------------
+*
+**** <region name= determineStatus>
+determineStatus:
+*
+* The below 2 routines I have left in for now as they are the checked that Browser makes to determine what to send back when. It may
+* be handy to have these at a later stage to make sure we are checking the correct flags, operations, functions, statuses etc
+*  at the right time.
+
+    RECORD.DETAILS = ''
+    CALL EB.GET.RECORD.STATUS(RECORD.DETAILS)
+
+
+    RECORD.IS.NAU = RECORD.DETAILS<1>
+    RECORD.IS.AUTH = RECORD.DETAILS<3>
+    RECORD.HAS.HIST = RECORD.DETAILS<4>
+
+
+    THIS.STATUS = 'Capture'
+    THIS.STATUS.CURRENT = ''
+    IF ( (V$FUNCTION = 'I' ) AND NOT(OFS$OPERATION = "VALIDATE") AND NOT(GTSERROR) AND NOT(OFS$OVERRIDES) AND NOT(RECORD.IS.NAU) AND NOT(RECORD.IS.AUTH) ) THEN
+        THIS.STATUS.CURRENT = 'Y'
+    END
+    GOSUB ADD.STATUS
+
+    THIS.STATUS = 'Validated'
+    THIS.STATUS.CURRENT = ''
+    IF OFS$OPERATION = "VALIDATE" AND NOT (GTSERROR) THEN
+        THIS.STATUS.CURRENT = 'Y'
+    END
+    GOSUB ADD.STATUS
+
+    THIS.STATUS = 'Errors'
+    THIS.STATUS.CURRENT = ''
+    IF GTSERROR THEN
+        THIS.STATUS.CURRENT = 'Y'
+    END
+    GOSUB ADD.STATUS
+
+    THIS.STATUS = 'Overrides'
+    THIS.STATUS.CURRENT = ''
+    IF (OFS$OVERRIDES OR OFS$WARNINGS) AND OFS$OPERATION <> "VALIDATE" THEN
+        THIS.STATUS.CURRENT = 'Y'
+    END
+    GOSUB ADD.STATUS
+
+    THIS.STATUS = 'Ready for Authorisation'
+    THIS.STATUS.CURRENT = ''
+    IF RECORD.IS.NAU AND ( NOT(GTSERROR) ) AND ( NOT(OFS$OVERRIDES) ) THEN
+        THIS.STATUS.CURRENT = 'Y'
+    END
+    GOSUB ADD.STATUS
+
+    THIS.STATUS = 'Authorised'
+    THIS.STATUS.CURRENT = ''
+    IF RECORD.IS.AUTH AND ( NOT(GTSERROR) ) AND ( NOT(OFS$OVERRIDES) ) THEN
+        THIS.STATUS.CURRENT = 'Y'
+    END
+    GOSUB ADD.STATUS
+
+    RETURN
+*** </region>
+*
+*----------------------------------------------------------------------------
+*
+**** <region name= ADD.STATUS>
+ADD.STATUS:
+*
+* Adds a status to the XML document
+*
+    CALL TXT( THIS.STATUS )
+    STATUS.XML.DATA<-1> = C$STATUS.TAG
+    STATUS.XML.DATA<-1> = C$MENU.CAPTION.TAG : THIS.STATUS : C$MENU.CAPTION.TAG.C
+
+    IF THIS.STATUS.CURRENT THEN
+        STATUS.XML.DATA<-1> = C$CURRENT.TAG : 'Y' : C$CURRENT.TAG.C
+    END
+
+    STATUS.XML.DATA<-1> = C$STATUS.TAG.C
+
+    RETURN
+*** </region>
+*
+*-------------------------------------------------
+*
+**** <region name= convertAuditDateTimeFields>
+formatAuditDateTimeFields:
+    IF fieldName = 'DATE.TIME' OR fieldName = 'AUDIT.DATE.TIME' THEN
+        extractedDate = theTextToClean[1,6]
+        extractedTime = theTextToClean[7,4]
+        CALL EB.DATE.FORMAT.DISPLAY(extractedDate,formattedDate,'','')
+        theTextToClean = formattedDate : ' ' : extractedTime[1,2] :':': extractedTime[3,2]
+    END
+    RETURN
+*** </region>
+*
+*-------------------------------------------------
+*
+**** <region name= processExtraNoInputFields>
+processExtraNoInputFields:
+    TOTAL.TABS = DCOUNT(R.VERSION(EB.VER.ASSOC.VERSION), VM)
+    IF TOTAL.TABS THEN
+        GOSUB storeMainVersionFields
+        FOR TAB.COUNT = 1 TO TOTAL.TABS
+            noInputTag = ''
+            rTempVersion = ''
+            VERSION.ID = R.VERSION(EB.VER.ASSOC.VERSION)<1,TAB.COUNT>
+            CALL F.READ(FN.VERSION,VERSION.ID,rTempVersion,F.VERSION,err)
+            GOSUB checkForDuplicateFields
+            IF fieldsNoInputTag THEN
+                * do we need to set LNGG for language here?
+                groupNameTag := '<group name="': VERSION.ID : '">'
+                groupNameTag := fieldsNoInputTag
+                groupNameTag := '</group>'
+            END
+        NEXT TAB.COUNT
+    END
+
+    RETURN
+*** </region>
+*
+*-------------------------------------------------
+*
+**** <region name= storeMainVersionFields>
+storeMainVersionFields:
+    allFieldsInVersions = ''
+    noOfFields = DCOUNT(rMainVersion<EB.VER.FIELD.NO>, VM)
+    FOR thisField = 1 TO noOfFields
+        fieldName = rMainVersion<EB.VER.FIELD.NO,thisField>['-',1,1]
+        allFieldsInVersions<-1> = fieldName
+    NEXT thisField
+    RETURN
+*** </region>
+*
+*-------------------------------------------------
+*
+**** <region name= checkForDuplicateFields>
+checkForDuplicateFields:
+    noOfFields = DCOUNT(rTempVersion<EB.VER.FIELD.NO>, VM)
+    fieldsNoInputTag = ''
+    FOR thisField = 1 TO noOfFields
+        fieldName = rTempVersion<EB.VER.FIELD.NO,thisField>['-',1,1]
+        * check here to see if we already have the field in the main version
+        LOCATE fieldName IN allFieldsInVersions SETTING duplicatePos THEN
+            IF fieldName NE "*" THEN
+                GOSUB checkNoInput
+                IF noInputTag THEN
+                    * only send back if no-input field
+                    fieldsNoInputTag := '<field name="': fieldName : '"' : noInputTag : '/>'
+                END
+            END
+        END ELSE
+            allFieldsInVersions<-1> = fieldName
+        END
+    NEXT thisField
+    RETURN
+*** </region>
+*
+*-------------------------------------------------
+*
+**** <region name= checkNoInput>
+checkNoInput:
+    LOCATE fieldName IN rTempVersion<EB.VER.NOINPUT.FIELD,1> SETTING noInputPos THEN
+        CALL FIELD.NAMES.TO.NUMBERS(fieldName, R.SS, typeIndex, "", "", "", "", retErr)
+
+        noInput = ''
+        noInputTag = ''
+
+        * check the relevant T array to see if no-input
+        IF tArrayForVersions<TAB.COUNT+1,typeIndex,3> THEN
+            noInput = INDEX("NOINPUT,NV.EXTERN,EXTERN", tArrayForVersions<TAB.COUNT+1,typeIndex,3>, 1)          ;* Indicates noinput field
+        END ELSE
+            noInput = ""
+        END
+
+        IF ID.OLD AND tArrayForVersions<TAB.COUNT+1,typeIndex,3> = "NOCHANGE" THEN
+            noInput = 1 ;* Also noinput when live record exists
+        END
+
+        IF noInput THEN
+            noInputTag = ' no-input="true"'
+        END
+    END
+    RETURN
+*** </region>
+*
+*-------------------------------------------------
+*
+**** <region name= convertTextArea>
+convertTextArea:
+* escape value marks
+    IF fieldType = 'BlockText' THEN
+        IF F(thisField)[4,3] EQ 'XX.' THEN         ;* if it is a sub value text box
+            CONVERT SM TO CHARX(13) IN R.NEW(thisField)<1,1>
+        END ELSE
+            CONVERT VM TO CHARX(13) IN R.NEW(thisField)
+        END
+    END
+    RETURN
+*** </region>
+*
+*-------------------------------------------------
+    END
+

@@ -1,0 +1,513 @@
+* Version 5 29/05/01  GLOBUS Release No. G12.0.00 29/06/01
+*-----------------------------------------------------------------------------
+* <Rating>940</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE EB.MAINTAIN.SCHEDULES(APPL, CONTRACT.ID, SCHED.DATES, SCHED.REC, SCHED.FUNC, R.SCHED.DATES, SCHEDULES.FILE, F.SCHEDULES, SCHEDULE.DATES.FILE, F.SCHEDULE.DATES, EOD.LIST.FILE, F.EOD.LIST)
+*
+* This routine controls the creation and deletion of schedules by both
+* on and off line routines. All file updates are carried out by this
+* routine rather than by the calling routine.
+*
+* INPUT
+* -----
+* Three dynamic arrays are passed to this routine containing details of
+* the changes required to schedule records. These arrays have multiple
+* fields and are associated at field level.
+*
+*
+* APPL         : Application being processed
+*
+* CONTRACT.ID  : Id of the record being processed
+*
+* SCHED.DATE    : Dynamic array dates on which schedules processing is
+*                 required. This is either a number of fields containing
+*                 dates or a single value set to "ALL"
+*
+* SCHED.REC     : Dynamic array of schedule records with the schedule
+*                 types required by the calling process. Each field
+*                 contains a record of the same layout as the
+*                 schedule fiele except that FMs are VMs ect.
+*
+* SCHED.FUNC    : Controls whether the schedule types on the SCHED.REC
+*                 are to be created or deleted. This parameter is
+*                 dynamic array and is associated with SCHED.DATE
+*                 and SCHED.REC.
+*
+* SCHEDULES.FILE : Actual name of schedules file
+* F.SCHEDULES  : The opened schedules file
+*
+* SCHEDULE.DATES.FILE : Actual name of schedule dates file
+* F.SCHEDULE.DATES : The opened SCHEDULE.DATES file
+*
+* EOD.LIST.FILE : Actual EOD.LIST file
+* F.EOD.LIST  : The opened EOD.LIST file
+*
+* OUTPUT
+* ------
+* R.SCHED.DATES : SCHED.DATES record.
+*
+* 13/07/93 - GB9301184
+*            If a date and advice type is passed then this should be
+*            deleted correctly
+*
+* 12/08/94 - GB9400917
+*            Ensure that schedules are deleted if there are no linked
+*            advices
+*
+* 17/02/09 - BG_100021853
+*            Locking with FD.EOD.LIST.So,from now onwords maintain the FD.EOD.LIST
+*            with back dated schedule placements id's
+*
+* 30/11/09 - EN_10004456
+*            Ref : SAR-2009-11-19-0002
+*            Performance improvement
+*
+*************************************************************************
+
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.FD.FID.ORDER
+    $INSERT I_F.FD.FIDUCIARY
+    $INSERT I_F.FD.PARAMETER
+    $INSERT I_F.CUSTOMER
+    $INSERT I_F.FD.BALANCES
+    $INSERT I_F.FD.TXN.CODES
+    $INSERT I_FID.COMMON
+    $INSERT I_F.FD.SCHEDULES
+    $INSERT I_FD.ACTIVITY.CODES
+    $INSERT I_F.MG.SCHEDULES
+    $INSERT I_F.DATES
+
+* Dimension etc according to application]
+*
+    FIRST.SCHED.FIELD = ""
+    LAST.SCHED.FIELD = ""
+*
+    BEGIN CASE
+    CASE APPL = "FD.FIDUCIARY"
+        DIM R.SCHEDULES(FD.SCH.REL.ADV.DETS)
+        MAT R.SCHEDULES = ""
+        SCHED.SIZE = FD.SCH.REL.ADV.DETS
+        FIRST.SCHED.FIELD = FD.SCH.REPAYMENT.SCH
+        LAST.SCHED.FIELD = FD.SCH.RATE.CHG.SCH
+    CASE APPL = "MG.MORTGAGE"
+        DIM R.SCHEDULES(MG.SCH.CHARGE.ADVICE)
+        SCHED.SIZE = MG.SCH.CHARGE.ADVICE
+    END CASE
+*
+    REL.ADVICE.TYPE.DATE = LAST.SCHED.FIELD + 3   ;* Position of related TYPE
+    NEXT.SCHED.REC = ""       ;* Used for deletio of assoc sched
+    NEXT.SCHED.DATE = ""
+    NEXT.SCHED.FUNC = ""
+
+* Read R.SCHED.DATES record first as this is always required.
+
+    R.SCHED.DATES = ""
+    CALL F.READU(SCHEDULE.DATES.FILE, CONTRACT.ID, R.SCHED.DATES, F.SCHEDULE.DATES, "", "")
+
+    IF SCHED.DATES = 'ALL' THEN
+        GOSUB DELETE.ALL.SCHEDULES
+    END ELSE
+        GOSUB UPDATE.SCHEDULES
+    END
+
+    RETURN          ;* exit from main program
+
+
+*************************************************************************
+*                          INTERNAL ROUTINES
+*************************************************************************
+
+
+DELETE.ALL.SCHEDULES:
+*====================
+
+* Delete all schedule records for a given contract
+
+    SCHED.NO = 1
+    LOOP
+        DATE.KEY = R.SCHED.DATES<SCHED.NO>
+    UNTIL DATE.KEY = ""
+        SCHED.KEY = CONTRACT.ID:".":R.SCHED.DATES<SCHED.NO>
+        CALL F.DELETE(SCHEDULES.FILE, SCHED.KEY)
+        GOSUB REMOVE.EOD.LIST
+        SCHED.NO +=1
+    REPEAT
+    CALL F.DELETE(SCHEDULE.DATES.FILE, CONTRACT.ID)
+
+    RETURN
+
+
+REMOVE.EOD.LIST:
+*==================
+
+    GOSUB READ.EOD.LIST
+    LOCATE CONTRACT.ID IN R.EOD.LIST<1> SETTING IND THEN
+        DEL R.EOD.LIST<IND>
+    END
+    GOSUB WRITE.EOD.LIST
+    RETURN
+
+
+UPDATE.SCHEDULES:
+*================
+
+    NO.OF.SCHEDS = DCOUNT(SCHED.DATES,FM)
+    FOR SCHED.NO = 1 TO NO.OF.SCHEDS
+        SCHED.KEY = CONTRACT.ID:".":SCHED.DATES<SCHED.NO>
+        DATE.KEY = SCHED.DATES<SCHED.NO>
+        GOSUB UPDATE.SCHEDULE.FILE
+    NEXT SCHED.NO
+
+    RETURN
+
+
+UPDATE.SCHEDULE.FILE:
+*====================
+** Get the latest schedule record and RAISE it so that sub value
+** processing can be catered for
+
+    NEW.SCHED = 0
+    GOSUB READ.SCHEDULES
+    PASSED.SCHED = RAISE(SCHED.REC<SCHED.NO>)
+    IF SCHED.FUNC<SCHED.NO> = "ADD" THEN
+        GOSUB ADD.SCHED.REC
+    END
+    IF SCHED.FUNC<SCHED.NO> = "DEL" THEN
+        GOSUB DEL.SCHED.REC
+    END
+
+    WRITE.REQUIRED = 0
+    XX = 1
+    LOOP
+        IF R.SCHEDULES(XX) THEN
+            IF XX = SCHED.SIZE THEN     ;* Last field is mv/sv
+                IF SUM(GTS(R.SCHEDULES(XX),REUSE("0"))) THEN          ;* ie something there
+                    WRITE.REQUIRED = 1
+                END
+            END ELSE
+                WRITE.REQUIRED = 1
+                XX = SCHED.SIZE+1
+            END
+        END
+        XX += 1
+    UNTIL XX GT SCHED.SIZE
+    REPEAT
+
+    IF WRITE.REQUIRED THEN
+        CALL F.MATWRITE(SCHEDULES.FILE, SCHED.KEY, MAT R.SCHEDULES, SCHED.SIZE)
+        IF NEW.SCHED AND SCHED.FUNC<SCHED.NO> NE "DEL" THEN
+            GOSUB UPDATE.EOD.LIST
+            GOSUB UPDATE.SCHEDULE.DATES
+        END ELSE
+            CALL F.RELEASE(SCHEDULE.DATES.FILE, CONTRACT.ID, F.SCHEDULE.DATES)
+        END
+    END ELSE
+        CALL F.DELETE(SCHEDULES.FILE, SCHED.KEY)
+        GOSUB UPDATE.EOD.LIST
+        GOSUB UPDATE.SCHEDULE.DATES
+    END
+
+    RETURN
+
+
+ADD.SCHED.REC:
+*=============
+
+    FOR YI = FIRST.SCHED.FIELD TO LAST.SCHED.FIELD STEP 3
+*
+** Add the ...SCH contents from the passed SCHED.REC
+*
+        IF PASSED.SCHED<YI> THEN
+            R.SCHEDULES(YI) = PASSED.SCHED<YI>
+        END
+*
+** Update the additional info field in the multi value set (ie the
+** commission and charges fields for fiduciaries).
+** This is a multi valued field
+*
+        LINK.ADVICES = ""
+        IF PASSED.SCHED<YI+1> THEN
+            IDS.TO.CHK = PASSED.SCHED<YI+1> ; CHK.FLD = YI+1
+            GOSUB LINK.RELATED.INFO
+        END
+*
+** Now update the related advice fields. This is multi valued so should
+** be inserted into the correct position
+*
+        LINK.ADVICES = 1
+        IF PASSED.SCHED<YI+2> THEN
+            IDS.TO.CHK = PASSED.SCHED<YI+2> ; CHK.FLD = YI+2
+            GOSUB LINK.RELATED.INFO
+        END
+*
+        IF PASSED.SCHED<REL.ADVICE.TYPE.DATE, YI> THEN
+            SCH.TYPE.POS = YI
+            ITEM.LIST = PASSED.SCHED<REL.ADVICE.TYPE.DATE, YI>
+            LOOP
+                REMOVE ADV.TYPE.DATE FROM ITEM.LIST SETTING YD
+                GOSUB ADD.ADVICES.DETAILS
+            WHILE YD
+            REPEAT
+        END
+*
+    NEXT YI
+
+    RETURN
+
+
+DEL.SCHED.REC:
+*=============
+* When deleting a schedule if there is an advice due date in the advice
+* fields then the sched on that date must also be deleted. This is done
+* automatically by adding the relevant details to the input arrays
+* SCHED.REC, SCHED.DATE, and SCHED.FUNC. The count of the number of
+* schedules in these arrays must be incremented and then these schedules
+* will be deleted automatically when they are reached in the main loop of
+* this routine ("UPDATE.SCHEDULES").
+
+    FOR YI = FIRST.SCHED.FIELD TO LAST.SCHED.FIELD STEP 3
+        IF PASSED.SCHED<YI> THEN
+*
+** Delete the main schedule and therefore all related advices and info
+*
+            R.SCHEDULES(YI) = ""
+            R.SCHEDULES(YI+1) = ""      ;* Clear all orders with comm/chg
+*
+** Remove all related schedules and advice types. This is done by simply
+** adding the details to SCHED.REC so that these are processed at the
+** end
+*
+            YITEM.LIST = R.SCHEDULES(YI+2)
+            LOOP
+                REMOVE ADV.TYPE.DATE FROM YITEM.LIST SETTING YD
+            WHILE ADV.TYPE.DATE
+                GOSUB DEL.RELATED.ADVICE.SCHED
+            REPEAT
+            R.SCHEDULES(YI+2) = ""
+*
+** There may delivery for today for this schedule type so remove all of
+** this too
+*
+            YS = 1
+            LOOP
+            UNTIL R.SCHEDULES(REL.ADVICE.TYPE.DATE)<1,YI,YS> = ""
+                IF FIELD(R.SCHEDULES(REL.ADVICE.TYPE.DATE)<1,YI,YS>, "-", 2) = DATE.KEY THEN        ;* Only those for this schedule
+                    DEL R.SCHEDULES(REL.ADVICE.TYPE.DATE)<1,YI,YS>
+                END ELSE
+                    YS += 1
+                END
+            REPEAT
+*
+        END ELSE
+*
+** Specific info and/or advices been deleted
+** Loop around the info field and remove all the associated items such
+** as the commission and charge schedules for FIDS
+*
+            YITEM.LIST = PASSED.SCHED<YI+1>
+            LOOP
+                REMOVE YITEM FROM YITEM.LIST SETTING YD
+            WHILE YITEM
+                LOCATE YITEM IN R.SCHEDULES(YI+1)<1,1> SETTING YPOS THEN
+                    DEL R.SCHEDULES(YI+1)<1,YPOS>
+                END
+            REPEAT
+*
+** The related advice may contain a date and possibly the activity code
+** appended. This must be removed from the related schedule
+*
+            YADV.FLD = PASSED.SCHED<YI+2>
+            LOOP
+                REMOVE ADV.TYPE.DATE FROM YADV.FLD SETTING YD
+            WHILE ADV.TYPE.DATE
+                IF FIELD(ADV.TYPE.DATE,"-",1) THEN
+                    GOSUB DEL.RELATED.ADVICE.SCHED
+                END
+                LOCATE ADV.TYPE.DATE IN R.SCHEDULES(YI+2)<1,1> SETTING YPOS THEN
+                    DEL R.SCHEDULES(YI+2)<1,YPOS>
+                END
+***!               END
+            REPEAT
+*
+** Get rid of the specific advices and types related. This will be
+** automatically be built by deletion of the originating schedules
+*
+            IF PASSED.SCHED<REL.ADVICE.TYPE.DATE, YI> THEN
+                ITEM.LIST = PASSED.SCHED<REL.ADVICE.TYPE.DATE,YI>
+                LOOP
+                    REMOVE ADV.TYPE.DATE FROM ITEM.LIST SETTING YD
+                    LOCATE ADV.TYPE.DATE IN R.SCHEDULES(REL.ADVICE.TYPE.DATE)<1,YI,1> SETTING YPOS THEN
+                        DEL R.SCHEDULES(REL.ADVICE.TYPE.DATE)<1,YI,YPOS>
+                    END
+                WHILE YD
+                REPEAT
+            END
+*
+        END
+*
+    NEXT YI
+*
+
+    RETURN
+
+
+DEL.RELATED.ADVICE.SCHED:
+*========================
+** This routine is used to delete the required advice schedule required by
+** another schedule. The deletion is performed by adding the details of the
+** sched to be deleted to the three controlling arrays of this routine
+** SCHED.REC, SCHED.DATE and SCHED.FUNC.
+** The deletions should be
+** processed now instead of at the end. This is because processing could
+** be to delete, then add the same schedules back. In this case the
+** delete of the associated records will be after the records have been
+** added again.
+*
+    ADV.REC = ""
+    IF FIELD(ADV.TYPE.DATE, "-", 1) THEN
+        ADV.REC<1, REL.ADVICE.TYPE.DATE> = FIELD(ADV.TYPE.DATE,"-",2):"-":DATE.KEY
+        INS ADV.REC BEFORE SCHED.REC<SCHED.NO+1>
+        INS FIELD(ADV.TYPE.DATE,"-",1) BEFORE SCHED.DATES<SCHED.NO+1>
+        INS "DEL" BEFORE SCHED.FUNC<SCHED.NO+1>
+        NO.OF.SCHEDS += 1
+    END
+*
+    RETURN
+
+
+UPDATE.EOD.LIST:
+*===============
+
+    IF DATE.KEY LT R.DATES(EB.DAT.TODAY) OR NOT(APPL = "FD.FIDUCIARY") THEN
+        GOSUB READ.EOD.LIST
+        IF SCHED.FUNC<SCHED.NO> = "ADD" THEN
+            LOCATE CONTRACT.ID IN R.EOD.LIST<1> SETTING NAF ELSE
+                R.EOD.LIST<-1> = CONTRACT.ID
+            END
+        END
+        IF SCHED.FUNC<SCHED.NO> = "DEL" THEN
+            LOCATE CONTRACT.ID IN R.EOD.LIST<1> SETTING IND THEN
+                DEL R.EOD.LIST<IND>
+            END
+        END
+        GOSUB WRITE.EOD.LIST
+    END
+    RETURN
+
+
+UPDATE.SCHEDULE.DATES:
+*=====================
+
+    IF SCHED.FUNC<SCHED.NO> = "ADD" THEN
+        LOCATE DATE.KEY IN R.SCHED.DATES<1> BY 'DR' SETTING POS ELSE
+            INS DATE.KEY BEFORE R.SCHED.DATES<POS>
+        END
+    END
+    IF SCHED.FUNC<SCHED.NO> = "DEL" THEN
+        LOCATE DATE.KEY IN R.SCHED.DATES<1> SETTING POS THEN
+            DEL R.SCHED.DATES<POS>
+        END
+    END
+    IF R.SCHED.DATES THEN
+        CALL F.WRITE(SCHEDULE.DATES.FILE, CONTRACT.ID, R.SCHED.DATES)
+    END ELSE
+        CALL F.DELETE(SCHEDULE.DATES.FILE, CONTRACT.ID)
+    END
+    RETURN
+
+LINK.RELATED.INFO:
+*=================
+** This will maintain the multi valued  info which can be present
+** for a given placement
+*
+    SCH.TYPE.POS = CHK.FLD-2  ;* Used for adding advices
+    LOOP
+        REMOVE ITEM FROM IDS.TO.CHK SETTING YD
+        LOCATE ITEM IN R.SCHEDULES(CHK.FLD)<1,1> BY "AR" SETTING YPOS ELSE      ;* Add
+            IF LINK.ADVICES THEN
+*
+** Automatically create the links for the related advices
+*
+                ADV = FIELD(ITEM,"-",2) ; ADV.DATE = FIELD(ITEM,"-",1)
+                ADV.ONLINE = (ITEM[1]= "*")       ;* Updated online
+                IF ADV.DATE = DATE.KEY THEN
+*
+** Same date entries are stored only on this schedule
+** and not in the ADV field
+*
+                    ADV.TYPE.DATE = ADV:"-":ADV.DATE
+                    IF ADV.ONLINE THEN ADV.TYPE.DATE := "*"
+                    GOSUB ADD.ADVICES.DETAILS
+*
+                END ELSE
+*
+** Add the details to SCHED.REC for later processing
+*
+                    INS ITEM BEFORE R.SCHEDULES(CHK.FLD)<1,YPOS>
+                    IF NOT(ADV.ONLINE) THEN
+                        ADV.REC = ""
+                        ADV.REC<REL.ADVICE.TYPE.DATE, SCH.TYPE.POS> = ADV:"-":DATE.KEY    ;* Originating date
+                        INS LOWER(ADV.REC) BEFORE SCHED.REC<SCHED.NO+1>
+                        INS ADV.DATE BEFORE SCHED.DATES<SCHED.NO+1>
+                        INS "ADD" BEFORE SCHED.FUNC<SCHED.NO+1>
+                        NO.OF.SCHEDS += 1
+                    END
+*
+                END
+            END ELSE          ;* Simply add the data
+                INS ITEM BEFORE R.SCHEDULES(CHK.FLD)<1,YPOS>
+            END
+        END
+    WHILE YD
+    REPEAT
+*
+    RETURN
+*
+*-----------------------------------------------------------------------
+ADD.ADVICES.DETAILS:
+*==================
+** Insert the related advices and dates in the appropriate fields
+** Care must be taken as there could be several advices for the same
+** date and the same advices on different dates
+*
+    LOCATE ADV.TYPE.DATE IN R.SCHEDULES(REL.ADVICE.TYPE.DATE)<1,SCH.TYPE.POS,1> BY "AR" SETTING YPOS ELSE
+        INS ADV.TYPE.DATE BEFORE R.SCHEDULES(REL.ADVICE.TYPE.DATE)<1,SCH.TYPE.POS,YPOS>
+    END
+*
+    RETURN
+*
+
+READ.SCHEDULES:
+*=================
+
+    MAT R.SCHEDULES = ""
+    CALL F.MATREAD(SCHEDULES.FILE, SCHED.KEY, MAT R.SCHEDULES, SCHED.SIZE, F.SCHEDULES, ETEXT)
+    IF ETEXT THEN NEW.SCHED = 1
+
+    RETURN
+
+
+READ.EOD.LIST:
+*================
+
+    CALL F.READU(EOD.LIST.FILE, DATE.KEY, R.EOD.LIST, F.EOD.LIST, ETEXT, "")
+    IF ETEXT THEN R.EOD.LIST = ""
+
+    RETURN
+
+
+WRITE.EOD.LIST:
+*=================
+
+    IF R.EOD.LIST THEN
+        CALL F.WRITE(EOD.LIST.FILE, DATE.KEY, R.EOD.LIST)
+    END ELSE
+        CALL F.DELETE(EOD.LIST.FILE, DATE.KEY)
+    END
+
+    RETURN
+
+
+*************************************************************************
+END

@@ -1,0 +1,750 @@
+*-----------------------------------------------------------------------------
+* <Rating>1161</Rating>
+*-----------------------------------------------------------------------------
+      SUBROUTINE DX.SC.STOCK.UPDATE (APP.ID,MAT R.APP, R.DX.TRANSACTION, CONTROL.VAR, RETURN.CODE)
+*-----------------------------------------------------------------------------
+* Modification History :
+*
+* 23/07/02 -
+*            Initial version
+* 11/03/02 - CI_10007262
+*            SC.STOCK.ACTIVITY.REF has been corrected as same as the id of DX.REP.POSITION
+
+* 04/04/03 - EN_10001684
+* SC.STOCK.ENTRY - No Broker Entry
+*
+* 25/04/03 - CI_10008584
+*            Bug fixes for SC.STOCK.ENTRY
+* 29/04/03 - CI_10008650
+*          - SC.STOCK.ENTRY - Audit fields not being updated
+*
+* 06/05/03 - GLOBUS_EN_10001746
+*            Stock entry update for ccy options and futures
+*
+* 29/05/03 - GLOBUS_EN_10001855
+*            DX.ENTITLEMENT does not create SC.STOCK.ENTRY
+
+* 14/07/03 - CI_10010761
+*           SC.STOCK.ENTRY does not get created for all Closeout Methods.
+*
+* 15/07/03 - CI_10010833
+*            SC.STOCK.ENTRY for contract expiries and exercise
+*
+* 30/01/04 - BG_100006065
+*            Bug fixes for exotic option
+*
+* 11/02/09 - BG_100022085
+*            SC.STOCK.ENTRY should be updated only when UPD.STOCK.ENTRY of SC.PARAMETER is set to 'YES'
+*
+* 28/07/11 - Defect-220337 / Task-251736
+*            VM reversal entries not generated for manual expire service
+*
+*------------------------------------------------------------------------------
+$INSERT I_COMMON
+$INSERT I_EQUATE
+$INSERT I_DX.COMMON
+$INSERT I_DX.CO.COMMON
+$INSERT I_F.DX.EVENT.TYPE
+$INSERT I_F.DX.CONTRACT.MASTER
+$INSERT I_F.DX.EXCHANGE.MASTER
+$INSERT I_F.DX.TRANSACTION
+$INSERT I_F.SC.STOCK.ENTRY
+$INSERT I_F.DX.TRADE
+$INSERT I_F.DX.CLOSEOUT
+$INSERT I_F.DX.CO.EXPIRE.MANUAL
+$INSERT I_F.DX.CO.EXERCISE.MANUAL
+$INSERT I_F.DX.CO.ASSIGN.MANUAL
+$INSERT I_F.DX.CO.MATURITY.INPUT
+$INSERT I_F.DX.CO.MANUAL.INPUT
+$INSERT I_F.DX.CO.AUTO.INPUT
+$INSERT I_F.VERSION
+$INSERT I_F.DX.ENT.ACTION
+$INSERT I_F.SC.PARAMETER
+*------------------------------------------------------------------------------
+
+      GOSUB INITIALISE
+
+      IF NOT(RETURN.CODE) AND (R.SC.PARAMETER<SC.PARAM.UPD.STOCK.ENTRY> EQ 'YES') THEN       ;* BG_100022085 -S/E
+         GOSUB MAIN.PROCESS
+      END
+
+      IF RETURN.CODE THEN
+         GOSUB TRANSLATE.RETURN.CODE
+      END
+
+      RETURN
+
+*-----------------------------------------------------------------------------
+INITIALISE:
+* Initialises, Open Files, Default Values
+
+      GOSUB OPEN.FILES                               ;*   BG_100022085 -S/E
+
+*Initialise variables
+      ETEXT = ''
+      TEXT = ''
+      EVENT.TYPE = ''
+      RETURN.CODE = ''
+      ALL.EVENT.TYPES = ''
+      ALL.EVENT.TYPES = R.DX.TRANSACTION<DX.TX.EVENT.TYPE>
+      CORP.ACTION = @FALSE
+* Corporate action falg
+      IF INDEX(ALL.EVENT.TYPES,"CP",1) THEN
+         CORP.ACTION = @TRUE
+      END
+* To create reversal entry for auth contract amendment
+      IF INDEX(ALL.EVENT.TYPES,"CA",1) AND NOT(INDEX(ALL.EVENT.TYPES,"CR",1)) THEN ALL.EVENT.TYPES = "CR":VM:ALL.EVENT.TYPES
+      IF INDEX(ALL.EVENT.TYPES,"CP",1) AND NOT(INDEX(ALL.EVENT.TYPES,"CR",1)) THEN ALL.EVENT.TYPES = "CR":VM:ALL.EVENT.TYPES
+      NO.OF.EVENTS = ''
+      SAVE.ET = ''
+      NO.OF.EVENTS = DCOUNT(ALL.EVENT.TYPES, VM)
+      STOCK.REVERSE.FLAG = @FALSE
+      RETURN
+*-----------------------------------------------------------------------------
+
+* BG_100022085 -S
+
+OPEN.FILES:
+*----------
+
+* Open Files
+
+      FN.DX.CONTRACT.MASTER = "F.DX.CONTRACT.MASTER"
+      F.DX.CONTRACT.MASTER = ""
+      CALL OPF(FN.DX.CONTRACT.MASTER, F.DX.CONTRACT.MASTER)
+
+      FN.DX.EVENT.TYPE = "F.DX.EVENT.TYPE"
+      F.DX.EVENT.TYPE = ""
+      CALL OPF(FN.DX.EVENT.TYPE,F.DX.EVENT.TYPE)
+
+      FN.SC.PARAMETER = 'F.SC.PARAMETER'
+      F.SC.PARAMETER = ''
+      CALL OPF(FN.SC.PARAMETER,F.SC.PARAMETER)
+
+      R.SC.PARAMETER = ''
+      PARAM.ERR = ''
+      CALL EB.READ.PARAMETER(FN.SC.PARAMETER,'N','',R.SC.PARAMETER,'',F.SC.PARAMETER,PARAM.ERR)
+
+      RETURN
+
+* BG_100022085 -E
+
+*-----------------------------------------------------------------------------
+MAIN.PROCESS:
+
+      GOSUB GET.CONTRACT.MASTER
+      EVENT.COUNT = 1
+
+      LOOP
+         SE.RECORD = ""
+         REMOVE THIS.EVENT.TYPE FROM ALL.EVENT.TYPES SETTING ET.POS
+         GOSUB GET.EVENT.TYPE
+* CI_10010761
+         IF APPLICATION[1,5] = "DX.CO" OR APPLICATION = "DX.CLOSEOUT" THEN
+            GOSUB PROCESS.CLOSEOUTS
+         END
+            ELSE IF NOT(RETURN.CODE) THEN
+            IF THIS.EVENT.TYPE = "CR" THEN         ; *
+               SAVE.ET = THIS.EVENT.TYPE           ; *
+               THIS.EVENT.TYPE = "CI"    ; *
+            END
+            GOSUB PROCESS.TRADE.EVENT
+         END
+*
+
+         IF SE.RECORD AND NOT(RETURN.CODE) AND NOT(E) THEN
+*Calling Stock update routine
+            SE.RECORD = LOWER(SE.RECORD)
+            CALL SE.UPDATE("AUT",SE.RECORD)
+         END
+
+      UNTIL ET.POS = @FALSE OR RETURN.CODE OR TEXT = "NO"
+
+      REPEAT
+
+      RETURN
+*
+*-----------------------------------------------------------------------------
+*
+PROCESS.TRADE.EVENT:
+*
+*  Events relating to DX.TRADE
+
+      BEGIN CASE
+
+         CASE THIS.EVENT.TYPE = "CI"
+            GOSUB TRADE.INITIATED
+
+         CASE THIS.EVENT.TYPE = "CA"
+            GOSUB TRADE.AMENDED
+
+         CASE THIS.EVENT.TYPE = "CD"
+*           GOSUB TRADE.DELETED
+
+         CASE THIS.EVENT.TYPE = "CC"
+            GOSUB TRADE.CANCELED
+
+         CASE THIS.EVENT.TYPE = "CP"
+            GOSUB TRADE.AMENDED
+      END CASE
+      RETURN
+*
+*---------------------------------------------------------------------------
+*
+PROCESS.CLOSEOUTS:
+*
+      IF C$CO.FUNCTION EQ "A" THEN
+         IF THIS.EVENT.TYPE = "CS" AND NOT(INDEX(R.DX.TRANSACTION<DX.TX.EVENT.TYPE>,"SR",1)) THEN
+            GOSUB SET.EVENT.TYPE
+            GOSUB TRADE.SETTLEMENT
+         END
+         IF THIS.EVENT.TYPE = "SR" THEN
+            GOSUB SET.EVENT.TYPE
+            GOSUB SETTLEMENT.REVERSAL
+         END
+      END
+      RETURN
+*
+*--------------------------------------------------------------------------
+*
+TRADE.INITIATED:
+*EVENT TYPE "CI"
+*
+      BEGIN CASE
+*
+         CASE V$FUNCTION = 'A' OR (CONTROL.VAR<1> = 'A' AND R.VERSION(EB.VER.NO.OF.AUTH) = 0 AND V$FUNCTION = 'I') OR CORP.ACTION
+            IF SAVE.ET EQ "CR" THEN
+* Get old transaction record to generate reversal entry for auth amendment
+               IF INDEX(ALL.EVENT.TYPES,"CA",1) OR INDEX(ALL.EVENT.TYPES,"CP",1) THEN
+                  SAVE.R.DX.TRANSACTION = R.DX.TRANSACTION
+                  MATBUILD R.DX.TRANSACTION FROM R$LAST.TRANSACTION
+                  GOSUB GET.EVENT.TYPE
+                  GOSUB BUILD.ENTRY
+                  STOCK.REVERSE.FLAG = @TRUE
+                  GOSUB GET.TRANS.DETAILS
+                  GOSUB GET.LOTS.DETAILS
+* Restore the latest transaction
+                  R.DX.TRANSACTION = SAVE.R.DX.TRANSACTION
+               END
+            END ELSE
+               GOSUB BUILD.ENTRY
+               STOCK.REVERSE.FLAG = @FALSE
+               GOSUB GET.TRANS.DETAILS
+               GOSUB GET.LOTS.DETAILS
+            END
+         CASE V$FUNCTION = 'I'
+* No processing at input level
+*
+      END CASE
+
+      RETURN
+*
+*---------------------------------------------------------------------------
+*
+TRADE.AMENDED:
+*event type "CA"
+*
+      BEGIN CASE
+*
+         CASE V$FUNCTION = 'A' OR (CONTROL.VAR<1> = 'A' AND R.VERSION(EB.VER.NO.OF.AUTH) = 0 AND V$FUNCTION = 'I') OR CORP.ACTION
+            GOSUB BUILD.ENTRY
+            STOCK.REVERSE.FLAG = @FALSE
+            GOSUB GET.TRANS.DETAILS
+            GOSUB GET.LOTS.DETAILS
+      END CASE
+      RETURN
+*
+*--------------------------------------------------------------------------
+*
+TRADE.DELETED:
+*event type "CD"
+*
+*     BEGIN CASE
+*
+*        CASE V$FUNCTION = 'D'
+      GOSUB BUILD.ENTRY
+      STOCK.REVERSE.FLAG = @TRUE
+      GOSUB GET.TRANS.DETAILS
+      GOSUB GET.LOTS.DETAILS
+*     END CASE
+      RETURN
+*
+*--------------------------------------------------------------------------
+*
+TRADE.CANCELED:
+*event type "CC"
+*
+      BEGIN CASE
+*
+         CASE V$FUNCTION = 'A' OR (C$TRANS.FORCE.AUTH AND R.VERSION(EB.VER.NO.OF.AUTH) = 0 AND V$FUNCTION = 'R')
+            GOSUB BUILD.ENTRY
+            STOCK.REVERSE.FLAG = @TRUE
+            GOSUB GET.TRANS.DETAILS
+            GOSUB GET.LOTS.DETAILS
+*
+      END CASE
+      RETURN
+*
+*--------------------------------------------------------------------------
+*
+TRADE.SETTLEMENT:
+*
+      GOSUB BUILD.ENTRY
+*
+      IF NOT(RETURN.CODE) THEN
+         BEGIN CASE
+            CASE R.DX.TRANSACTION<DX.TX.BUY.SELL> EQ "BUY" AND R.DX.TRANSACTION<DX.TX.CALL.PUT> EQ "CALL"
+               SE.RECORD<SC.STK.ENT.TRANSACTION.CODE> = R.DX.EVENT.TYPE<DX.ET.O.BUY.CALL>
+            CASE R.DX.TRANSACTION<DX.TX.BUY.SELL> EQ "BUY" AND R.DX.TRANSACTION<DX.TX.CALL.PUT> EQ "PUT"
+               SE.RECORD<SC.STK.ENT.TRANSACTION.CODE> = R.DX.EVENT.TYPE<DX.ET.O.BUY.PUT>
+            CASE R.DX.TRANSACTION<DX.TX.BUY.SELL> EQ "SELL" AND R.DX.TRANSACTION<DX.TX.CALL.PUT> EQ "CALL"
+               SE.RECORD<SC.STK.ENT.TRANSACTION.CODE> = R.DX.EVENT.TYPE<DX.ET.O.SELL.CALL>
+            CASE R.DX.TRANSACTION<DX.TX.BUY.SELL> EQ "SELL" AND R.DX.TRANSACTION<DX.TX.CALL.PUT> EQ "PUT"
+               SE.RECORD<SC.STK.ENT.TRANSACTION.CODE> = R.DX.EVENT.TYPE<DX.ET.O.SELL.PUT>
+         END CASE
+* This determines the number of lots being settled.
+         NO.SETS = DCOUNT(R.DX.TRANSACTION<DX.TX.TRASETTNOS>,VM)
+         SE.RECORD<SC.STK.ENT.NOMINAL> = R.DX.TRANSACTION<DX.TX.TRASETTLOTS,NO.SETS>
+
+
+* * R.DX.TRANSACTION<DX.TX.CONTRACT.SIZE>
+         SE.RECORD<SC.STK.ENT.REVERSAL.MARKER> = ""
+
+      END
+      RETURN
+*
+*--------------------------------------------------------------------------
+*
+SETTLEMENT.REVERSAL:
+*
+      GOSUB BUILD.ENTRY
+*
+      IF NOT(RETURN.CODE) THEN
+         BEGIN CASE
+            CASE R.DX.TRANSACTION<DX.TX.BUY.SELL> EQ "BUY" AND R.DX.TRANSACTION<DX.TX.CALL.PUT> EQ "CALL"
+               SE.RECORD<SC.STK.ENT.TRANSACTION.CODE> = R.DX.EVENT.TYPE<DX.ET.O.BUY.CALL>
+            CASE R.DX.TRANSACTION<DX.TX.BUY.SELL> EQ "BUY" AND R.DX.TRANSACTION<DX.TX.CALL.PUT> EQ "PUT"
+               SE.RECORD<SC.STK.ENT.TRANSACTION.CODE> = R.DX.EVENT.TYPE<DX.ET.O.BUY.PUT>
+            CASE R.DX.TRANSACTION<DX.TX.BUY.SELL> EQ "SELL" AND R.DX.TRANSACTION<DX.TX.CALL.PUT> EQ "CALL"
+               SE.RECORD<SC.STK.ENT.TRANSACTION.CODE> = R.DX.EVENT.TYPE<DX.ET.O.SELL.CALL>
+            CASE R.DX.TRANSACTION<DX.TX.BUY.SELL> EQ "SELL" AND R.DX.TRANSACTION<DX.TX.CALL.PUT> EQ "PUT"
+               SE.RECORD<SC.STK.ENT.TRANSACTION.CODE> = R.DX.EVENT.TYPE<DX.ET.O.SELL.PUT>
+         END CASE
+
+* This determines the number of lots on the last closeout.
+
+         NO.SETS = DCOUNT(R$LAST.TRANSACTION(DX.TX.TRA.PND.SETT),VM)
+         SE.RECORD<SC.STK.ENT.NOMINAL> = R$LAST.TRANSACTION(DX.TX.TRA.PND.LOTS)<1,NO.SETS>
+
+*      SE.RECORD<SC.STK.ENT.NOMINAL> = R.DX.TRANSACTION<DX.TX.ORIGINAL.LOTS>
+         SE.RECORD<SC.STK.ENT.REVERSAL.MARKER> = "R"
+
+      END
+      RETURN
+*
+*--------------------------------------------------------------------------
+*
+BUILD.ENTRY:
+      SE.RECORD<SC.STK.ENT.PORTFOLIO.NO>= R.DX.TRANSACTION<DX.TX.PORT.CUST.ID>
+      SE.RECORD<SC.STK.ENT.COMPANY.CODE> = ID.COMPANY
+
+      SE.RECORD<SC.STK.ENT.SECURITY.NUMBER> = R.DX.CONTRACT.MASTER<DX.CM.UNDERLYING>
+
+* EN_10001684
+
+      SE.RECORD<SC.STK.ENT.CUSTOMER> = R.DX.TRANSACTION<DX.TX.CUSTOMER>
+      SE.RECORD<SC.STK.ENT.DX.CUS.TYPE> = R.DX.TRANSACTION<DX.TX.CUST.TYPE>
+      SE.RECORD<SC.STK.ENT.APPLICATION> = "DX"
+
+*Calculating expiry date
+      ID.CONTRACT = R.DX.TRANSACTION<DX.TX.CONTRACT.CODE>
+      MAT.PERIOD = R.DX.TRANSACTION<DX.TX.MATURITY.DATE>
+      DATE.TO.RETURN = "DEC.DATE"
+      RETURN.DATE = ""
+      CALL.PUT = ""
+      CALL DX.GET.CONTRACT.DATES(RETURN.DATE,ID.CONTRACT,MAT.PERIOD,DATE.TO.RETURN,RETURN.CODE)
+      IF RETURN.CODE THEN
+         RETURN.CODE = "-3"
+      END
+      BEGIN CASE
+         CASE R.DX.TRANSACTION<DX.TX.CALL.PUT> EQ "CALL"
+            CALL.PUT = "CALL"
+         CASE R.DX.TRANSACTION<DX.TX.CALL.PUT> EQ "PUT"
+            CALL.PUT = "PUT"
+*ONSITE
+* for futures
+         CASE OTHERWISE
+            CALL.PUT = ""
+*ONSITE
+      END CASE
+      STRIKE.PRICE = R.DX.TRANSACTION<DX.TX.INT.STRIKE>
+
+*Assign stock activity ref
+
+      DX.REP.POS.ID = ""
+      IF NOT(E) AND NOT(ETEXT) THEN
+         CALL DX.GEN.POS.KEY(R.DX.TRANSACTION,DX.REP.POS.ID)    ; *  BG_100006065
+      END      
+      
+      SE.RECORD<SC.STK.ENT.STOCK.ACTIVITY.REF> = DX.REP.POS.ID
+
+      SE.RECORD<SC.STK.ENT.UNSETT.NOM.CR> = ""
+      SE.RECORD<SC.STK.ENT.UNSETT.NOM.DR> = ""
+      SE.RECORD<SC.STK.ENT.THEIR.REFERENCE> = R.DX.TRANSACTION<DX.TX.CUST.REF>
+      SE.RECORD<SC.STK.ENT.NARRATIVE> = R.DX.TRANSACTION<DX.TX.CUST.NARR>
+      SE.RECORD<SC.STK.ENT.OUR.REFERENCE> = C$TRANS.ID
+
+* Getting entitlement id
+      ENT.ID = ''
+      ENT.IDS = R.DX.TRANSACTION<DX.TX.ENTITLEMENT>
+      NO.OF.IDS = DCOUNT(ENT.IDS,VM)
+      ENT.ID = R.DX.TRANSACTION<DX.TX.ENTITLEMENT><1,NO.OF.IDS>
+      SE.RECORD<SC.STK.ENT.DX.ENTITLEMENT> = ENT.ID
+
+* Getting value date
+      BEGIN CASE
+         CASE APPLICATION = "DX.TRADE"
+            SE.RECORD<SC.STK.ENT.BOOKING.DATE> = R.DX.TRANSACTION<DX.TX.TRADE.DATE>
+            SE.RECORD<SC.STK.ENT.VALUE.DATE> = R.DX.TRANSACTION<DX.TX.PREM.VAL.DATE>
+            SE.RECORD<SC.STK.ENT.LOCAL.REF> = ""
+            SE.RECORD<SC.STK.ENT.INPUTTER> = R.NEW(DX.TRA.INPUTTER)
+            SE.RECORD<SC.STK.ENT.DATE.TIME> = R.NEW(DX.TRA.DATE.TIME)
+            SE.RECORD<SC.STK.ENT.AUTHORISER> = TNO:"_":OPERATOR
+            SE.RECORD<SC.STK.ENT.OVERRIDE> = R.NEW(DX.TRA.OVERRIDE)
+            SE.RECORD<SC.STK.ENT.CURR.NO> = R.NEW(DX.TRA.CURR.NO)
+
+         CASE APPLICATION = "DX.CLOSEOUT"
+
+            SE.RECORD<SC.STK.ENT.BOOKING.DATE> = TODAY
+
+*GLOBUS_EN_10002031            DATE.OFFSET = R.DX.TRANSACTION<DX.TX.PREM.OFFSET>
+            DATE.OFFSET = R.DX.CONTRACT.MASTER<DX.CM.SETT.POST.OFFSET>           ; *GLOBUS_EN_10002031
+
+            BASE.DATE = TODAY
+            ID.CONTRACT = ""
+            ID.EXCHANGE = R.DX.TRANSACTION<DX.TX.EXCHANGE.CODE>
+            GOSUB GET.WORKING.DATE
+
+            SE.RECORD<SC.STK.ENT.VALUE.DATE> = BASE.DATE
+            SE.RECORD<SC.STK.ENT.LOCAL.REF> = ""
+            SE.RECORD<SC.STK.ENT.INPUTTER> = R.NEW(DX.CO.INPUTTER)
+            SE.RECORD<SC.STK.ENT.DATE.TIME> = R.NEW(DX.CO.DATE.TIME)
+            SE.RECORD<SC.STK.ENT.AUTHORISER> = TNO:"_":OPERATOR
+            SE.RECORD<SC.STK.ENT.OVERRIDE> = R.NEW(DX.CO.OVERRIDE)
+            SE.RECORD<SC.STK.ENT.CURR.NO> = R.NEW(DX.CO.CURR.NO)
+
+* CI_10010761
+         CASE APPLICATION = "DX.CO.MANUAL.INPUT"
+            SE.RECORD<SC.STK.ENT.BOOKING.DATE> = TODAY
+
+*            DATE.OFFSET = R.DX.TRANSACTION<DX.TX.PREM.OFFSET>
+            DATE.OFFSET = R.DX.CONTRACT.MASTER<DX.CM.SETT.POST.OFFSET>           ; *GLOBUS_EN_10002031
+
+            BASE.DATE = TODAY
+            ID.CONTRACT = ""
+            ID.EXCHANGE = R.DX.TRANSACTION<DX.TX.EXCHANGE.CODE>
+            GOSUB GET.WORKING.DATE
+
+            SE.RECORD<SC.STK.ENT.VALUE.DATE> = BASE.DATE
+            SE.RECORD<SC.STK.ENT.LOCAL.REF> = ""
+            SE.RECORD<SC.STK.ENT.INPUTTER> = R.NEW(DX.COMN.INPUTTER)
+            SE.RECORD<SC.STK.ENT.DATE.TIME> = R.NEW(DX.COMN.DATE.TIME)
+            SE.RECORD<SC.STK.ENT.AUTHORISER> = TNO:"_":OPERATOR
+            * SE.RECORD<SC.STK.ENT.OVERRIDE> = R.NEW(DX.COMN.OVERRIDE)
+            SE.RECORD<SC.STK.ENT.CURR.NO> = R.NEW(DX.COMN.CURR.NO)
+
+         CASE APPLICATION = "DX.CO.EXPIRE.MANUAL" OR APPLICATION = "DX.CO.EXP.MANUAL.SERVICE"
+            SE.RECORD<SC.STK.ENT.BOOKING.DATE> = TODAY
+*            DATE.OFFSET = R.DX.TRANSACTION<DX.TX.PREM.OFFSET>
+            DATE.OFFSET = R.DX.CONTRACT.MASTER<DX.CM.SETT.POST.OFFSET>           ; *GLOBUS_EN_10002031
+
+            BASE.DATE = TODAY
+            ID.CONTRACT = ""
+            ID.EXCHANGE = R.DX.TRANSACTION<DX.TX.EXCHANGE.CODE>
+
+            GOSUB GET.WORKING.DATE
+
+            SE.RECORD<SC.STK.ENT.VALUE.DATE> = BASE.DATE
+            SE.RECORD<SC.STK.ENT.LOCAL.REF> = ""
+            SE.RECORD<SC.STK.ENT.INPUTTER> = R.NEW(DX.COEXP.INPUTTER)
+            SE.RECORD<SC.STK.ENT.DATE.TIME> = R.NEW(DX.COEXP.DATE.TIME)
+            SE.RECORD<SC.STK.ENT.AUTHORISER> = TNO:"_":OPERATOR
+            SE.RECORD<SC.STK.ENT.OVERRIDE> = R.NEW(DX.COEXP.OVERRIDE)
+            SE.RECORD<SC.STK.ENT.CURR.NO> = R.NEW(DX.COEXP.CURR.NO)
+
+         CASE APPLICATION = "DX.CO.MATURITY.INPUT"
+            SE.RECORD<SC.STK.ENT.BOOKING.DATE> = TODAY
+*            DATE.OFFSET = R.DX.TRANSACTION<DX.TX.PREM.OFFSET>
+            DATE.OFFSET = R.DX.CONTRACT.MASTER<DX.CM.SETT.POST.OFFSET>           ; *GLOBUS_EN_10002031
+
+            BASE.DATE = TODAY
+            ID.CONTRACT = ""
+            ID.EXCHANGE = R.DX.TRANSACTION<DX.TX.EXCHANGE.CODE>
+
+            GOSUB GET.WORKING.DATE
+
+            SE.RECORD<SC.STK.ENT.VALUE.DATE> = BASE.DATE
+
+            SE.RECORD<SC.STK.ENT.LOCAL.REF> = ""
+            SE.RECORD<SC.STK.ENT.INPUTTER> = R.NEW(DX.COMT.INPUTTER)
+            SE.RECORD<SC.STK.ENT.DATE.TIME> = R.NEW(DX.COMT.DATE.TIME)
+            SE.RECORD<SC.STK.ENT.AUTHORISER> = TNO:"_":OPERATOR
+            *  SE.RECORD<SC.STK.ENT.OVERRIDE> = R.NEW(DX.COMT.OVERRIDE)
+            SE.RECORD<SC.STK.ENT.CURR.NO> = R.NEW(DX.COMT.CURR.NO)
+
+         CASE APPLICATION = "DX.CO.EXERCISE.MANUAL"
+            SE.RECORD<SC.STK.ENT.BOOKING.DATE> = TODAY
+*            DATE.OFFSET = R.DX.TRANSACTION<DX.TX.PREM.OFFSET>
+            DATE.OFFSET = R.DX.CONTRACT.MASTER<DX.CM.SETT.POST.OFFSET>           ; *GLOBUS_EN_10002031
+
+            BASE.DATE = TODAY
+            ID.CONTRACT = ""
+            ID.EXCHANGE = R.DX.TRANSACTION<DX.TX.EXCHANGE.CODE>
+
+            GOSUB GET.WORKING.DATE
+
+            SE.RECORD<SC.STK.ENT.VALUE.DATE> = BASE.DATE
+            SE.RECORD<SC.STK.ENT.LOCAL.REF> = ""
+            SE.RECORD<SC.STK.ENT.INPUTTER> = R.NEW(DX.COEXR.INPUTTER)
+            SE.RECORD<SC.STK.ENT.DATE.TIME> = R.NEW(DX.COEXR.DATE.TIME)
+            SE.RECORD<SC.STK.ENT.AUTHORISER> = TNO:"_":OPERATOR
+            SE.RECORD<SC.STK.ENT.OVERRIDE> = R.NEW(DX.COEXR.OVERRIDE)
+            SE.RECORD<SC.STK.ENT.CURR.NO> = R.NEW(DX.COEXR.CURR.NO)
+
+         CASE APPLICATION = "DX.CO.ASSIGN.MANUAL"
+            SE.RECORD<SC.STK.ENT.BOOKING.DATE> = TODAY
+*            DATE.OFFSET = R.DX.TRANSACTION<DX.TX.PREM.OFFSET>
+            DATE.OFFSET = R.DX.CONTRACT.MASTER<DX.CM.SETT.POST.OFFSET>           ; *GLOBUS_EN_10002031
+
+            BASE.DATE = TODAY
+            ID.CONTRACT = ""
+            ID.EXCHANGE = R.DX.TRANSACTION<DX.TX.EXCHANGE.CODE>
+
+            GOSUB GET.WORKING.DATE
+
+            SE.RECORD<SC.STK.ENT.VALUE.DATE> = BASE.DATE
+            SE.RECORD<SC.STK.ENT.LOCAL.REF> = ""
+            SE.RECORD<SC.STK.ENT.INPUTTER> = R.NEW(DX.COASN.INPUTTER)
+            SE.RECORD<SC.STK.ENT.DATE.TIME> = R.NEW(DX.COASN.DATE.TIME)
+            SE.RECORD<SC.STK.ENT.AUTHORISER> = TNO:"_":OPERATOR
+            SE.RECORD<SC.STK.ENT.OVERRIDE> = R.NEW(DX.COASN.OVERRIDE)
+            SE.RECORD<SC.STK.ENT.CURR.NO> = R.NEW(DX.COASN.CURR.NO)
+
+         CASE APPLICATION = "DX.CO.AUTO.INPUT"
+            SE.RECORD<SC.STK.ENT.BOOKING.DATE> = TODAY
+*            DATE.OFFSET = R.DX.TRANSACTION<DX.TX.PREM.OFFSET>
+            DATE.OFFSET = R.DX.CONTRACT.MASTER<DX.CM.SETT.POST.OFFSET>           ; *GLOBUS_EN_10002031
+            BASE.DATE = TODAY
+            ID.CONTRACT = ""
+            ID.EXCHANGE = R.DX.TRANSACTION<DX.TX.EXCHANGE.CODE>
+
+            GOSUB GET.WORKING.DATE
+
+            SE.RECORD<SC.STK.ENT.VALUE.DATE> = BASE.DATE
+            SE.RECORD<SC.STK.ENT.LOCAL.REF> = ""
+            SE.RECORD<SC.STK.ENT.INPUTTER> = R.NEW(DX.COAT.INPUTTER)
+            SE.RECORD<SC.STK.ENT.DATE.TIME> = R.NEW(DX.COAT.DATE.TIME)
+            SE.RECORD<SC.STK.ENT.AUTHORISER> = TNO:"_":OPERATOR
+            SE.RECORD<SC.STK.ENT.OVERRIDE> = R.NEW(DX.COAT.OVERRIDE)
+            SE.RECORD<SC.STK.ENT.CURR.NO> = R.NEW(DX.COAT.CURR.NO)
+
+         CASE CORP.ACTION
+
+            SE.RECORD<SC.STK.ENT.BOOKING.DATE> = TODAY
+
+            DATE.OFFSET = R.DX.TRANSACTION<DX.TX.PREM.OFFSET>
+            BASE.DATE = TODAY
+            ID.CONTRACT = ""
+            ID.EXCHANGE = R.DX.TRANSACTION<DX.TX.EXCHANGE.CODE>
+
+            GOSUB GET.WORKING.DATE
+
+            SE.RECORD<SC.STK.ENT.VALUE.DATE> = BASE.DATE
+            SE.RECORD<SC.STK.ENT.LOCAL.REF> = ""
+            SE.RECORD<SC.STK.ENT.INPUTTER> = R.NEW(DX.EAC.INPUTTER)
+            SE.RECORD<SC.STK.ENT.DATE.TIME> = R.NEW(DX.EAC.DATE.TIME)
+            SE.RECORD<SC.STK.ENT.AUTHORISER> = TNO:"_":OPERATOR
+            SE.RECORD<SC.STK.ENT.OVERRIDE> = ""
+            SE.RECORD<SC.STK.ENT.CURR.NO> = R.NEW(DX.EAC.CURR.NO)
+      END CASE
+      SE.RECORD<SC.STK.ENT.REVERSAL.MARKER> = ""
+      SE.RECORD<SC.STK.ENT.DEPARTMENT.CODE> = R.DX.TRANSACTION<DX.TX.DEPT.ACCT.OFFICER>
+
+      SE.RECORD<SC.STK.ENT.NARRATIVE,-1> = R.DX.EVENT.TYPE<DX.ET.DESCRIPTION>
+
+      RETURN
+*
+*-------------------------------------------------------------------------------------------
+*
+GET.TRANS.DETAILS:
+*-----------------------------------------------------------------------------
+* Commented out as not required, if its a reversal it does not
+* alter which transaction code from the event record we should use.
+*-----------------------------------------------------------------------------
+*      IF STOCK.REVERSE.FLAG THEN
+*         BEGIN CASE
+*         CASE R.DX.TRANSACTION<DX.TX.BUY.SELL> EQ "BUY" AND R.DX.TRANSACTION<DX.TX.CALL.PUT> EQ "CALL"
+*         SE.RECORD<SC.STK.ENT.TRANSACTION.CODE> = R.DX.EVENT.TYPE<DX.ET.O.SELL.CALL>
+*         CASE R.DX.TRANSACTION<DX.TX.BUY.SELL> EQ "BUY" AND R.DX.TRANSACTION<DX.TX.CALL.PUT> EQ "PUT"
+*         SE.RECORD<SC.STK.ENT.TRANSACTION.CODE> = R.DX.EVENT.TYPE<DX.ET.O.SELL.PUT>
+*         CASE R.DX.TRANSACTION<DX.TX.BUY.SELL> EQ "SELL" AND R.DX.TRANSACTION<DX.TX.CALL.PUT> EQ "CALL"
+*         SE.RECORD<SC.STK.ENT.TRANSACTION.CODE> = R.DX.EVENT.TYPE<DX.ET.O.BUY.CALL>
+*         CASE R.DX.TRANSACTION<DX.TX.BUY.SELL> EQ "SELL" AND R.DX.TRANSACTION<DX.TX.CALL.PUT> EQ "PUT"
+*         SE.RECORD<SC.STK.ENT.TRANSACTION.CODE> = R.DX.EVENT.TYPE<DX.ET.O.BUY.PUT>
+*      END CASE
+*      END ELSE
+
+      BEGIN CASE
+         CASE R.DX.TRANSACTION<DX.TX.BUY.SELL> EQ "BUY" AND R.DX.TRANSACTION<DX.TX.CALL.PUT> EQ "CALL"
+            SE.RECORD<SC.STK.ENT.TRANSACTION.CODE> = R.DX.EVENT.TYPE<DX.ET.O.BUY.CALL>
+
+         CASE R.DX.TRANSACTION<DX.TX.BUY.SELL> EQ "BUY" AND R.DX.TRANSACTION<DX.TX.CALL.PUT> EQ "PUT"
+            SE.RECORD<SC.STK.ENT.TRANSACTION.CODE> = R.DX.EVENT.TYPE<DX.ET.O.BUY.PUT>
+
+         CASE R.DX.TRANSACTION<DX.TX.BUY.SELL> EQ "SELL" AND R.DX.TRANSACTION<DX.TX.CALL.PUT> EQ "CALL"
+            SE.RECORD<SC.STK.ENT.TRANSACTION.CODE> = R.DX.EVENT.TYPE<DX.ET.O.SELL.CALL>
+
+         CASE R.DX.TRANSACTION<DX.TX.BUY.SELL> EQ "SELL" AND R.DX.TRANSACTION<DX.TX.CALL.PUT> EQ "PUT"
+            SE.RECORD<SC.STK.ENT.TRANSACTION.CODE> = R.DX.EVENT.TYPE<DX.ET.O.SELL.PUT>
+*ONSITE
+         CASE R.DX.TRANSACTION<DX.TX.BUY.SELL> EQ "BUY"
+            SE.RECORD<SC.STK.ENT.TRANSACTION.CODE> = R.DX.EVENT.TYPE<DX.ET.F.BUY>
+
+         CASE R.DX.TRANSACTION<DX.TX.BUY.SELL> EQ "SELL"
+            SE.RECORD<SC.STK.ENT.TRANSACTION.CODE> = R.DX.EVENT.TYPE<DX.ET.F.SELL>
+*ONSITE
+
+      END CASE
+
+*      END
+      RETURN
+*
+*-------------------------------------------------------------------------------------------
+*
+GET.LOTS.DETAILS:
+*
+      BEGIN CASE
+         CASE STOCK.REVERSE.FLAG
+            SE.RECORD<SC.STK.ENT.NOMINAL> = R.DX.TRANSACTION<DX.TX.LOTS>
+            SE.RECORD<SC.STK.ENT.REVERSAL.MARKER> = "R"
+         CASE CORP.ACTION
+            SE.RECORD<SC.STK.ENT.NOMINAL> = R.DX.TRANSACTION<DX.TX.LOTS>
+            SE.RECORD<SC.STK.ENT.REVERSAL.MARKER> = ""
+         CASE 1
+            SE.RECORD<SC.STK.ENT.NOMINAL> = R.DX.TRANSACTION<DX.TX.ORIGINAL.LOTS>
+            SE.RECORD<SC.STK.ENT.REVERSAL.MARKER> = ""
+      END CASE
+
+      RETURN
+*
+*-------------------------------------------------------------------------------------------
+*
+GET.CONTRACT.MASTER:
+*
+      ID.CONTRACT = R.DX.TRANSACTION<DX.TX.CONTRACT.CODE>
+      R.DX.CONTRACT.MASTER = ''
+      ER = ''
+      IF ID.CONTRACT NE "" AND ID.CONTRACT NE 0 THEN
+         CALL F.READ(FN.DX.CONTRACT.MASTER,ID.CONTRACT,R.DX.CONTRACT.MASTER,F.DX.CONTRACT.MASTER,ER)
+         IF ER THEN RETURN.CODE = '-1'
+      END
+      RETURN
+*
+*-------------------------------------------------------------------------------------------
+*
+GET.EVENT.TYPE:
+*
+      R.DX.EVENT.TYPE = ''
+      ER = ''
+      IF THIS.EVENT.TYPE NE "" THEN
+         CALL F.READ(FN.DX.EVENT.TYPE,THIS.EVENT.TYPE,R.DX.EVENT.TYPE,F.DX.EVENT.TYPE,ER)
+         IF ER THEN RETURN.CODE = '-2'
+      END
+      RETURN
+*================================================================================
+
+GET.WORKING.DATE:
+*
+* Gets valid working date from base date using a number of working days offset
+* set by the calling subroutine
+* NB Currently uses Exchange calendar only - does not perform separate checks on
+* currency working days.
+*
+
+      DISPLACEMENT = DATE.OFFSET:'W'     ; * Offset is no. of working days fwd
+
+      EM.REGION = ''
+      TMP.CHECKFILE = "DX.EXCHANGE.MASTER"
+      TMP.CHECKFILE<2> = DX.EM.REGION
+      CALL DBR(TMP.CHECKFILE,ID.EXCHANGE,EM.REGION)
+
+      IF NOT(ETEXT) THEN
+         WD.RETURN.CODE = ''
+         NON.WORK.DAY = ''
+         ETEXT = ''
+         CALL CDT(EM.REGION,BASE.DATE,DISPLACEMENT)
+         IF ETEXT THEN
+            RETURN.CODE = '-5'
+         END
+      END ELSE
+         RETURN.CODE = '-6'
+      END
+
+      RETURN
+*
+*-----------------------------------------------------------------------------------------
+*
+SET.EVENT.TYPE:
+* Define event type based on closout type
+*
+      BEGIN CASE
+         CASE DX$CO.COMM.REC(DX.CO.TYPE) EQ "MATURITY"
+            THIS.EVENT.TYPE = "CM"
+         CASE DX$CO.COMM.REC(DX.CO.TYPE) EQ "EXPIRY" AND THIS.EVENT.TYPE = "SR"
+            THIS.EVENT.TYPE = "XR"
+         CASE DX$CO.COMM.REC(DX.CO.TYPE) EQ "EXERCISE" AND THIS.EVENT.TYPE = "SR"
+            THIS.EVENT.TYPE = "ER"
+         CASE DX$CO.COMM.REC(DX.CO.TYPE) EQ "ASSIGNMENT" AND THIS.EVENT.TYPE = "SR"
+            THIS.EVENT.TYPE = "AR"
+         CASE DX$CO.COMM.REC(DX.CO.TYPE) EQ "EXPIRY"
+            THIS.EVENT.TYPE = "XP"
+         CASE DX$CO.COMM.REC(DX.CO.TYPE) EQ "EXERCISE"
+            THIS.EVENT.TYPE = "EX"
+         CASE DX$CO.COMM.REC(DX.CO.TYPE) EQ "ASSIGNMENT"
+            THIS.EVENT.TYPE = "AS"
+      END CASE
+
+      GOSUB GET.EVENT.TYPE
+
+      RETURN
+*
+*-----------------------------------------------------------------------------------------
+TRANSLATE.RETURN.CODE:
+*
+      BEGIN CASE
+         CASE RETURN.CODE = '-1'
+            E = "DX-CANT.READ.CM":FM:ID.CONTRACT : VM : ER
+         CASE RETURN.CODE = '-2'
+            E = "DX-GENERAL.EVENT.ERROR" :FM :THIS.EVENT.TYPE:VM:ER
+         CASE RETURN.CODE = '-3'
+            E = "DX-SC.STOCK.UPDATE" :FM:E
+         CASE RETURN.CODE NE ''
+            IF E THEN
+* Dont do anything this is passed from another subroutine.
+            END ELSE
+               E = "DX-UNKNOWN.ERROR":FM:RETURN.CODE
+            END
+*
+* No return code - no errors
+*
+      END CASE
+      RETURN
+*
+*-----------------------------------------------------------------------------------------
+*
+
+
+
+* <new subroutines>
+   END
+

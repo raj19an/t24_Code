@@ -1,0 +1,796 @@
+* Version 12 29/05/01  GLOBUS Release No. G12.0.00 29/06/01
+*-----------------------------------------------------------------------------
+* <Rating>-213</Rating>
+    SUBROUTINE FT.IN.SIC.PROCESSING
+*
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.ACCOUNT
+    $INSERT I_F.CUSTOMER.CHARGE
+    $INSERT I_F.FUNDS.TRANSFER
+    $INSERT I_F.USER
+    $INSERT I_F.DATES
+    $INSERT I_F.IN.SIC.TRANSFER
+    $INSERT I_F.COMPANY
+    $INSERT I_F.ACCOUNT.CLASS
+    $INSERT I_F.FT.LOCAL.CLEARING
+    $INSERT I_F.STMT.ENTRY
+    $INSERT I_F.ACCOUNT.STATEMENT
+    $INSERT I_F.CUSTOMER
+    $INSERT I_F.FT.APPL.DEFAULT
+    $INSERT I_F.FT.GROUP.CONDITION
+    $INSERT I_F.FT.TXN.TYPE.CONDITION
+    $INSERT I_F.AGENCY
+    $INSERT I_F.FT.COMMISSION.TYPE
+    $INSERT I_F.FT.CHARGE.TYPE
+    $INSERT I_F.FTCOM
+    $INSERT I_DAS.COMMON    ;* Insert for DAS.
+*
+* This routine will process incoming SIC payments which are sitting on
+* the queue DE.I.MSG.FTSIC. The keys are held on DE.I.PRI.FTSIC.
+*
+** 08/04/92 - GB9200199
+**            Merge hypo changes, HY9100420, HY9200741, HY9200669
+**            HY9200606, HY9200541, HY9200356. Incorporate new
+**            readlist command, update DE.RECEIVED.SIC file, call
+**            Accounting with SNP and don't auto authorise if there
+**            are overrides.
+*
+* 03/03/92 - HY9200669
+*            Replace READLIST with call to EB.READLIST
+*
+*
+* 02/03/07 - BG_100013037
+*            CODE.REVIEW changes.
+*
+* 15/02/10 - Task - 22014 , Defect - 19976.
+*            Creation of DAS for DE.I.PRI.FTSIC.
+*
+* 19/01/11 - Task 131643
+*            Parameter file FT.APPL.DEFAULT should be read using EB.READ.PARAMETER. Removed opening of file
+*            FT.APPL.DEFAULT since EB.READ.PARAMETER will the open the file if file is passed as null.
+*
+***********************************************************************************************************
+    DIM YR.ACCOUNT(AC.AUDIT.DATE.TIME)
+    DIM BEN.ACCT.REC(AC.AUDIT.DATE.TIME)
+    DIM R.APPLICATION.DEFAULT(FT1.AUDIT.DATE.TIME)
+    DIM R.LOCAL.CLEARING(FT.LC.AUDIT.DATE.TIME)
+    DIM INWARD.REC(IT.SIC.CUS.COMPANY)
+    DIM R.TXN.COND(FT6.AUDIT.DATE.TIME)
+    DIM TYPE.TOTALS(10)
+    DIM TYPE.ERR.TOT(10)
+*
+    GOSUB OPEN.FILES:
+*
+    GOSUB INITIALISE
+    IF TEXT THEN
+        CALL REM    ;* An error in set up so don't continue
+    END ELSE
+        *
+        LOOP
+            GOSUB PROCESS.QUEUES        ;* Get the messages by priority
+        UNTIL END.OF.PROCESS  ;* Nothing more to do
+            GOSUB PROCESS.MESSAGES      ;* Process each SIC message for the priority
+        REPEAT
+        *
+        IF INTERRUPTED THEN
+            TEXT = "PROCESSING STOPPED"
+        END ELSE
+            TEXT = "NO MORE MESSSAGES TO PROCESS"
+        END
+        CALL REM    ;* Don't clear the screen straight away
+        *
+    END
+PGM.EXIT:
+    RETURN
+*
+*------------------------------------------------------------------------
+* SUBROUTINES
+*------------------------------------------------------------------------
+INITIALISE:
+*==========
+*
+    MAT YR.ACCOUNT = ""
+    MAT R.TXN.COND = ""
+    END.OF.PROCESS = 0        ;* End of priority queues
+    INTERRUPTED = ""          ;* Set if Interrupt
+    APP.IND = "INW"
+    V = FT.AUDIT.DATE.TIME    ;* Size of FT record
+    YTEMP.LIST = "TEMP.LIST":TNO
+    TEXT = "" ; ETEXT = ""
+*
+    PROCESSED.COUNT = 0       ;* No messages processed
+    ERROR.COUNT = 0 ;* Unable to process
+    MAT TYPE.TOTALS = ""      ;* Total per message type
+    MAT TYPE.ERR.TOT = ""
+    TYPE.LIST = ""  ;* Mesage type
+    NOSTRO.PRODUCT.LIST = ""  ;* List of CATEGORY codes for the NOSTROs
+*
+*
+* Read the application default record
+*
+    MAT R.APPLICATION.DEFAULT = ""
+    YERR = ""
+    R.APPL.PARM.ID = ''
+    CALL EB.READ.PARAMETER('F.FT.APPL.DEFAULT','N',MAT R.APPLICATION.DEFAULT,'',R.APPL.PARM.ID,FV.FT.APPL.DEFAULT,YERR)
+    
+    IF YERR THEN
+        TEXT = "FT.APPL.DEFAULT FOR & MISSING":FM:ID.COMPANY
+        RETURN      ;* BG_100013037 - S / E
+    END
+*
+* LOCAL clearing parameters
+*
+    MAT R.LOCAL.CLEARING = "" ; YERR = ""
+    CALL F.MATREAD("F.FT.LOCAL.CLEARING","SYSTEM",MAT R.LOCAL.CLEARING,FT.LC.AUDIT.DATE.TIME,F.FT.LOCAL.CLEARING,YERR)
+    IF YERR THEN
+        TEXT = "FT.LOCAL.CLEARING FOR & MISSING":FM:"SYSTEM"
+        RETURN      ;* BG_100013037 - S / E
+    END
+*
+** Read the FT.TXN.TYPE.CONDITION records and hold in R.TXN.COND
+*
+    YERR = ""
+    CALL F.MATREAD("F.FT.TXN.TYPE.CONDITION","BI",MAT R.TXN.COND,FT6.AUDIT.DATE.TIME,F.FT.TXN.TYPE.CONDITION,YERR)
+    IF YERR THEN    ;* Not set up for BI
+        TEXT = "FT.TXN.TYPE.CONDITON NOT PRESENT FOR BI"
+        RETURN      ;* BG_100013037 - S  / E
+    END
+*
+** May need to read the BD record in future at this point
+*
+* BG_100013037 - S
+    IF R.APPLICATION.DEFAULT(FT1.CENTRALISED.FT)='NO' THEN
+        OUR.REFERENCE = R.USER<EB.USE.DEPARTMENT.CODE>
+    END ELSE
+        OUR.REFERENCE = ''
+    END   ;* BG_100013037 - E
+
+    GOSUB STMT.ENTRY.BASIC    ;* Common stmt entry fields
+    GOSUB GET.DEFAULT.ACCOUNTS          ;* SIC NOSTROs and SUSPENSE
+*
+    CRT @(5,5):@(-4):"Number Processed ":FMT(PROCESSED.COUNT,"4R"):@(30,5):"Put on HOLD ":FMT(ERROR.COUNT,"4R")
+    CRT @(5,7):"Totals by Message type"
+    CRT @(12,8):"  No":@(30,8):"Hold"
+*
+    YTXT = "--- PRESS ANY KEY TO INTERRUPT ---"
+    CALL TXT(YTXT)
+    CRT @(25,19):YTXT:
+*
+INIT.END:
+    RETURN
+*
+*-----------------------------------------------------------------------
+OPEN.FILES:
+*==========
+*
+    F.DE.I.MSG.FTSIC = ""
+    CALL OPF("F.DE.I.MSG.FTSIC",F.DE.I.MSG.FTSIC)
+*
+    YF.DE.I.PRI.FTSIC = "F.DE.I.PRI.FTSIC"
+    F.DE.I.PRI.FTSIC = ""
+    CALL OPF(YF.DE.I.PRI.FTSIC,F.DE.I.PRI.FTSIC)
+*
+    F.DE.RECEIVED.SIC = ""
+    CALL OPF("F.DE.RECEIVED.SIC",F.DE.RECEIVED.SIC)
+*
+    F.FUNDS.TRANSFER = ""
+    CALL OPF("F.FUNDS.TRANSFER",F.FUNDS.TRANSFER)
+*
+    F.FUNDS.TRANSFER$NAU = ""
+    CALL OPF("F.FUNDS.TRANSFER$NAU",F.FUNDS.TRANSFER$NAU)
+*
+    F.ACCOUNT = ""
+    CALL OPF("F.ACCOUNT",F.ACCOUNT)
+*
+    FV.FT.APPL.DEFAULT = ""
+*
+    F.ACCOUNT.CLASS = ""
+    CALL OPF("F.ACCOUNT.CLASS",F.ACCOUNT.CLASS)
+*
+    F.FT.TXN.TYPE.CONDITION = ""
+    CALL OPF("F.FT.TXN.TYPE.CONDITION",F.FT.TXN.TYPE.CONDITION)
+*
+    F.FT.LOCAL.CLEARING = ""
+    CALL OPF("F.FT.LOCAL.CLEARING",F.FT.LOCAL.CLEARING)
+*
+    RETURN
+*
+*------------------------------------------------------------------------
+PROCESS.QUEUES:
+*==============
+*
+* This will get the messages to process for a particular queue.
+*
+    IF NOT(INTERRUPTED) THEN
+        PRINT @(63,21):@(-4):"SELECTING":
+        *
+        *###         CALL !HUSHIT(1)
+        *###         EXECUTE "DELETE.LIST ":YTEMP.LIST
+        *###         EXECUTE "SELECT ":YF.DE.I.PRI.FTSIC
+        *###         EXECUTE "SAVE.LIST ":YTEMP.LIST
+        *###         CALL !HUSHIT(0)
+        *###         READLIST PRI.ID.LIST FROM YTEMP.LIST ELSE END.OF.PROCESS = 1
+        *
+        PRI.ID.LIST = ''        ;*variables for DAS
+        TABLE.NAME = 'DE.I.PRI.FTSIC'      ;*Table to be selected.
+        TABLE.SUFFIX = ''
+        THE.ARGS = ''
+        THE.LIST = DAS$ALL.IDS
+        CALL DAS(TABLE.NAME,THE.LIST,THE.ARGS,TABLE.SUFFIX)     ;*Call DAS routine.
+        PRI.ID.LIST=THE.LIST   ;*Selected IDs list.
+        IF PRI.ID.LIST = "" THEN
+            END.OF.PROCESS = 1          ;* BG_100013037 - S
+        END         ;*BG_100013037 - E
+        *
+    END
+*
+    RETURN
+*
+*-----------------------------------------------------------------------
+PROCESS.MESSAGES:
+*================
+*
+* We now have a list of messages to process in PRI.ID.LIST
+*
+    LOOP
+        REMOVE PRI.MSG.ID FROM PRI.ID.LIST SETTING YDELIM
+        IF PRI.MSG.ID THEN
+            MSG.ID = FIELD(PRI.MSG.ID,"-",2)
+            *
+            * Read and lock the message record
+            *
+            MAT INWARD.REC = "" = "" ; YERR = ""
+            CALL F.MATREADU("F.DE.I.MSG.FTSIC",MSG.ID:".1",MAT INWARD.REC,IT.SIC.CUS.COMPANY,F.DE.I.MSG.FTSIC,YERR,"")
+            IF YERR THEN
+                *
+                * The message has already gone, a little strange
+                *
+            END ELSE
+                *
+                ** Check for any input. If F1 has been pressed then stop
+                *
+                INTERRUPT = ""
+                INPUT INTERRUPT,-1
+
+                GOSUB STOP.WHILE.INTERRUPTION     ;* BG_100013037 - S / E
+
+            END
+            CALL JOURNAL.UPDATE(ID.FT)
+        END
+    UNTIL YDELIM = 0
+    REPEAT
+*
+*
+    RETURN
+*
+*------------------------------------------------------------------------
+STMT.ENTRY.BASIC:
+*===============
+*
+* The basic statement entry details are held in STMT.ENTRY here.
+*
+    STMT.ENTRY = ""
+    STMT.ENTRY<AC.STE.COMPANY.CODE>=ID.COMPANY
+    STMT.ENTRY<AC.STE.DEPARTMENT.CODE>=R.USER<EB.USE.DEPARTMENT.CODE>
+    STMT.ENTRY<AC.STE.SYSTEM.ID>='FT'
+    STMT.ENTRY<AC.STE.BOOKING.DATE>=TODAY
+    STMT.ENTRY<AC.STE.CURRENCY.MARKET> = 1
+*
+    RETURN
+*
+*------------------------------------------------------------------------
+GET.DEFAULT.ACCOUNTS:
+*====================
+*
+** The respective branch NOSTROS are held on FT.LOCAL.CLEARING
+*
+    SIC.SUSPENSE.CAT = ""
+    CALL DBR("ACCOUNT.CLASS":FM:AC.CLS.CATEGORY,"LCLSUSP",SIC.SUSPENSE.CAT)
+*
+    IF ETEXT THEN
+        TEXT = "ACCOUNT CLASS LCLSUSP MISSING"
+    END
+*
+    RETURN
+*
+*-----------------------------------------------------------------------
+BUILD.FT.RECORD:
+*==============
+*
+** Move the data from the inward record into a new funds transfer
+*
+    HOLD = "" ; E = "" ; ETEXT = ""
+    YBEN.MISSING = "" ; EXTRACT.ERROR = ""
+    MAT R.NEW = ""
+NEW.FT.ID:
+    ID.FT = ""
+    CALL FT.GENERATE.ID(APP.IND,ID.FT)
+*
+** Read and lock the Funds Transfer to check that it is a new record,
+** and also to lock it.
+*
+    YERR = ""
+    CALL F.MATREADU("F.FUNDS.TRANSFER", ID.FT, MAT R.NEW, FT.AUDIT.DATE.TIME, F.FUNDS.TRANSFER, YERR, "")
+    IF NOT(YERR) THEN         ;* Already exists, try again
+        CALL F.RELEASE("F.FUNDS.TRANSFER", ID.FT, F.FUNDS.TRANSFER)
+        GOTO NEW.FT.ID
+    END ELSE        ;* Check NAU rec
+        YERR = ""
+        CALL F.MATREADU("F.FUNDS.TRANSFER$NAU", ID.FT, MAT R.NEW, FT.AUDIT.DATE.TIME, F.FUNDS.TRANSFER$NAU, YERR, "")
+        IF NOT(YERR) THEN     ;* Already exists
+            CALL F.RELEASE("F.FUNDS.TRANSFER", ID.FT, F.FUNDS.TRANSFER)
+            CALL F.RELEASE("F.FUNDS.TRANSFER$NAU", ID.FT, F.FUNDS.TRANSFER$NAU)
+            GOTO NEW.FT.ID
+        END
+        CRT @(8,22):"Processing ":ID.FT:" Message Type ":INWARD.REC(IT.SIC.MSG.TYPE):@(-4)
+    END
+*
+** Set up the date and date
+*
+    TIME.STAMP = TIMEDATE()
+    V$DATE=OCONV(ICONV(FIELD(TIME.STAMP,' ',2,3),'D'),'D2/E')
+    DATE.TIME=V$DATE[7,2]:V$DATE[4,2]:V$DATE[1,2]:TIME.STAMP[1,2]:TIME.STAMP[4,2]
+*
+** Set up the fields common to all transaction types.
+** Decide if message is CUSTomer message or BANK
+*
+    IF INWARD.REC(IT.SIC.MSG.TYPE) MATCHES "1210":VM:"1215" THEN
+        BANK.CUST = "BANK"    ;* B10 or B11
+    END ELSE
+        BANK.CUST = "CUST"
+    END
+    R.NEW(FT.TRANSACTION.TYPE) = "BI"
+*
+** Move the sender bank sort code into the BC CODE field
+** Find out which branch of the bank the message is for and use the
+** associated account officer and branch NOSTRO account
+*
+    R.NEW(FT.BC.BANK.SORT.CODE) = INWARD.REC(IT.SIC.CUSTOMER)
+    OUR.BC.CODE = INWARD.REC(IT.SIC.BC.NO.BENEF.BK)
+    LOCATE OUR.BC.CODE IN R.LOCAL.CLEARING(FT.LC.BC.CODE)<1,1> SETTING BC.POS THEN
+        ACCT.OFFICER = R.LOCAL.CLEARING(FT.LC.ACCT.OFFICER)<1,BC.POS>
+        BI.ACCOUNT.NO = R.LOCAL.CLEARING(FT.LC.BRNCH.NOSTRO.BI)<1,BC.POS>
+        IF NOSTRO.PRODUCT.LIST<BC.POS> = "" THEN  ;* Get the category of the NOSTRO
+            CALL DBR("ACCOUNT":FM:AC.CATEGORY,BI.ACCOUNT.NO,NOSTRO.CAT)
+            NOSTRO.PRODUCT.LIST<BC.POS> = NOSTRO.CAT
+        END
+        BI.ACCOUNT.CATEGORY = NOSTRO.PRODUCT.LIST<BC.POS>
+    END ELSE
+        *
+        ** Message has come to the wrong bank or the table is not correctly set
+        ** up.
+        *
+        EXTRACT.ERROR = "BC CODE & IS NOT DEFINED ON FT.LOCAL.CLEARING":FM:OUR.BC.CODE
+        ACCT.OFFICER = "" ; HOLD = 1
+        BI.ACCOUNT.NO = ""
+        BI.ACCOUNT.CATEGORY = ""
+    END
+** Reference fields
+*
+    R.NEW(FT.DEBIT.THEIR.REF) = INWARD.REC(IT.SIC.TXN.REF.NO)
+    R.NEW(FT.CREDIT.THEIR.REF) = INWARD.REC(IT.SIC.BENEF.REFERENCE)
+*
+** Value date
+*
+    IF LEN(INWARD.REC(IT.SIC.DEBIT.VALUE)) = 6 THEN
+        R.NEW(FT.DEBIT.VALUE.DATE) = TODAY[1,2]:INWARD.REC(IT.SIC.DEBIT.VALUE)
+    END ELSE
+        R.NEW(FT.DEBIT.VALUE.DATE) = INWARD.REC(IT.SIC.DEBIT.VALUE)
+    END
+    R.NEW(FT.PROCESSING.DATE) = TODAY
+*
+    R.NEW(FT.DEBIT.CURRENCY) = LCCY
+    R.NEW(FT.CREDIT.CURRENCY) = LCCY
+*
+** Inward delivery details
+*
+    R.NEW(FT.INWARD.PAY.TYPE) = "MT":INWARD.REC(IT.SIC.MSG.TYPE):"-LCL"
+    R.NEW(FT.DELIVERY.INREF) = MSG.ID
+    R.NEW(FT.PAYMENT.DETAILS) = INWARD.REC(IT.SIC.MSG.BENEF)
+    R.NEW(FT.IN.PAYMENT.DETAILS) = INWARD.REC(IT.SIC.MSG.BENEF)
+*
+** Put the information into the in field so it can be seen. If the txn
+** goes on hold BK.TO.BK.INFO is invalid as the type is treated as an
+** IC.
+*
+    R.NEW(FT.IN.BK.TO.BK.INFO) = INWARD.REC(IT.SIC.BK.TO.BK.INFO)
+*
+** All amounts are inward credits
+*
+    YAMT = INWARD.REC(IT.SIC.AMOUNT)
+    CALL SC.FORMAT.CCY.AMT(LCCY,YAMT)
+    R.NEW(FT.CREDIT.AMOUNT) = YAMT
+    R.NEW(FT.DEBIT.ACCT.NO) = BI.ACCOUNT.NO
+*
+    R.NEW(FT.COMMISSION.CODE) = "W"     ;* Never any charges
+    R.NEW(FT.CHARGE.CODE) = "W"
+*
+** Move details into the IN fields on the FT
+*
+    IF BANK.CUST = "CUST" THEN
+        R.NEW(FT.IN.ORDERING.CUST) = INWARD.REC(IT.SIC.CUST.ADDRESS)
+        R.NEW(FT.ORDERING.CUST) = INWARD.REC(IT.SIC.CUST.ADDRESS)
+        R.NEW(FT.IN.BEN.CUSTOMER) = INWARD.REC(IT.SIC.BENEF.ADDRESS)
+        **
+        ** Default float ie +1W from txn.type.condition
+        **
+        YDATE = R.NEW(FT.DEBIT.VALUE.DATE)
+        IF NUM(YDATE) AND LEN(YDATE) = 8 THEN
+            IF NUM(R.TXN.COND(FT6.CUSTOMER.FLOAT)) THEN
+                CALL CDT("",YDATE,R.TXN.COND(FT6.CUSTOMER.FLOAT):"W")
+            END
+            R.NEW(FT.CREDIT.VALUE.DATE) = YDATE
+        END ELSE
+            EXTRACT.ERROR = "INVALID DEBIT VALUE DATE"
+            HOLD = 1
+        END
+        *
+        IF INWARD.REC(IT.SIC.MSG.TYPE) NE "1205" THEN       ;* Not an A11
+            BEN.ACCT.NO = INWARD.REC(IT.SIC.BENEF.AC.NO)
+        END ELSE
+            BEN.ACCT.NO = INWARD.REC(IT.SIC.ACCT.BY.BK)     ;* we are the intermediary
+        END
+        GOSUB GET.BEN.ACCOUNT.NO        ;* Strip out garbage
+        *
+    END ELSE
+        R.NEW(FT.IN.ORDERING.BANK) = INWARD.REC(IT.SIC.CUST.ADDRESS)
+        R.NEW(FT.ORDERING.BANK) = INWARD.REC(IT.SIC.CUST.ADDRESS)
+        R.NEW(FT.IN.BEN.BANK) = INWARD.REC(IT.SIC.BENEF.ADDRESS)
+        *
+        ** For bank to bank messages value date is the same as debit value
+        *
+        R.NEW(FT.CREDIT.VALUE.DATE) = R.NEW(FT.DEBIT.VALUE.DATE)
+        *
+        ** For B10 we use the SIC SUSPENSE account for B11 we take the ben
+        ** account if input otherwise the transfer is put on hold.
+        *
+        IF INWARD.REC(IT.SIC.MSG.TYPE) = "1210" THEN
+            BEN.ACCT.NO = LCCY:SIC.SUSPENSE.CAT:FMT(ACCT.OFFICER,"4'0'R")       ;* Use the SIC suspense account
+        END ELSE
+            BEN.ACCT.NO = INWARD.REC(IT.SIC.BENEF.AC.NO)
+            GOSUB GET.BEN.ACCOUNT.NO    ;* Strip out delimeters
+        END
+    END
+*
+    IF NOT(YBEN.MISSING) THEN
+        MAT BEN.ACCT.REC = ""
+        CALL F.MATREAD("F.ACCOUNT",BEN.ACCT.NO,MAT BEN.ACCT.REC,AC.AUDIT.DATE.TIME,F.ACCOUNT,YBEN.MISSING)
+        IF BEN.ACCT.REC(AC.CURRENCY) NE LCCY AND NOT(YBEN.MISSING) THEN         ;* Account must be local ccy
+            EXTRACT.ERROR = "ACCOUNT & NOT LOCAL CURRENCY":FM:BEN.ACCT.NO
+            HOLD = 1
+        END
+    END
+*
+    IF HOLD OR YBEN.MISSING THEN
+        IF YBEN.MISSING THEN
+            EXTRACT.ERROR = "UNABLE TO FIND ACCOUNT &":FM:BEN.ACCT.NO
+            HOLD= 1
+            R.NEW(FT.IN.BEN.ACCT.NO) = INWARD.REC(IT.SIC.BENEF.AC.NO)
+        END ELSE
+            R.NEW(FT.CREDIT.ACCT.NO) = BEN.ACCT.NO          ;* Account number okay
+        END
+    END ELSE
+        R.NEW(FT.CREDIT.ACCT.NO) = BEN.ACCT.NO
+    END
+*
+    IF BANK.CUST = "CUST" AND NOT(HOLD) THEN      ;* Set the profit customer
+        R.NEW(FT.PROFIT.CENTRE.CUST) = BEN.ACCT.REC(AC.CUSTOMER)
+    END ELSE
+        R.NEW(FT.PROFIT.CENTRE.DEPT) = ACCT.OFFICER
+    END
+*
+    BEGIN CASE
+        CASE INWARD.REC(IT.SIC.MSG.TYPE) = "1200"     ;* A10
+            *
+        CASE INWARD.REC(IT.SIC.MSG.TYPE) = "1205"     ;* A11
+            *
+            R.NEW(FT.BEN.ACCT.NO) = INWARD.REC(IT.SIC.BENEF.AC.NO)
+            R.NEW(FT.IN.ACCT.WITH.BANK) = INWARD.REC(IT.SIC.ACCT.BY.BK.ADDR)
+            IF NOT(HOLD) THEN     ;* All A11 are processed manually
+                EXTRACT.ERROR = "A11 PAYMENT - MUST BE PROCESSED MANAULLY"
+                HOLD = 1
+            END
+            *
+        CASE INWARD.REC(IT.SIC.MSG.TYPE) = "1210"     ;* B10
+            *
+            R.NEW(FT.PAYMENT.DETAILS)<1,-1> = INWARD.REC(IT.SIC.RELATED.REF)
+            R.NEW(FT.IN.PAYMENT.DETAILS)<1,-1> = INWARD.REC(IT.SIC.RELATED.REF)
+            *
+            ** If the local reference field for payment code is present then add
+            ** code to the field.
+            *
+            IF R.LOCAL.CLEARING(FT.LC.PAY.CODE.LOC) THEN
+                R.NEW(FT.LOCAL.REF)<1,R.LOCAL.CLEARING(FT.LC.PAY.CODE.LOC)> = INWARD.REC(IT.SIC.MSG.BENEF)
+            END
+            *
+        CASE INWARD.REC(IT.SIC.MSG.TYPE) = "1215"     ;* B11
+            *
+        CASE INWARD.REC(IT.SIC.MSG.TYPE) = "1220"     ;* C10
+            *
+        CASE INWARD.REC(IT.SIC.MSG.TYPE) = "1225"     ;* C11
+            *
+        CASE INWARD.REC(IT.SIC.MSG.TYPE) = "1230"     ;* C15
+            *
+    END CASE
+*
+** If there is no error we must raise the accounting and so on
+*
+
+
+    GOSUB VALIDATE.VALUE.DATE.AND.AMOUNT          ;* BG_100013037 - S / E
+
+*
+*
+** Call ACCOUNTING with SNP for the amounts if not on hold. This should
+** be changed so that the total entries to a particular SIC nostro are
+** totalled and raised as one entry. The breakdown should be by debit
+** and credit, value date, transaction code and possibly account officer
+** to cater for the different branches.
+*
+    GOSUB CALL.ACCOUNTING     ;* BG_100013027 - S / E
+
+*
+** If HOLD is set write the funds.transfer to exception on HLD and raise
+** an exception. Otherwise call accounting and write the authorised FT
+*
+    GOSUB WRITE.FT.TO.EXCEPTION         ;* BG_100013037 - S / E
+
+*
+** Update the screen totals
+*
+
+    GOSUB UPDATE.SCREEN.TOTALS          ;* BG_100013037 - S / E
+*
+    RETURN
+*
+*------------------------------------------------------------------------
+GET.BEN.ACCOUNT.NO:
+*==================
+*
+** Check that the beneficiary account number is in the system
+** The account number can be in any format with dot separators, spaces
+** and so on so try to remove these
+** Payments from the PTT may have been input using an OCR reader so they
+** will have a fixed format of 30 chars with a checkdigit on the end.
+** First try to remove these.
+*
+    IF BEN.ACCT.NO NE "" THEN
+
+        GOSUB FORMAT.ACCOUNT.NO         ;* BG_100013037 - S / E
+
+    END ELSE        ;* No beneficiary account
+        EXTRACT.ERROR = "NO BEN ACCOUNT NUMBER SPECIFIED" ; YBEN.MISSING = 1
+    END
+*
+    RETURN
+*-----------------------------------------------------------------------
+RECORD.STAMP:
+*=============
+*
+    R.NEW(FT.INPUTTER) = TNO:"_SIC"
+    R.NEW(FT.DATE.TIME) = DATE.TIME
+    R.NEW(FT.DEPT.CODE) = R.USER<EB.USE.DEPARTMENT.CODE>
+    R.NEW(FT.CO.CODE) = ID.COMPANY
+    RETURN
+*
+*-----------------------------------------------------------------------
+BUILD.STATEMENT.ENTRIES:
+*=================
+*
+    YR.MULTI.STMT = ""
+    YR.ENTRY = STMT.ENTRY     ;* Move accross the default info
+    YR.ENTRY<AC.STE.ACCOUNT.NUMBER> = BEN.ACCT.NO ;* Raise the ben acct entry
+    YR.ENTRY<AC.STE.AMOUNT.LCY> = YAMT
+    YR.ENTRY<AC.STE.ACCOUNT.OFFICER> = BEN.ACCT.REC(AC.ACCOUNT.OFFICER)
+    YR.ENTRY<AC.STE.PRODUCT.CATEGORY> = BEN.ACCT.REC(AC.CATEGORY)
+    YR.ENTRY<AC.STE.VALUE.DATE> = R.NEW(FT.CREDIT.VALUE.DATE)
+    YR.ENTRY<AC.STE.THEIR.REFERENCE> = R.NEW(FT.CREDIT.THEIR.REF)
+    YR.ENTRY<AC.STE.OUR.REFERENCE> = OUR.REFERENCE:ID.FT
+    YR.ENTRY<AC.STE.TRANS.REFERENCE> = ID.FT
+    YR.ENTRY<AC.STE.TRANSACTION.CODE> = R.TXN.COND(FT6.TXN.CODE.CR)
+*
+** If the customer has descriptive statements then add the ordering
+** customer and narrative to the entry
+*
+    DESCRIPT.STMT = ""
+    CALL DBR("ACCOUNT.STATEMENT":FM:AC.STA.DESCRIPT.STATEMENT,BEN.ACCT.NO,DESCRIPT.STMT)
+    ETEXT = "" ; NARRATIVE = ""
+    IF DESCRIPT.STMT[1,1] = "Y" THEN
+        IF BANK.CUST = "CUST" THEN
+            NARRATIVE = R.NEW(FT.ORDERING.CUST)
+        END ELSE
+            NARRATIVE = R.NEW(FT.ORDERING.BANK)
+        END
+        NARRATIVE := VM:R.NEW(FT.PAYMENT.DETAILS)
+        VMC = COUNT(NARRATIVE<1>,VM)+(NARRATIVE<1> NE "")
+        FOR VCNT = 1 TO VMC   ;* Remove any null lines
+            IF NARRATIVE<1,VCNT> = "" THEN
+                DEL NARRATIVE<1,VCNT> ; VMC -= 1
+            END
+        NEXT VCNT
+    END
+*
+    YR.ENTRY<AC.STE.NARRATIVE> = NARRATIVE
+    CONVERT VM TO SM IN YR.ENTRY
+    CONVERT FM TO VM IN YR.ENTRY
+    YR.MULTI.STMT = YR.ENTRY
+*
+** Raise entry for the Debit side
+*
+    YR.ENTRY = STMT.ENTRY
+    YR.ENTRY<AC.STE.ACCOUNT.NUMBER> = BI.ACCOUNT.NO
+    YR.ENTRY<AC.STE.AMOUNT.LCY> = YAMT * -1
+    YR.ENTRY<AC.STE.VALUE.DATE> = R.NEW(FT.DEBIT.VALUE.DATE)
+    YR.ENTRY<AC.STE.TRANSACTION.CODE> = R.TXN.COND(FT6.TXN.CODE.DR)
+    YR.ENTRY<AC.STE.THEIR.REFERENCE> = R.NEW(FT.DEBIT.THEIR.REF)
+    YR.ENTRY<AC.STE.OUR.REFERENCE> = OUR.REFERENCE:ID.FT
+    YR.ENTRY<AC.STE.TRANS.REFERENCE> = ID.FT
+    YR.ENTRY<AC.STE.ACCOUNT.OFFICER> = ACCT.OFFICER         ;* Correct branch
+    YR.ENTRY<AC.STE.PRODUCT.CATEGORY> = BI.ACCOUNT.CATEGORY
+    YR.ENTRY<AC.STE.NARRATIVE> = R.NEW(FT.PAYMENT.DETAILS)
+    CONVERT VM TO SM IN YR.ENTRY
+    CONVERT FM TO VM IN YR.ENTRY
+    YR.MULTI.STMT := FM:YR.ENTRY
+*
+    RETURN
+*
+*------------------------------------------------------------------------
+CALL.EXCEPTION:
+*=============
+*
+    YERR.TXT = EXTRACT.ERROR
+    IF TEXT THEN
+        YERR.TXT = TEXT
+    END
+    CALL TXT(YERR.TXT)
+    R.NEW(FT.OVERRIDE)<1,-1> = YERR.TXT
+    CALL EXCEPTION.LOG('S','FT','FT.IN.SIC.PROCESSING','','920','VALIDATION ERROR IN INWARD SIC PROCESSING','F.FUNDS.TRANSFER',ID.FT,1,YERR.TXT,R.USER<EB.USE.DEPARTMENT.CODE>)
+*
+    RETURN
+*
+*
+*************************************************************************************************************
+* BG_100013037 - S
+*=======================
+STOP.WHILE.INTERRUPTION:
+*=======================
+    IF INTERRUPT THEN
+        YDELIM = 0
+        END.OF.PROCESS = 1    ;* Dont RE try
+        INTERRUPTED = 1
+        CALL F.RELEASE("F.DE.I.MSG.FTSIC",MSG.ID:".1",F.DE.I.MSG.FTSIC)
+    END ELSE
+        *
+        YERR = "" ; RCVD.REC = ""
+        CALL F.READU("F.DE.RECEIVED.SIC",MSG.ID:".1",RCVD.REC,F.DE.RECEIVED.SIC,YERR,"")
+        IF YERR THEN          ;* Not yet processed
+            GOSUB BUILD.FT.RECORD
+            RCVD.REC = ID.FT:"\":R.COMPANY(EB.COM.MNEMONIC)
+            CALL F.WRITE("F.DE.RECEIVED.SIC",MSG.ID:".1",RCVD.REC)
+        END ELSE    ;* Restore taken place, dont re process
+            CALL F.RELEASE("F.DE.RECEIVED.SIC",MSG.ID:".1",F.DE.RECEIVED.SIC)
+        END
+        *
+        CALL F.DELETE("F.DE.I.MSG.FTSIC",MSG.ID:".1")
+        CALL F.DELETE("F.DE.I.PRI.FTSIC",PRI.MSG.ID)
+    END
+    RETURN
+*************************************************************************************************************
+*==================
+FORMAT.ACCOUNT.NO:
+*==================
+    CONVERT "ABCDEFGHIHKLMNOPQRSTUVWXYZ., /-'" TO "" IN BEN.ACCT.NO
+    IF NUM(BEN.ACCT.NO) THEN
+        BEN.ACCT.NO = BEN.ACCT.NO *1    ;* Remove leading zeroes
+    END
+    IF LEN(BEN.ACCT.NO) LT 11 THEN
+        BEN.ACCT.NO = FMT(BEN.ACCT.NO,"11'0'R")
+    END ELSE
+        IF INWARD.REC(IT.SIC.MSG.TYPE) = 1220 THEN
+            IF LEN(BEN.ACCT.NO) GT 11 THEN        ;* Remove OCR numbers at the front
+                BEN.ACCT.NO = BEN.ACCT.NO[LEN(BEN.ACCT.NO)-11,11]     ;* The last char is a check digit
+            END
+        END
+    END
+    RETURN
+*************************************************************************************************************
+*=====================
+WRITE.FT.TO.EXCEPTION:
+*=====================
+
+    IF HOLD THEN
+        GOSUB CALL.EXCEPTION
+        GOSUB RECORD.STAMP
+        R.NEW(FT.RECORD.STATUS) = "IHLD"
+        CALL F.MATWRITE("F.FUNDS.TRANSFER$NAU",ID.FT,MAT R.NEW,FT.AUDIT.DATE.TIME)
+        CALL F.RELEASE("F.FUNDS.TRANSFER",ID.FT,F.FUNDS.TRANSFER)
+        CALL F.RELEASE("F.ACCOUNT","",F.ACCOUNT)  ;* May be locked in Accounting
+    END ELSE
+        CALL ACCOUNTING.AUT("FT")
+        GOSUB RECORD.STAMP
+        R.NEW(FT.CREDIT.COMP.CODE) = ID.COMPANY
+        R.NEW(FT.DEBIT.COMP.CODE) = ID.COMPANY
+        R.NEW(FT.CURR.NO) = 1
+        R.NEW(FT.AUTHORISER) = TNO:"_SIC"
+        CALL F.MATWRITE("F.FUNDS.TRANSFER",ID.FT,MAT R.NEW,FT.AUDIT.DATE.TIME)
+        CALL F.RELEASE("F.FUNDS.TRANSFER$NAU",ID.FT,F.FUNDS.TRANSFER$NAU)
+    END
+    RETURN
+*************************************************************************************************************
+*=====================
+UPDATE.SCREEN.TOTALS:
+*=====================
+    PROCESSED.COUNT += 1
+    LOCATE INWARD.REC(IT.SIC.MSG.TYPE) IN TYPE.LIST<1> SETTING TYPE.POS ELSE
+        TYPE.LIST<TYPE.POS> = INWARD.REC(IT.SIC.MSG.TYPE)
+    END
+    TYPE.TOTALS(TYPE.POS) += 1
+    IF HOLD THEN
+        ERROR.COUNT += 1
+        TYPE.ERR.TOT(TYPE.POS) += 1
+    END
+*
+    CRT @(5,5):@(-4):"Number Processed ":FMT(PROCESSED.COUNT,"4R"):@(30,5):"Put on HOLD ":FMT(ERROR.COUNT,"4R")
+    CRT @(5,TYPE.POS + 8):@(-4):FMT(TYPE.LIST<TYPE.POS>,"4R"):@(12,TYPE.POS+8):FMT(TYPE.TOTALS(TYPE.POS),"4R"):@(30,TYPE.POS+8):FMT(TYPE.ERR.TOT(TYPE.POS),"4R")
+    RETURN
+*************************************************************************************************************
+*===============
+CALL.ACCOUNTING:
+*================
+    IF NOT(HOLD) THEN
+        ID.NEW = ID.FT
+        GOSUB BUILD.STATEMENT.ENTRIES
+        TEXT = ""
+        CALL ACCOUNTING("FT","SNP",YR.MULTI.STMT,"",MAT YR.ACCOUNT)
+        IF TEXT THEN
+            EXTRACT.ERROR = "OVERRIDES ENCOUNTERED IN AUTO MODE"
+            HOLD = 1
+        END
+    END
+    RETURN
+*************************************************************************************************************
+*==============================
+VALIDATE.VALUE.DATE.AND.AMOUNT:
+*==============================
+
+    IF NOT(HOLD) THEN
+        R.NEW(FT.RETURN.TO.DEPT) = "NO"
+        R.NEW(FT.AMOUNT.DEBITED) = LCCY:" ":YAMT
+        R.NEW(FT.AMOUNT.CREDITED) = LCCY:" ":YAMT
+        R.NEW(FT.LOC.AMT.DEBITED) = YAMT
+        R.NEW(FT.LOC.AMT.CREDITED) = YAMT
+        *
+        ** Do a little validation on value dates and amount
+        *
+        BEGIN CASE
+            CASE R.NEW(FT.CREDIT.ACCT.NO) = R.NEW(FT.DEBIT.ACCT.NO)
+                EXTRACT.ERROR = "DEBIT AND CREDIT ACCOUNT ARE THE SAME"
+                *
+            CASE R.NEW(FT.CREDIT.VALUE.DATE) GT R.DATES(EB.DAT.FORW.VALUE.MAXIMUM)
+                EXTRACT.ERROR = "CREDIT VALUE DATE GT FORWARD VALUE MAX"
+                *
+            CASE R.NEW(FT.DEBIT.VALUE.DATE) GT R.DATES(EB.DAT.FORW.VALUE.MAXIMUM)
+                EXTRACT.ERROR = "DEBIT VALUE DATE GT FORWARD VALUE MAX"
+                *
+            CASE R.NEW(FT.CREDIT.VALUE.DATE) LT R.DATES(EB.DAT.BACK.VALUE.MAXIMUM)
+                EXTRACT.ERROR = "CREDIT DATE LT BACK VALUE VALUE MAX"
+                *
+            CASE R.NEW(FT.DEBIT.VALUE.DATE) LT R.DATES(EB.DAT.BACK.VALUE.MAXIMUM)
+                EXTRACT.ERROR = "DEBIT VALUE DATE LT BACKARD VALUE MAX"
+                *
+            CASE YAMT GT R.APPLICATION.DEFAULT(FT1.AUTO.PROCESS.LIMIT)
+                ** If the validation is okay so far check the auto process limit
+                EXTRACT.ERROR = "AMOUNT & GREATER THAN AUTO PROCESS LIMIT":FM:YAMT
+                *
+            CASE R.NEW(FT.IN.BK.TO.BK.INFO)
+                ** Put the transaction on HOLD if there is any bank to bank info present
+                EXTRACT.ERROR = "BANK TO BANK INSTRUCTIONS - FT ON HOLD"
+                *
+        END CASE
+        HOLD = (EXTRACT.ERROR # "")
+    END
+    RETURN          ;* BG_100013037 - E
+*************************************************************************************************************
+    END
+

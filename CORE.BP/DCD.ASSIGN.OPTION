@@ -1,0 +1,218 @@
+*-----------------------------------------------------------------------------
+* <Rating>-133</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE DCD.ASSIGN.OPTION
+*---------------------------------------------------------------------------------------------
+* Description: This routine will assign the lots 
+*--------------------------------------------------------------------------------------------
+* Modification History:
+* ---------------------
+*
+* 16/12/2008 - BG_100021322
+*              Option contract was checked before Assign or Expire against market rate
+*
+* 12/02/2009 - BG_100022112
+*              Suppress override while validating
+*---------------------------------------------------------------------------------------------
+
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_SY.COMMON
+    $INSERT I_F.DX.TRADE
+    $INSERT I_F.DX.TRANSACTION
+    $INSERT I_F.DX.CO.ASSIGN.MANUAL
+    $INSERT I_F.DX.CO.EXPIRE.MANUAL
+    $INSERT I_F.SY.DCD
+    $INSERT I_GTS.COMMON
+
+    GOSUB initialise
+    GOSUB process
+    RETURN
+
+*---------------------------------------------------------------------------------------------
+initialise:
+*----------
+
+    syUnit = SY$syUnit.RECORD
+    syApplication = SY$syApplication.RECORD
+
+    FN.DX.TRANS.KEYS = 'F.DX.TRANS.KEYS'
+    F.DX.TRANS.KEYS = ''
+    CALL OPF(FN.DX.TRANS.KEYS, F.DX.TRANS.KEYS)
+
+    FN.DX.TRANSACTION = 'F.DX.TRANSACTION'
+    F.DX.TRANSACTION = ''
+    CALL OPF(FN.DX.TRANSACTION, F.DX.TRANSACTION)
+
+    RETURN
+
+*---------------------------------------------------------------------------------------------
+process:
+*-------
+
+    CALL syUnit.getVirtualField(SY$syUnit.RECORD, "DX.TRADE.ID", dxTrade.ID, dxTradeIdFound)
+
+    IF dxTradeIdFound THEN
+
+        GOSUB readDxTrade
+        GOSUB readDxTransKeys
+
+        priTrans.ID = ''
+        CALL DX.GET.LATEST.TRANSACTION.ID(dxTransKeys.RECORD, dxTrade.ID, priPortfolio, priTrans.ID)
+
+        IF priTrans.ID THEN
+            GOSUB processDxTransaction
+        END
+    END
+    RETURN
+
+*----------------------------------------------------------------------------------------------
+processDxTransaction:
+*--------------------
+
+    dxTransaction.ID = priTrans.ID
+    GOSUB readDxTransaction
+    priTransaction = dxTransaction.RECORD
+    IF priTransaction<DX.TX.BUY.SELL> EQ "SELL" AND priTransaction<DX.TX.LOTS> GT 0 AND NOT(priTransaction<DX.TX.APP.STATUS> MATCHES "REVE":@VM:"CLOSED") THEN
+        GOSUB raiseCloseout
+    END
+    RETURN
+
+*----------------------------------------------------------------------------------------------
+raiseCloseout:
+*-------------
+
+    GOSUB checkAssignOrExpire
+    IF assignContract THEN
+        GOSUB buildAssignOFSQueue
+    END ELSE
+        GOSUB buildExpireOFSQueue
+    END
+    RETURN
+
+*-----------------------------------------------------------------------------------------------
+checkAssignOrExpire:
+*-------------------
+
+    GOSUB getBaseCcy
+
+    strikePrice = syApplication<SY.DCD98.STRIKE.PRICE>
+    assignContract = @TRUE
+
+* if the base currency is the Trade currency the market price should be greater than Strike price for Assignment
+    IF baseCurrency = syApplication<SY.DCD98.DEPOSIT.CURRENCY> THEN
+        IF strikePrice > exchangeRate THEN
+            assignContract = @FALSE
+        END
+    END
+
+* if the base currency is the delivery currency the market price shoule be less than Strike price for assignment
+    IF baseCurrency = syApplication<SY.DCD98.ALT.CURRENCY> THEN
+        IF strikePrice < exchangeRate THEN
+            assignContract = @FALSE
+        END
+    END
+    RETURN
+
+*-----------------------------------------------------------------------------------------------
+getBaseCcy:
+*----------
+
+    buyCurrency = syApplication<SY.DCD98.ALT.CURRENCY>
+    sellCurrency = syApplication<SY.DCD98.DEPOSIT.CURRENCY>
+    sellAmount = ''
+    GOSUB getExchangeRate
+    RETURN
+
+*-----------------------------------------------------------------------------------------------
+getExchangeRate:
+*---------------
+
+    currencyMarket = "1"
+    buyAmount = ''
+    baseCurrency = ''
+    difference = ''
+    localCcyAmount = ''
+    errorCode = ''
+    exchangeRate = ''
+
+    CALL EXCHRATE(currencyMarket, buyCurrency, buyAmount, sellCurrency, sellAmount, baseCurrency, exchangeRate, difference, localCcyAmount, errorCode)
+
+    RETURN
+
+*-----------------------------------------------------------------------------------------------
+buildExpireOFSQueue:
+*-------------------
+
+    ofsRecord = ''
+    dxCoExpire.RECORD<DX.COEXP.TRANS.ID> = priTrans.ID
+    dxCoExpire.RECORD<DX.COEXP.CO.LOTS> = priTransaction<DX.TX.LOTS>
+    dxCoExpire.RECORD<DX.COEXP.UNAUTH.AUTH> = "AUTHORISED"
+    inRecord = dxCoExpire.RECORD
+    application = "DX.CO.EXPIRE.MANUAL"
+    function = "I"
+    action = "PROCESS"
+    versionOFS = "DX.CO.EXPIRE.MANUAL,DCD"
+    noOfAuth = 0
+    app.ID = ""
+    GOSUB updateOfsQueue
+    RETURN
+
+*-----------------------------------------------------------------------------------------------
+buildAssignOFSQueue:
+*-------------------
+
+    ofsRecord = ''
+    dxCoAssignManual.RECORD<DX.COASN.TRANS.ID> = priTrans.ID
+    dxCoAssignManual.RECORD<DX.COASN.CO.LOTS> = priTransaction<DX.TX.LOTS>
+    dxCoAssignManual.RECORD<DX.COASN.UNAUTH.AUTH> = "AUTHORISED"
+    inRecord = dxCoAssignManual.RECORD
+    application = "DX.CO.ASSIGN.MANUAL"
+    function = "I"
+    action = "PROCESS"
+    versionOFS = "DX.CO.ASSIGN.MANUAL,DCD"
+    noOfAuth = 0
+    app.ID = ""
+    GOSUB updateOfsQueue
+    RETURN
+
+*-----------------------------------------------------------------------------------------------
+updateOfsQueue:
+*--------------
+
+    IF OFS$OPERATION = 'VALIDATE' THEN
+        action = 'VALIDATE'
+    END
+    CALL OFS.BUILD.RECORD( application, function, action, versionOFS, "", noOfAuth, app.ID, inRecord, ofsRecord)
+    CALL OFS.BULK.QUEUE.MANAGER('OFS', 'INSERT', ofsRecord, '')
+    RETURN
+
+*-----------------------------------------------------------------------------------------------
+readDxTransaction:
+*-----------------
+
+    dxTransaction.RECORD = ''
+    dxTransactionError = ''
+    CALL F.READ(FN.DX.TRANSACTION, dxTransaction.ID, dxTransaction.RECORD, F.DX.TRANSACTION, dxTransactionError)
+    RETURN
+
+*----------------------------------------------------------------------------------------------
+readDxTrade:
+*-----------
+
+    dxTradeError = ''
+    dxTrade.RECORD = ''
+    CALL F.DX.TRADE.READ(dxTrade.ID, "", "N", "", "", "", dxTrade.RECORD, dxTradeError)
+    priPortfolio = dxTrade.RECORD<DX.TRA.PRI.SEC.ACC,1>     ;* Expected only one customer
+    RETURN
+
+*-----------------------------------------------------------------------------------------------
+readDxTransKeys:
+*---------------
+
+    dxTransKeys.RECORD = ''
+    transError = ''
+    CALL F.READ( FN.DX.TRANS.KEYS, dxTrade.ID, dxTransKeys.RECORD, F.DX.TRANS.KEYS, transError)
+    E = ''
+    RETURN
+END

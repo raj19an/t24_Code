@@ -1,0 +1,299 @@
+*-----------------------------------------------------------------------------
+* <Rating>-104</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE CM.PROCESS.MATCH.MESSAGE( MESSAGE.ID, R.CM.MATCH.ITEM, V$DEBUG)
+*-----------------------------------------------------------------------------
+
+*-----------------------------------------------------------------------------
+*                         D E S C R I P T I O N
+*-----------------------------------------------------------------------------
+*
+*      This subroutine tries to match the message read from the CM.MATCH.ITEM
+* with the messages on the CM.UNMATCHED.ITEM and CM.PAR.UNMATCHED.ITEM file.
+*
+*      The FULL.MATCH.KEY of the record from CM.MATCH.ITEM is tried to match
+* with the records on the CM.UNMATCHED.ITEM (ID of file) file. The appropriate
+* status of the message are changed according to the message matched or not.
+* If matched then there is a call to the routine CM.RIGHT.MATCH in order to
+* to update the corresponding records & cleaning processes of existing records.
+* If match is not found then the record is added to the file CM.UNMATCHED.ITEM
+* with the id equal to the FULL.MATCH.KEY.
+*
+*      The PART.MATCH.KEY of the record from CM.MATCH.ITEM is a part of ID of
+* the CM.PAR.UNMATCHED.ITEM file. The actual ID format of CM.PAR.UNMATCHED.ITEM
+* is "MESSAGE.ID||PARTIAL.MATCH.KEY". If full match key is failed to match with
+* the records in CM.UNMATCHED.ITEM, it means that the AUTO MATCHING is failed.
+* This is the only case to update the file CM.PAR.UNMATCHED.ITEM.
+*
+*      In order to do MANUAL MATCHING as easier in future, we are updating the
+* files CM.PAR.UNMATCHED.ITEM with the new format of ID and the status of the
+* message as POS in CM.MESSAGE.
+*
+*
+*-----------------------------------------------------------------------------
+*                            P A R A M E T E R S
+*-----------------------------------------------------------------------------
+*
+**********************
+* INCOMING PARAMETERS:
+**********************
+* MESSAGE.ID      - This key is same as from the CM.HOLDING.QUEUE.
+* R.CM.MATCH.ITEM - This is the record as read from the MATCH.ITEM file
+*                   as read by the process routine.
+* V$DEBUG         - Reserved
+*
+*
+*********************
+* OUTGOING PARAMETERS: NONE
+*********************
+*
+*-----------------------------------------------------------------------------
+*              M O D I F I C A T I O N S   H I S T O R Y
+*-----------------------------------------------------------------------------
+*
+* 20/06/00  - GB0001521
+*            May have been causing crash to EB.PHANTOM when run in
+*            interactive mode
+*
+* 27/06/00 - GB0001575
+*            Change code so that the work files are journalled
+*
+*
+* 28/06/00 - GB0001647
+*            Change so that if more than one message comes with same key
+*            then add this to the unmatched.item file
+*            Final match is done by the users
+*
+* 14/07/00 - GB0001820
+*            add write to unmatched.item file
+*
+* 17/03/04 - EN_10002211
+*            Call to Journal Update in WRITE.PAR.MATCHED para, is removed.
+*            Because Jurnal Updateis called in the CM.WRITE.MESSAGE which
+*            is called from this routine.
+*
+* 11/12/09 - EN_10004452
+*            SAR Ref: 2009-09-22-0002
+*            Improving the performance of Confirmation matching process.
+*            Fromat of id is changed for the file CM.PAR.UNMATCHED.ITEM.
+*
+*-----------------------------------------------------------------------------
+
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+
+    $INSERT I_DAS.COMMON
+    $INSERT I_DAS.CM.PAR.UNMATCHED.ITEM
+    $INSERT I_DAS.CM.PAR.UNMATCHED.ITEM.NOTES
+
+    $INSERT I_F.CM.MESSAGE
+    $INSERT I_F.CM.MATCH.ITEM
+    $INSERT I_F.CM.UNMATCHED.ITEM
+    $INSERT I_CM.MATCH.PROCESS.COMMON
+
+*-----------------------------------------------------------------------------
+
+    GOSUB INITIALISATION      ;* Initialise the variables.
+
+    CM.MESSAGE.ID = MESSAGE.ID          ;* Currently matching message id is assigned to variable.
+
+    R.CM.MATCH.ITEM<CM.MAT.STATUS> = 'PROCESSED'
+
+    CALL F.WRITE(FN.CM.MATCH.ITEM, MESSAGE.ID, R.CM.MATCH.ITEM)       ;* Update the status of record as processed.
+
+    GOSUB READ.CM.MESSAGE
+
+    IF R.CM.MESSAGE NE '' THEN          ;* If read success then do auto match.
+
+        GOSUB MATCH.WITH.UNMATCHED      ;*Do match between CM.MATCH.ITEM and CM.UNMATCHED.ITEM.
+
+        IF V$STATUS NE 'MAT' THEN       ;* If auto match failed...
+
+            GOSUB MATCH.WITH.PARTMATCH  ;* Update the message id in CM.PAR.UNMATCHED.ITEM.
+
+        END
+
+    END
+
+    CALL F.RELEASE(FN.CM.UNMATCHED.ITEM, CM.UNMAT.ITEM.ID, '')        ;* Release the lock from the file CM.UNMATCHED.ITEM.
+
+    CALL F.RELEASE(FN.CM.MESSAGE, CM.MESSAGE.ID, '')        ;* Release the lock from the file CM.MESSAGE.
+
+
+    RETURN
+
+
+***************
+INITIALISATION:
+***************
+
+    V$STATUS = ''   ;* Status indicator.
+
+    RETURN
+
+
+*********************
+MATCH.WITH.UNMATCHED:
+*********************
+
+    CM.UNMAT.ITEM.ID = R.CM.MATCH.ITEM<CM.MAT.FULL.MATCH.KEY>         ;* Full match key is assigned and it is the id of CM.UNMATCHED.ITEM.
+
+    R.CM.UNMATCHED.ITEM = ''
+    CM.UNMAT.ERR = ''
+
+    CALL F.READU(FN.CM.UNMATCHED.ITEM, CM.UNMAT.ITEM.ID, R.CM.UNMATCHED.ITEM, F.CM.UNMATCHED.ITEM, CM.UNMAT.ERR, '')    ;* Read and lock the file CM.UNMATCHED.ITEM.
+
+    IF R.CM.UNMATCHED.ITEM NE '' THEN   ;* Proceed if the read is success.
+
+* Locate the On-processing message id in the record. If exists, it indicates that it is duplicate.
+* If not exists, then count the number of messages under the full match key. If the count is one, then
+* it means that the record got matched. If the count is more than one, then do insert in the same record.
+* Count can be more than one, only if the messages are in the same direction.
+
+        LOCATE MESSAGE.ID IN R.CM.UNMATCHED.ITEM<CM.UNM.MESSAGE.KEY, 1> SETTING POSI ELSE ;* To avoid duplicate messages.
+
+            TOT.UNMAT.ITEM = DCOUNT(R.CM.UNMATCHED.ITEM<CM.UNM.MESSAGE.KEY>, VM)          ;* Count should be one for auto matching.
+
+            IF (MESSAGE.ID[1,1] NE R.CM.UNMATCHED.ITEM<CM.UNM.MESSAGE.KEY, 1>[1,1]) AND (TOT.UNMAT.ITEM EQ 1) THEN      ;* Matching messages should be in opposite directions.
+
+                V$STATUS = 'MAT'        ;* Indicator is set to MAT since the message got matched.
+
+                CALL CM.RIGHT.MATCH(MESSAGE.ID, CM.UNMAT.ITEM.ID, '') ;* It helps to update corresponding record and other files.
+
+            END ELSE
+
+                INS MESSAGE.ID BEFORE R.CM.UNMATCHED.ITEM<CM.UNM.MESSAGE.KEY, -1>         ;* Insert the record if not matched.
+
+                V$STATUS = 'WFM'        ;* Indicator is set to WFM since the message is not yet matched.
+
+                GOSUB WRITE.UNMATCHED   ;* Write changes into the disk.
+
+            END
+        END
+
+    END ELSE        ;* Read fails and hence update it as a new record in the file.
+
+        R.CM.UNMATCHED.ITEM<CM.UNM.MESSAGE.KEY, 1> = MESSAGE.ID       ;* Update the message key.
+
+        V$STATUS = 'WFM'      ;* Indicator is set to WFM since the message is not yet matched.
+
+        GOSUB WRITE.UNMATCHED ;* Write changes into the disk.
+
+    END
+
+    RETURN
+
+
+****************
+WRITE.UNMATCHED:    * Update the record in the file CM.UNMATCHED.ITEM.
+****************
+
+    CALL F.WRITE(FN.CM.UNMATCHED.ITEM, CM.UNMAT.ITEM.ID, R.CM.UNMATCHED.ITEM)
+
+    RETURN
+
+
+*********************
+MATCH.WITH.PARTMATCH:
+*********************
+
+    PARTIAL.MATCH.KEY = R.CM.MATCH.ITEM<CM.MAT.PART.MATCH.KEY>        ;* Partial match key is assigned.
+
+    GOSUB WRITE.PAR.UNMATCH.ITEMS       ;* Write the message id in the file.
+
+    GOSUB SELECT.PAR.UNMAT.ITEMS        ;* Get the list of ids which contains this partial match key.
+
+    IF CM.PAR.UNMAT.ITEM.LIST THEN
+
+        GOSUB CHECK.CM.MSG.STATUS       ;* Check and update the status of message in CM.MESSAGE as POS.
+
+    END
+
+    RETURN
+
+
+************************
+WRITE.PAR.UNMATCH.ITEMS:
+************************
+
+    CM.PAR.UNMAT.ITEM.ID = MESSAGE.ID:'||':PARTIAL.MATCH.KEY          ;* ID for the records in the file CM.PAR.UNMATCHED.ITEM.
+
+    CALL F.WRITE(FN.CM.PAR.UNMATCHED.ITEM, CM.PAR.UNMAT.ITEM.ID, '')
+
+    RETURN
+
+
+***********************
+SELECT.PAR.UNMAT.ITEMS:
+***********************
+
+    dasMode = dasReturnResults          ;* This will return the selected ids.
+
+    ID.LIST = dasCmParUnmatchedItemLikeMatchKey   ;* Selection label and its criteria.
+    THE.ARGS = PARTIAL.MATCH.KEY
+    TABLE.SUFFIX = ''
+
+    CALL DAS('CM.PAR.UNMATCHED.ITEM', ID.LIST, THE.ARGS, TABLE.SUFFIX)
+
+    CM.PAR.UNMAT.ITEM.LIST = ID.LIST    ;* Contains the list of IDs which contains the same partial key.
+
+    RETURN
+
+
+********************
+CHECK.CM.MSG.STATUS:
+********************
+
+    LOOP
+
+        REMOVE CM.PAR.UNMAT.ID FROM CM.PAR.UNMAT.ITEM.LIST SETTING LOCATION     ;* Take an id from the list one by one.
+
+    WHILE CM.PAR.UNMAT.ID:LOCATION DO
+
+        CM.MESSAGE.ID = FIELD(CM.PAR.UNMAT.ID,'||',1)       ;* Take the first part of id which is the id of CM.MESSAGE record.
+
+        GOSUB READ.CM.MESSAGE ;* Lock and read the file CM.MESSAGE.
+
+        IF (R.CM.MESSAGE NE '') AND (R.CM.MESSAGE<CM.MES.STATUS> NE 'POS') THEN
+
+            GOSUB WRITE.CM.MESSAGE      ;* If the status is not POS then update it as POS.
+
+        END ELSE
+
+            CALL F.RELEASE(FN.CM.MESSAGE, CM.MESSAGE.ID, '')          ;* Release the lock from the file CM.MESSAGE.
+
+        END
+
+    REPEAT
+
+    CM.MESSAGE.ID = MESSAGE.ID          ;* Update the status of own message record.
+
+    GOSUB WRITE.CM.MESSAGE
+
+    RETURN
+
+*****************
+WRITE.CM.MESSAGE:   * Update the status as POS in the CM.MESSAGE record.
+*****************
+
+    R.CM.MESSAGE<CM.MES.STATUS> = 'POS'
+    CM.MSG.WRITE.ERR = ''
+
+    CALL CM.WRITE.MESSAGE(R.CM.MESSAGE, CM.MESSAGE.ID, CM.MSG.WRITE.ERR)
+
+    RETURN
+
+
+****************
+READ.CM.MESSAGE:    * Lock and read the file CM.MESSAGE.
+****************
+
+    R.CM.MESSAGE = ''
+    CM.MSG.ERR = ''
+
+    CALL F.READU(FN.CM.MESSAGE, CM.MESSAGE.ID, R.CM.MESSAGE, F.CM.MESSAGE, CM.MSG.ERR, '')
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+END

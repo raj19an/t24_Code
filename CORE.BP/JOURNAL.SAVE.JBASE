@@ -1,0 +1,745 @@
+* Version 11 07/06/01  GLOBUS Release No. G12.0.00 29/06/01
+*-----------------------------------------------------------------------------
+* <Rating>1936</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE JOURNAL.SAVE.JBASE
+* Version 10 05/01/00  GLOBUS Release No. G10.2.01 25/02/00
+************************************************************************
+* New Routine
+* JOURNAL.SAVE.JBASE is a copy of JOURNAL.SAVE . JOURNAL.SAVE routine
+* contains universe specific tape commands because of which
+* tape journalling was failing in jBASE.The new routine contains
+* jBASE specific tape commands and is declared as a subroutine since
+* its called from JOURNAL.SAVE.All the enhancements and pif are retained.
+*************************************************************************
+* =======================================================================
+*
+* MODIFICATIONS
+* -------------
+*
+* 19/02/87 - AST - The following enhancements were made
+*
+*                  1. Allow logical shutdown of Journal save
+*                     phantom. This is achieved by checking the status
+*                     field of JOURNAL.PHANTOM.CONTROL record in
+*                     file F.LOCKING. On startup the field is set
+*                     to 'S', and when the phantom needs to be
+*                     signalled to shutdown it is set to 'T'. On
+*                     logging out, the phantom sets the status field
+*                     to 'L' (LOGGED OUT).
+*                     Routine JOURNAL.PHANT.CTRL provides the
+*                     START-UP & SHUTDOWN functions.
+*
+*                  2. Logout Journal save phantom when END-OF-TAPE
+*                     reached. Display error message asking user
+*                     to mount larger tape or increase the BIP density.
+*
+*                  3. If invalid tape unit number, then display error
+*                     message & logout phantom.
+*
+*                  4. Ring terminal BELL on all messages to system
+*                     console.
+*
+* 03/02/88 - EB8701131
+*            Replaced call to SPOOL.COMO routine with new report
+*            control routine SPOOL.REPORT and added call to OVERLAY.EX
+*            to setup EBS environment i.e initialise common vars and
+*            open common files for the new SPOOL.REPORT routine.
+*            Added call to OVERLAY.EX to setup EBS environment for
+*            the new report.control routine SPOOL.REPORT.
+*
+* 28/08/02 - CI_10003381
+*            If a particular journal ID sequence is missing, skip that
+*            ID and continue with the next journal ID.
+* 17/12/02 - GLOBUS_CI_10005594
+*            JOURNAL.SAVE should be declared as a program otherwise
+*            it will not work in jGLOBUS.
+* 15/01/03 - GLOBUS_CI_10006209
+*            JOURNAL.SAVE.JBASE is a new routine is a copy of
+*            JOURNAL.SAVE with jBASE specific tape commands.
+*            Since it is called from JOURNAL.SAVE program the routine
+*            has to be declared as SUBROUTINE.
+*
+* 23/01/03 - CI_10006391
+*            Changes made in CI_10003381 was wrong and it was removed.
+*            If READ on a journal ID sequence is missing, sleep and
+*            try again. If the total sleep time exceeds 1 min, skip that
+*            ID and continue with the next record.
+*
+* 18/12/09 - BG_100026275
+*            T24 Session number used instead of port number
+*
+************************************************************************
+*
+    $INSERT I_F.SPF
+    $INSERT I_JOURNAL.PHANT.CTRL
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_SUBNAMES
+*
+*
+    DUMMY = @(0,0)  ;* No prompting for screen full condition
+*
+    EQUATE BELL TO CHARX(7)   ;* Terminal Bell
+*
+    PHNO = @USERNO  ;* Set I_COMMON phantom number var
+    CALL OVERLAY.EX ;* Initialise EBS environment for phantom
+*
+*
+    OPERATOR = 'OPERATOR'     ;* I_COMMON operator var for all rpt output
+*
+    CONTROL.REC.ID = 'JOURNAL.PHANTOM.CONTROL'    ;* Name of control record
+    LOCKING.FILENAME = 'F.LOCKING'
+    JOU.FILENAME = 'F.JOURNAL'          ;* Journal file
+    SPF.FILENAME = 'F.SPF'    ;* System parameter file
+    COMO.FILENAME = 'JOURNAL.SAVE'      ;* Como filename
+    COMO.PATH = 'COMO.OUTPUT.PTR>':COMO.FILENAME  ;* Como file path and name
+* GLOBUS_CI_10006209 S
+* Since tape journalling is initiated under phantom more tty has to be explicitly
+* given with T-ATT command.
+    EXECUTE 'tty' CAPTURING TEMP.TTY
+* GLOBUS_CI_10006209 E
+*
+    USER.ID =  C$T24.SESSION.NO:' ':@LOGNAME      ;*T24 Session number used instead of port number
+*
+* Get the sentence that invoked me
+*
+    CMD.LINE = @SENTENCE      ;* Sentence that started me
+    CMD.LINE = TRIM(CMD.LINE) ;* Get rid of extra spaces
+*
+* Get the tape unit number to use from the command line
+*
+    NUM.SPACES = COUNT(CMD.LINE,' ')    ;* Number of space delimiters in line
+*
+    VALID.TAPE.UNIT = 1       ;* Valid tape unit flag...initially true.
+    IF NUM.SPACES = 0 THEN VALID.TAPE.UNIT = 0    ;* No unit number
+    ELSE  ;* Extract the unit number
+        TAPE.UNIT = FIELD(CMD.LINE,' ',NUM.SPACES+1)        ;* Unit number is last arg on line
+        TAPE.UNIT = TRIM(TAPE.UNIT)     ;* Just in case
+*
+        IF TAPE.UNIT LT 0 OR TAPE.UNIT = '' OR NOT(NUM(TAPE.UNIT)) THEN VALID.TAPE.UNIT = 0         ;* Tape unit not numeric
+    END
+*
+    IF NOT(VALID.TAPE.UNIT) THEN        ;* Invalid unit number
+        ERROR.MSG$ = 'Invalid mag. tape unit...Journal save not started'
+        GOSUB FATAL.ERROR     ;* Display error msg & stop
+    END
+*
+    V$MTU = '00':TAPE.UNIT    ;* Mag Tape Conversion MODE, TRACKS & UNIT number expr.
+    DMTU = '0':V$MTU          ;* Same again but with double buffering parameter
+*
+    SLEEP.TIME = 60000        ;* Sleep time 1 minute (in millisecs)
+*
+    MAX.RETRIES = 10          ;* Max number of retries to allow before aborting
+    MAX.TAPE.REC.SIZE = 8192  ;* Max tape record size that can be READ/WRITTEN
+*
+*
+* Main program
+*
+    EXECUTE 'COMO ON ':COMO.FILENAME    ;* Switch on como file
+*
+    GOSUB OPEN.FILES          ;* Open all files required & create any voc pointers
+*
+* Determine the block size by reading the device record from &DEVICE&
+*
+    R.DEVICE = ''
+* GLOBUS_CI_10006209 S
+    READ R.REVICE FROM F.DEVICE,TAPE.UNIT THEN
+        MAX.TAPE.REC.SIZE = TRIM(FIELD(FIELD(R.REVICE<1>,"-B",2),"-",1))
+    END ELSE
+        MAX.TAPE.REC.SIZE = 512
+    END
+* GLOBUS_CI_10006209 E
+*
+    SHUTDOWN = 0    ;* Phantom signalled to shutdown flag...initially false.
+*
+    GOSUB FLAG.STARTED.SAVE   ;* Update journal phantom control record.
+    GOSUB CHECK.IF.SHUTDOWN   ;* Check if signalled to shutdown
+    IF NOT(SHUTDOWN) THEN     ;* Ok...to start saving
+        ERROR.MSG$ = 'Starting Journal save.....'
+        GOSUB MSG.TO.CONSOLE  ;* Display msg
+*
+        GOSUB ASSIGN.TAPE.UNIT          ;* Assign the tape unit
+        GOSUB REWIND.TAPE     ;* Rewind the tape (just in case)
+        GOSUB COPY.JOURNAL    ;* Copy all the records from the Journal file
+        GOSUB REWIND.TAPE     ;* Finished processing.....Rewind the tape
+        GOSUB UNASS.TAPE.UNIT ;* Unassign the tape unit
+    END
+    ELSE
+        IF BATCH.SIGNALLED THEN ERROR.MSG$ = 'End of day mode is set...Journal save not started'
+        ELSE ERROR.MSG$ = 'Signalled to shutdown...Journal save not started'
+        GOSUB MSG.TO.CONSOLE  ;* Display message
+    END
+*
+    GOSUB FLAG.ENDED.SAVE     ;* Set ended Journal save flag
+    ERROR.MSG$ = '*** JOURNAL SAVE LOGGING OUT.....'
+    GOSUB MSG.TO.CONSOLE      ;* Display msg
+*
+    EXECUTE 'COMO OFF'        ;* Switch off como
+    CALL SPOOL.REPORT('',COMO.FILENAME,COMO.PATH,1,'','')
+*
+* End program
+*
+*
+    STOP  ;*  GLOBUS_CI_10005594
+*
+*
+*=======================================================================
+*
+*        L O C A L   S U B R O U T I N E S
+*        ---------------------------------
+*
+************************************************************************
+*
+* Routine to Open all the files required.
+*
+*
+OPEN.FILES:
+*
+    OPEN '','VOC' TO F.VOC
+    ELSE
+        ERROR.MSG$ = 'Cannot open local VOC file'
+        GOSUB FATAL.ERROR     ;* Display msg & Stop
+    END
+
+    OPEN '','&DEVICE&' TO F.DEVICE
+    ELSE
+        ERROR.MSG$ = 'Cannot open &DEVICE& file'
+        GOSUB FATAL.ERROR
+    END
+*
+* Now try and open the files
+*
+    OPEN '',JOU.FILENAME TO F.JOURNAL
+    ELSE
+        ERROR.MSG$ = 'Cannot open ':JOU.FILENAME
+        GOSUB FATAL.ERROR     ;* Display error msg & stop
+    END
+*
+    OPEN '',SPF.FILENAME TO F.SPF
+    ELSE
+        ERROR.MSG$ = 'Cannot open ':SPF.FILENAME
+        GOSUB FATAL.ERROR     ;* Display error msg & stop
+    END
+*
+    OPEN '',LOCKING.FILENAME TO F.LOCKING
+    ELSE
+        ERROR.MSG$ = 'Cannot open ':LOCKING.FILENAME
+        GOSUB FATAL.ERROR
+    END
+*
+*
+    RETURN
+*
+*
+************************************************************************
+*
+* Routine to assign the tape unit exclusively for our use
+*
+ASSIGN.TAPE.UNIT:
+*
+    NUM.RETRIES = 0 ;* Retry count
+    TAPE.UNIT.ASS = 0         ;* Tape unit assigned flag
+*
+* Loop until we've got the Tape unit assigned
+*
+    LOOP
+    UNTIL TAPE.UNIT.ASS OR NUM.RETRIES GE MAX.RETRIES
+        IF R.SPF.SYSTEM<SPF.OPERATING.SYSTEM>[1,4] = 'UNIX' THEN      ;* which operating system
+            EXECUTE 'T-ATT ':TAPE.UNIT:' SIZE=':MAX.TAPE.REC.SIZE:' TTY=':TEMP.TTY        ;* GLOBUS_CI_10006209 S/E
+        END
+        ELSE
+            EXECUTE 'T.ATT MTU ':V$MTU  ;* Assign tape unit
+        END
+        IF @SYSTEM.RETURN.CODE = 0 THEN TAPE.UNIT.ASS = 1   ;* OK...assigned
+        ELSE        ;* Something wrong
+            ERROR.MSG$ = 'Cannot assign tape unit....'
+            GOSUB MSG.TO.CONSOLE        ;* Send message to operator
+            CALL !SLEEP$(SLEEP.TIME)    ;* Go to sleep for a short time
+* Check if the user wants to logout the phantom now.
+            GOSUB CHECK.IF.SHUTDOWN     ;* Check if signalled to shutdown
+            IF TERMINATE.PHANTOM THEN   ;* Signalled to abort...
+                ERROR.MSG$ = 'Assigning tape unit aborted'
+                GOSUB FATAL.ERROR       ;* Display msg & stop
+            END
+        END
+*
+        IF NOT(TAPE.UNIT.ASS) THEN NUM.RETRIES += 1         ;* Not assigned...so increment
+*
+    REPEAT
+*
+    IF NOT(TAPE.UNIT.ASS) AND (NUM.RETRIES GE MAX.RETRIES) THEN       ;* Could'nt assign it
+        ERROR.MSG$ = 'Cannot assign Tape unit....waited too long'
+        GOSUB FATAL.ERROR     ;* Display msg & stop
+    END
+*
+*
+    RETURN
+*
+************************************************************************
+*
+* Routine to rewind the tape currently assigned
+*
+*
+REWIND.TAPE:
+*
+    TAPE.REWOUND = 0          ;* Tape rewound flag
+    NUM.RETRIES = 0 ;* Retries count
+*
+* Loop until we have rewound the tape or given up
+*
+    LOOP
+    UNTIL (TAPE.REWOUND) OR (NUM.RETRIES GE MAX.RETRIES)
+*
+        TAPE.REWOUND = 1      ;* Set for true
+        REWIND      ;* GLOBUS_CI_10006209 S/E  , In jBASE the REWIND command rewinds the tape
+        ELSE        ;* Something wrong
+            TAPE.REWOUND = 0  ;* Reset
+            ERROR.MSG$ = 'Cannot rewind tape....maybe offline'
+            GOSUB MSG.TO.CONSOLE        ;* Display msg
+            CALL !SLEEP$(SLEEP.TIME)    ;* Goto sleep for a short time
+* Check if the user wants to logout the phantom now.
+            GOSUB CHECK.IF.SHUTDOWN     ;* Check if signalled to shutdown
+            IF TERMINATE.PHANTOM THEN   ;* Signalled to abort...
+                ERROR.MSG$ = 'Rewind tape aborted'
+                GOSUB FATAL.ERROR       ;* Display msg & stop
+            END
+        END
+*
+        IF NOT(TAPE.REWOUND) THEN NUM.RETRIES += 1          ;* Tape not rewound....increment number times tried
+*
+    REPEAT
+*
+    IF NOT(TAPE.REWOUND) AND (NUM.RETRIES GE MAX.RETRIES) THEN        ;* Tape not rewound...so give up
+        ERROR.MSG$ = 'Cannot rewind the tape....waited too long'
+        GOSUB FATAL.ERROR     ;* Display msg & stop
+    END
+*
+*
+    RETURN
+*
+*
+************************************************************************
+*
+* Routine to copy all the records in the journal file to tape.
+* The file is structured sequentially, so the routine starts with
+* record 1 (ID 1) and copies each record in turn.
+* If the routine gets to the stage where it is trying to read a
+* record which is not there yet, it will wait until one is written
+* to the journal file.
+* It will stop processing the file when the END OF DAY flag has
+* been set in the SPF file.
+*
+*
+COPY.JOURNAL:
+*
+* Read Journal Header record and write it to tape
+*
+    READ R.JOU FROM F.JOURNAL,'HEADER'
+    ELSE
+        ERROR.MSG$ = 'Cannot read HEADER record from Journal file'
+        GOSUB FATAL.ERROR     ;* Display msg & stop
+    END
+*
+    TAPE.REC.ID$ = 'HEADER'   ;* Id for tape record
+    TAPE.REC.DATA$ = R.JOU    ;* Data part of record
+*
+    GOSUB WRITE.TO.TAPE       ;* Write first record to tape
+*
+* Now read each record from the journal file and copy it
+* to tape.
+*
+    JOU.REC.COUNT = 1         ;* Journal record id count
+    SHUTDOWN = 0    ;* No more processing to be done (END OF DAY) flag
+    INTL.SLP.TIME = 10000     ;* Initial sleep time (in millisecs)...when waiting for record
+    INCR.SLP.TIME = INTL.SLP.TIME       ;* Incrementing sleep time count
+*
+* Loop until we're signalled to be shutdown
+*
+    LOOP
+        JOU.REC.FOUND = 1     ;* Journal record found flag...set initially to true
+*
+        READ R.JOU FROM F.JOURNAL,JOU.REC.COUNT
+        ELSE        ;* Didn't find one
+            GOSUB CHECK.IF.SHUTDOWN     ;* Check if signalled to shutdown
+            JOU.REC.FOUND = 0 ;* Set no record found
+
+            IF INCR.SLP.TIME GT 30000 THEN        ;* CI_10006391 S
+                READ YJOURNAL.REC FROM F.LOCKING,'JOURNAL' THEN
+                    IF YJOURNAL.REC<1> GT JOU.REC.COUNT THEN
+                        JOU.REC.COUNT += 1        ;* if Journal id not used skip and continue with next id
+                        INCR.SLP.TIME = INTL.SLP.TIME       ;* Reset sleep time count
+                    END
+                END ELSE
+                    ERROR.MSG$ = 'Cannot read JOURNAL record from Locking file'
+                    GOSUB FATAL.ERROR
+                END
+            END     ;* CI_10006391 E
+
+        END
+*
+    UNTIL SHUTDOWN
+*
+        IF JOU.REC.FOUND THEN ;* Read a record
+            TAPE.REC.ID$ = JOU.REC.COUNT          ;* Id for tape record
+            TAPE.REC.DATA$ = R.JOU      ;* Data part
+            GOSUB WRITE.TO.TAPE         ;* Write this record to tape
+            JOU.REC.COUNT += 1          ;* Next Journal record id
+            INCR.SLP.TIME = INTL.SLP.TIME         ;* Reset sleep time count...because written a record
+        END
+        ELSE        ;* Didn't find one.....
+            CALL !SLEEP$(INCR.SLP.TIME) ;* Goto sleep for a short time...try later
+            IF INCR.SLP.TIME LT 60000 THEN INCR.SLP.TIME += 10000     ;* Keep incrementing until max sleep time of 1 minute
+        END
+*
+    REPEAT
+*
+*
+    IF SHUTDOWN THEN          ;* End of day must have been set
+* GLOBUS_CI_10006209 S
+* If shutdown is signalled then a dummy record has to be written since writing back to file from
+* tape was having problem in writting the last record.
+        TAPE.REC = 'DUMMY':@FM:'DUMMY'
+        WRITET TAPE.REC ON TAPE.UNIT
+        ELSE
+            CRT 'Dummy rec not written to tape'
+        END
+* GLOBUS_CI_10006209 E
+        IF BATCH.SIGNALLED THEN ERROR.MSG$ = 'End of day signalled....Journal save closing down'
+        ELSE ERROR.MSG$ = 'Signalled to shutdown....'
+        GOSUB MSG.TO.CONSOLE  ;* Display msg
+    END
+*
+    GOSUB WRITE.EOF.MARK      ;* Write end-of-file marker to tape
+*
+*
+    RETURN
+*
+*
+************************************************************************
+*
+* Routine to unassign the tape unit assigned earlier
+*
+*
+UNASS.TAPE.UNIT:
+*
+    EXECUTE 'T-DET ':TAPE.UNIT          ;* GLOBUS_CI_10006209 S/E         ; * Unassign it
+    IF @SYSTEM.RETURN.CODE NE 0 THEN    ;* Something wrong
+        ERROR.MSG$ = 'Error...trying to unassign tape unit'
+        GOSUB FATAL.ERROR     ;* Display msg & stop
+    END
+*
+    RETURN
+*
+*
+************************************************************************
+*
+* Routine to check SPF file to see if Batch mode (END OF DAY) has
+* been set or Status field in record JOURNAL.PHANTOM.CONTROL in
+* file F.LOCKING has been set to 'T' (i.e close down). If it has
+* then the journal file processing flag SHUTDOWN is set to TRUE.
+*
+*
+CHECK.IF.SHUTDOWN:
+*
+    BATCH.SIGNALLED = 0       ;* Batch mode (end of day) set flag
+*
+* Check if Batch mode set in file F.SPF
+*
+    SPF.REC.FOUND = 1         ;* SPF record read flag...initially true
+*
+    READ R.SPF FROM F.SPF,'SYSTEM'
+    ELSE  ;* Couldn't find it....
+        ERROR.MSG$ = 'Cannot find SYSTEM record in file ':SPF.FILENAME
+        GOSUB MSG.TO.CONSOLE  ;* Display message
+        SPF.REC.FOUND = 0     ;* Reset record found flag
+    END
+*
+    IF SPF.REC.FOUND THEN     ;* SPF record read
+        IF R.SPF<SPF.OP.MODE> = 'B' THEN
+            BATCH.SIGNALLED = 1         ;* Set batch mode flag
+            SHUTDOWN = 1      ;* Batch mode set...so set SHUTDOWN processing flag
+        END
+    END
+*
+* Check if status of JOURNAL.PHANTOM.CONTROL record in file F.LOCKING
+* is set to 'T' (shut down phantom).
+*
+    IF NOT(SHUTDOWN) THEN     ;* Check F.LOCKING file
+*
+        TERMINATE.PHANTOM = 0 ;* Phantom requested to abort now flag (initially false)
+*
+        LOCKING.REC.FOUND = 1 ;* F.LOCKING record read flag
+        READ CONTROL.REC FROM F.LOCKING,CONTROL.REC.ID
+        ELSE
+            ERROR.MSG$ = 'Cannot find ':CONTROL.REC.ID:' record in file ':LOCKING.FILENAME
+            GOSUB MSG.TO.CONSOLE        ;* Display message
+            LOCKING.REC.FOUND = 0       ;* Reset record found flag
+        END
+*
+        IF LOCKING.REC.FOUND THEN       ;* Control record read from F.LOCKING
+            IF CONTROL.REC<JP.STATUS> = 'T' THEN
+                TERMINATE.PHANTOM = 1   ;* Set phantom requested to abort now flag.
+                SHUTDOWN = 1  ;* Phantom signalled to shutdown
+            END
+        END
+    END
+*
+*
+    RETURN
+*
+*
+************************************************************************
+*
+* Routine to write a record to tape.
+* The record id is expected in variable TAPE.REC.ID$
+* and the data part of the record in TAPE.REC.DATA$
+*
+* The maximum size of a record that can be written to tape is
+* currently 8192 chars (this is at INFORMATION release  6.0.2.R2)
+*
+* If however the journal record to be written plus a few extra
+* fields is greater than this limit, the record will be split
+* into parts of 8192 chars and each part written out to tape.
+* Inorder to keep track of these split records,a few extra fields
+* will be prefixed to each data part. These will be Record id,
+* Number of chars in data part, and Total number of chars in original
+* journal record.
+*
+*     F1               F2                       F3              F4
+* <record id><No.chars in data part><Num chars in whole rec><Data part>
+*
+* The values in Field F2 & F3 are used by the JOURNAL.RESTORE
+* routine to make sure that the whole journal record originally
+* written has been read back.
+*
+*
+WRITE.TO.TAPE:
+*
+    TOT.DATA.REC.LEN = LEN(TAPE.REC.DATA$)        ;* Overall length of the journal record
+    STRT.DATA.CH = 1          ;* Start char
+*
+    TREC.PREFIX = TAPE.REC.ID$:@FM:TOT.DATA.REC.LEN:@FM:TOT.DATA.REC.LEN:@FM
+    TREC.PREFIX.LEN = LEN(TREC.PREFIX)  ;* Get length of tape record prefix fields
+*
+    TEMP.REC = TREC.PREFIX:TAPE.REC.DATA$
+    TEMP.REC.LEN = LEN(TEMP.REC)        ;* Get length of record
+    IF TEMP.REC.LEN GT MAX.TAPE.REC.SIZE THEN RECORD.SPLIT = 1        ;* Need to split record
+    ELSE RECORD.SPLIT = 0     ;* No need to split record
+*
+    NUM.EXT.CHS = MAX.TAPE.REC.SIZE - TREC.PREFIX.LEN       ;* Number chars to extract from data part
+*
+    WHOLE.REC.WRITTEN = 0     ;* Whole of Journal record written flag
+*
+* Loop until we have written the whole of the Journal record
+*
+    LOOP
+    UNTIL WHOLE.REC.WRITTEN
+*
+* Set up tape record
+*
+*
+        DATA.PART = TAPE.REC.DATA$[STRT.DATA.CH,NUM.EXT.CHS]          ;* Get data part to write
+        DATA.PART.LEN = LEN(DATA.PART)  ;* Actual number of chars in this data part
+        TAPE.REC = TREC.PREFIX:DATA.PART          ;* Tape record to write
+        TAPE.REC<2> = DATA.PART.LEN     ;* Update F2 with number chars in data part
+*
+        STRT.DATA.CH += DATA.PART.LEN   ;* Start char pos...for next Part data
+*
+* Loop until we've actually written to tape or tried to many times
+*
+        TAPE.REC.WRITTEN = 0  ;* Tape record written flag
+        NUM.RETRIES = 0       ;* Number times retried
+*
+        LOOP
+        UNTIL TAPE.REC.WRITTEN OR (NUM.RETRIES GE MAX.RETRIES)
+*
+            WRITE.FAIL = 0    ;* Error writing record flag
+*  GLOBUS_CI_10006209 S
+* In jBASE writing to tape was hanging with out the PRINT ''.
+            PRINT ''
+            WRITET TAPE.REC ON TAPE.UNIT
+* GLOBUS_CI_10006209 E
+            ELSE    ;* Couldn't write it
+                WRITE.FAIL = 1
+*
+                BEGIN CASE
+                CASE STATUS() = 1
+                    ERROR.MSG$ = 'End of file encountered during operation'
+                CASE STATUS() = 2
+                    ERROR.MSG$ = 'End of tape encountered during operation'
+                    GOSUB MSG.TO.CONSOLE          ;* Display message
+                    ERROR.MSG$ = 'Mount larger tape or increase density'
+                    GOSUB MSG.TO.CONSOLE          ;* Display message
+                    ERROR.MSG$ = 'Restart Journal save phantom'
+                    GOSUB FATAL.ERROR   ;* Display message & abort
+                CASE STATUS() = 3
+                    ERROR.MSG$ = 'Magnetic tape unit not operational'
+                CASE STATUS() = 4
+                    ERROR.MSG$ = 'Parity error'
+                CASE STATUS() = 5
+                    ERROR.MSG$ = 'Hardware error'
+                CASE STATUS() = 6
+                    ERROR.MSG$ = 'Bad call to driver subroutine'
+                CASE 1
+                    ERROR.MSG$ = 'Error writing record to tape'
+                END CASE
+*
+                ERROR.MSG$ = 'WRITE FAIL-REC-':TAPE.REC.ID$:'-':ERROR.MSG$:'...retrying'
+                GOSUB MSG.TO.CONSOLE    ;* Display msg
+*
+                CALL !SLEEP$(SLEEP.TIME)          ;* Goto sleep for a short time
+            END
+*
+            IF WRITE.FAIL THEN NUM.RETRIES += 1   ;* Failed...increment retry count
+            ELSE TAPE.REC.WRITTEN = 1   ;* Ok...record written
+*
+        REPEAT
+*
+        IF (WRITE.FAIL) AND (NUM.RETRIES GE MAX.RETRIES) THEN         ;* Failed to write record
+            ERROR.MSG$ = 'Unable to write record ':TAPE.REC.ID$:'...timed out'
+            GOSUB FATAL.ERROR ;* Display message & stop
+        END
+*
+        IF RECORD.SPLIT THEN  ;* Journal rec was split...check if written all of it
+            IF STRT.DATA.CH GT TOT.DATA.REC.LEN THEN WHOLE.REC.WRITTEN = 1      ;* Ok...weve written all parts
+        END
+        ELSE WHOLE.REC.WRITTEN = 1      ;* Wasn't split...but all of its been written
+*
+    REPEAT
+*
+    PRINT 'Copied journal record ':TAPE.REC.ID$
+*
+    RETURN
+*
+*
+************************************************************************
+*
+* Routine to display a message to the system console and print it
+* in the como file.
+* The message is expected in variable ERROR.MSG$
+*
+*
+*
+MSG.TO.CONSOLE:
+*
+    ERROR.MSG$ = 'JOURNAL.SAVE-':ERROR.MSG$       ;* Prefix msg with routine name
+*      DATA BELL:ERROR.MSG$               ; * Data for message cmd   ; *  GLOBUS_CI_10006209 S/E ( line commented for jbase changes)
+*
+* GLOBUS_CI_10006209 S ( line commented for jbase changes
+*      EXECUTE 'MESSAGE'                  ; * Send msg to system console (by default)
+* GLOBUS_CI_10006209 E
+*
+    PRINT ERROR.MSG$          ;* Print it as well (goes to como file)
+*
+*
+    RETURN
+*
+*
+************************************************************************
+*
+* Routine to display a fatal error message and then stop processing.
+*
+* The text of the message is expected in variable ERROR.MSG$
+*
+*
+FATAL.ERROR:
+*
+    ERROR.MSG$ = 'JOURNAL.SAVE-':ERROR.MSG$       ;* Prefix msg with routine name
+    DATA BELL:ERROR.MSG$      ;* For msg cmd
+*
+    EXECUTE 'MESSAGE'         ;* Send msg to system console (by default)
+*
+    FATAL.ERR.MSG = 'JOURNAL.SAVE-FATAL ERROR......LOGGING OUT'
+    DATA BELL:FATAL.ERR.MSG   ;* For msg cmd
+*
+    EXECUTE 'MESSAGE'         ;* Send msg again
+*
+    PRINT ERROR.MSG$          ;* Log in como file
+    PRINT FATAL.ERR.MSG       ;* Ditto
+*
+    GOSUB FLAG.ENDED.SAVE     ;* Set status field of control record to shutdown
+*
+    EXECUTE 'COMO OFF'        ;* Switch off como
+    CALL SPOOL.REPORT('',COMO.FILENAME,COMO.PATH,1,'','')
+*
+    STOP  ;* Never return back
+*
+*
+    RETURN
+*
+*
+************************************************************************
+*
+* Routine to write an end-of-file mark to the magnetic tape
+*
+*
+WRITE.EOF.MARK:
+*
+    EOF.MARK.WRITTEN = 0      ;* Eof mark written flag
+    NUM.RETRIES = 0 ;* Number of times tried
+*
+    LOOP
+    UNTIL EOF.MARK.WRITTEN OR (NUM.RETRIES GT MAX.RETRIES)
+*
+        ERR.OCCURED = 0       ;* Error occured flag
+*
+        WEOF ON TAPE.UNIT     ;* GLOBUS_CI_10006209 S/E
+        ELSE        ;* Something wrong
+            ERR.OCCURED = 1
+            ERROR.MSG$ = 'Error':STATUS():' writing End-of-file marker to tape'
+            GOSUB MSG.TO.CONSOLE        ;* Display msg
+        END
+*
+        IF NOT(ERR.OCCURED) THEN EOF.MARK.WRITTEN = 1       ;* Ok...written EOF mark
+        ELSE NUM.RETRIES += 1 ;* Try again
+*
+    REPEAT
+*
+    IF NOT(EOF.MARK.WRITTEN) AND (NUM.RETRIES GE MAX.RETRIES) THEN
+        ERROR.MSG$ = 'Could not write End-of-file mark to tape'
+        GOSUB FATAL.ERROR     ;* Display msg & stop
+    END
+*
+    PRINT 'END-OF-FILE marker written to tape'
+*
+*
+    RETURN
+*
+*
+*************************************************************************
+* Routine to set the Journal save started flag in record
+* JOURNAL.PHANTOM.CONTROL in file F.LOCKING.
+*
+*
+FLAG.STARTED.SAVE:
+*
+    CONTROL.REC = ''          ;* Clear control record
+    CONTROL.REC<JP.STATUS> = 'S'        ;* Status field set to started save
+    CONTROL.REC<JP.USERID> = USER.ID    ;* Phantom user number & name
+*
+    WRITE CONTROL.REC TO F.LOCKING,CONTROL.REC.ID ;* Write new control record
+*
+*
+    RETURN
+*
+*
+*************************************************************************
+*
+* Routine to set the Journal save shutdown flag in record
+* JOURNAL.PHANTOM.CONTROL in file F.LOCKING.
+*
+*
+FLAG.ENDED.SAVE:
+*
+    READ CONTROL.REC FROM F.LOCKING,CONTROL.REC.ID ELSE NULL          ;* Read control record
+*
+    CONTROL.REC<JP.STATUS> = 'L'        ;* Set logged out flag
+*
+    WRITE CONTROL.REC TO F.LOCKING,CONTROL.REC.ID ;* Write back updated record
+*
+*
+    RETURN
+*
+END
+

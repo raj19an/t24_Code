@@ -1,0 +1,282 @@
+* Version 6 31/05/01  GLOBUS Release No. G12.0.00 29/06/01
+*-----------------------------------------------------------------------------
+* <Rating>799</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE SC.POSITION.STMT(CUSTOMER.CODE)    ;* EN_10001848
+*********************************************************
+* Select depository to be delivered, check frequency
+* and call STMT.DELIVERY() program
+*********************************************************
+*
+* 02/11/2000 - GB0002887
+*              Modify constant limit MAX.PAGE from 15 to 9999.
+*              Call a none critical error in case of overflow.
+*
+* 27/12/2000 - GB0100354
+*              Use a dynamic array to optimise sort by ISIN
+*
+* 29/05/2001 - GB0101536
+*              Produce MT571 by sub account
+*
+* 24/09/2002 - GLOBUS_EN_10001221
+*              Conversion Of all Error Messages to Error Codes
+*
+* 30/05/2003 - GLOBUS_EN_10001848
+*              Multi-threading the routine SC.POSITION.STMT.
+*              Removed code to Initialise and Selection to
+*              the routine XXX.LOAD and XXX.SELECT respectively.
+*
+* 21/12/04 - EN_10002382
+*            SC Phase I Non stop Processing.
+*
+* 05/04/05 - GLOBUS_EN_10002471
+*            Remove pos.con.dp
+*
+* 13/07/05 - GLOBUS_CI_10032242
+*            Remove capacity overflow block. Let messaging system
+*            handle it.
+*
+* 15/03/06 - GLOBUS_BG_100010612
+*            Remove redundant code.
+*
+* 22/02/07 - EN_10003206
+*            Securities DAS Phase II (Product: SC)
+*            Call(s) to SC.GET.SECURITY.POSITION.LIST
+*            replaced by DAS() calls in core routines
+*
+* 05/07/07 - CI_10050170
+*            Removal of call to SS.VALUDATED.SECPOS to improve COB
+*            performance
+*
+* 15/07/09 - GLOBUS_BG_100024505
+*            Fatal Error during Cob due to the Lock on
+*            CUSTOMER.SECURITY record .
+*
+************************************************************************
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.CUSTOMER.SECURITY
+    $INSERT I_F.SECURITY.MASTER
+    $INSERT I_F.SECURITY.POSITION
+    $INSERT I_SC.POSITION.STMT.COMMON   ;* EN_10001848
+    $INSERT I_DAS.COMMON
+    $INSERT I_DAS.SECURITY.POSITION
+
+**************************************************************************
+
+    DIM PARRAY(2,PAGE.SIZE)
+
+*===============================================================================
+* Main controlling section
+*===============================================================================
+    E = ''
+    WRITE.CUSTOMER.SECURITY = @FALSE
+    NO.ERROR = @TRUE
+
+* EN_10001848 - Removed code to Initialise variables and Select statement.
+* Removed the Condition to Loop as one id is processed at a time.
+
+    IF CUSTOMER.CODE THEN     ;* EN_10001848 S
+        RETRY = ''
+        CALL F.READU(FN.CUSTOMER.SECURITY,CUSTOMER.CODE,R.CUSTOMER.SECURITY,F.CUSTOMER.SECURITY,ER,'R 05 12') ;* EN_10001848 E
+
+        STATEMENT.FREQ = R.CUSTOMER.SECURITY<SC.CSC.STATEMENT.FREQ>
+        SUB.ACC.STMT = R.CUSTOMER.SECURITY<SC.CSC.SUB.ACCT.STMT>
+        STATEMENT.FREQ = STATEMENT.FREQ[1,8]
+
+        IF ((STATEMENT.FREQ GE DATE.TODAY) AND (STATEMENT.FREQ LT NEXT.WRK.DAY)) THEN
+            GOSUB SEL.PORTFOLIO
+            IF NO.ERROR THEN
+                GOSUB DELIVERY.BY.DEPOSITORY
+            END
+            IF NO.ERROR THEN
+                COMI = R.CUSTOMER.SECURITY<SC.CSC.STATEMENT.FREQ>
+                CALL CFQ
+                R.CUSTOMER.SECURITY<SC.CSC.STATEMENT.FREQ> = COMI
+                WRITE.CUSTOMER.SECURITY = @TRUE
+            END
+        END
+        IF WRITE.CUSTOMER.SECURITY THEN
+            CALL F.WRITE(FN.CUSTOMER.SECURITY,CUSTOMER.CODE,R.CUSTOMER.SECURITY)
+        END ELSE
+            CALL F.RELEASE(FN.CUSTOMER.SECURITY,CUSTOMER.CODE,F.CUSTOMER.SECURITY)
+        END
+    END   ;*  EN_10001848 S/E
+
+    RETURN
+
+*===============================================================================
+* Subroutines section
+*===============================================================================
+SEL.PORTFOLIO:
+*
+* Swap between trade date and value date
+*
+    TRADE.DATE = @TRUE        ;* default is trade date
+
+    DATE.TYPE = R.CUSTOMER.SECURITY<SC.CSC.DATE.TYPE>
+
+    IF DATE.TYPE = 'VALUE' THEN
+        TRADE.DATE = @FALSE
+    END
+* select all security.position keys for the depository
+* store nominal for all used securities in a table
+    SECURITY.POSITION.LIST = dasSecurityPositionCustomerDepository    ;* EN_10003206 S
+    THE.ARGS               = ID.COMPANY
+    THE.ARGS<2>            = CUSTOMER.CODE
+    DAS.TABLE.SUFFIX       = ""
+
+    CALL DAS('SECURITY.POSITION', SECURITY.POSITION.LIST, THE.ARGS, DAS.TABLE.SUFFIX)
+    IF E THEN
+        SECURITY.POSITION.LIST = ""
+    END   ;* EN_10003206 E
+
+    POSITION = ''
+    NB.SECURITY = 0
+    NB.SEC.POS = DCOUNT(SECURITY.POSITION.LIST,@FM)
+
+    NB.SUB = 0      ;* GB0101536
+* For each key, read SECURITY.POSITION record to have SECURITY NUMBER & NOMINAL & ISIN CODE
+    LOOP  ;* EN_10002471 s
+        REMOVE ID.SECURITY.POSITION FROM SECURITY.POSITION.LIST SETTING MORE.ISP
+    WHILE ID.SECURITY.POSITION:MORE.ISP ;* EN_10002471 e
+        NOMINAL = ''
+        PTF.ID = FIELD(ID.SECURITY.POSITION,'.',1)          ;* EN_10002471
+        SUFFIX = FIELD(PTF.ID,'-',2)
+        IF SUFFIX <> 999 THEN ;* GB0101536
+            SP.ID = ID.SECURITY.POSITION          ;* EN_10002471
+            LOCK.RECORD = 0
+            PROCESS.MAIN.SP = 0
+            GOSUB READ.SEC.POSITION
+            R.SECURITY.POSITION = SP.RECORD
+            ER = READ.ERROR
+
+            IF ER THEN
+                E = 'DE.RTN.REC.NOT.FOUND.SECURITY.POSITION':FM:ID.SECURITY.POSITION      ;* EN_10002471
+                GOTO FATAL.ERROR
+            END
+
+            IF TRADE.DATE THEN
+                NOMINAL = R.SECURITY.POSITION<SC.SCP.CLOSING.BAL.NO.NOM>
+            END ELSE
+                NOMINAL = R.SECURITY.POSITION<SC.SCP.VALUE.DATED.POSN>
+            END
+
+            IF NOMINAL # 0 THEN
+* GB0101536 - S
+                IF SUB.ACC.STMT <> 'YES' THEN
+                    SUB.ACC = 0
+                END ELSE
+                    SUB.ACC = R.SECURITY.POSITION<SC.SCP.SUB.ACCOUNT>
+                    IF NOT(SUB.ACC) THEN
+                        SUB.ACC = 9
+                    END
+                END
+                SUB.ACC = FMT(SUB.ACC, '15"0"R')
+                SEC.NO = R.SECURITY.POSITION<SC.SCP.SECURITY.NUMBER>
+                POS.SUB = 0
+                SUB.ACC.FOUND = 1
+                LOCATE SUB.ACC IN POSITION<4,1> SETTING POS.SUB ELSE
+                    SUB.ACC.FOUND = ''
+                END
+                IF SUB.ACC.FOUND THEN
+                    SEC.NO.FOUND = 1
+                    LOCATE SEC.NO IN POSITION<1,POS.SUB,1> SETTING POS.SEC ELSE
+                        SEC.NO.FOUND = ''
+                    END
+                    IF SEC.NO.FOUND THEN
+                        POSITION<2,POS.SUB,POS.SEC> += NOMINAL
+                    END ELSE
+                        POSITION<1,POS.SUB,POS.SEC> = SEC.NO
+                        POSITION<2,POS.SUB,POS.SEC> += NOMINAL
+                        CALL F.READ(FN.SECURITY.MASTER,SEC.NO,R.SECURITY.MASTER,F.SECURITY.MASTER,'')         ;* BG_100010612
+                        ISIN = R.SECURITY.MASTER<SC.SCM.I.S.I.N.>     ;* BG_100010612
+                        POSITION<3,POS.SUB,POS.SEC> = ISIN
+                    END
+                END ELSE
+                    POS.SUB.SEC = 1
+                    POSITION<1,POS.SUB,POS.SUB.SEC> = SEC.NO
+                    POSITION<2,POS.SUB,POS.SUB.SEC> = NOMINAL
+                    CALL F.READ(FN.SECURITY.MASTER,SEC.NO,R.SECURITY.MASTER,F.SECURITY.MASTER,'')   ;* BG_100010612
+                    ISIN = R.SECURITY.MASTER<SC.SCM.I.S.I.N.>         ;* BG_100010612
+                    POSITION<3,POS.SUB,POS.SUB.SEC> = ISIN
+                    POSITION<4,POS.SUB> = SUB.ACC
+                END
+            END
+
+        END
+    REPEAT          ;* EN_10002471
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+DELIVERY.BY.DEPOSITORY:
+* split POSITION in page if necessary & call STMT.DELIVERY program
+
+    NB.SUB.ACCT = DCOUNT(POSITION<4>,VM)
+* GB0101536 - S
+    FOR IND.SUB = 1 TO NB.SUB.ACCT
+        NB.SECURITY = DCOUNT(POSITION<1,IND.SUB>,SM)
+* GB0101536 - E
+        I = 0
+        PAGE.NB.SECURITY = 0
+        MAT PARRAY = ''
+        NB.PAGE = INT(NB.SECURITY/PAGE.SIZE)
+        IF MOD(NB.SECURITY,PAGE.SIZE) # 0 THEN
+            NB.PAGE += 1
+        END
+        IF NB.PAGE = 0 THEN
+            NB.PAGE += 1
+        END
+
+        FOR PAGE.NO = 1 TO NB.PAGE
+            IF (NB.SECURITY - I) GT PAGE.SIZE THEN
+                LAST.PAGE.SECURITY = PAGE.SIZE
+            END ELSE
+                LAST.PAGE.SECURITY = NB.SECURITY - I
+            END
+
+            MAT PARRAY = ''
+            FOR PAGE.NB.SECURITY = 1 TO LAST.PAGE.SECURITY
+                I += 1
+                PARRAY(1,PAGE.NB.SECURITY) = POSITION<1,IND.SUB,I>
+                PARRAY(2,PAGE.NB.SECURITY) = POSITION<2,IND.SUB,I>
+            NEXT PAGE.NB.SECURITY
+
+            REV.FLAG = ''
+            CALL STMT.DELIVERY(CUSTOMER.CODE,PAGE.NO,NB.PAGE,PAGE.NB.SECURITY,MAT PARRAY,DATE.TYPE,REV.FLAG)
+            IF REV.FLAG = 'ABORT' THEN
+                E ='DE.RTN.ERREUR.DELIVERY'
+                GOSUB FATAL.ERROR
+            END
+
+        NEXT PAGE.NO
+    NEXT IND.SUB
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+READ.SEC.POSITION:
+
+    REV1 = ''
+    REV2 = ''
+    REV3 = ''
+    REV4 = ''
+    READ.ERROR = ''
+    SP.RECORD = ''
+    SP.RECORD.ORG = ''
+
+    CALL SC.READ.POSITION(SP.ID,LOCK.RECORD,PROCESS.MAIN.SP,REV1,REV2,SP.RECORD,SP.RECORD.ORG,READ.ERROR,REV3,REV4)
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+FATAL.ERROR:
+
+    IF WRITE.CUSTOMER.SECURITY THEN
+        CALL F.RELEASE(FN.CUSTOMER.SECURITY,CUSTOMER.CODE,F.CUSTOMER.SECURITY)
+    END
+    TEXT = E
+    CALL FATAL.ERROR('SC.POSITION.STMT')
+
+END

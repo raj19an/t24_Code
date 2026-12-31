@@ -1,0 +1,223 @@
+*-----------------------------------------------------------------------------
+* <Rating>-174</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE AA.BILLS.INTEGRITY.CHECK(arrangementId, accountId, problemCategory, problemDetails)
+
+*=====================================================================
+* Routine to identify if Bills are all fine for AA contracts.
+* Identifies if any of the properties are created with negative amounts
+*======================================================================
+
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_AA.INTEGRITY.CHECK.COMMON
+    $INSERT I_F.AA.ARRANGEMENT
+    $INSERT I_F.AA.BILL.DETAILS
+    $INSERT I_F.AA.ACCOUNT.DETAILS
+    $INSERT I_F.EB.CONTRACT.BALANCES
+    $INSERT I_F.AA.OVERDUE
+    $INSERT I_F.ACCT.ACTIVITY
+
+    GOSUB initialise
+    GOSUB getAccountDetails
+    GOSUB getOverdueCondition
+    GOSUB getBillIds
+    GOSUB doChecks
+
+    RETURN
+
+initialise:
+
+    RETURN
+
+getAccountDetails:
+
+    CALL F.READ(fileNameAccountDetails, arrangementId, AccountDetailsrecord, filePathAccountDetails, "")
+
+    RETURN
+
+getOverdueCondition:
+
+    CALL AA.GET.ARRANGEMENT.CONDITIONS(arrangementId, "OVERDUE", "", "", returnIds, returnConditions, returnError)
+    overdueCondition = RAISE(returnConditions)
+
+    RETURN
+
+getBillIds:
+
+    billIds = AccountDetailsrecord<AA.AD.BILL.ID>
+    billTypes = AccountDetailsrecord<AA.AD.BILL.TYPE>
+    billPayMethods = AccountDetailsrecord<AA.AD.PAY.METHOD>
+    billStatuses = AccountDetailsrecord<AA.AD.BILL.STATUS>
+    billAgingStatuses = AccountDetailsrecord<AA.AD.AGING.STATUS>
+
+    CONVERT SM TO VM IN billIds
+    CONVERT SM TO VM IN billTypes
+    CONVERT SM TO VM IN billPayMethods
+    CONVERT SM TO VM IN billStatuses
+    CONVERT SM TO VM IN billAgingStatuses
+
+    RETURN
+
+doChecks:
+
+    billIdscount = DCOUNT(billIds, VM)
+
+    FOR billpos = 1 TO billIdscount
+        billId = billIds<1, billpos>
+        GOSUB getBillrecord
+        GOSUB checkBillType
+        GOSUB getPropertyAmount
+    NEXT billpos
+
+    GOSUB checkPropertyAmountECB
+
+    RETURN
+
+
+getBillrecord:
+
+    CALL F.READ(fileNameBillDetails, billId, billRecord, filePathBillDetails, "")
+
+    RETURN
+
+checkBillType:
+
+    ignorebillAmount = 1
+
+    BEGIN CASE
+        CASE billTypes<1,billpos> MATCHES "INFO"
+        CASE billStatuses<1,billpos> = "ISSUED"
+        CASE billStatuses<1,billpos> = "CANCELLED"
+        CASE NOT(billRecord<AA.BD.OS.TOTAL.AMOUNT>)
+        CASE 1
+            ignorebillAmount = ""
+    END CASE
+
+    RETURN
+
+getPropertyAmount:
+
+    propertyCount = DCOUNT(billRecord<AA.BD.PROPERTY>, VM)
+
+    FOR propertypos = 1 TO propertyCount
+        property = billRecord<AA.BD.PROPERTY, propertypos>
+        propertyAmount = billRecord<AA.BD.OS.PROP.AMOUNT, propertypos> + 0      ;*to overcome comparing 0 with NULL issue
+        suspendAmount = billRecord<AA.BD.SUS.PROP.AMOUNT, propertypos> + 0      ;*to overcome comparing 0 with NULL issue
+        IF NOT(ignorebillAmount) AND propertyAmount GT 0 THEN
+            GOSUB checkSign
+            GOSUB storeStatusAmount
+        END
+    NEXT propertypos
+
+    RETURN
+
+checkSign:
+
+    IF propertyAmount LT 0 OR suspendAmount LT 0 THEN
+        pcategory = "Negative Amount in Bills"
+        pdetails = billId
+        GOSUB updateErrordetails
+    END
+
+    RETURN
+
+storeStatusAmount:
+
+    BEGIN CASE
+        CASE billAgingStatuses<1,billpos>
+            GOSUB getBalancePrefix
+            checkType = BalancePrefix:property
+        CASE billTypes<1,billpos> = "EXPECTED"
+            checkType = "EXP":property
+        CASE 1
+            checkType = billStatuses<1,billpos>:property
+    END CASE
+
+    LOCATE checkType IN balanceTypes<1,1> SETTING checkpos THEN
+        balanceAmounts<1,checkpos> += propertyAmount
+        suspendAmounts<1,checkpos> += suspendAmount
+    END ELSE
+        lastpos = DCOUNT(balanceTypes, VM)+1
+        balanceTypes<1,checkpos> = checkType
+        balanceAmounts<1,checkpos> = propertyAmount
+        suspendAmounts<1,checkpos> = suspendAmount
+    END
+
+    RETURN
+
+checkPropertyAmountECB:
+
+    CALL F.READ(fileNameECB, accountId, ECBrecord, filePathECB, "")
+    CALL AA.CONSOLIDATE.ECB.AMOUNTS(ECBrecord)    ;* Add the movements and the opening balance to arrive at the current balance
+
+    balanceTypecount = DCOUNT(balanceTypes, VM)
+    FOR balanceTypepos = 1 TO balanceTypecount
+        balanceType = balanceTypes<1,balanceTypepos>
+        balanceAmount = balanceAmounts<1,balanceTypepos>
+        GOSUB validateBillAmounts
+
+        *Check suspended portion
+        balanceType = balanceType:"SP"
+        balanceAmount = suspendAmounts<1,balanceTypepos>
+        GOSUB validateBillAmounts
+    NEXT balanceTypepos
+
+    RETURN
+
+getBalancePrefix:
+
+    BalancePrefix = ""
+    LOCATE billAgingStatuses<1,billpos> IN overdueCondition<AA.OD.OVERDUE.STATUS,1> SETTING agingPos THEN
+        IF overdueCondition<AA.OD.MOVE.BALANCE,agingPos> EQ "YES" THEN          ;*if the aging status has MOVE.BALANCE set to YES,
+            BalancePrefix = overdueCondition<AA.OD.OVERDUE.STATUS,agingPos>     ;*compare against that aging status
+        END
+    END ELSE
+        agingPos = ""
+    END
+* Check if any aging status prior to this has MOVE.BALANCE set to YES
+    LOOP
+        agingPos -= 1
+    WHILE agingPos GT 0 AND NOT(BalancePrefix)
+        IF overdueCondition<AA.OD.MOVE.BALANCE,agingPos> EQ "YES" THEN          ;*if the aging status has MOVE.BALANCE set to YES,
+            BalancePrefix = overdueCondition<AA.OD.OVERDUE.STATUS,agingPos>     ;*compare against that aging status
+        END
+    REPEAT
+
+    IF NOT(BalancePrefix) THEN          ;*Still no balance found - take DUE as the default status
+        BalancePrefix = "DUE"
+    END
+
+    RETURN
+
+validateBillAmounts:
+
+    requestType = ""
+    requestType<2> = "ALL"
+    requestType<4> = "ECB"
+    balanceDetails = ""
+    CALL AA.GET.PERIOD.BALANCES(accountId, balanceType, requestType, TODAY, "", "", balanceDetails, retErr)
+    ECBbalanceAmount = balanceDetails<IC.ACT.BALANCE>
+
+    IF ABS(balanceAmount) NE ABS(ECBbalanceAmount) THEN
+        pcategory = "Bill amount and ECB mismatch"
+        pdetails = balanceType:"~":balanceAmount:"~":ABS(ECBbalanceAmount)
+        GOSUB updateErrordetails
+    END
+
+    RETURN
+
+updateErrordetails:
+
+    LOCATE pcategory IN problemCategory<1,1> SETTING lastPos THEN
+        problemDetails<1,lastPos,-1> = pdetails
+    END ELSE
+        lastPos = DCOUNT(problemCategory, VM) + 1
+        problemCategory<1,lastPos> = pcategory
+        problemDetails<1,lastPos,-1> = pdetails
+    END
+
+    RETURN
+
+    END
+

@@ -1,0 +1,215 @@
+* Version 1 19/05/08  GLOBUS Release No. 200806
+*-----------------------------------------------------------------------------
+* <Rating>-91</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE LD.PD.COMMT.UPDATE(COMMT.ID)
+*-----------------------------------------------------------------------------
+*** <region name= Description>
+*** <desc>Task of the sub-routine </desc>
+* Mutli-threaded Close of Business routine. Can be run as a service.
+*
+* This routine is used to re-initiate the commitment available amount during
+* repayment of PD. The re-initiation is based on the concat file LD.PD.COMMT.WORK
+*-----------------------------------------------------------------------------
+*** </region>
+
+*** <region name= Arguments>
+*** <desc>Input and out arguments required for the sub-routine </desc>
+*   Input
+*      COMMIT.ID - This will hold the commitment ID for which the commitment available amount
+*                  should be re-initiated.
+*** </region>
+
+*** <region name= Modification history>
+*** <desc>Modifications done in the sub-routine </desc>
+* Modification History:
+*
+* 19/05/08 - EN_10003677
+*            New routine introduced in the SAR - SAR-2008-02-22-0001
+*            to re-initiate the commitment available amount.
+*
+* 30/05/08 - BG_100018616
+*            Payment through PD.PROCESS.PAYMENT should also reinitiate the commitment
+*            available amount.
+*
+* 06/06/08 - BG_100018687
+*            TOT.INTEREST.AMT is not updated correctly in LD during retry payment processing.
+*
+* 14/09/09 - CI_10066118
+*            COB phase is determined by checking R.SPF.SYSTEM< SPF.OP.MODE> eq .B  AND
+*            R.TSA.STATUS<TS.TSS.CURRENT.SERVICE>[1,3] EQ 'COB'.
+*
+* 13/01/10 - 11684/13563
+*            Pass the cummulative flag to LD.UPDATE.TRANCHE.DETAILS
+*
+* 15/02/10 - 22396
+*            LD commitment available amount is updated wrongly
+*
+*-----------------------------------------------------------------------------
+*** </region>
+
+*** <region name= Inserts>
+*** <desc>File inserts and common variables used in the sub-routine </desc>
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_LD.PD.COMMT.UPDATE.COMMON
+    $INSERT I_F.LD.PD.COMMT.WORK
+    $INSERT I_F.LD.LOANS.AND.DEPOSITS
+    $INSERT I_F.LD.COMMITMENT.UPDATES
+    $INSERT I_F.SPF
+    $INSERT I_TSA.COMMON
+    $INSERT I_F.TSA.STATUS
+
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= Main control>
+*** <desc>Main control </desc>
+    GOSUB INITIALISE
+    GOSUB CHK.PROCESS.REQD    ;* Check for unauth records
+    IF PROCESS.REQD THEN
+        GOSUB MAIN.PROCESS
+    END ELSE
+        GOSUB LOG.EXCEPTION   ;* Write to exception
+    END
+    CALL F.RELEASE(FN.LD.LOANS.AND.DEPOSITS.NAU, 'COMMT.ID', F.LD.LOANS.AND.DEPOSITS.NAU)
+    RETURN
+*** </region>
+
+*** <region name= Initialise>
+*** <desc>Initialise all variables </desc>
+INITIALISE:
+*----------
+    APP.NAME = COMMT.ID<2>    ;* Will contain value when called from PD.EOD.RETRY.PAYMENT
+    COMMT.ID = COMMT.ID<1>
+    DUR.COB = (R.SPF.SYSTEM<SPF.OP.MODE> EQ 'B' AND R.TSA.STATUS<TS.TSS.CURRENT.SERVICE>[1,3] EQ 'COB')
+    DIM SAVE.R.NEW(C$SYSDIM)
+    MAT SAVE.R.NEW = ""
+
+    TOT.COMMT.AMT = ''
+    TOT.LIMIT.AMT = ''
+    GOSUB READ.LD.PD.COMMT.WORK
+    RETURN
+*** </region>
+
+*** <region name= Main process>
+*** <desc>The main processing of the routine </desc>
+MAIN.PROCESS:
+*------------
+    
+    GOSUB READ.COMMT.REC
+    TRANCHE.FLAG = '1'
+    IF COMMT.REC<LD.L.C.U.TYPE> MATCHES "RC":VM:"NC" THEN
+        TRANCHE.FLAG<2> = 1
+    END
+    
+    NO.RPY.DATES = DCOUNT(LD.PD.WORK.REC<LD.PCW.VALUE.DATE>,VM)
+    FOR I = 1 TO NO.RPY.DATES
+        REPAY.DATE = LD.PD.WORK.REC<LD.PCW.VALUE.DATE,I>
+        COMMT.AMT = LD.PD.WORK.REC<LD.PCW.TRANCHE.AMT,I>
+        TOT.COMMT.AMT += LD.PD.WORK.REC<LD.PCW.TRANCHE.AMT,I>
+        TOT.LIMIT.AMT += LD.PD.WORK.REC<LD.PCW.LIMIT.AMT,I>
+
+        IF COMMT.AMT THEN
+            CALL LD.UPDATE.TRANCHE.DETAILS(COMMT.ID,REPAY.DATE,COMMT.AMT,TRANCHE.FLAG)
+            IF APP.NAME MATCHES 'PD.EOD.RETRY.PAYMENT':VM:'PD.PROCESS.PAYMENT' AND DUR.COB THEN
+* When called from PD.EOD.RETRY.PAYMENT immediately calculate the commitment fee
+* based on the new commitment available amount.
+                CALL LD.COMMT.UPDATE(COMMT.ID,REPAY.DATE,COMMT.AMT)
+            END ELSE
+* When running this batch job update the LD.COMMITMENT.UPDATES.
+* The calculation of commitment fee will be taken care in LD.END.OF.DAY.4
+                GOSUB UPD.LD.COMMT.UPDATES
+            END
+        END
+    NEXT I
+
+    GOSUB READ.COMMT.REC      ;* Do the read here so that any changes to contract in LD.COMMT.UPDATE is not overwritten
+
+* Update the COMMT.AVAIL.AMT in commitment contract and write it.
+    IF TOT.COMMT.AMT THEN
+        COMMT.REC<LD.COMMT.AVAIL.AMT> += TOT.COMMT.AMT
+        CALL F.WRITE(FN.LD.LOANS.AND.DEPOSITS,COMMT.ID,COMMT.REC)
+    END ELSE
+        CALL F.RELEASE(FN.LD.LOANS.AND.DEPOSITS,COMMT.ID,F.LD.LOANS.AND.DEPOSITS)
+    END
+
+* Update the COMMT.AVAIL.AMT in LIMIT record. This is done irrespective of live tranche.
+    IF TOT.LIMIT.AMT AND COMMT.REC<LD.STA........Y.N> <> 'YES' THEN
+        MAT SAVE.R.NEW = MAT R.NEW
+        SAVE.ID.NEW = ID.NEW
+        SAVE.V = V
+
+        MATPARSE R.NEW FROM COMMT.REC
+        ID.NEW = COMMT.ID
+        V = LD.AUDIT.DATE.TIME
+        CALL LD.LIMITS(-TOT.LIMIT.AMT,'','I',1,'')
+
+        ID.NEW = SAVE.ID.NEW
+        MAT R.NEW = MAT SAVE.R.NEW
+        V = SAVE.V
+    END
+
+    CALL F.DELETE(FN.LD.PD.COMMT.WORK,COMMT.ID)
+    RETURN
+*** </region>
+
+*** <region name= Read commitment>
+*** <desc> Read the commitment contract </desc>
+READ.COMMT.REC:
+*--------------
+    COMMT.REC = ''
+    ER1 = ''
+    CALL F.READU(FN.LD.LOANS.AND.DEPOSITS,COMMT.ID,COMMT.REC,F.LD.LOANS.AND.DEPOSITS,ER1,'')
+    IF ER1 THEN
+        TEXT ='LD COMMITMENT RECORD & MISSING':FM:COMMT.ID
+        CALL FATAL.ERROR('LD.PD.COMMT.UPDATE')
+    END
+    RETURN
+    
+CHK.PROCESS.REQD:
+*--------------
+    PROCESS.REQD = 1
+    COMMT.REC.NAU = ''
+    CALL F.READU(FN.LD.LOANS.AND.DEPOSITS.NAU,COMMT.ID,COMMT.REC.NAU,F.LD.LOANS.AND.DEPOSITS.NAU,'','')
+    IF COMMT.REC.NAU THEN     ;* Skip unauth records
+        PROCESS.REQD = ''
+    END
+    RETURN
+*** </region>
+
+*** <region name= Read LD.PD.COMMT.WORK>
+*** <desc>Read the base concat file </desc>
+READ.LD.PD.COMMT.WORK:
+*---------------------
+    LD.PD.WORK.REC = ''
+    ER1 = ''
+    CALL F.READ(FN.LD.PD.COMMT.WORK,COMMT.ID,LD.PD.WORK.REC,F.LD.PD.COMMT.WORK,ER1)
+    IF ER1 THEN
+        TEXT ='LD.PD.COMMT.WORK RECORD & MISSING':FM:COMMT.ID
+        CALL FATAL.ERROR('LD.PD.COMMT.UPDATE')
+    END
+    RETURN
+*** </region>
+
+*** <region name= Update commitment concat>
+*** <desc>Update the concat file LD.COMMITMENT.UPDATES such that the commitment fee is calculation in LD.END.OF.DAY.4 </desc>
+UPD.LD.COMMT.UPDATES:
+*--------------------
+    COMMT.UPDATE.REC = ''
+    CALL F.READU('F.LD.COMMITMENT.UPDATES', COMMT.ID, COMMT.UPDATE.REC, F.LD.COMMITMENT.UPDATES, '', '')
+
+    LOCATE REPAY.DATE IN COMMT.UPDATE.REC<LD.CU.VALUE.DATE,1> BY 'AR' SETTING JJ ELSE
+        INS REPAY.DATE BEFORE COMMT.UPDATE.REC<LD.CU.VALUE.DATE,JJ>
+        INS 0 BEFORE COMMT.UPDATE.REC<LD.CU.AMOUNT,JJ>
+        INS '' BEFORE COMMT.UPDATE.REC<LD.CU.SCH.WRITTEN,JJ>
+    END
+    COMMT.UPDATE.REC<LD.CU.AMOUNT,JJ> = COMMT.UPDATE.REC<LD.CU.AMOUNT,JJ> + COMMT.AMT
+    CALL F.WRITE('F.LD.COMMITMENT.UPDATES', COMMT.ID,COMMT.UPDATE.REC)
+    RETURN
+*** </region>
+LOG.EXCEPTION:
+*-------------
+    EXC.MSG = 'Commitment record is in INAU status'
+    CALL EXCEPTION.LOG('U','LD','LD.PD.COMMT.UPDATE','LD.PD.COMMT.UPDATE','','','F.LD.LOANS.AND.DEPOSITS',COMMT.ID,'',EXC.MSG,COMMT.REC.NAU<LD.DEPT.CODE>)
+    RETURN
+END

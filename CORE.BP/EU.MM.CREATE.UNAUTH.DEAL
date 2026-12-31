@@ -1,0 +1,679 @@
+* Version 7 15/05/01  GLOBUS Release No. G14.0.00 30/06/03
+*-----------------------------------------------------------------------------
+* <Rating>154</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE EU.MM.CREATE.UNAUTH.DEAL
+
+**************************************************************************
+*                                                                        *
+*  This program will automatically create a new contract from the old    *
+*  one and put it on IHLD status. This will then be picked up by another *
+*  process and authorised (via EBS.AUTO.FUNCTION)                        *
+*                                                                        *
+*  GB9800394 - 20 April 1998                                             *
+*                                                                        *
+*------------------------------------------------------------------------*
+*                    M O D I F I C A T I O N S                           *
+*------------------------------------------------------------------------*
+*                                                                        *
+*  GB9800757 - 22 June 1998                                              *
+*              Cycle interest due date                                   *
+*                                                                        *
+*  GB9801488 - 30 November 1998                                          *
+*              Unassigned variable in assignment for creation of FT      *
+*              Ensure debit account and credit amount are in correct     *
+*              format                                                    *
+*
+* 23/12/98 - GB9801590
+*            Use last 5 digits if the LOCKING record is not MM5n5n
+*
+* 03/20/01 - GB0100805
+*            Replace all MATCHES "3A9N" within any GLOBUS
+*            routine with a call to INT.ACC to test whether it is an
+*            internal account in multibook or non-multibook.
+*
+* 19/09/02 - GLOBUS_EN_10001167
+*            Conversion Of all Error Messages to Error Codes
+*
+* 22/09/03 - EN_10002030
+*            New option "S" is added to order in account will gets
+*            defaulted.
+*
+* 26/01/06 - EN_10002797
+*            Changed EUCC field name to REPAYMENT.AMT
+*
+* 10/03/06 - EN_10002841
+*            EU MM conversion on a non-interest settlement date.
+*
+* 16/03/06 - BG_100010614
+*            Interest Amount fields were not getting updated. (EU MM Conv)
+*
+* 11/07/06 - BG_100011640
+*            Brokerage should not be carried into the new unauth EU contract, as
+*            the entries would already have been raised.
+*
+* 04/01/10 - BG_100026319
+*            MM Contract with alphanumeric id is not accepted in Collateral application
+*
+**************************************************************************
+
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.ACCOUNT
+    $INSERT I_F.CURRENCY
+    $INSERT I_F.EU.CONTRACT.CONVERSION
+    $INSERT I_F.MM.MONEY.MARKET
+    $INSERT I_F.LMM.ACCOUNT.BALANCES
+    $INSERT I_F.LMM.SCHEDULES
+    $INSERT I_F.USER
+    $INSERT I_F.DATES
+
+
+    GOSUB INITIALISE
+    GOSUB CREATE.NEW.CONTRACT
+
+    IF ETEXT THEN
+        CALL EU.CONT.CONV.ERRORS
+    END
+
+    RETURN
+
+
+* create the new contract from the old one
+
+*-------------------
+CREATE.NEW.CONTRACT:
+*-------------------
+
+    IF ETEXT THEN RETURN
+
+    GOSUB ALLOCATE.NEW.ID
+
+    R.NEW(MM.LINK.REFERENCE) = MM.UNAUTH.ID
+
+    GOSUB SETUP.UNAUTH.DEFAULTS
+    GOSUB UPDATE.ACCOUNT.DETAILS
+    GOSUB CHECK.FOR.PRIN.INC
+    IF NOT(ETEXT) THEN
+
+        IF NON.INT.TYPE.CONT THEN
+            GOSUB UPD.UNAUTH.DTLS
+            GOSUB CREATE.INT.ACCR.FT
+        END
+
+        GOSUB UPDATE.MM.FILE
+        GOSUB UPDATE.CONVERSION.RECORD
+    END
+
+    RETURN
+
+
+* get the new amount in the new currency (euro)
+
+*--------------
+CONVERT.AMOUNT:
+*--------------
+
+    BUY.AMT = ''
+    BASE.CCY = ''
+    EXCHANGE.RATE = ''
+    DIFFERENCE = ''
+    LCY.AMT = ''
+    RETURN.CODE = ''
+
+    CALL EXCHRATE(CCY.MKT ,
+    BUY.CCY ,
+    BUY.AMT ,
+    SELL.CCY ,
+    SELL.AMT ,
+    BASE.CCY ,
+    EXCHANGE.RATE ,
+    DIFFERENCE ,
+    LCY.AMT ,
+    RETURN.CODE)
+
+    RETURN
+
+
+* get account details
+
+*--------------------
+READ.ACCOUNT.DETAILS:
+*--------------------
+
+    R.ACCOUNT = ''
+
+    CALL F.READ(FV.ACCOUNT ,
+    ACCOUNT.ID ,
+    R.ACCOUNT ,
+    F.ACCOUNT ,
+    ETEXT)
+
+    IF ETEXT THEN
+        ETEXT := ',( FILE = ':FV.ACCOUNT:',ID = ':ACCOUNT.ID:',APPLICATION = ':THIS.APPLICATION:' )'
+    END
+
+    RETURN
+
+
+* create a FT to pay off original principal
+
+*-------------
+CREATE.NEW.FT:
+*-------------
+
+    FT.SUSPENSE.ACCOUNT = R.OLD(MM.CURRENCY)
+    FT.SUSPENSE.ACCOUNT := R.EU.CONVERSION<EU.CONT.CONV.BAL.SUSP.CAT>:'0001'
+
+    ACCOUNT.DATA = (L.OR.D = 'LOAN')
+    ACCOUNT.DATA<2> = R.OLD(MM.CURRENCY.MARKET)
+    ACCOUNT.DATA<3> = CONVERSION.DATE
+    ACCOUNT.DATA<4> = R.OLD(MM.PRIN.LIQ.ACCT)
+    ACCOUNT.DATA<5> = R.OLD(MM.CURRENCY)
+    ACCOUNT.DATA<6> = OUTSTANDING.AMOUNT
+    ACCOUNT.DATA<7> = FT.SUSPENSE.ACCOUNT
+    ACCOUNT.DATA<8> = R.OLD(MM.PRIN.BEN.BANK.1)
+    ACCOUNT.DATA<9> = R.OLD(MM.BENEF.PRIN.ACCT)
+    ACCOUNT.DATA<10> = R.OLD(MM.CUSTOMER.ID)
+    ACCOUNT.DATA<11> = R.OLD(MM.PRIN.BEN.BANK.2)
+    ACCOUNT.DATA<12> = ID.NEW
+    ACCOUNT.DATA<13,1> = R.EU.CONVERSION<EU.CONT.CONV.AC.TRANSFER.TYPE>
+    ACCOUNT.DATA<13,2> = R.EU.CONVERSION<EU.CONT.CONV.OT.TRANSFER.TYPE>
+
+
+    CALL EU.CREATE.FT(ACCOUNT.DATA, FT.ID)
+
+    RETURN
+
+
+* update MM file with record on hold (IHLD)
+
+*--------------
+UPDATE.MM.FILE:
+*--------------
+
+* write the new record to the unauthorised file with a status of
+* hold (IHLD)
+
+    CALL F.READU(FV.MM.MONEY.MARKET$NAU ,
+    MM.UNAUTH.ID ,
+    DUMMY ,
+    F.MM.MONEY.MARKET$NAU ,
+    ETEXT ,
+    'E')
+
+    DATE.NOW = OCONV(DATE(),'D2/')
+    DATE.NOW = DATE.NOW[7,2]:DATE.NOW[1,2]:DATE.NOW[4,2]
+    TIME.NOW = TIMEDATE()
+    DATE.NOW := TIME.NOW[1,2]:TIME.NOW[4,2]
+
+    R.MM.UNAUTH<MM.RECORD.STATUS> = 'IHLD'
+    R.MM.UNAUTH<MM.INPUTTER> = 'SY_EU.CONTRACT.CONV'
+    R.MM.UNAUTH<MM.DATE.TIME> = DATE.NOW
+    R.MM.UNAUTH<MM.CO.CODE> = ID.COMPANY
+    R.MM.UNAUTH<MM.DEPT.CODE> = R.USER<EB.USE.DEPARTMENT.CODE>
+
+    CALL F.WRITE(FV.MM.MONEY.MARKET$NAU ,
+    MM.UNAUTH.ID ,
+    R.MM.UNAUTH)
+
+    ETEXT = ''
+
+    RETURN
+
+
+* update the conversion record with the converted information
+
+*------------------------
+UPDATE.CONVERSION.RECORD:
+*------------------------
+
+    R.EU.CONVERSION = ''
+
+    CALL F.READU(FV.EU.CONTRACT.CONVERSION ,
+    EU.CONVERSION.ID ,
+    R.EU.CONVERSION ,
+    F.EU.CONTRACT.CONVERSION ,
+    ETEXT ,
+    'E')
+
+    R.EU.CONVERSION<EU.CONT.CONV.NEW.CONTRACT> = MM.UNAUTH.ID
+    R.EU.CONVERSION<EU.CONT.CONV.ACTUAL.CONV.DATE> = TODAY
+    R.EU.CONVERSION<EU.CONT.CONV.ORIGINAL.AMOUNT> = R.OLD(MM.PRINCIPAL)
+    R.EU.CONVERSION<EU.CONT.CONV.CONVERTED.AMT> = R.MM.UNAUTH<MM.PRINCIPAL>
+    R.EU.CONVERSION<EU.CONT.CONV.REPAYMENT.FT> = FT.ID
+    R.EU.CONVERSION<EU.CONT.CONV.REPAYMENT.AMT> = OUTSTANDING.AMOUNT
+
+    IF INT.FT.ID THEN
+        R.EU.CONVERSION<EU.CONT.CONV.INTEREST.FT> = INT.FT.ID
+        R.EU.CONVERSION<EU.CONT.CONV.INTEREST.AMT> = TOT.FT.INT.AMT
+        R.EU.CONVERSION<EU.CONT.CONV.INT.VALUE.DATE> = R.LMM.ACCOUNT.BALANCES<LD27.END.PERIOD.INT>
+    END
+
+
+    CALL F.WRITE(FV.EU.CONTRACT.CONVERSION ,
+    EU.CONVERSION.ID ,
+    R.EU.CONVERSION)
+
+    ETEXT = ''
+
+    RETURN
+
+
+*---------------
+ALLOCATE.NEW.ID:
+*---------------
+
+* get the next id. for the new contract and hold it on the old record
+
+    FULL.FNAME = FV.MM.MONEY.MARKET
+    COMI = ''
+    ALREADY.USED = ''         ;* Set if key generated for existiing deal
+
+    READ LOCK.REC FROM F.LOCKING, FULL.FNAME ELSE
+        LOCK.REC = ''
+    END
+    IF LOCK.REC MATCHES '"MM"5N5X' THEN
+        CALL GET.NEXT.ID('','F')
+    END ELSE
+        COMI = 'MM':R.DATES(EB.DAT.JULIAN.DATE)[3,5]:EU.CONVERSION.ID[5]
+        READV DUM FROM F.MM.MONEY.MARKET, COMI, 0 THEN
+            ALREADY.USED = 1
+        END ELSE
+            READV DUM FROM F.MM.MONEY.MARKET$NAU, COMI, 0 THEN
+                ALREADY.USED = 1
+            END
+        END
+        IF ALREADY.USED THEN
+            COMI = ''
+            CALL GET.NEXT.ID('','F')
+        END
+    END
+
+
+    ID.NEW.SAVE = ID.NEW
+    ID.NEW = COMI
+    CALL EB.FORMAT.ID("MM")
+    MM.UNAUTH.ID = ID.NEW
+    ID.NEW = ID.NEW.SAVE
+
+    RETURN
+
+
+* initialise variables and open files
+
+*----------
+INITIALISE:
+*----------
+
+    THIS.APPLICATION = 'EU.MM.CREATE.UNAUTH.DEAL'
+
+    FV.ACCOUNT = 'F.ACCOUNT'
+    FV.CURRENCY = 'F.CURRENCY'
+    FV.EU.CONTRACT.CONVERSION = 'F.EU.CONTRACT.CONVERSION'
+    FV.MM.MONEY.MARKET = 'F.MM.MONEY.MARKET'
+    FV.MM.MONEY.MARKET$NAU = 'F.MM.MONEY.MARKET$NAU'
+    FV.LMM.SCHEDULES = 'F.LMM.SCHEDULES'
+
+    F.ACCOUNT = ''
+    F.CURRENCY = ''
+    F.EU.CONTRACT.CONVERSION = ''
+    F.MM.MONEY.MARKET = ''
+    F.MM.MONEY.MARKET$NAU = ''
+    F.LMM.SCHEDULES = ''
+
+    CALL OPF(FV.ACCOUNT ,F.ACCOUNT)
+    CALL OPF(FV.CURRENCY ,F.CURRENCY)
+    CALL OPF(FV.EU.CONTRACT.CONVERSION ,F.EU.CONTRACT.CONVERSION)
+    CALL OPF(FV.MM.MONEY.MARKET ,F.MM.MONEY.MARKET)
+    CALL OPF(FV.MM.MONEY.MARKET$NAU ,F.MM.MONEY.MARKET$NAU)
+    CALL OPF(FV.LMM.SCHEDULES ,F.LMM.SCHEDULES)
+
+* read the conversion details for this contract
+
+    R.EU.CONVERSION = ''
+    EU.CONVERSION.ID = ID.OLD
+
+    CALL F.READ(FV.EU.CONTRACT.CONVERSION,
+    EU.CONVERSION.ID ,
+    R.EU.CONVERSION ,
+    F.EU.CONTRACT.CONVERSION ,
+    ETEXT)
+
+    IF ETEXT THEN
+        ETEXT := ',( FILE = ':FV.EU.CONTRACT.CONVERSION:',ID = ':ID.OLD:',APPLICATION = ':THIS.APPLICATION:' )'
+    END ELSE
+        IF R.EU.CONVERSION<EU.CONT.CONV.ERROR.MSG> NE '' THEN
+            ETEXT ='EU.RTN.ERROR.IN.EARLY.MATURITY.PROCESS.MM'
+        END
+    END
+
+* determine if the contract is a loan or deposit
+
+    L.OR.D = ''
+    CALL MM.CONTYPE(R.NEW(MM.CATEGORY), L.OR.D, '', '', '')
+
+    GOSUB GET.BALANCES
+
+    IF R.OLD(MM.MATURITY.DATE) LE 999 THEN
+        CALL.NOTICE = 1
+    END ELSE
+        CALL.NOTICE = 0
+    END
+
+    TOT.FT.INT.AMT = 0
+    INT.FT.ID = ''
+
+    RETURN
+
+
+SETUP.UNAUTH.DEFAULTS:
+* define new record from old one (then clear relevant fields - these
+* will either be defaulted or should be blank)
+
+    R.MM.UNAUTH = ''
+
+    FOR V$CONVERT = MM.CUSTOMER.ID TO MM.CONTRACT.GRP
+        R.MM.UNAUTH<V$CONVERT> = R.OLD(V$CONVERT)
+    NEXT V$CONVERT
+
+    R.MM.UNAUTH<MM.CAPITALISATION> = ''
+    R.MM.UNAUTH<MM.ROLLOVER.MARKER> = ''
+    R.MM.UNAUTH<MM.ROLLOVER.DATE> = ''
+    IF R.MM.UNAUTH<MM.NEW.INTEREST.RATE> THEN
+        R.MM.UNAUTH<MM.INTEREST.RATE> = R.MM.UNAUTH<MM.NEW.INTEREST.RATE>
+    END
+    R.MM.UNAUTH<MM.NEW.INTEREST.RATE> = ''
+    R.MM.UNAUTH<MM.TOT.INTEREST.AMT> = ''
+    R.MM.UNAUTH<MM.NEXT.INT.AMOUNT> = ''
+    R.MM.UNAUTH<MM.NEXT.PRIN.AMOUNT> = ''
+    R.MM.UNAUTH<MM.ACTIVITY.CODE> = ''
+    R.MM.UNAUTH<MM.ADVICE.SENT> = ''
+    R.MM.UNAUTH<MM.STATUS> = ''
+
+* GB9801488 +
+
+    R.MM.UNAUTH<MM.INT.PERIOD.START> = ''
+    R.MM.UNAUTH<MM.INT.PERIOD.END> = ''
+    R.MM.UNAUTH<MM.ORIG.START.DATE> = ''
+    R.MM.UNAUTH<MM.ORIG.MAT.DATE> = ''
+    R.MM.UNAUTH<MM.PREV.MAT.DATE> = ''
+    R.MM.UNAUTH<MM.PRIN.INCREASE> = ''
+    R.MM.UNAUTH<MM.INCR.EFF.DATE> = ''
+
+    IF R.OLD(MM.BROKER.CODE) NE '' THEN
+        GOSUB CLEAR.BROKER.FLDS
+    END
+    IF R.OLD(MM.INT.SCHEDULE) NE "" THEN
+        GOSUB VALIDATE.INT.SCHEDULE
+    END
+
+
+
+    SUSPENSE.ACCOUNT = R.EU.CONVERSION<EU.CONT.CONV.NEW.CCY>
+    SUSPENSE.ACCOUNT := R.EU.CONVERSION<EU.CONT.CONV.BAL.SUSP.CAT>:'0001'
+
+    CONVERSION.DATE = R.EU.CONVERSION<EU.CONT.CONV.CONVERSION.DATE>
+    R.MM.UNAUTH<MM.CURRENCY> = R.EU.CONVERSION<EU.CONT.CONV.NEW.CCY>
+    R.MM.UNAUTH<MM.VALUE.DATE> = CONVERSION.DATE
+    R.MM.UNAUTH<MM.LIMIT.REFERENCE> = R.EU.CONVERSION<EU.CONT.CONV.OLD.LIMIT.REF>
+    R.MM.UNAUTH<MM.DEAL.DATE> = TODAY
+    R.MM.UNAUTH<MM.INT.CCY> = R.MM.UNAUTH<MM.CURRENCY>
+    R.MM.UNAUTH<MM.INT.CCY.MKT> = R.MM.UNAUTH<MM.CURRENCY.MARKET>
+
+* GB9800757 +
+
+* cycle the interest due date only if the conversion is on a interest due date.
+
+    IF R.MM.UNAUTH<MM.INT.DUE.DATE> NE '' AND NOT(NON.INT.TYPE.CONT) THEN
+        COMI.SAVE = COMI
+        COMI = R.MM.UNAUTH<MM.INT.DUE.DATE>
+        CALL CFQ
+        R.MM.UNAUTH<MM.INT.DUE.DATE> = COMI
+    END
+
+* GB9800757 -
+
+*  convert contract amount to euro amount
+
+    CCY.MKT = R.OLD(MM.CURRENCY.MARKET)
+    BUY.CCY = R.MM.UNAUTH<MM.CURRENCY>
+    SELL.CCY = R.OLD(MM.CURRENCY)
+    SELL.AMT = R.OLD(MM.NEXT.PRIN.AMOUNT)
+    IF SELL.AMT = '' THEN
+        SELL.AMT = R.OLD(MM.PRINCIPAL)
+    END
+
+    GOSUB CONVERT.AMOUNT
+    R.MM.UNAUTH<MM.PRINCIPAL> = BUY.AMT
+
+
+
+    RETURN
+
+UPDATE.ACCOUNT.DETAILS:
+
+*****************************************************************************
+*                                                                           *
+* check accounts :-                                                         *
+*                                                                           *
+* (a) if nostro, replace account with EUR nostro                            *
+* (b) if internal account replace with internal account of same category    *
+* (c) if if original account is AUTO.PAY.ACCT, replace with AUTO.PAY.ACCT   *
+* (d) default using standard rules                                          *
+*                                                                           *
+* additionally, INT.LIQ.ACCT must be set to suspense if capitalisation      *
+* is set to YES                                                             *
+*                                                                           *
+*****************************************************************************
+
+    PRIN.LIQ.ACCT.NOSTRO = 0
+
+    ACCOUNTS = MM.CHRG.LIQ.ACCT:FM:MM.INT.LIQ.ACCT:FM:MM.PRIN.LIQ.ACCT
+
+    NO.OF.ACCOUNTS = DCOUNT(ACCOUNTS,FM)
+
+    FOR V$CONVERT = 1 TO NO.OF.ACCOUNTS
+        ACCOUNT.TYPE = ''
+        ACCOUNT.ID = R.OLD(ACCOUNTS<V$CONVERT>)
+
+        IF ACCOUNT.ID THEN
+            GOSUB READ.ACCOUNT.DETAILS
+            IF ETEXT THEN
+                RETURN
+            END
+
+* determine if account is internal
+* GB0100805 /S
+            YINT.ACC = ""
+            CALL INT.ACC(ACCOUNT.ID,YINT.ACC)
+            IF YINT.ACC THEN
+                ACCOUNT.TYPE = 'INTERNAL'
+            END
+* GB0100805
+            BEGIN CASE
+
+* auto pay account
+
+            CASE R.ACCOUNT<AC.AUTO.PAY.ACCT>
+                R.MM.UNAUTH<ACCOUNTS<V$CONVERT>> = R.ACCOUNT<AC.AUTO.PAY.ACCT>
+
+* nostro account
+
+            CASE R.ACCOUNT<AC.LIMIT.REF> = 'NOSTRO'
+                IN.CCY = R.MM.UNAUTH<MM.CURRENCY>
+                IN.APP = 'MM'
+                IN.ACCT = ACCOUNT.ID
+                IN.TXN = ''
+                OUT.CCY = ''
+                OUT.COMP = ''
+                OUT.ACCT = ''
+                OUT.REGION = ''
+                OUT.TXN = ''
+                RETURN.CODE = ''
+                ABBREV = ''
+
+                CALL GET.NOSTRO(IN.CCY , IN.APP , IN.ACCT , IN.TXN,
+                OUT.CCY, OUT.COMP, OUT.ACCT, OUT.REGION, OUT.TXN,
+                RETURN.CODE, ABBREV)
+
+                ETEXT = ''    ;* May be set
+                IF RETURN.CODE = '-1' OR RETURN.CODE = '-2' ELSE
+                    R.MM.UNAUTH<ACCOUNTS<V$CONVERT>> = OUT.ACCT
+                END
+
+* internal account
+
+            CASE ACCOUNT.TYPE = 'INTERNAL'
+                INTERNAL.SUSPENSE = R.EU.CONVERSION<EU.CONT.CONV.NEW.CCY>
+                INTERNAL.SUSPENSE := R.OLD(MM.CATEGORY):'0001'
+
+                R.MM.UNAUTH<ACCOUNTS<V$CONVERT>> = INTERNAL.SUSPENSE
+
+* none of the above, get settlement defaults
+
+            CASE 1
+                YCUST = R.MM.UNAUTH<MM.CUSTOMER.ID>
+                YCCY = R.MM.UNAUTH<MM.CURRENCY>
+                YCCY.MKT = R.MM.UNAUTH<MM.CURRENCY.MARKET>
+                YAPPLN = 'MM'
+                YORDER = 'SPVCN'        ;* EN_10002030
+                YACCT = ''
+                YCB.CUST = ''
+                YCB.ACCT = ''
+                YIB.CUST = ''
+
+                CALL GET.SETTLEMENT.DEFAULTS(YCUST , YCCY , YCCY.MKT,
+                YAPPLN, '' , YORDER ,
+                YACCT , YCB.CUST, YCB.ACCT, YIB.CUST)
+
+                R.MM.UNAUTH<ACCOUNTS<V$CONVERT>> = YACCT
+            END CASE
+
+            IF R.MM.UNAUTH<ACCOUNTS<V$CONVERT>> = '' THEN
+                R.MM.UNAUTH<ACCOUNTS<V$CONVERT>> = SUSPENSE.ACCOUNT
+            END
+
+        END
+    NEXT V$CONVERT
+
+    R.MM.UNAUTH<MM.DRAWDOWN.ACCOUNT> = SUSPENSE.ACCOUNT
+
+* determine if a principal increase/decrease is due on the conversion date
+
+    RETURN
+
+CHECK.FOR.PRIN.INC:
+
+    OUTSTANDING.AMOUNT = ''
+    FT.ID = ''
+    IF R.OLD(MM.INCR.EFF.DATE) = CONVERSION.DATE THEN
+        OUTSTANDING.AMOUNT = R.OLD(MM.PRIN.INCREASE)
+
+        IF OUTSTANDING.AMOUNT GT 0 THEN
+            IF L.OR.D = 'LOAN' THEN
+                L.OR.D = 'DEPOSIT'
+            END ELSE
+                L.OR.D = 'LOAN'
+            END
+        END
+        GOSUB CREATE.NEW.FT
+    END
+    RETURN
+
+*** <Get the LMM.ACCOUNT.BALANCE as on Disk. UnChanged Record>
+GET.BALANCES:
+
+    NON.INT.TYPE.CONT = 0
+    IF R.EU.CONVERSION<EU.CONT.CONV.NON.INT.CONV>[1,1] EQ 'Y' THEN
+        REC.ID = ID.OLD:"00"
+        R.LMM.ACCOUNT.BALANCES = ''
+        CALL MM.GET.RELATED.FILE ("BALANCE_OLD",REC.ID,R.LMM.ACCOUNT.BALANCES, YERR)
+        IF YERR THEN
+            ETEXT = YERR : ",APPLICATION = ":THIS.APPLICATION:")"
+        END
+
+        NON.INT.TYPE.CONT = ( R.EU.CONVERSION<EU.CONT.CONV.CONVERSION.DATE> # R.LMM.ACCOUNT.BALANCES<LD27.END.PERIOD.INT> AND R.EU.CONVERSION<EU.CONT.CONV.NON.INT.CONV>[1,1] EQ 'Y')
+    END
+
+    RETURN
+
+UPD.UNAUTH.DTLS:
+* Only when conversion is done on a non-interest settlement date.
+
+
+    IF L.OR.D EQ 'LOAN' THEN
+        TOT.FT.INT.AMT  = ABS(R.LMM.ACCOUNT.BALANCES<LD27.OUTS.ACCRUED.INT>)
+    END ELSE
+* Deposit contract
+        TOT.FT.INT.AMT  = ABS(R.LMM.ACCOUNT.BALANCES<LD27.OUTS.CUR.ACC.I.PAY>)
+    END
+
+    IF R.OLD(MM.ROLLOVER.DATE) NE "" THEN
+        R.MM.UNAUTH<MM.MATURITY.DATE> = R.OLD(MM.ROLLOVER.DATE)
+    END
+
+    IF CALL.NOTICE = 1 AND R.OLD(MM.CAPITALISATION) = 'Y' THEN
+        R.MM.UNAUTH<MM.CAPITALISATION> = 'Y'
+    END
+    R.MM.UNAUTH<MM.INTEREST.RATE> = R.OLD(MM.INTEREST.RATE)
+
+
+    RETURN
+
+CREATE.INT.ACCR.FT:
+
+    INT.FT.ID = ''
+    ACCOUNT.DATA = (L.OR.D = 'LOAN')
+    ACCOUNT.DATA<2> = R.OLD(MM.CURRENCY.MARKET)
+    ACCOUNT.DATA<3> = R.LMM.ACCOUNT.BALANCES<LD27.END.PERIOD.INT>
+    ACCOUNT.DATA<4> = R.OLD(MM.INT.LIQ.ACCT)
+    ACCOUNT.DATA<5> = R.OLD(MM.CURRENCY)
+    ACCOUNT.DATA<6> = TOT.FT.INT.AMT
+
+    ACCOUNT.DATA<7> = R.OLD(MM.CURRENCY):R.EU.CONVERSION<EU.CONT.CONV.INT.SUSP.CAT>:"0001"
+
+    ACCOUNT.DATA<8> = R.OLD(MM.INT.BEN.BANK.1)
+    ACCOUNT.DATA<9> = R.OLD(MM.BEN.INT.ACCT)
+    ACCOUNT.DATA<10> = R.OLD(MM.CUSTOMER.ID)
+    ACCOUNT.DATA<11> = R.OLD(MM.INT.BEN.BANK.2)
+    ACCOUNT.DATA<12> = ID.NEW
+    ACCOUNT.DATA<13,1> = R.EU.CONVERSION<EU.CONT.CONV.INT.TRANSFER.TYPE>
+    ACCOUNT.DATA<13,2> = R.EU.CONVERSION<EU.CONT.CONV.INT.TRANSFER.TYPE>
+
+    IF ACCOUNT.DATA<6> # 0 THEN
+        CALL EU.CREATE.FT(ACCOUNT.DATA,INT.FT.ID)
+    END
+
+    RETURN
+
+*<Decide on what value, the field INT.SCHEDULE should contain.>
+VALIDATE.INT.SCHEDULE:
+
+    BEGIN CASE
+    CASE R.OLD(MM.INT.SCHEDULE)[1,8] GT CONVERSION.DATE
+        R.MM.UNAUTH<MM.INT.SCHEDULE> = R.OLD(MM.INT.SCHEDULE)
+    CASE R.OLD(MM.INT.SCHEDULE)[1,8] LE CONVERSION.DATE
+        COMI.SAVE = COMI
+        COMI = R.OLD(MM.INT.SCHEDULE)
+        CALL CFQ
+        R.MM.UNAUTH<MM.INT.SCHEDULE> = COMI
+        COMI = COMI.SAVE
+        R.MM.UNAUTH<MM.NEXT.INT.SCH.AMT> = ''
+    END CASE
+
+    RETURN
+
+CLEAR.BROKER.FLDS:
+* Clear brokerage fields here on EU contract conversion.
+* This avoids the necessity to raise another brokerage entry on contract conversion.
+
+    R.MM.UNAUTH<MM.BROKER.CODE> = ''
+    R.MM.UNAUTH<MM.BROKERAGE> = ''
+    R.MM.UNAUTH<MM.BROKER.CCY> = ''
+    R.MM.UNAUTH<MM.BROKER.AMOUNT> = ''
+
+    RETURN
+
+END
+

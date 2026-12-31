@@ -1,0 +1,492 @@
+*-----------------------------------------------------------------------------
+* <Rating>-180</Rating>
+*-----------------------------------------------------------------------------
+* Version 46 25/10/00  GLOBUS Release No. G14.0.01 14/08/03
+*
+*************************************************************************
+*
+    SUBROUTINE EOD.CRF.AL.UPDATE(ID.LIST)
+*
+*************************************************************************
+* EOD routine which posts todays crf entries to the CRF.
+* each entry is consolidated at batch session level (last part of crf key)
+* It may make sense to further consolidate by sort selecting and combining
+* data at CRF key level
+* This may require the maturity split data to be merged
+*
+*************************************************************************
+*
+* 29/10/04 - EN_10002375
+*            New Routine
+*
+* 15/02/05 - EN_10002428
+*            Include the update of RE.CONSOL.SPEC.ENT.KEY
+*
+* 03/08/05 - EN_10002587
+*            Pass VALUE.DATE to RE.CONSOL.UPDATE
+* 20/02/06 - BG_100010345
+*            Pass SCHD.AMOUNT to RE.CONSOL.UPDATE, this is required for
+*            'sch' transactions.
+* 16/03/06 - EN_10002773
+*            Get the value of CONSOL.KEY and OPEN.ASSET.TYPE from EB.CONTRACT.BALANCES
+*            file instead of ACCOUNT.
+* 24/05/06 - BG_100011274
+*            Set a flag in to indicate to RE.CONSOL.UPDATE not to raise any self-balancing entries.
+*            Any entry processed here would already have the 'BL' entry, so RE.CONSOL.UPDATE
+*            does not need to call itself again to update the CAL with the self-balancing movements.
+*
+* 07/09/06 - CI_10043904
+*            Corrected error in CAL record after LD maturity.
+*
+* 04/10/06 - EN_10003056 / BG_100012059
+*            Replaced TODAY with PERIOD.END to update CAL with all the movements upto
+*            PERIOD.END date.
+*
+* 26/10/06 - BG_100012311
+*            Changes done not to raise self-balancing again as it got raised
+*            already in EB.PROCESS.SUSPENSE for online crf applications.
+* 07/11/06 - CI_10045297
+*            Deadly embrace error, Lock CRF even if there is no update.
+** 19/12/06 - EN_10003112
+*            PL.CLOSE.OUT Improvement. The CRF related files should be updated
+*            for closing as follows:
+*            The CPL will have the same processing date as in the PL.CLOSE.PARAMETER
+* 23/04/07 - CI_100013447
+*            Change of field name
+*
+* 02/05/07 - EN_10003317
+*            MG to update EB.CONTRACT.BALANCES
+*
+* 29/05/07 - EN_10003338/ SAR-2007-03-09-0001
+*            AL to update EB.CONTRACT.BALANCES instead of updating
+*            RE.POSITION.BALANCE.
+*
+* 31/05/07 - EN_10003355
+*            MD to update EB.CONTRACT.BALANCES
+*
+* 27/06/07 - EN_10003421
+*            SL to update common file EB.CONTRACT.BALANCES instead of updating
+*            the CRF balance file RE.CONTRACT.BALANCES.
+*
+* 09/10/07 - BG_100015371
+*            Get the applications that are moved to ECB from RE.APPLICATIONS, instead
+*            of adding the module to the common variable C$CRF.ONLINE.APPL in different routines.
+*
+* 03/10/2010 - ENHANCEMENT 63768 / TASK 74863
+*                 Change the structure of CONSOL.UPDATE.WORK to reduce I/O
+*
+* 14/01/2011 - ENHANCEMENT 122428 / TASK 129967
+*               R11 GA- Integrity routines
+*              Changes done to read the RE.SPEC.ENT.KEY work with correct id.
+*
+* 30/05/2011 - DEFECT 210866 / TASK 210979
+*              Skip the CAL updation when ECB has the OPEN.ASSET.TYPE as NILOPEN.
+*
+*************************************************************************
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_BATCH.FILES
+    $INSERT I_EOD.CRF.AL.UPDATE.COMMON
+    $INSERT I_F.CONSOL.UPDATE.WORK
+    $INSERT I_RE.PARAMS.CON
+    $INSERT I_F.RE.CONTRACT.BALANCES
+    $INSERT I_F.RE.CONSOL.SPEC.ENTRY
+    $INSERT I_F.ACCOUNT.PARAMETER
+    $INSERT I_F.ACCOUNT
+    $INSERT I_F.EB.CONTRACT.BALANCES
+    $INSERT I_F.DATES
+    $INSERT I_F.PL.CLOSE.PARAMETER
+*************************************************************************
+
+
+    GOSUB INITIALISE
+    LOOP
+        REMOVE PART.ID FROM REST.OF.KEY SETTING YD
+    WHILE PART.ID:YD
+        PROCESSING.DATE = PART.ID["*",3,1]
+        PROCESSING.DATE = PROCESSING.DATE[1,8]    ;* EN_10003112
+
+        IF PROCESSING.DATE LE R.DATES(EB.DAT.PERIOD.END) THEN
+            ID = CONSOL.KEY:"*":PART.ID
+            ASSET.TYPE = PART.ID["*",1,1]
+            ASSET.TYPE.SAVE = ASSET.TYPE
+            MAT.YRMTH = PART.ID["*",2,1]
+            TERMNO = PART.ID["*",4,1]
+            GOSUB READ.CONSOL.UPDATE.WORK
+            IF ASSET.TYPE[1,7] = "NILOPEN" THEN   ;* Take key and possbily type from underlying balances
+                ASSET.TYPE.SAVE = ASSET.TYPE
+                GOSUB MODIFY.KEY.AND.TYPE
+                IF ASSET.TYPE EQ 'NILOPEN' THEN
+                    * Skip the updation of Position account CAL in the first run of this job in the batch record.
+                    * For position account, Static change will not happen in the first RE.STATIC.CHANGE job
+                    * still may have NILOPEN in OPEN.ASSET.TYPE in ECB
+                    CONTINUE
+                END
+            END
+            RELEASE.CRF = 0
+            IF R.CONSOL.WORK # '' THEN
+                GOSUB POST.TO.CRB
+            END ELSE
+                * Lock CRF to avoid deadly embrace problem.
+                RELEASE.CRF = 1
+                GOSUB READ.CRF.REC
+                GOSUB UPDATE.XREF.ENT.KEY         ;* EN_10002428
+            END
+            GOSUB DELETE.CONSOL.UPDATE.WORK
+        END
+    REPEAT
+*
+    RETURN
+*
+*-------------------------------------------------------------------------
+INITIALISE:
+*==========
+
+    CONSOL.KEY = ID.LIST["|",1,1]
+    CONSOL.KEY.SAVE = CONSOL.KEY        ;* May be modified for new contracts
+    REST.OF.KEY = ID.LIST["|",2,99]     ;* Contains additional elements to key
+    CONVERT "!" TO FM IN REST.OF.KEY
+    PL.CLOSE.RUN = R.PLC.PARAM<PL.PAR.CLOSE.OUT.RUN>        ;* EN_10003112
+    RETURN
+*
+*-----------------------------------------------------------------------------
+READ.CONSOL.UPDATE.WORK:
+*=======================
+*
+    R.CONSOL.WORK = ''
+    CALL F.READ("F.CONSOL.UPDATE.WORK", ID, R.CONSOL.WORK, F.CONSOL.UPDATE.WORK, '')
+*
+    RETURN
+*------------------------------------------------------------------------
+POST.TO.CRB:
+*===========
+*
+    OLD.BALANCE.EXISTS = ''
+    OLD.BALANCE.EXISTS = R.CONSOL.WORK<RE.CUW.DEBIT.MVMT>:R.CONSOL.WORK<RE.CUW.CREDIT.MVMT>:R.CONSOL.WORK<RE.CUW.DEBIT.LCY.MVMT>:R.CONSOL.WORK<RE.CUW.CREDIT.LCY.MVMT>:R.CONSOL.WORK<RE.CUW.SCHD.AMOUNT>
+    IF OLD.BALANCE.EXISTS THEN
+        * Old format CAL updation , exists only on upgrade from below R10,
+        * conversion is not written
+        GOSUB OLD.CAL.BALANCE.EXISTS
+    END
+
+    IF R.CONSOL.WORK<RE.CUW.ASSET.TYPE> THEN
+        GOSUB ASSET.WISE.CAL.UPDATION   ;*Asset wise CAL updation , exists from R11 release
+    END
+*
+    RETURN
+*
+*--------------------------------------------------------------------------
+DELETE.CONSOL.UPDATE.WORK:
+*=========================
+*
+    CALL F.DELETE("F.CONSOL.UPDATE.WORK", ID)
+    IF RELEASE.CRF THEN
+        CALL F.RELEASE(FN.CONSOLIDATE.ASST.LIAB,CONSOL.KEY,F.CONSOLIDATE.ASST.LIAB)
+    END
+
+    RETURN
+*
+*-------------------------------------------------------------------------
+UPDATE.XREF.ENT.KEY:
+*===================
+    FN.RE.CONSOL.ENT.KEY = ''
+    F.RE.CONSOL.ENT.KEY = ''
+    FN.RE.CONSOL.ENT.KEY.WORK = ''
+    F.RE.CONSOL.ENT.KEY.WORK = ''
+
+* First do RE.CONSOL.SPEC.ENT.KEY
+
+    FN.RE.CONSOL.ENT.KEY = FN.RE.CONSOL.SPEC.ENT.KEY
+    F.RE.CONSOL.ENT.KEY = F.RE.CONSOL.SPEC.ENT.KEY
+    FN.RE.CONSOL.ENT.KEY.WORK = FN.RE.SPEC.ENT.KEY.WORK
+    F.RE.CONSOL.ENT.KEY.WORK = F.RE.SPEC.ENT.KEY.WORK
+
+    GOSUB UPDATE.ENT.KEY
+
+* Now do RE.CONSOL.STMT.ENT.KEY
+
+    FN.RE.CONSOL.ENT.KEY = FN.RE.CONSOL.STMT.ENT.KEY
+    F.RE.CONSOL.ENT.KEY = F.RE.CONSOL.STMT.ENT.KEY
+    FN.RE.CONSOL.ENT.KEY.WORK = FN.RE.STMT.ENT.KEY.WORK
+    F.RE.CONSOL.ENT.KEY.WORK = F.RE.STMT.ENT.KEY.WORK
+
+    GOSUB UPDATE.ENT.KEY
+
+    RETURN
+
+*-------------*
+UPDATE.ENT.KEY:
+*-------------*
+
+** Reading the record from the RE....ENT.KEY.WORK using the key from
+** CONSOL.UPDATE.WORK
+** Update the RE.CONSOL....ENT.KEY file with the work records updated by transactions
+** First construct the main record
+*
+* EN_10003112 S
+
+    IF ASSET.TYPE.SAVE[1,7] EQ 'NILOPEN' ELSE
+        * Leave Asset type is NILOPEN
+        ASSET.TYPE.SAVE = ASSET.TYPE
+    END
+
+    YID.DATE = ""
+    ENT.DATE = ""
+    IF PL.CLOSE.RUN EQ 'Y' THEN
+        YID.DATE = R.PLC.PARAM<PL.PAR.PROCESSING.DATE>
+        ENT.DATE = R.PLC.PARAM<PL.PAR.PROCESSING.DATE>
+    END ELSE
+        YID.DATE= PROCESSING.DATE
+        ENT.DATE = TODAY
+    END
+* EN_10003112 E
+    WORK.ID = CONSOL.KEY.SAVE:'*':ASSET.TYPE.SAVE:'*':YID.DATE:'*':TERMNO
+    WORK.ID.MAIN = CONSOL.KEY.SAVE:'*':ASSET.TYPE.SAVE:'*':YID.DATE:'*':TERMNO
+    GOSUB READ.WORK.REC
+    CONS.WRK.SEQ.NO = R.RE.CONSOL.ENT.KEY.WORK<1>
+    IF R.RE.CONSOL.ENT.KEY.WORK THEN    ;* may not be populated
+        YID.CONSOL = CONSOL.KEY:".":ASSET.TYPE:".":ENT.DATE
+        YID.CONSOL.MAIN = YID.CONSOL
+        GOSUB READ.CONS.REC
+        *
+        ** If there is no record we simply add the work records to the main
+        ** record in the same sequence
+        *
+        NEXT.SEQUENCE.NO = R.RE.CONSOL.ENT.KEY<1> + 0       ;* Next number to add to
+        *
+        IF R.RE.CONSOL.ENT.KEY = '' THEN
+            R.RE.CONSOL.ENT.KEY = R.RE.CONSOL.ENT.KEY.WORK  ;* Replace with the work record first time
+            GOSUB WRITE.CONS.REC
+        END ELSE    ;* Add additional splits to the main record
+            R.RE.CONSOL.ENT.KEY<1> += CONS.WRK.SEQ.NO + 1   ;* One extra for the main work record
+            GOSUB WRITE.CONS.REC
+            *
+            NEXT.SEQUENCE.NO += 1
+            YID.CONSOL = YID.CONSOL.MAIN:".":NEXT.SEQUENCE.NO
+            GOSUB READ.CONS.REC
+            DEL R.RE.CONSOL.ENT.KEY.WORK<1>
+            R.RE.CONSOL.ENT.KEY = R.RE.CONSOL.ENT.KEY.WORK
+            GOSUB WRITE.CONS.REC
+        END
+    END
+    GOSUB DELETE.WORK.REC
+*
+** Then the split records
+*
+    FOR SPLIT.NO = 1 TO CONS.WRK.SEQ.NO ;* For number of splits in the work record
+        WORK.ID = WORK.ID.MAIN:".":SPLIT.NO
+        GOSUB READ.WORK.REC
+        NEXT.SEQUENCE.NO += 1 ;* Next Number
+        YID.CONSOL = YID.CONSOL.MAIN:".":NEXT.SEQUENCE.NO
+        GOSUB READ.CONS.REC
+        R.RE.CONSOL.ENT.KEY  = R.RE.CONSOL.ENT.KEY.WORK
+        GOSUB WRITE.CONS.REC
+        GOSUB DELETE.WORK.REC
+    NEXT SPLIT.NO
+
+    RETURN
+*
+*-------------------------------------------------------------------------------------------
+*
+READ.CONS.REC:
+*=============
+*
+    R.RE.CONSOL.ENT.KEY = ''
+    CALL F.READU(FN.RE.CONSOL.ENT.KEY, YID.CONSOL, R.RE.CONSOL.ENT.KEY, F.RE.CONSOL.ENT.KEY, "", "")
+
+    RETURN
+*
+*------------------------------------------------------------------------
+WRITE.CONS.REC:
+*==============
+*
+    CALL F.WRITE(FN.RE.CONSOL.ENT.KEY, YID.CONSOL, R.RE.CONSOL.ENT.KEY)
+*
+    RETURN
+*
+*-----------------------------------------------------------------------
+READ.WORK.REC:
+*=============
+** No need to lock as key is for the user
+*
+    R.RE.CONSOL.ENT.KEY.WORK = ''
+    CALL F.READU(FN.RE.CONSOL.ENT.KEY.WORK, WORK.ID, R.RE.CONSOL.ENT.KEY.WORK, F.RE.CONSOL.ENT.KEY.WORK, "", "")
+*
+    RETURN
+*
+*-----------------------------------------------------------------------
+DELETE.WORK.REC:
+*==============
+*
+    IF R.RE.CONSOL.ENT.KEY.WORK THEN
+        CALL F.DELETE(FN.RE.CONSOL.ENT.KEY.WORK, WORK.ID)
+    END ELSE
+        CALL F.RELEASE(FN.RE.CONSOL.ENT.KEY.WORK, WORK.ID, F.RE.CONSOL.ENT.KEY.WORK)
+    END
+*
+    RETURN
+*
+*-----------------------------------------------------------------------
+MODIFY.KEY.AND.TYPE:
+*===================
+** For these types of contract we'll have no consol key but the key to
+** to RE.CONTRACT.BALANCES with a prefix of NEW. There may be a valid
+** type or a TYPE of NILOPEN.
+** The key will be taken from the RE.CONTRACT.BALANCES record and if TYPE
+** is NILOPEN we will pick up the CURR.ASSET.TYPE
+*
+    CONTRACT.BAL.ID = ASSET.TYPE["-",2,1]
+    R.EB.CONTRACT.BALANCES = ''
+    CALL F.READ(FN.EB.CONTRACT.BALANCES,CONTRACT.BAL.ID,R.EB.CONTRACT.BALANCES,F.EB.CONTRACT.BALANCES,'')
+    IF R.EB.CONTRACT.BALANCES THEN      ;* If not there we can't do anything
+        IF ASSET.TYPE[1,7] = 'NILOPEN' THEN
+            ASSET.TYPE = R.EB.CONTRACT.BALANCES<ECB.OPEN.ASSET.TYPE>  ;* EN_10002773
+        END
+    END ELSE
+        GOSUB GET.OPEN.TYPE.OF.MASTER
+    END
+*
+    RETURN
+*
+*-----------------------------------------------------------------------
+GET.OPEN.TYPE.OF.MASTER:
+*======================
+*
+*   To proceed below, it is assumed upgrade has happened and sub accounts have been closed with NILOPEN types
+*   Read history record and get the master record ID and then get the master accounts Open Type.
+*
+    READ.FAILED = ''
+    R.ACCOUNT.HIS = ''
+    HIS.ID = CONTRACT.BAL.ID
+    CALL EB.READ.HISTORY.REC(F.ACCOUNT$HIS,HIS.ID,R.ACCOUNT.HIS,READ.FAILED)
+    IF R.ACCOUNT.HIS AND R.ACCOUNT.HIS<AC.CLOSED.ONLINE> = 'HVT.CLOSE' THEN
+        MASTER.ID = R.ACCOUNT.HIS<AC.MASTER.ACCOUNT>
+        CONTRACT.BAL.ID = MASTER.ID
+        R.EB.CONTRACT.BALANCES = ''
+        CALL F.READ(FN.EB.CONTRACT.BALANCES,CONTRACT.BAL.ID,R.EB.CONTRACT.BALANCES,F.EB.CONTRACT.BALANCES,'')
+        IF R.EB.CONTRACT.BALANCES THEN      ;* If not there we can't do anything
+            ASSET.TYPE = R.EB.CONTRACT.BALANCES<ECB.OPEN.ASSET.TYPE>  ;* EN_10002773
+        END
+    END
+*
+    RETURN
+*
+*-------------------------------------------------------------------------------------------
+*
+READ.CRF.REC:
+*============
+*
+    R.CONSOLIDATE.ASST.LIAB = ""
+    YERR = ''
+    RETRY = ""      ;* prompt the user after a lock
+    CALL F.READU(FN.CONSOLIDATE.ASST.LIAB, CONSOL.KEY,R.CONSOLIDATE.ASST.LIAB,F.CONSOLIDATE.ASST.LIAB,YERR,RETRY)
+
+    RETURN
+
+*--------------------------------------------------------------------------
+
+*-----------------------------------------------------------------------------
+
+*** <region name= OLD.CAL.BALANCE.EXISTS>
+OLD.CAL.BALANCE.EXISTS:
+*** <desc>Old format CAL updation </desc>
+    PARAMS = CONSOL.KEY
+    PARAMS<RE.PC.CURRENCY> = R.CONSOL.WORK<RE.CUW.CURRENCY>
+    PARAMS<RE.PC.TYPE.MKT> = ASSET.TYPE
+*
+    MAT.CNT = DCOUNT(R.CONSOL.WORK<RE.CUW.MAT.DATE>,VM)
+    IF NOT(MAT.CNT) THEN
+        MAT.CNT = 1
+    END
+
+    FOR IDX = 1 TO MAT.CNT
+        IF R.CONSOL.WORK<RE.CUW.MAT.DATE,IDX> THEN
+            PARAMS<RE.PC.MATURITY.DATE,-1> = R.CONSOL.WORK<RE.CUW.MAT.DATE,IDX>['-',1,1]
+            PARAMS<RE.PC.SCHEDULE.AMT,-1> = R.CONSOL.WORK<RE.CUW.SCHD.AMOUNT,IDX>
+            PARAMS<RE.PC.VALUE.DATE,-1> = R.CONSOL.WORK<RE.CUW.MAT.DATE,IDX>['-',2,1]
+        END
+        PARAMS<RE.PC.AMOUNT.DR> += R.CONSOL.WORK<RE.CUW.DEBIT.MVMT,IDX>
+        PARAMS<RE.PC.AMOUNT.CR> += R.CONSOL.WORK<RE.CUW.CREDIT.MVMT,IDX>
+        PARAMS<RE.PC.LOC.AMOUNT.DR> += R.CONSOL.WORK<RE.CUW.DEBIT.LCY.MVMT,IDX>
+        PARAMS<RE.PC.LOC.AMOUNT.CR> += R.CONSOL.WORK<RE.CUW.CREDIT.LCY.MVMT,IDX>
+    NEXT IDX
+*
+    FOR IDX = RE.PC.AMOUNT.DR TO RE.PC.LOC.AMOUNT.CR
+        IF PARAMS<IDX> = 0 THEN
+            PARAMS<IDX> = ''
+        END
+    NEXT IDX
+
+    PARAMS<3,2> = "NOREVAL"
+
+*--   Changes done not to raise self bal for online crf applications here.
+    CALL RE.APPLICATIONS('C$CRF.ONLINE.APPL',CRF.ONLINE.APPL)
+
+    IF CONSOL.KEY[1,2] MATCHES CRF.ONLINE.APPL  THEN
+        PARAMS<3,3> = "NOSELFBAL"
+    END
+
+    CALL RE.CONSOL.UPDATE(PARAMS,"ASSET&LIAB","")
+    GOSUB UPDATE.XREF.ENT.KEY ;* EN_10002428
+    RETURN
+*** </region>
+
+
+*-----------------------------------------------------------------------------
+
+*** <region name= ASSET.WISE.CAL.UPDATION>
+ASSET.WISE.CAL.UPDATION:
+*** <desc>Asset wise CAL updation </desc>
+    ASST.POS = 0
+    LOOP
+        ASST.POS +=1
+    WHILE R.CONSOL.WORK<RE.CUW.ASSET.TYPE,ASST.POS>
+        PARAMS = CONSOL.KEY
+        PARAMS<RE.PC.CURRENCY> = R.CONSOL.WORK<RE.CUW.CURRENCY>
+
+        IF R.CONSOL.WORK<RE.CUW.ASSET.TYPE,ASST.POS>[1,7] NE 'NILOPEN' THEN
+            ASSET.TYPE = R.CONSOL.WORK<RE.CUW.ASSET.TYPE,ASST.POS>
+        END
+        PARAMS<RE.PC.TYPE.MKT> = ASSET.TYPE
+
+        *
+        MAT.POS = 1
+        LOOP
+            IF R.CONSOL.WORK<RE.CUW.ASST.MAT.DATE,ASST.POS,MAT.POS> THEN
+                PARAMS<RE.PC.MATURITY.DATE,-1> = R.CONSOL.WORK<RE.CUW.ASST.MAT.DATE,ASST.POS,MAT.POS>['-',1,1]
+                PARAMS<RE.PC.SCHEDULE.AMT,-1> = R.CONSOL.WORK<RE.CUW.ASST.SCHD.AMOUNT,ASST.POS,MAT.POS>
+                PARAMS<RE.PC.VALUE.DATE,-1> = R.CONSOL.WORK<RE.CUW.ASST.MAT.DATE,ASST.POS,MAT.POS>['-',2,1]
+            END
+            PARAMS<RE.PC.AMOUNT.DR> += R.CONSOL.WORK<RE.CUW.ASST.DEBIT.MVMT,ASST.POS,MAT.POS>
+            PARAMS<RE.PC.AMOUNT.CR> += R.CONSOL.WORK<RE.CUW.ASST.CREDIT.MVMT,ASST.POS,MAT.POS>
+            PARAMS<RE.PC.LOC.AMOUNT.DR> += R.CONSOL.WORK<RE.CUW.ASST.DEBIT.LCY.MVMT,ASST.POS,MAT.POS>
+            PARAMS<RE.PC.LOC.AMOUNT.CR> += R.CONSOL.WORK<RE.CUW.ASST.CREDIT.LCY.MVMT,ASST.POS,MAT.POS>
+            MAT.POS += 1
+        WHILE R.CONSOL.WORK<RE.CUW.ASST.MAT.DATE,ASST.POS,MAT.POS>
+
+        REPEAT
+        *
+        FOR IDX = RE.PC.AMOUNT.DR TO RE.PC.LOC.AMOUNT.CR
+            IF PARAMS<IDX> = 0 THEN
+                PARAMS<IDX> = ''
+            END
+        NEXT IDX
+
+        PARAMS<3,2> = "NOREVAL"
+
+        *--   Changes done not to raise self bal for online crf applications here.
+        CALL RE.APPLICATIONS('C$CRF.ONLINE.APPL',CRF.ONLINE.APPL)
+
+        IF CONSOL.KEY[1,2] MATCHES CRF.ONLINE.APPL  THEN
+            PARAMS<3,3> = "NOSELFBAL"
+        END
+
+        CALL RE.CONSOL.UPDATE(PARAMS,"ASSET&LIAB","")
+        GOSUB UPDATE.XREF.ENT.KEY       ;* EN_10002428
+    REPEAT
+
+    RETURN
+*** </region>
+
+    END
+

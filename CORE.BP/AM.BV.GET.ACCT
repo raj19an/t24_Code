@@ -1,0 +1,305 @@
+*
+*-----------------------------------------------------------------------------
+* <Rating>-19</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE AM.BV.GET.ACCT(PROCESS.KEY)
+*--------------------------------------------------------------------
+* 23/02/05       EN_10002435 Back Value Trade dated cash revaluation.
+*                New process to record trade dated adjustments
+*                to Cash position. T24 provides details on cash
+*                movements between Value date and Booking date.
+*                ( Available in ACCT.ACTIVITY)
+*                In Asset Management, Cash is always required
+*                to be in sync with security positions and for which
+*                Cash movements as of TRADE.DATE are require to be
+*                maintained. This batch process records all ( security)
+*                cash movements which have different trade and value
+*                dates into BV.ACCT.ACTIVITY file.
+*
+* 24/07/08 - CI_10056277
+*            Locking contention
+*
+* 27/01/09 - CI_10060255
+*            Routine compiled due to the changes in common.
+*
+* 09/02/09 - CI_10060514
+*            Cash not balanced on the Enq GB.VALUATION.MATRIX for partial settlement
+*
+* 11/05/09 - CI_10062735
+*            On Revaluation, AM.VEH.MM shows incorrect balances for cash positions.
+*
+* 05/05/09 - EN_10004085
+*            Removal of ACCT.ENT.TODAY,ACCT.ENT.LWORK.DAY from AM process.
+*
+* 20/11/09 - RTC - 4654, 4656, 8288
+*            Account side position is not updated for the Reversal.
+*
+*--------------------------------------------------------------------
+
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_AM.BV.GET.ACCT.COMMON
+    $INSERT I_F.BV.ACCT.ACTIVITY
+    $INSERT I_F.STMT.ENTRY
+    $INSERT I_F.SECURITY.TRANS
+    $INSERT I_F.SEC.TRADE
+    $INSERT I_F.SECURITY.TRANSFER
+    $INSERT I_F.AM.PARAMETER
+
+
+    GOSUB INITIALISE
+    GOSUB PROCESS
+  
+    RETURN
+
+INITIALISE:
+*---------*
+***<desc>To initialise the variable</desc>
+
+    ERR.REC = ''
+    BOOKED.TODAY = @FALSE
+    FWD.REVERSAL = 0
+    FWD.ENTRY = 0
+    BOOK.DATE.FLAG = @FALSE
+    ACTUAL = @FALSE
+    SEC.ERR = ''
+    STR.ERR = ''
+    IGNORE.PROCESS = 0
+
+    RETURN
+
+PROCESS:
+********
+
+    CONVERT '*' TO FM IN PROCESS.KEY
+    ACCT.NO = PROCESS.KEY<1>
+    STMT.ID = PROCESS.KEY<2>
+    TXN.REF = PROCESS.KEY<3>
+    CONVERT FM TO '*' IN PROCESS.KEY
+
+    BEGIN CASE
+    CASE STMT.ID[1,1] ='F'
+        FWD.ENTRY = 1
+*        STMT.ID = STMT.ID[1,LEN(STMT.ID)-2]
+    CASE STMT.ID[1,1] ='R'
+        FWD.REVERSAL = 1
+    END CASE
+
+
+    ID.TXN.REF = ID.COMPANY:'*':TXN.REF
+
+    TRADE.ERR = ''
+    CALL F.READ(FN.SEC.TRADES.TODAY,ID.TXN.REF,'',F.SEC.TRADES.TODAY,TRADE.ERR)
+
+    BOOKED.TODAY = ''
+    IF NOT(TRADE.ERR) THEN
+        BOOKED.TODAY = 1
+    END
+
+    REV.ERR = ''
+    CALL F.READ(FN.SEC.REVERSAL.TODAY,ID.TXN.REF,'',F.SEC.REVERSAL.TODAY,REV.ERR)
+
+    REVERSAL.TODAY = ''
+    IF NOT(REV.ERR) THEN
+        REVERSAL.TODAY = 1
+    END
+
+    IF TXN.REF[1,6] EQ 'SCTRSC' AND NOT(FWD.REVERSAL) THEN
+        R.SEC.TRADE = ''
+        SEC.ERR = ''
+        CALL F.READ(FN.SEC.TRADE,TXN.REF,R.SEC.TRADE,F.SEC.TRADE,SEC.ERR)
+
+        IF SEC.ERR THEN       ;* Read History
+            HIST.TXN.REF = TXN.REF:";1"
+            CALL F.READ(FN.SEC.TRADE.HIS,HIST.TXN.REF,R.SEC.TRADE,F.SEC.TRADE.HIS,SEC.ERR)
+        END
+
+        IF R.SEC.TRADE<SC.SBS.CASH.HOLD.SETTLE> EQ 'YES' THEN
+            ACTUAL = 1
+        END ELSE
+            ACTUAL = 0
+        END
+    END
+
+    IF TXN.REF[1,6] EQ 'SECTSC' AND NOT(FWD.REVERSAL) THEN
+        R.SCTR = ''
+        STR.ERR = ''
+        CALL F.READ(FN.SECURITY.TRANSFER,TXN.REF,R.SCTR,F.SECURITY.TRANSFER,STR.ERR)
+
+        IF STR.ERR THEN
+            HIST.TXN.REF = TXN.REF:";1"
+            CALL F.READ(FN.SECURITY.TRANSFER.HIS,HIST.TXN.REF,R.SCTR,F.SECURITY.TRANSFER.HIS,STR.ERR)
+        END
+
+        IF R.SCTR<SC.STR.CASH.HOLD.SETTLE> EQ 'YES' THEN
+            ACTUAL = 1
+        END ELSE
+            ACTUAL = 0
+        END
+    END
+
+    CHECK.REV = INDEX(TXN.REF,';',1)
+    IF CHECK.REV THEN TXN.REF = TXN.REF[1,CHECK.REV-1]
+    TXN.REF = TRIM(TXN.REF)
+
+    CALL F.READ(FN.STMT.ENTRY,STMT.ID,R.STMT,F.STMT.ENTRY,ERR.REC)
+
+    BOOKING.DATE = R.STMT<AC.STE.BOOKING.DATE>
+
+    IF (BOOKING.DATE EQ TODAY) THEN
+        BOOK.DATE.FLAG = @TRUE
+    END
+
+*Check whether the BV.ACCT.ACTIVITY needs to be updated or not
+
+    BEGIN CASE      
+
+    CASE FWD.REVERSAL
+        GOSUB REMOVE.BV.ACCT.ACTIVITY
+
+    CASE ACTUAL AND BOOKED.TODAY        ;* Actual settlement
+        GOSUB UPDATE.BV.ACCT.ACTIVITY
+
+    CASE NOT(ACTUAL) AND (BOOKED.TODAY OR REVERSAL.TODAY) AND BOOK.DATE.FLAG    ;* Contractual settlement
+        GOSUB UPDATE.BV.ACCT.ACTIVITY
+
+    END CASE
+
+    CALL F.DELETE(FN.AM.BV.ACCT.TODAY,PROCESS.KEY)
+
+
+    RETURN
+
+*-----------------------------------------------------------------------------------
+
+UPDATE.BV.ACCT.ACTIVITY:
+*----------------------*
+
+
+    GOSUB GET.ACCT.DETAIL.STMT
+    GOSUB CREATE.BV.ACCT.ACTIVITY
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+
+CREATE.BV.ACCT.ACTIVITY:
+*----------------------*
+* if the amount is Zero (OR) the Trade date is on or after ACCT.CUT.OFF.DATE
+* Do not update the BV.ACCT.ACTIVITY
+
+    IF BV.AMOUNT = 0 OR IGNORE.PROCESS THEN
+        RETURN
+    END
+
+    BV.ACCT.ID = ACCT.NO:'-':VALUE.DATE[1,6]
+    CALL F.READ(FN.BV.ACCT.ACTIVITY,BV.ACCT.ID,REC.STORE.BV.ACCT,F.BV.ACCT.ACTIVITY,BV.ERR)
+    IF BV.ERR THEN
+        REC.POS = 1
+    END ELSE
+        LOCATE VALUE.DATE IN REC.STORE.BV.ACCT<BV.ACCT.VALUE.DATE,1> BY 'AR' SETTING REC.POS ELSE
+            BV.ERR = 1
+        END
+    END
+
+    IF BV.AMOUNT GT 0 THEN
+        AMOUNT.CR = BV.AMOUNT
+        AMOUNT.DR = 0
+    END ELSE
+        AMOUNT.DR = BV.AMOUNT
+        AMOUNT.CR = 0
+    END
+    IF BV.ERR THEN
+        INS VALUE.DATE BEFORE REC.STORE.BV.ACCT<BV.ACCT.VALUE.DATE,REC.POS>
+        INS TRADE.DATE BEFORE REC.STORE.BV.ACCT<BV.ACCT.TRADE.DATE,REC.POS>
+        INS AMOUNT.DR BEFORE REC.STORE.BV.ACCT<BV.ACCT.AMOUNT.DR,REC.POS>
+        INS AMOUNT.CR BEFORE REC.STORE.BV.ACCT<BV.ACCT.AMOUNT.CR,REC.POS>
+    END ELSE
+        LOCATE TRADE.DATE IN REC.STORE.BV.ACCT<BV.ACCT.TRADE.DATE,REC.POS,1> BY 'AR' SETTING FOUND THEN
+            REC.STORE.BV.ACCT<BV.ACCT.AMOUNT.DR,REC.POS,FOUND> += AMOUNT.DR
+            REC.STORE.BV.ACCT<BV.ACCT.AMOUNT.CR,REC.POS,FOUND> += AMOUNT.CR
+        END ELSE
+            INS TRADE.DATE BEFORE REC.STORE.BV.ACCT<BV.ACCT.TRADE.DATE,REC.POS,FOUND>
+            INS AMOUNT.DR BEFORE REC.STORE.BV.ACCT<BV.ACCT.AMOUNT.DR,REC.POS,FOUND>
+            INS AMOUNT.CR BEFORE REC.STORE.BV.ACCT<BV.ACCT.AMOUNT.CR,REC.POS,FOUND>
+        END
+    END
+    CALL F.WRITE(FN.BV.ACCT.ACTIVITY,BV.ACCT.ID,REC.STORE.BV.ACCT)
+
+    IF FWD.ENTRY OR FWD.REVERSAL THEN
+        GOSUB UPDATE.BV.TXN
+    END
+
+    RETURN
+    
+*-----------------------------------------------------------------------------
+
+GET.ACCT.DETAIL.STMT:
+*-------------------*
+    CALL F.READ(FN.STMT.ENTRY,STMT.ID,R.STMT,F.STMT.ENTRY,ERR.REC)
+    IF NOT(ERR.REC) THEN
+        VALUE.DATE = R.STMT<AC.STE.VALUE.DATE>
+        IF R.STMT<AC.STE.AMOUNT.FCY> THEN
+            BV.AMOUNT = R.STMT<AC.STE.AMOUNT.FCY>
+        END ELSE
+            BV.AMOUNT = R.STMT<AC.STE.AMOUNT.LCY>
+        END
+    END
+    TRADE.DATE = ''
+    CNT = 1
+    FOUND = ''
+    ERR2 = ''
+    LOOP
+    WHILE (NOT(FOUND) AND NOT(ERR2))
+        SEC.TRANS.ID = TXN.REF:'.':CNT
+        R.SEC.TRANS = ''
+        ERR2 = ''
+        CALL F.READ(FN.SECURITY.TRANS,SEC.TRANS.ID,R.SEC.TRANS,F.SECURITY.TRANS,ERR2)
+        IF ACCT.NO EQ R.SEC.TRANS<SC.SCT.ACCOUNT.NUMBER> THEN
+            FOUND = 1
+            TRADE.DATE = R.SEC.TRANS<SC.SCT.TRADE.DATE>
+        END
+        CNT = CNT +1
+    REPEAT
+    IF TRADE.DATE EQ '' THEN
+*        Get from Transaction file if required.
+        TRADE.DATE = VALUE.DATE
+    END
+
+    IF TRADE.DATE GE R.AM.PARAM<AM.PAR.ACCT.CUT.OFF.DATE> THEN
+        IGNORE.PROCESS = 1
+    END
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+
+UPDATE.BV.TXN:
+*------------*
+
+    CALL F.READ(FN.SC.REF.ACCOUNT,ACCT.NO,PORTFOLIO.NO,F.SC.REF.ACCOUNT,NO.PORT)
+    BY.PASS = @TRUE
+    IF NOT(NO.PORT) THEN
+        CALL AM.UPD.BV.TRANSACTIONS(PORTFOLIO.NO,ACCT.NO,'',TRADE.DATE,TXN.REF,BY.PASS)   ;* CI_10056277 - S/E
+    END
+    RETURN
+
+*-----------------------------------------------------------------------------
+
+REMOVE.BV.ACCT.ACTIVITY:
+*---------------------*
+
+    CONVERT '*' TO FM IN PROCESS.KEY
+
+    BV.AMOUNT = PROCESS.KEY<4>
+    TRADE.DATE = PROCESS.KEY<5>
+    VALUE.DATE = PROCESS.KEY<6>
+
+    CONVERT FM TO '*' IN PROCESS.KEY
+
+    GOSUB CREATE.BV.ACCT.ACTIVITY       ;* CI_10062735 -E
+
+    RETURN
+*-----------------------------------------------------------------------------
+
+END

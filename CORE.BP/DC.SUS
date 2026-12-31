@@ -1,0 +1,610 @@
+*-----------------------------------------------------------------------------
+* <Rating>356</Rating>
+*-----------------------------------------------------------------------------
+* Version 19 21/06/01  GLOBUS Release No. G12.0.00 29/06/01
+* Version 9.1.0A released on 29/09/89
+    SUBROUTINE DC.SUS
+REM "DC.SUS",841106-001,"MAINPGM"
+* Version 2 released on 16/08/85
+*
+* 08-03-94 - GB9400200
+*            R.USER is now a dynamic array
+*
+*
+* 11/04/02 - EN_10000598
+*            Coding has been done for updating the new
+*            contingent internal accounts when the batch
+*            is unbalanced.
+*
+* 24/09/03  - EN_10002033
+*             T24 Non Stop Data Capture Processing.
+*             SUSPENSE processing is  no longer done in this routine
+*             New job DC.BATCH.COB will select the DC.BATCH.CONTROL with today's Jul Date
+*             and updates the DC.EOD.SUSPENSE and raise the SUSPENSE entries
+*             leaving only the reporting part to this routine.
+*
+* 26/11/03  - BG_100005241
+*             Common variable APPLICATION is initialised to EB.EOD.REPORT.PRINT in
+*             INAU DC txns which causes a EOD crash in PM.ACTIVITY.ONITE. Hence,
+*             APPLICATION is initialised to DATA.CAPTURE.
+* 27/11/03  - BG_100005733
+*             Remove the changes made under EN_10002033, dependencies on G14.0.01 cut
+* 28/11/03  - EN_10002033
+*             Put the T24 Changes back
+*
+* 17/06/04 - CI_10020692
+*            EXECUTE-READNEXT is replaced by EB.READLIST- REMOVE as Active
+*            select is Overwritten in Jbase.
+* 20/07/2005 - BG_100009113
+*            selection should contain WITH @ID UNLIKE ...;...
+*
+* 04/01/06 - CI_10037867
+*            While calling PRINTER.CLOSE routine for the last cahnnel second
+*            parameter (PRT.UNIT2) should be passed as null to avoid extra
+*            character (.)
+*
+* 06/03/07 - EN_10003245
+*            Data Access Service - FT - Application Changes
+*
+* 22/07/08 - CI_10056863
+*            EOD process create new reports but not all on HOLD.CONTROL.
+*            since the logical print unit for the second report id is not specified.
+*            So the HOLD.CONTROL record was not updated.
+*
+* 25/08/08 - CI_10057458
+*            Length of the DEL.POINT variable in Format function is changed
+*            from 10L to 16L.
+*
+* 16/06/11 - Task 224317
+*            Suspense entry report created for both branch and main company in main company
+*            is in a such a way that we cant able to differentiate whether its created
+*            for branch or main company so fix done to append the co.code.
+*
+* 15/07/11 - Task 244364
+*            The report DATA.CAP.DIFF.ENTRIES has to be updated with the corresponding difference
+*            entries CO.CODE in order to differentiate the entry between Main Company & Branch Company.
+*
+* 30/09/11 - Task 277862
+*            PRINTER.CLOSE is called after the PRINTER.ON so that the reset of common varaible happens properly.
+*
+************************************************************************************************
+
+
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.USER
+    $INSERT I_F.DATA.CAPTURE
+    $INSERT I_F.ACCOUNT.CLASS
+    $INSERT I_F.COMPANY
+    $INSERT I_F.ACCOUNT
+    $INSERT I_F.CURRENCY
+    $INSERT I_F.STMT.ENTRY
+    $INSERT I_F.DC.BATCH.CONTROL
+    $INSERT I_DAS.COMMON
+    $INSERT I_DAS.DC.EOD.SUSPENSE
+*
+**************************************************************************
+* This program which is run at end of day, cretes the difference and suspense
+* entries.
+* It firstly gives the option to return from the program if, for example,
+* other users are in data.entry.  It then checks if phantom program DC.REP.PH
+* is active by checking for the existance of dummy record '0000000000' in file
+* F.DC.EOD.SUSPENSE.  If it does exist, the program allows the user to retry
+* or return.
+* It then SSELECTs the records in F.DC.EOD.SUSPENSE, and reads this file sequentially.
+* If there are no records in F.DC.EOD.SUSPENSE, it gives a message giving
+* this information and a possible reason.
+*
+* If the item number for the entry (i.e. bytes 8-10 of the key) is '999',
+* it is a batch record, so a difference entry is generated and subroutine
+* EOD.ACCOUNTING is called with parameter 'SWO' (System generated Without Overrides).
+* and the difference entry is printed.
+* Otherwise  it is a suspense record, and a suspense entry is generated
+* (unless it is a held entry). EOD.ACCOUNTING is called with the parameter
+* 'DEL' to delete the original entry, and the suspense entry is raised for
+* the entry (with the sign field reversed for a 'RNAU' entry.
+* EOD.ACCOUNTING is called again with the parameter 'SAO'.  The suspense
+* entry generated is then printed on the report.
+* When all the entries have been reported upon, file F.DC.EOD.SUSPENSE is
+* cleared, and the program is exit-ed.
+*************************************************************************
+*
+* Set up printer parameters
+*
+    YPW = ""
+    YPL = ""
+    YPTM = ""
+    YPBM = ""
+    YPM = ""
+    YPO = ""
+    ENTRIES.DIFF = ''
+*
+    REPORT.ID2 = 'DATA.CAP.SUSP.ENTRIES'
+    PRT.UNIT2 = 1
+*
+    CALL PRINTER.ON(REPORT.ID2,PRT.UNIT2)
+*
+    DIM YR.ACCOUNT(AC.AUDIT.DATE.TIME) ; MAT YR.ACCOUNT = "" ; YACCT.LOCKED = ""
+    YCURR.NO = 0
+    PROCESSDATE = R.DATES(1)
+    SUS.REC = ''
+    R.NEW.TEMP = ''
+    RET = ''
+
+    SAVE.APPLICATION = APPLICATION      ;* BG_100005241 - S
+    APPLICATION = "DATA.CAPTURE"        ;* BG_100005241 - E
+
+    F.DC.EOD.SUSPENSE = ""
+    F.EOD.SUSPENSE = "F.DC.EOD.SUSPENSE"
+
+    CALL OPF(F.EOD.SUSPENSE,F.DC.EOD.SUSPENSE)
+    F.DEPT.ACCT.OFFICER = ""
+    CALL OPF("F.DEPT.ACCT.OFFICER",F.DEPT.ACCT.OFFICER)
+    CALL !HUSHIT(1)
+
+* CI_10020692 S
+* Execute select is replaced by EB.READLIST.
+    DC.KEY.LIST = ''
+    TABLE.NAME = 'DC.EOD.SUSPENSE'
+    THE.LIST = DAS.DC.EOD.SUSPENSE$IDNOTHIS
+    THE.ARGS = ''
+    TABLE.SUFFIX = ''
+    CALL DAS(TABLE.NAME,THE.LIST,THE.ARGS,TABLE.SUFFIX)
+    DC.KEY.LIST = THE.LIST
+
+* CI_10020692 E
+*
+* Get the local currency number of decimals for the report'
+*
+    L.DEC = "NO.OF.DECIMALS"
+    CALL UPD.CCY (R.COMPANY(EB.COM.LOCAL.CURRENCY),L.DEC)
+    IF ETEXT NE "" THEN
+        L.DEC = 4
+    END
+
+    CURR.DEPT = ""
+    AREA.NAME = ""
+    ACC.OFF.NAME = ""
+    DEL.POINT = ""
+    F.DEC = ""
+    HEADING ON 1 ""
+    HEADING ON 2 ""
+    PRT.TIME = @TIME
+    PAGE.NO1 = 1
+    LN1 = 1
+    PAGE.NO2 = 1
+    LN2 = 1
+
+    IF NOT(DC.KEY.LIST) THEN
+        GOSUB PRINT.NO.REC
+        APPLICATION = SAVE.APPLICATION
+        RETURN
+    END
+
+    LOOP
+
+        REMOVE DC$ID FROM DC.KEY.LIST SETTING DC.POS
+    WHILE DC$ID:DC.POS
+        ID.NEW = DC$ID
+
+        IF ID.NEW[3] = "999" THEN
+*
+* MUST BE A BATCH RECORD - NEED TO FORMAT DIFFERENCE ENTRY
+*
+            IF ENTRIES.DIFF EQ '' THEN
+                ENTRIES.DIFF = ID.NEW
+            END ELSE
+                ENTRIES.DIFF := FM:ID.NEW
+            END
+
+        END ELSE
+*  DC.EOD.SUSPENSE hold DC.BATCH.CONTROL,DATA.CAPTURE that have been suspended
+*  It also holds the corresponding STMT.ENTRY generated with the ID appended by ';1'
+*
+* Read the corresponding DC.BATCH.CONTROL if difference record or DATA.CAPTURE if unauthorised
+
+            SUS.REC = ''
+            R.NEW.TEMP = ''
+            READ SUS.REC FROM F.DC.EOD.SUSPENSE, ID.NEW ELSE
+                CONTINUE
+            END
+
+* Read the corresponding STMT.ENTRY
+            READ R.NEW.TEMP FROM F.DC.EOD.SUSPENSE, ID.NEW:';':1 ELSE R.NEW.TEMP = ''
+
+* MUST BE A SUSPENSE ENTRY - FOR A SINGLE ITEM
+            GOSUB CHECK.DEPARTMENT
+            GOSUB SUSPENSE.PRINT
+        END
+    REPEAT
+*
+    GOSUB SUSPENSE.REP.END
+    GOSUB DIFF.PRINT.MAIN
+    GOSUB DIFFERENCE.REP.END
+    CLEARFILE F.DC.EOD.SUSPENSE
+
+    APPLICATION = SAVE.APPLICATION
+    RETURN
+
+*
+************************************************************************************
+DIFF.PRINT.MAIN:
+*
+    IF ENTRIES.DIFF EQ '' THEN
+        RETURN
+    END
+
+    REPORT.ID1 = 'DATA.CAP.DIFF.ENTRIES'
+    PRT.UNIT1 = 1
+    CALL PRINTER.ON(REPORT.ID1,PRT.UNIT1)
+    LOOP
+        REMOVE DIFF FROM ENTRIES.DIFF SETTING DIFF.POS
+    WHILE DIFF:DIFF.POS
+
+        ID.NEW = DIFF
+        SUS.REC = ''
+        R.NEW.TEMP = ''
+        READ SUS.REC FROM F.DC.EOD.SUSPENSE, ID.NEW ELSE
+            CONTINUE
+        END
+        READ R.NEW.TEMP FROM F.DC.EOD.SUSPENSE, ID.NEW:';':1 ELSE R.NEW.TEMP = ''
+
+        ENTRIES.TOT=0
+        LCCY.DR.TOT=0
+        LCCY.CR.TOT=0
+        FCCY.DR.TOT=0
+        FCCY.CR.TOT=0
+
+        IF SUS.REC<2> NE "" THEN
+            VALUE.COUNT=COUNT(SUS.REC<2>,VM)+1
+            ENTRIES.TOT=SUS.REC<2,VALUE.COUNT>
+        END
+        IF SUS.REC<3> NE "" THEN
+            LCCY.DR.TOT=SUS.REC<3>
+        END
+        IF SUS.REC<4> NE "" THEN
+            LCCY.CR.TOT=SUS.REC<4>
+        END
+        IF SUS.REC<5> NE "" THEN
+            FCCY.DR.TOT=SUS.REC<5>
+        END
+        IF SUS.REC<6> NE "" THEN
+            FCCY.CR.TOT=SUS.REC<6>
+        END
+        GOSUB CHECK.DEPARTMENT
+        GOSUB DIFFERENCE.PRINT
+    REPEAT
+
+    RETURN
+****************************************************************************************
+HDG:
+    S.HDR1 = "  DA000812 ":FMT(R.COMPANY(EB.COM.COMPANY.NAME)<1,R.USER<EB.USE.LANGUAGE>>,"26L"):"  DATA CAPTURE"
+    S.HDR1 := " END OF DAY ":REP.TYPE
+    D = PROCESSDATE
+    GOSUB FORMAT.DATE
+    S.HDR1 := "REPORT FOR RUN OF ":D2
+    S.HDR1 := STR(" ",25 - LEN(REP.TYPE)):"PAGE NO ":FMT(PAGE.NO,"4R")
+    S.HDR2 = " AREA NAME ":FMT(AREA.NAME,"35L"):STR(" ",11):"NO. "
+    S.HDR2 := FMT(CURR.DEPT,"4R"):STR(" ",35):"PRINTED AT ":OCONV(PRT.TIME,"MT"):" ON ":OCONV(@DATE,"D")
+    S.HDR3 = STR(" ",7):"TO: ":FMT(ACC.OFF.NAME,"35L"):"   ":FMT(DEL.POINT,"16L"):STR(" ",57)
+*
+* S.HDR4 - used for difference entries
+*
+    S.HDR4 = "    ACCOUNT NUMBER":STR(" ",15):"LCY AMOUNT":STR(" ",14)
+    S.HDR4 := "TXN.CODE":STR(" ",46):"BATCH/ITEM":STR(" ",11):"CO.CODE"
+*
+* S.HDR5 - used for suspense entries
+*
+    S.HDR5 = "   SUSPENSE ACC.NO.":STR(" ",10):"LCY AMOUNT":STR(" ",8)
+    S.HDR5 := "TXN.CODE    CURR":STR(" ",8):"AMOUNT FCY":STR(" ",10):"RATE"
+    S.HDR5 := STR(" ",9):"ORIG.ACC.NO.    BATCH/ITEM  ":STR(" ",8):"CO.CODE"
+*
+* Headings set up - now print them
+    PRINT ON 1 S.HDR1
+    PRINT ON 1 S.HDR2
+    PRINT ON 1 S.HDR3
+    PRINT ON 1
+
+    IF REP.TYPE = "DIFFERENCE ENTRIES " THEN
+        PRINT ON 1 S.HDR4
+    END ELSE
+        PRINT ON 1 S.HDR5
+    END
+    PRINT ON 1
+
+    RETURN
+*******************************************************************************
+FORMAT.DATE:
+    IF LEN(D) = 8 THEN
+        D2 = "JAN FEB MAR APR MAY JUN JUL AUG SEP OCT NOV DEC"
+        D2 = D[7,2]:" ":D2[D[5,2]*4-3,3]:" ":D[1,4]
+    END ELSE
+        D2 = STR(" ",11)
+    END
+    RETURN
+*
+FORMAT.AMT:
+* This formats the amount according to the number of decimals for the ccy
+    BEGIN CASE
+    CASE F.DEC = 0
+        M.TEMP = FMT(M.TEMP,"18R,")
+    CASE F.DEC = 1
+        M.TEMP = FMT(M.TEMP,"18R,1")
+    CASE F.DEC = 2
+        M.TEMP = FMT(M.TEMP,"18R,2")
+    CASE F.DEC = 3
+        M.TEMP = FMT(M.TEMP,"18R,3")
+    CASE OTHERWISE
+        M.TEMP = FMT(M.TEMP,"18R,4")
+    END CASE
+    RETURN
+*
+DIFFERENCE.PRINT:
+    IF LN1 = 1 THEN
+        PAGE.NO = PAGE.NO1
+        REP.TYPE = "DIFFERENCE ENTRIES "
+        IF PAGE.NO1 NE 1 THEN PAGE ON 1
+        GOSUB HDG
+        PAGE.NO1 = PAGE.NO1 + 1
+        LN1 = 7
+    END
+*
+*Set up the detail line
+* the format depending on the local decimal point marker (L.DEC)
+*
+    D.LINE = STR(" ",3):FMT(R.NEW.TEMP<AC.STE.ACCOUNT.NUMBER>,"16L"):STR(" ",6)
+    IF R.NEW.TEMP<AC.STE.AMOUNT.LCY> > 0 THEN
+        M.TEMP = R.NEW.TEMP<AC.STE.AMOUNT.LCY>
+    END ELSE
+        M.TEMP = R.NEW.TEMP<AC.STE.AMOUNT.LCY> * (0 - 1)
+    END
+    F.DEC = L.DEC
+    GOSUB FORMAT.AMT
+    D.LINE := M.TEMP
+    BEGIN CASE
+    CASE R.NEW.TEMP<AC.STE.AMOUNT.LCY> GT 0
+        D.LINE := "CR"
+    CASE R.NEW.TEMP<AC.STE.AMOUNT.LCY> LT 0
+        D.LINE := "DR"
+    CASE 1
+        D.LINE := "  "
+    END CASE
+    D.LINE := STR(" ",14):FMT(R.NEW.TEMP<AC.STE.TRANSACTION.CODE>,"3R"):STR(" ",51)
+
+    IF ID.NEW MATCHES "'DC'1N0N" THEN
+
+        D.LINE := FMT(ID.NEW[12,6],"R###/###"):STR(" ",12)
+    END ELSE
+        D.LINE := FMT(ID.NEW[5,6],"R###/###"):STR(" ",12)
+    END
+
+    COMP = R.NEW.TEMP<AC.STE.COMPANY.CODE>
+    D.LINE := STR(" ",5):COMP
+*
+* Print the detail line
+*
+    PRINT ON 1 D.LINE
+    PRINT ON 1
+********
+    ENTRIES.TOT=FMT(ENTRIES.TOT,"R####")
+*
+    M.TEMP=LCCY.DR.TOT
+    GOSUB FORMAT.AMT
+    LCCY.DR.TOT=M.TEMP
+*
+    M.TEMP=LCCY.CR.TOT
+    GOSUB FORMAT.AMT
+    LCCY.CR.TOT=M.TEMP
+*
+    M.TEMP=FCCY.DR.TOT
+    GOSUB FORMAT.AMT
+    FCCY.DR.TOT=M.TEMP
+*
+    M.TEMP=FCCY.CR.TOT
+    GOSUB FORMAT.AMT
+    FCCY.CR.TOT=M.TEMP
+*
+    IF ID.NEW MATCHES "'DC'1N0N" THEN
+        BATCH.LINE.1=STR(" ",5):"BATCH ":FMT(ID.NEW[12,3],"R###"):" NO. OF ENTRIES "
+    END ELSE
+        BATCH.LINE.1=STR(" ",5):"BATCH ":FMT(ID.NEW[5,3],"R###"):" NO. OF ENTRIES "
+    END
+    BATCH.LINE.1=BATCH.LINE.1:ENTRIES.TOT:" TOTALS LCY "
+    BATCH.LINE.1=BATCH.LINE.1:LCCY.DR.TOT:"DR ":LCCY.CR.TOT:"CR"
+    BATCH.LINE.2=STR(" ",42):"FCY ":FCCY.DR.TOT:"DR ":FCCY.CR.TOT:"CR"
+    PRINT ON 1 BATCH.LINE.1
+    PRINT ON 1 BATCH.LINE.2
+    PRINT ON 1
+********
+***   LN1 = LN1 + 2
+    LN1=LN1+5
+    IF LN1 GT 57 THEN LN1 = 1
+    RETURN
+*
+SUSPENSE.PRINT:
+    IF LN2 = 1 THEN
+        PAGE.NO = PAGE.NO2
+        REP.TYPE = "SUSPENSE ENTRIES "
+        IF PAGE.NO2 NE 1 THEN PAGE ON 2
+        GOSUB HDG
+        PAGE.NO2 = PAGE.NO2 + 1
+        LN2 = 7
+    END
+*
+*Set up the detail line
+*
+    D.LINE = STR(" ",3):FMT(R.NEW.TEMP<AC.STE.ACCOUNT.NUMBER>,"20L")
+    IF R.NEW.TEMP<AC.STE.AMOUNT.LCY> > 0 THEN
+        M.TEMP = R.NEW.TEMP<AC.STE.AMOUNT.LCY>
+    END ELSE
+        M.TEMP = R.NEW.TEMP<AC.STE.AMOUNT.LCY> * (0 - 1)
+    END
+    F.DEC = L.DEC
+    GOSUB FORMAT.AMT
+    D.LINE := M.TEMP
+    IF R.NEW.TEMP<AC.STE.AMOUNT.LCY> > 0 THEN
+        D.LINE := "CR"
+    END ELSE
+        D.LINE := "DR"
+    END
+*
+    D.LINE := STR(" ",6):FMT(R.NEW.TEMP<AC.STE.TRANSACTION.CODE>,"3R"):STR(" ",8)
+* Fcy code
+    D.LINE := FMT(R.NEW.TEMP<AC.STE.CURRENCY>,"5L")
+* Attemp to get the number of decimals for the currency
+    CALL DBR("CURRENCY":FM:EB.CUR.NO.OF.DECIMALS:FM:".A",R.NEW.TEMP<AC.STE.CURRENCY>,F.DEC)
+* Foreign amount
+    IF R.NEW.TEMP<AC.STE.AMOUNT.FCY> = "" THEN
+        D.LINE := STR(" ",22)
+    END ELSE
+        IF R.NEW.TEMP<AC.STE.AMOUNT.FCY> > 0 THEN
+            M.TEMP = R.NEW.TEMP<AC.STE.AMOUNT.FCY>
+        END ELSE
+            M.TEMP = R.NEW.TEMP<AC.STE.AMOUNT.FCY> * (0 - 1)
+        END
+        F.DEC = L.DEC
+        GOSUB FORMAT.AMT
+        D.LINE := M.TEMP
+        IF R.NEW.TEMP<AC.STE.AMOUNT.FCY> > 0 THEN
+            D.LINE := "CR"
+        END ELSE
+            D.LINE := "DR"
+        END
+*
+        D.LINE := "  "
+    END
+* Rate
+    IF R.NEW.TEMP<AC.STE.EXCHANGE.RATE> GT " " THEN
+        M.TEMP = R.NEW.TEMP<AC.STE.EXCHANGE.RATE>
+        GOSUB FORMAT.RATE
+        D.LINE := FMT(M.TEMP,"12L"):"  "
+    END ELSE
+        D.LINE := STR(" ",14)
+    END
+* Original account number
+    IF SUS.REC<1> NE "" THEN
+        D.LINE := FMT(SUS.REC<1>,"16L")
+    END ELSE
+        IF SUS.REC<7> NE "" THEN
+            D.LINE := STR(" ",7):FMT(SUS.REC<7>,"L##-###-##")
+        END ELSE
+            D.LINE := STR(" ",16)
+        END
+    END
+    IF ID.NEW MATCHES "'DC'1N0N" THEN
+        D.LINE := STR(" ",5):FMT(ID.NEW[12,6],"R###/###"):STR(" ",3)
+    END ELSE
+
+        D.LINE := STR(" ",5):FMT(ID.NEW[5,6],"R###/###"):STR(" ",3)
+    END
+    COMP = R.NEW.TEMP<AC.STE.COMPANY.CODE>
+    D.LINE := STR(" ",5):COMP
+*
+* Print the detail line
+*
+    PRINT ON 1 D.LINE
+    PRINT ON 1
+    LN2 = LN2 + 2
+    IF LN2 GT 57 THEN LN2 = 1
+    RETURN
+*
+FORMAT.RATE:
+    IF M.TEMP = "" THEN RETURN
+    M2 = INDEX(M.TEMP,".",1)
+    IF M2 = 0 THEN
+        M.TEMP = M.TEMP:".00"
+        RETURN
+    END
+    IF M2 = 1 THEN
+        M.TEMP = "0":M.TEMP
+        RETURN
+    END
+    RETURN
+*
+CHECK.DEPARTMENT:
+*
+* Check if for a different department
+*
+    TMP.CURR = ''
+
+    IF ID.NEW MATCHES "'DC'1N0N" THEN
+        TMP.CURR = ID.NEW[8,4]
+    END ELSE
+        TMP.CURR = ID.NEW[1,4]
+    END
+    IF TMP.CURR NE CURR.DEPT THEN
+        CURR.DEPT = TMP.CURR
+* Strip leading zeroes
+        FILE.DEPT = CURR.DEPT*1
+        READ ACC.OFF.REC FROM F.DEPT.ACCT.OFFICER, FILE.DEPT ELSE
+            ACC.OFF.REC<1> = "XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX"
+            ACC.OFF.REC<2> = "XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX"
+            ACC.OFF.REC<3> = "XXXXXXXXXX"
+        END
+        AREA.NAME = ACC.OFF.REC<1>
+        ACC.OFF.NAME = ACC.OFF.REC<2>
+        DEL.POINT = ACC.OFF.REC<3>
+        LN1 = 1
+        LN2 = 1
+    END
+    RETURN
+***************************************************************************************
+SUSPENSE.REP.END:
+*
+    IF LN2 = 1 AND PAGE.NO2 = 1 THEN
+        AREA.NAME = " "
+        ACC.OFF.NAME = " "
+        DEL.POINT = " "
+        REP.TYPE = "SUSPENSE ENTRIES "
+        PAGE.NO = PAGE.NO2
+        GOSUB HDG
+        PRINT ON 1
+        PRINT ON 1
+        PRINT ON 1
+        PRINT ON 1 STR(" ",10):"*****  NO SUSPENSE ENTRIES GENERATED  *****"
+    END
+    PRINT ON 1
+    PRINT ON 1
+    PRINT ON 1 STR(" ",70):"*****  END OF REPORT  *****"
+*
+    CALL PRINTER.OFF
+    CALL PRINTER.CLOSE(REPORT.ID2,PRT.UNIT2,'')
+*
+    RETURN
+*******************************************
+DIFFERENCE.REP.END:
+*
+    IF LN1 = 1 AND PAGE.NO1 = 1 THEN
+        AREA.NAME = " "
+        ACC.OFF.NAME = " "
+        DEL.POINT = " "
+        REP.TYPE = "DIFFERENCE ENTRIES "
+        PAGE.NO = PAGE.NO1
+        GOSUB HDG
+        PRINT ON 1
+        PRINT ON 1
+        PRINT ON 1
+        PRINT ON 1 STR(" ",10):"*****  NO DIFFERENCE ENTRIES GENERATED  *****"
+    END
+    PRINT ON 1
+    PRINT ON 1
+    PRINT ON 1 STR(" ",70):"*****  END OF REPORT  *****"
+*
+    CALL PRINTER.OFF
+    CALL PRINTER.CLOSE(REPORT.ID1,PRT.UNIT1,'')
+*
+    RETURN
+*******************************************************************
+PRINT.NO.REC:
+*
+    GOSUB SUSPENSE.REP.END
+*
+    REPORT.ID1 = 'DATA.CAP.DIFF.ENTRIES'
+    PRT.UNIT1 = 1
+    CALL PRINTER.ON(REPORT.ID1,PRT.UNIT1)
+*
+    GOSUB DIFFERENCE.REP.END
+*
+    RETURN
+END
+

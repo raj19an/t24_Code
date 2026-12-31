@@ -1,0 +1,932 @@
+*-----------------------------------------------------------------------------
+* <Rating>-296</Rating>
+*-----------------------------------------------------------------------------
+* Version 10 19/06/00  GLOBUS Release No. G11.0.00 29/06/00
+*
+    SUBROUTINE EU.TRANSFER.BALANCE(MAT R.ACCOUNT, DR.ACCT.NO, DR.CCY, VALUE.DATE, CR.ACCT.NO, CR.CCY, FT.TYPE, FT.ID, ERR.MSGS)
+*
+*************************************************************************
+* Description                                                           *
+* ===========                                                           *
+*                                                                       *
+*                                                                       *
+* R.ACCOUNT  - ACCOUNT record                                           *
+* DR.ACCT.NO - DEBIT ACCOUNT NO                                         *
+* DR.CCY     - DEBIT CCY                                                *
+* VALUE.DATE - VALUE DATE OF FT RECORD                                  *
+* CR.ACCT.NO - CREDIT ACCOUNT NO                                        *
+* CR.CCY     - CREDIT CCY                                               *
+* FT.TYPE    - TRANSACTION TYPE FOR FT (FIRST 2 CHARS MUST BE AC)       *
+* FT.ID      - FUNDS TRANSFER RECORD ID WHICH IS RETURNED               *
+* ERR.MSGS   - ANY ERROR MESSAGES WHICH WILL BE WRITTEN TO THE          *
+*              OVERRIDE FIELD OF THE FT                                 *
+*              = 'HOLD' IF FT RECORD PRODUCED HAS BEEN PUT TO HOLD      *
+*              STATUS                                                   *
+*                                                                       *
+*                                                                       *
+*************************************************************************
+* Modification                                                          *
+* ============                                                          *
+*                                                                       *
+* 28/04/98 - GB9800251                                                  *
+*            Initial version                                            *
+*                                                                       *
+* 01/06/98 - GB9800582                                                  *
+*            Not calc FWD EXP entries correctly                         *
+*                                                                       *
+* 01/06/98 - GB9800589                                                  *
+*            Return ERR.MSGS if FT record set to HLD status             *
+*            Use TRANSACTION CODE from EU.PARAMETER                     *
+*                                                                       *
+* 03/06/98 - GB9800609                                                  *
+*            Suppress screen output                                     *
+*                                                                       *
+* 04/06/98 - GB9800622                                                  *
+*            All entries created for the transfer of funds to the new   *
+*            ccy created account should not be valued dated prior to    *
+*            the conversion day.                                        *
+*                                                                       *
+* 24/06/98 - GB9800795                                                  *
+*            TURNOVER DEBIT on ACCT.ACTIVITY is held as a signed value  *
+*            hence must take into account when calc the difference.     *
+*                                                                       *
+* 28/07/98 - GB9800828                                                  *
+*            Speed up process, use work files.                          *
+*                                                                       *
+*
+* 22/12/98 - GB9801599
+*            Force entries to be posted today even in value dated mode
+*
+* 01/11/01 - G10100216
+*            Fix to ensure transfer of balances and and any movements   *
+*            on the account take place properly.                        *
+*
+* 07/04/03 - EN_10001655
+*            New value/trade settings need to be preserved
+*                                                                       *
+*                                                                       *
+* 11/12/03 - EN_10002104
+*            Company level parameters in a MB environment.
+*            Used EB.READ.PARAMETER routine to read the ACCOUNT.ACCRUAL
+*            file.
+*
+* 08/03/06 - BG_100010484
+*            Changes done not to post contingent balance into EUR acct
+*            as of today's balance while account conversion.
+* 16/03/06 - EN_10002773
+*            Get the value of CONSOL.KEY and OPEN.ASSET.TYPE from EB.CONTRACT.BALANCES
+*            file instead of ACCOUNT.
+*
+* 09/06/06 - EN_10002887
+*            When account conversion run as a part of SOD call EB.ACCONTIN
+*            without UPDATE.ACTIVITY flag.
+*
+* 03/05/06 - BG_100011150
+*            Remove the changes EN_10002773 (June build dependency)
+* 03/05/06 - EN_10002773
+*            Get the value of CONSOL.KEY and OPEN.ASSET.TYPE from EB.CONTRACT.BALANCES
+*            file instead of ACCOUNT.
+*
+* 11/09/08 - EN_10003825
+*            Removal of ACCT.ACCT.ACTIVITY.
+*
+* 30/03/09 - BG_100022933
+*            All READ, WRITE are changed to F.READ and F.WRITE to avoid inconsistency
+*
+* 25/05/11 - Enhancement - 182581 / Task- 191536
+*            Moving Balances to ECB from Account Balance Fields. Code added to
+*            determine the account id before calling .getBalanceDetails service.
+*
+***************************************************************************
+
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_EU.COMMON
+    $INSERT I_F.COMPANY
+    $INSERT I_F.ACCOUNT
+    $INSERT I_F.FUNDS.TRANSFER
+    $INSERT I_F.STMT.ENTRY
+    $INSERT I_F.ACCT.ACTIVITY
+    $INSERT I_F.DATES
+    $INSERT I_F.EU.PARAMETER
+    $INSERT I_F.ACCOUNT.PARAMETER
+    $INSERT I_F.ACCOUNT.ACCRUAL
+    $INSERT I_AccountService_OnlineClearedBalance
+    $INSERT I_AccountService_OnlineActualBalance
+
+    $INSERT I_BATCH.FILES     ;*  EN_10002887 S/E
+    $INSERT I_F.EB.CONTRACT.BALANCES    ;* EN_10002773
+
+*************************************************************************
+
+    GOSUB INITIALISE
+
+    IF NOT(ETEXT) THEN
+        GOSUB CALC.AMT
+        GOSUB CALC.FWD.AMTS
+
+        IF AMT THEN
+            IF FT.FOUND AND FT.TYPE THEN
+                GOSUB PRODUCE.FT.RECORD
+            END ELSE
+                GOSUB PRODUCE.ACC.ENTRIES
+            END
+        END
+    END ELSE
+        GOSUB FATAL.ERROR
+    END
+
+*-- Create stmt entries for any fwd exposures items
+    IF DTE.EXP.AMTS THEN
+        GOSUB CREATE.STMT.FWD.EXPS
+    END
+
+*-- Create stmt entries for any fwd entries
+    GOSUB CREATE.STMT.FWD.ENTS
+
+*-- Create stmt entries for any fwd exposures items
+    IF DTE.EXP.AMTS THEN
+        GOSUB CREATE.STMT.FWD.EXPS.2ND
+    END
+
+*-- Call EB.ACCOUNTING for any accounting entries raised
+    IF ACCOUNT.ENTRY THEN
+        OID.NEW = ID.NEW
+        ID.NEW = DR.ACCT.NO
+        GOSUB RAISE.ACCOUNTING.ENTRIES ; *Update and raise the accounting entries
+        ID.NEW = OID.NEW
+    END
+
+    RETURN          ;* From main program
+
+*************************************************************************
+*                     S u b r o u t i n e s                             *
+*************************************************************************
+
+INITIALISE:
+*==========
+*-- Initialise the varaibles here
+
+    SAV.VAL.DATE = VALUE.DATE
+    TRUE = 1 ; FALSE = 0
+    ETEXT = ''
+    THE.END = FALSE
+    FT.FOUND = FALSE
+    CCY.MKT = R.ACCOUNT(AC.CURRENCY.MARKET)
+    DTE.EXP.AMTS = ''
+    EXP.DATE.EXISTS = ''
+    ACCOUNT.ENTRY = ''
+    PERIOD.END = R.DATES(EB.DAT.PERIOD.END)
+    R.AA.OLD=""
+    TMP.AAA.POS=""
+    LCCY.AMT.TMP=0
+
+    F.ACCOUNT = ''
+    FN.ACCOUNT = "F.ACCOUNT"
+    CALL OPF(FN.ACCOUNT, F.ACCOUNT)
+
+    LOCATE 'FT' IN R.COMPANY(EB.COM.APPLICATIONS)<1,1> SETTING FT.FOUND THEN
+        V = AC.AUDIT.DATE.TIME
+        DIM M.BEN.ACCOUNT(V)
+        CALL F.MATREAD(FN.ACCOUNT, CR.ACCT.NO, MAT M.BEN.ACCOUNT, V, F.ACCOUNT, ER)
+    END ELSE
+        FT.FOUND = FALSE
+    END
+
+    F.DATE.EXPOSURE = ''
+    FN.DATE.EXPOSURE = 'F.DATE.EXPOSURE'
+    CALL OPF(FN.DATE.EXPOSURE, F.DATE.EXPOSURE)
+
+    DTE.EXP = FALSE
+    GOSUB GET.BALANCE
+    IF onlineActualBal<Balance.onlineActualBal> NE onlineClearedBal<Balance.onlineClearedBal> THEN
+        DTE.EXP = TRUE
+    END
+
+    F.AA = ''
+    FN.AA = 'F.ACCT.ACTIVITY'
+    CALL OPF(FN.AA, F.AA)
+
+    F.STMT.ENTRY = ''
+    FN.STMT.ENTRY = 'F.STMT.ENTRY'
+    CALL OPF(FN.STMT.ENTRY, F.STMT.ENTRY)
+
+    F.DATE.EXP.WORK = ''
+    FN.DATE.EXP.WORK = 'F.DATE.EXP.WORK'
+    CALL OPF(FN.DATE.EXP.WORK, F.DATE.EXP.WORK)
+
+*-- check for last day inclusive
+    FN.ACCOUNT.ACCRUAL = "F.ACCOUNT.ACCRUAL"
+    F.ACCOUNT.ACCRUAL = ""
+    CALL OPF(FN.ACCOUNT.ACCRUAL,F.ACCOUNT.ACCRUAL)
+
+    F.ACCT.ENT.FWD = ''
+    FN.ACCT.ENT.FWD = "F.ACCT.ENT.FWD"
+    CALL OPF(FN.ACCT.ENT.FWD, F.ACCT.ENT.FWD)
+
+    Y.AC.ACCR.PARAM.ID = R.ACCOUNT(AC.CO.CODE)
+    ER = ''
+    R.ACCOUNT.ACCRUAL = ''
+    CALL EB.READ.PARAMETER(FN.ACCOUNT.ACCRUAL,'N','',R.ACCOUNT.ACCRUAL,Y.AC.ACCR.PARAM.ID,F.ACCOUNT.ACCRUAL,ER)
+
+    IF R.ACCOUNT.ACCRUAL<AC.ACR.LAST.DAY.INCLUSIVE>[1,1] = "Y" THEN
+        LAST.CAP.DATE = R.ACCOUNT(AC.CAP.DATE.CR.INT)<1,1>
+        IF LAST.CAP.DATE LT R.ACCOUNT(AC.CAP.DATE.C2.INT)<1,1> THEN
+            LAST.CAP.DATE = R.ACCOUNT(AC.CAP.DATE.C2.INT)<1,1>
+        END
+        IF LAST.CAP.DATE LT R.ACCOUNT(AC.CAP.DATE.DR.INT)<1,1> THEN
+            LAST.CAP.DATE = R.ACCOUNT(AC.CAP.DATE.DR.INT)<1,1>
+        END
+        IF LAST.CAP.DATE LT R.ACCOUNT(AC.CAP.DATE.D2.INT)<1,1> THEN
+            LAST.CAP.DATE = R.ACCOUNT(AC.CAP.DATE.D2.INT)<1,1>
+        END
+        IF LAST.CAP.DATE GE VALUE.DATE THEN
+            VALUE.DATE = LAST.CAP.DATE
+            CALL CDT("",VALUE.DATE,"+1C")
+            GOSUB READ.CR.ACCT.NO
+        END
+    END
+* EN_10002773 S
+    FN.EB.CONTRACT.BALANCES = 'F.EB.CONTRACT.BALANCES'
+    FV.EB.CONTRACT.BALANCES = ''
+    CALL OPF(FN.EB.CONTRACT.BALANCES,FV.EB.CONTRACT.BALANCES)
+* EN_10002773 E
+    RETURN
+
+************************************************************************
+GET.BALANCE:
+************
+*-----*determine the account id to call service routine
+*
+* If DR.ACCT.NO is not NUM then R.ACCOUNT contains DR.ACCT.NO record
+* else R.ACCOUNT contains CR.ACCOUNT record. So read the ECB accordingly.
+*
+    accountKey = ''
+    IF NOT(NUM(DR.ACCT.NO)) THEN
+        accountKey  = DR.ACCT.NO
+    END ELSE
+        accountKey = CR.ACCT.NO
+    END
+*get balance using service routine.
+*
+    response.Details = '' ;  onlineClearedBal = ''
+    CALL  AccountService.getOnlineClearedBalance(accountKey, onlineClearedBal,response.Details)
+*
+    response.Details = '' ; onlineActualBal = ''
+    CALL AccountService.getOnlineActualBalance(accountKey,onlineActualBal,response.Details)
+
+    RETURN
+*-------------------------------------------------------------------------------------------------
+READ.CR.ACCT.NO:
+*==============
+*-- Read the credit account.
+    R.CNV.ACCT = ''
+    YERR = ''
+    CALL F.READ(FN.ACCOUNT,CR.ACCT.NO,R.CNV.ACCT,F.ACCOUNT,YERR)
+    IF NOT(YERR) THEN
+        FOR I = AC.CAP.DATE.CR.INT TO AC.CAP.DATE.D2.INT
+            R.CNV.ACCT<I> = R.ACCOUNT(I)<1,1>
+        NEXT I
+        CALL F.WRITE(FN.ACCOUNT,CR.ACCT.NO,R.CNV.ACCT) ;* Update the credit account
+    END
+
+    RETURN
+
+************************************************************************
+PRODUCE.FT.RECORD:
+*=================
+
+    FT.ID = FT.TYPE:FM:"UPDATE.ACTIVITY"
+    CALL AC.FUNDS.TRANSFER(DR.ACCT.NO, MAT R.ACCOUNT, AMT, CR.ACCT.NO, "", MAT M.BEN.ACCOUNT, VALUE.DATE, CCY.MKT, CCY.MKT, FT.ID, ER)
+
+    HOLD = (END.ERROR # '' OR ETEXT # '')
+    IF HOLD THEN
+        ERR.MSGS = 'HOLD'
+    END
+
+    RETURN
+
+************************************************************************
+PRODUCE.ACC.ENTRIES:
+*===================
+
+    IF NOT(AMT) THEN
+        RETURN
+    END
+
+    OLD.CCY.ID = DR.CCY
+    NEW.CCY.ID = CR.CCY
+    SELL.AMT = AMT
+    GOSUB CALL.EXCHRATE
+
+*-- Create debit entry for In currency renumbered account
+    GOSUB BUILD.BASE.ENTRY
+    IF DR.CCY = LCCY THEN
+        ENTRY<AC.STE.AMOUNT.LCY> = -LCCY.AMT
+    END ELSE
+        CALL CALC.ERATE.LOCAL(LCCY.AMT,DR.CCY,AMT,EXCHANGE.RATE)
+        ENTRY<AC.STE.AMOUNT.LCY> = -LCCY.AMT
+        ENTRY<AC.STE.AMOUNT.FCY> = -AMT
+        ENTRY<AC.STE.EXCHANGE.RATE> = EXCHANGE.RATE
+    END
+    ENTRY<AC.STE.ACCOUNT.NUMBER> = DR.ACCT.NO
+    ENTRY<AC.STE.OUR.REFERENCE> = CR.ACCT.NO
+    ENTRY<AC.STE.TRANS.REFERENCE> = CR.ACCT.NO
+    ENTRY<AC.STE.CURRENCY> = DR.CCY
+
+    LCCY.AMT.TMP=LCCY.AMT
+
+    IF LCCY.AMT.TMP < 0 THEN
+        LCCY.AMT.TMP = -LCCY.AMT.TMP
+    END
+
+    IF NOT(LCCY.AMT.TMP) OR LCCY.AMT.TMP < 0.01 THEN
+        PRINT "LCCY.AMT = ":LCCY.AMT
+        PRINT "AMT      = ":AMT
+        PRINT "ACCOUNT.ENTRY = ":ENTRY
+        RETURN
+    END
+
+    ACCOUNT.ENTRY<-1> = LOWER(ENTRY)
+
+*-- Create credit entry for new ccy original account
+    GOSUB BUILD.BASE.ENTRY
+    IF CR.CCY = LCCY THEN
+        ENTRY<AC.STE.AMOUNT.LCY> = LCCY.AMT
+    END ELSE
+        CALL CALC.ERATE.LOCAL(LCCY.AMT,CR.CCY,BUY.AMT,EXCHANGE.RATE)
+        ENTRY<AC.STE.AMOUNT.LCY> = LCCY.AMT
+        ENTRY<AC.STE.AMOUNT.FCY> = BUY.AMT
+        ENTRY<AC.STE.EXCHANGE.RATE> = EXCHANGE.RATE
+    END
+    ENTRY<AC.STE.ACCOUNT.NUMBER> = CR.ACCT.NO
+    ENTRY<AC.STE.OUR.REFERENCE> = DR.ACCT.NO
+    ENTRY<AC.STE.TRANS.REFERENCE> = DR.ACCT.NO
+    ENTRY<AC.STE.CURRENCY> = CR.CCY
+
+    IF EXP.DATE.EXISTS THEN
+        ENTRY<AC.STE.EXPOSURE.DATE> = EXP.DATE.EXISTS
+    END
+
+    ACCOUNT.ENTRY<-1> = LOWER(ENTRY)
+
+    RETURN
+
+************************************************************************
+BUILD.BASE.ENTRY:
+*================
+*-- Build base STMT.ENTRY entry fields.
+
+    ENTRY = ""
+    ENTRY<AC.STE.COMPANY.CODE> = ID.COMPANY
+
+    TXN.CODE = C$R.EU.PARAMETER<EUP.AC.TXN.CODE>
+    IF NOT(TXN.CODE) THEN
+        TXN.CODE = 11
+    END
+    ENTRY<AC.STE.TRANSACTION.CODE> = TXN.CODE
+
+    ENTRY<AC.STE.THEIR.REFERENCE> = ""
+    ENTRY<AC.STE.NARRATIVE> = "EU ACCT CONVERSION ENTRY"
+    ENTRY<AC.STE.PL.CATEGORY> = ""
+    ENTRY<AC.STE.CUSTOMER.ID> = R.ACCOUNT(AC.CUSTOMER)
+    ENTRY<AC.STE.ACCOUNT.OFFICER> = R.ACCOUNT(AC.ACCOUNT.OFFICER)
+    ENTRY<AC.STE.PRODUCT.CATEGORY> = R.ACCOUNT(AC.CATEGORY)
+
+    IF VALUE.DATE LT SAV.VAL.DATE THEN
+        ENTRY<AC.STE.VALUE.DATE> = SAV.VAL.DATE
+    END ELSE
+        ENTRY<AC.STE.VALUE.DATE> = VALUE.DATE
+    END
+
+    ENTRY<AC.STE.POSITION.TYPE> = ""
+    ENTRY<AC.STE.EXPOSURE.DATE> = ""
+    ENTRY<AC.STE.CURRENCY.MARKET> = CCY.MKT
+    ENTRY<AC.STE.DEPARTMENT.CODE> = ""
+    ENTRY<AC.STE.SYSTEM.ID> = "EU"
+    ENTRY<AC.STE.BOOKING.DATE> = TODAY
+    ENTRY<AC.STE.CRF.TYPE> = ""
+    ENTRY<AC.STE.CRF.TXN.CODE> = ""
+    ENTRY<AC.STE.CRF.MAT.DATE> = ""
+    ENTRY<AC.STE.REVERSAL.MARKER> = ""
+
+    RETURN
+
+************************************************************************
+CALL.EXCHRATE:
+*=============
+
+    BUY.AMT = ''
+    LCCY.AMT = ''
+    EXCHANGE.RATE = ''
+    IF SELL.AMT+0 NE 0 THEN
+        CALL EXCHRATE(CCY.MKT, NEW.CCY.ID, BUY.AMT, OLD.CCY.ID, SELL.AMT, '', '', '', LCCY.AMT, RET.CODE)
+    END
+
+    RETURN
+
+************************************************************************
+CALC.AMT:
+*========
+*-- Calc amount to transfer for today, taking into account any fwd exposure
+* amounts.  Create an array of all forward exposure entries and fwd entries
+* to be created as fwd exposure and fwd stmt entries.
+
+    CREATE.FWD.ENT = TRUE
+    CURR.YR.MTH = VALUE.DATE[1,6]
+    CURR.DAY.NO = VALUE.DATE[2]
+
+    IF DTE.EXP THEN
+        GOSUB BUILD.DTE.EXP.AMTS
+    END
+
+    CALL GET.ACTIVITY.DATES(DR.ACCT.NO, R.AAA)
+    FOUND = TRUE
+    LOCATE CURR.YR.MTH IN R.AAA<1> BY 'AR' SETTING AAA.POS ELSE
+        FOUND = FALSE
+    END
+
+    IF NOT(FOUND) THEN
+        AAA.POS -= 1
+    END
+
+    IF AAA.POS THEN
+        AA.ID = DR.ACCT.NO:'-':R.AAA<AAA.POS>
+        CALL F.READ(FN.AA, AA.ID, R.AA, F.AA, ER)
+        IF NOT(FOUND) THEN
+            AA.POS = DCOUNT(R.AA<IC.ACT.DAY.NO>, VM)
+        END ELSE
+            LOCATE CURR.DAY.NO IN R.AA<IC.ACT.DAY.NO,1> BY 'AR' SETTING AA.POS ELSE
+                AA.POS -= 1
+            END
+        END
+
+        IF AA.POS THEN
+            AMT = R.AA<IC.ACT.BALANCE, AA.POS>
+            GOSUB AMT.WITH.FWD.EXP
+        END ELSE
+
+            *---        Go back to last day of previous month where mvmts took place
+            TMP.AAA.POS=AAA.POS
+            AAA.POS -= 1
+            IF AAA.POS NE 0 THEN
+                CREATE.FWD.ENT=FALSE
+                R.AA.OLD=R.AA
+                AA.ID = DR.ACCT.NO:'-':R.AAA<AAA.POS>
+                CALL F.READ(FN.AA, AA.ID, R.AA, F.AA, ER)
+                AA.POS = DCOUNT(R.AA<IC.ACT.DAY.NO>, VM)
+                AMT = R.AA<IC.ACT.BALANCE, AA.POS>
+                GOSUB AMT.WITH.FWD.EXP
+
+            END ELSE
+                AMT = ''
+                AAA.POS=TMP.AAA.POS
+            END
+        END
+    END ELSE
+        AA.ID = ''
+        AMT = ''
+    END
+
+    RETURN
+
+************************************************************************
+CALC.FWD.AMTS:
+*=============
+*-- Get contingent balance if exists.
+
+    FWD.DATES = ''
+    FWD.AMTS = ''
+    ENTRIES = ""
+    R.ACCT.ENT.FWD = ''
+    YERR = ''
+    CALL F.READ(FN.ACCT.ENT.FWD,DR.ACCT.NO,R.ACCT.ENT.FWD,F.ACCT.ENT.FWD,YERR)
+    IF NOT(YERR) THEN
+        LOOP
+            REMOVE FWD.ENT.ID FROM R.ACCT.ENT.FWD SETTING FWD.MARKER
+        WHILE FWD.ENT.ID : FWD.MARKER
+            IF FWD.ENT.ID[1,1] <> 'F' THEN
+                GOSUB READ.STMT.ENTRY
+            END
+        REPEAT
+    END
+
+    RETURN
+
+************************************************************************
+READ.STMT.ENTRY:
+*==============
+*-- Read stmt entry to get the fwd amts and fwd value dates
+    R.STMT.ENTRY = ''
+    YERR = ''
+    CALL F.READ(FN.STMT.ENTRY,FWD.ENT.ID,R.STMT.ENTRY,F.STMT.ENTRY,YERR)
+    IF NOT(YERR) THEN
+        IF R.ACCOUNT(AC.CURRENCY) = LCCY THEN
+            ENTRY.AMT = R.STMT.ENTRY<AC.STE.AMOUNT.LCY>
+        END ELSE
+            ENTRY.AMT = R.STMT.ENTRY<AC.STE.AMOUNT.FCY>
+        END
+        Y.VALUE.DATE = R.STMT.ENTRY<AC.STE.VALUE.DATE>
+        LOCATE Y.VALUE.DATE IN FWD.DATES<1> BY 'AR' SETTING FOUND.POS THEN
+            FWD.AMTS<FOUND.POS> + = ENTRY.AMT
+        END ELSE
+            FWD.DATES<FOUND.POS> = Y.VALUE.DATE
+            FWD.AMTS<FOUND.POS> = ENTRY.AMT
+        END
+    END
+
+    RETURN
+
+************************************************************************
+BUILD.DTE.EXP.AMTS:
+*==================
+
+    CALL F.READ(FN.DATE.EXP.WORK, CR.ACCT.NO, DTE.EXP.AMTS, F.DATE.EXP.WORK, ER)
+
+    RETURN
+*
+************************************************************************
+AMT.WITH.FWD.EXP:
+*================
+
+    IF DTE.EXP.AMTS THEN
+        I = 1
+        LOOP.FWD = FALSE
+        LOOP
+        UNTIL LOOP.FWD DO
+            IF DTE.EXP.AMTS<1,I> LE VALUE.DATE THEN
+                AMT -= DTE.EXP.AMTS<2,I>
+            END ELSE
+                LOOP.FWD = TRUE
+            END
+            I += 1
+            IF NOT(DTE.EXP.AMTS<1,I>) THEN
+                LOOP.FWD = TRUE
+            END
+        REPEAT
+    END
+
+    RETURN
+
+************************************************************************
+AMT.WITH.FWD.EXP.AA:
+*===================
+
+    I = 1
+    LOOP.FWD = FALSE
+    LOOP
+    UNTIL LOOP.FWD DO
+        IF DTE.EXP.AMTS<1,I> EQ VALUE.DATE THEN
+            AMT -= DTE.EXP.AMTS<2,I>
+            I=I+1
+        END ELSE
+            IF VALUE.DATE GT DTE.EXP.AMTS<1,I> THEN
+                I=I+1
+            END ELSE
+                LOOP.FWD=TRUE
+            END
+        END
+        IF NOT(DTE.EXP.AMTS<1,I>) THEN
+            LOOP.FWD = TRUE
+        END
+    REPEAT
+
+    RETURN
+
+************************************************************************
+CREATE.STMT.FWD.EXPS:
+*====================
+
+    IF DTE.EXP.AMTS<1,1> THEN
+        LOOP.EXPS = FALSE
+        LOOP
+        UNTIL LOOP.EXPS DO
+            VALUE.DATE = DTE.EXP.AMTS<1,1>
+            IF VALUE.DATE LE PERIOD.END THEN
+                AMT = DTE.EXP.AMTS<2,1>
+                EXP.DATE.EXISTS = DTE.EXP.AMTS<3,1>
+                GOSUB PRODUCE.ACC.ENTRIES
+                DEL DTE.EXP.AMTS<1,1>
+                DEL DTE.EXP.AMTS<2,1>
+                DEL DTE.EXP.AMTS<3,1>
+            END ELSE
+                LOOP.EXPS = TRUE
+            END
+            IF NOT(DTE.EXP.AMTS<1,1>) THEN
+                LOOP.EXPS = TRUE
+            END
+        REPEAT
+    END
+
+    RETURN
+
+************************************************************************
+CREATE.STMT.FWD.EXPS.2ND:
+*========================
+
+    IF DTE.EXP.AMTS<1,1> THEN
+        LOOP.EXPS = FALSE
+        LOOP
+        UNTIL LOOP.EXPS DO
+            VALUE.DATE = DTE.EXP.AMTS<1,1>
+            AMT = DTE.EXP.AMTS<2,1>
+            EXP.DATE.EXISTS = DTE.EXP.AMTS<3,1>
+            GOSUB PRODUCE.ACC.ENTRIES
+            DEL DTE.EXP.AMTS<1,1>
+            DEL DTE.EXP.AMTS<2,1>
+            DEL DTE.EXP.AMTS<3,1>
+            IF NOT(DTE.EXP.AMTS<1,1>) THEN
+                LOOP.EXPS = TRUE
+            END
+        REPEAT
+    END
+
+    RETURN
+
+************************************************************************
+CREATE.STMT.FWD.ENTS:
+*====================
+
+    EXP.DATE.EXISTS = ''
+
+    IF AA.ID THEN
+        GOSUB CREATE.STMT.FOR.AA
+    END
+
+    LOOP.ENTS = FALSE
+    LOOP
+    UNTIL LOOP.ENTS DO
+        AAA.POS += 1
+        IF R.AAA<AAA.POS> THEN
+
+            IF NOT(CREATE.FWD.ENT) THEN
+                R.AA=R.AA.OLD
+                CREATE.FWD.ENT=TRUE
+            END ELSE
+                AA.ID = DR.ACCT.NO:'-':R.AAA<AAA.POS>
+                CALL F.READ(FN.AA, AA.ID, R.AA, F.AA, ER)
+            END
+            AA.POS = 0
+            GOSUB CREATE.STMT.FOR.AA
+        END ELSE
+            LOOP.ENTS = TRUE
+        END
+    REPEAT
+
+    RETURN
+
+************************************************************************
+CREATE.STMT.FOR.AA:
+*==================
+
+    LOOP.AA = FALSE
+    LOOP
+    UNTIL LOOP.AA DO
+        AA.POS += 1
+        VALUE.DATE = R.AAA<AAA.POS>:R.AA<IC.ACT.DAY.NO, AA.POS>
+        IF R.AA<IC.ACT.DAY.NO, AA.POS> THEN
+            GOSUB GET.CONT.BAL
+            *---        Subtract the contingent amount (fwd.amt) as it will process on the exposure date.
+            AMT = R.AA<IC.ACT.TURNOVER.CREDIT, AA.POS> + R.AA<IC.ACT.TURNOVER.DEBIT, AA.POS> - FWD.AMT
+            IF DTE.EXP.AMTS THEN
+                GOSUB AMT.WITH.FWD.EXP.AA
+            END
+            GOSUB PRODUCE.ACC.ENTRIES
+        END ELSE
+            LOOP.AA = TRUE
+        END
+    REPEAT
+
+    RETURN
+
+************************************************************************
+GET.CONT.BAL:
+*============
+*-- Get the fwd amount (contingent amount)
+
+    FWD.AMT = 0
+    LOCATE VALUE.DATE IN FWD.DATES<1> SETTING FOUND.POS THEN
+        FWD.AMT = FWD.AMTS<FOUND.POS>
+    END
+
+    RETURN
+
+************************************************************************
+CONVERT.FORWARD.ENTRIES:
+*=======================
+*-- convert already booked forward entries on value dated system
+* generate new entries to reverse out original now renumbered entries
+* write out new converted entries for the new currency account
+* EN_10002773 S
+* If DR.ACCT.NO is not NUM then R.ACCOUNT contains DR.ACCT.NO record
+* else R.ACCOUNT contains CR.ACCOUNT record. So to store consol key in BACKOUT
+* read the ECB accordingly.
+*
+    CALL F.READ(FN.EB.CONTRACT.BALANCES,CR.ACCT.NO,CR.EB.CONTRACT.BALANCES,FV.EB.CONTRACT.BALANCES,ER)
+    IF NOT(NUM(DR.ACCT.NO)) THEN
+        CALL F.READ(FN.EB.CONTRACT.BALANCES,DR.ACCT.NO,BK.EB.CONTRACT.BALANCES,FV.EB.CONTRACT.BALANCES,ER)
+    END ELSE
+        BK.EB.CONTRACT.BALANCES = CR.EB.CONTRACT.BALANCES
+    END
+* EN_10002773 E
+    ENTRIES = ""
+
+    R.ACCT.ENT.FWD = ''
+    YERR = ''
+    CALL F.READ(FN.ACCT.ENT.FWD,DR.ACCT.NO,R.ACCT.ENT.FWD,F.ACCT.ENT.FWD,YERR)
+    IF NOT(YERR) THEN
+        LOOP
+            REMOVE FWD.ENT.ID FROM R.ACCT.ENT.FWD SETTING FWD.MARKER
+        WHILE FWD.ENT.ID : FWD.MARKER
+            R.STMT.ENTRY = ''
+            YERR = ''
+            CALL F.READ(FN.STMT.ENTRY,FWD.ENT.ID,R.STMT.ENTRY,F.STMT.ENTRY,YERR)
+            IF NOT(YERR) THEN
+                GOSUB BUILD.REVERSE.ENTRY
+                GOSUB BUILD.NEW.ENTRY
+            END
+        REPEAT
+    END
+
+    IF ENTRIES THEN
+        SACC = R.DATES(EB.DAT.ACCOUNTING.STAGE)
+        R.DATES(EB.DAT.ACCOUNTING.STAGE) = ""     ;* do not update acct.activity
+        CALL EB.ACCOUNTING("EU.TRANSFER.BALANCE", "SAO", ENTRIES, 0)
+        R.DATES(EB.DAT.ACCOUNTING.STAGE) = SACC
+    END
+
+    RETURN
+
+*************************************************************************
+BUILD.REVERSE.ENTRY:
+*==================
+*-- Build the entry to reverse original
+
+    R.STMT.ENTRY<AC.STE.BOOKING.DATE> = TODAY
+    R.STMT.ENTRY<AC.STE.STMT.NO> = ""
+    R.STMT.ENTRY<AC.STE.OVERRIDE> = ""
+    R.STMT.ENTRY<AC.STE.CURR.NO> = ""
+    R.STMT.ENTRY<AC.STE.INPUTTER> = ""
+    R.STMT.ENTRY<AC.STE.DATE.TIME> = ""
+    R.STMT.ENTRY<AC.STE.AUTHORISER> = ""
+    R.STMT.ENTRY<AC.STE.SUSPENSE.CATEGORY> = ""
+    R.STMT.ENTRY<AC.STE.SUSPNSE.VALUE.DATE> = ""
+
+    IF R.STMT.ENTRY<AC.STE.CURRENCY> = "" THEN
+        R.STMT.ENTRY<AC.STE.CURRENCY> = LCCY
+    END
+* EN_10002773 S
+    BACKOUT.CONSOL = BK.EB.CONTRACT.BALANCES<ECB.CONSOL.KEY>
+    UPDATE.CONSOL = CR.EB.CONTRACT.BALANCES<ECB.CONSOL.KEY>
+* EN_10002773 E
+
+    YPARAMS.CON = ""
+    YPARAMS.CON<1> = BACKOUT.CONSOL
+    YPARAMS.CON<2> = R.STMT.ENTRY<AC.STE.CURRENCY>
+
+*-- create spec entry
+    YPARAMS.CON<15> = R.STMT.ENTRY<AC.STE.OUR.REFERENCE>
+    YPARAMS.CON<9> = R.STMT.ENTRY<AC.STE.NARRATIVE>
+    YPARAMS.CON<18> = R.STMT.ENTRY<AC.STE.CUSTOMER.ID>
+    YPARAMS.CON<20> = R.STMT.ENTRY<AC.STE.EXCHANGE.RATE>
+    YPARAMS.CON<21> = R.STMT.ENTRY<AC.STE.DEPARTMENT.CODE>
+    YPARAMS.CON<22> = R.STMT.ENTRY<AC.STE.PRODUCT.CATEGORY>
+
+    REV.ENTRY = R.STMT.ENTRY
+    IF REV.ENTRY<AC.STE.AMOUNT.LCY> THEN
+        REV.ENTRY<AC.STE.AMOUNT.LCY> = REV.ENTRY<AC.STE.AMOUNT.LCY> * -1
+        IF REV.ENTRY<AC.STE.AMOUNT.LCY> LT 0 THEN
+            YTYPE = "CONTDB"
+            YPARAMS.CON<6> = REV.ENTRY<AC.STE.AMOUNT.LCY>
+        END ELSE
+            YTYPE = "CONTCR"
+            YPARAMS.CON<7> = REV.ENTRY<AC.STE.AMOUNT.LCY>
+        END
+    END
+    IF REV.ENTRY<AC.STE.AMOUNT.FCY> THEN
+        REV.ENTRY<AC.STE.AMOUNT.FCY> = REV.ENTRY<AC.STE.AMOUNT.FCY> * -1
+        IF REV.ENTRY<AC.STE.AMOUNT.FCY> LT 0 THEN
+            YTYPE = "CONTDB"
+            YPARAMS.CON<4> = REV.ENTRY<AC.STE.AMOUNT.FCY>
+        END ELSE
+            YTYPE = "CONTCR"
+            YPARAMS.CON<5> = REV.ENTRY<AC.STE.AMOUNT.FCY>
+        END
+    END
+
+    ENTRIES<-1> = LOWER(REV.ENTRY)
+    YPARAMS.CON<3> = YTYPE:".":R.STMT.ENTRY<AC.STE.CURRENCY.MARKET>
+    CALL RE.CONSOL.UPDATE(YPARAMS.CON,BACKOUT.CONSOL,"")
+    CALL RE.UPDATE.SPEC.ENT(YPARAMS.CON,YTYPE, "" )
+
+    RETURN
+
+*************************************************************************
+BUILD.NEW.ENTRY:
+*===============
+
+*-- convert entry to new currency
+    YPARAMS.CON = ""
+    YPARAMS.CON<1> = UPDATE.CONSOL
+
+    IF CR.CCY = LCCY THEN     ;* Converting to lccy
+        R.STMT.ENTRY<AC.STE.AMOUNT.FCY> = ""
+        R.STMT.ENTRY<AC.STE.EXCHANGE.RATE> = ""
+    END ELSE
+        IF DR.CCY = LCCY THEN ;* converting from lccy
+            SELL.AMT = R.STMT.ENTRY<AC.STE.AMOUNT.LCY>
+        END ELSE    ;* Fcy to Fcy
+            SELL.AMT = R.STMT.ENTRY<AC.STE.AMOUNT.FCY>
+        END
+        OLD.CCY.ID = DR.CCY
+        NEW.CCY.ID = CR.CCY
+        GOSUB CALL.EXCHRATE
+
+        R.STMT.ENTRY<AC.STE.AMOUNT.LCY> = LCCY.AMT
+        R.STMT.ENTRY<AC.STE.AMOUNT.FCY> = BUY.AMT
+        EXCHANGE.RATE = ""
+        CALL CALC.ERATE.LOCAL(LCCY.AMT,CR.CCY,BUY.AMT,EXCHANGE.RATE)
+        R.STMT.ENTRY<AC.STE.EXCHANGE.RATE> = EXCHANGE.RATE
+    END
+    R.STMT.ENTRY<AC.STE.ACCOUNT.NUMBER> = CR.ACCT.NO
+    R.STMT.ENTRY<AC.STE.CURRENCY> = CR.CCY
+
+    IF R.STMT.ENTRY<AC.STE.AMOUNT.LCY> THEN
+        IF R.STMT.ENTRY<AC.STE.AMOUNT.LCY> LT 0 THEN
+            YTYPE = "CONTDB"
+            YPARAMS.CON<6> = R.STMT.ENTRY<AC.STE.AMOUNT.LCY>
+        END ELSE
+            YTYPE = "CONTCR"
+            YPARAMS.CON<7> = R.STMT.ENTRY<AC.STE.AMOUNT.LCY>
+        END
+    END
+    IF R.STMT.ENTRY<AC.STE.AMOUNT.FCY> THEN
+        IF R.STMT.ENTRY<AC.STE.AMOUNT.FCY> LT 0 THEN
+            YTYPE = "CONTDB"
+            YPARAMS.CON<4> = R.STMT.ENTRY<AC.STE.AMOUNT.FCY>
+        END ELSE
+            YTYPE = "CONTCR"
+            YPARAMS.CON<5> = R.STMT.ENTRY<AC.STE.AMOUNT.FCY>
+        END
+    END
+
+    YPARAMS.CON<2> = R.STMT.ENTRY<AC.STE.CURRENCY>
+    YPARAMS.CON<3> = YTYPE:".":R.STMT.ENTRY<AC.STE.CURRENCY.MARKET>
+    CALL RE.CONSOL.UPDATE(YPARAMS.CON,UPDATE.CONSOL,"")
+
+*-- create spec entry
+    YPARAMS.CON<15> = R.STMT.ENTRY<AC.STE.OUR.REFERENCE>
+    YPARAMS.CON<9> = R.STMT.ENTRY<AC.STE.NARRATIVE>
+    YPARAMS.CON<18> = R.STMT.ENTRY<AC.STE.CUSTOMER.ID>
+    YPARAMS.CON<20> = R.STMT.ENTRY<AC.STE.EXCHANGE.RATE>
+    YPARAMS.CON<21> = R.STMT.ENTRY<AC.STE.DEPARTMENT.CODE>
+    YPARAMS.CON<22> = R.STMT.ENTRY<AC.STE.PRODUCT.CATEGORY>
+
+    CALL RE.UPDATE.SPEC.ENT(YPARAMS.CON,YTYPE, "" )
+    ENTRIES<-1> = LOWER(R.STMT.ENTRY)
+
+    RETURN
+
+*************************************************************************
+FATAL.ERROR:
+*===========
+    CALL FATAL.ERROR("EU.TRANSFER.BALANCE")
+
+*-----------------------------------------------------------------------------
+
+*** <region name= RAISE.ACCOUNTING.ENTRIES>
+RAISE.ACCOUNTING.ENTRIES:
+*** <desc>Update and raise the accounting entries </desc>
+    ACCT.MODE.SAVE = R.ACCOUNT.PARAMETER<AC.PAR.VALUE.DATED.ACCTNG>
+    R.ACCOUNT.PARAMETER<AC.PAR.VALUE.DATED.ACCTNG> = 'NO'
+
+    ACCT.SYS.SAVE = R.ACCOUNT.PARAMETER<AC.PAR.VAL.DATE.BY.SYS>
+    ACCT.CAT.SAVE = R.ACCOUNT.PARAMETER<AC.PAR.VAL.DATE.BY.CAT>
+    R.ACCOUNT.PARAMETER<AC.PAR.VAL.DATE.BY.SYS> = CHANGE(R.ACCOUNT.PARAMETER<AC.PAR.VAL.DATE.BY.SYS>, 'Y', 'NO')
+    R.ACCOUNT.PARAMETER<AC.PAR.VAL.DATE.BY.CAT> = CHANGE(R.ACCOUNT.PARAMETER<AC.PAR.VAL.DATE.BY.CAT>, 'Y', 'NO')
+
+*
+* EN_10002887 - S
+    IF C$BATCH.START.DATE NE TODAY THEN
+        * Running as a part of SOD
+        CALL EB.ACCOUNTING("EU.TRANSFER.BALANCE", "SAO", ACCOUNT.ENTRY, 0)
+    END ELSE
+        * Running as a part of EOD, set UPDATE.FLAG
+        CALL EB.ACCOUNTING("EU.TRANSFER.BALANCE", "SAO":FM:FM:"UPDATE.ACTIVITY", ACCOUNT.ENTRY, 0)
+    END
+* EN_10002887 - E
+*
+    R.ACCOUNT.PARAMETER<AC.PAR.VALUE.DATED.ACCTNG> = ACCT.MODE.SAVE
+    R.ACCOUNT.PARAMETER<AC.PAR.VAL.DATE.BY.SYS> = ACCT.SYS.SAVE
+    R.ACCOUNT.PARAMETER<AC.PAR.VAL.DATE.BY.CAT> = ACCT.CAT.SAVE
+
+*---    if value dated reverse out old forward entries already booked and create new entries
+*---    for the converted account
+    IF ACCT.MODE.SAVE[1,1] = "Y" THEN
+        GOSUB CONVERT.FORWARD.ENTRIES
+    END
+    RETURN
+*** </region>
+
+    END
+

@@ -1,0 +1,514 @@
+*-----------------------------------------------------------------------------
+* <Rating>220</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE EB.RECORD.LOCK(TYPE, FN.FILENAME, F.FILENAME, FILENAME.ID)
+*
+****************************************************************************
+*
+* Incoming:
+*
+* TYPE - Null
+* FN.FILENAME - name of file being locked
+* F.FILENAME - same as above
+* obviously id of file being locked or unlocked
+*
+* Out going:
+* TYPE = '' record is locked ; TYPE = '1' Then record is not locked
+*
+****************************************************************************
+*
+* This subroutine provides an extra layer of record locking for GLOBUS above READU. It is
+* needed when an installation uses the statelesss connection of the T24 Browser
+* so should be used sparingly and carefully. It is called from OFS.SESSION/REQUEST.MANAGERS,
+* RECORD.WRITE &  RECORD.READ ROUTINES.
+* It is activated by setting the BROWSER.REC.LOCK field in SPFto YES.
+*
+* The functionality is to create lock records with a time stamp, uoperator name and the name of the
+* locking window. This then allows locks to expire after a certain time due to dead
+* connections by running a TSA.SERVICE and for the stateless Browser to re-establish locks when they come from
+* the same window.
+*
+* If the lock is created by the Browser, it stores the user, the time and the name
+* of the window it was locked by. If it is a non Browser interface then it stores
+* the TNO so we know which screen users from.
+*
+* 19-09-03 EN_10002005
+*          Making the calls to OPF NO.FATAL
+*
+* 13-11-03 EN_10002069
+*          Change the LOCK/THEN/ELSE clasues in the READU
+*
+* 01/12/03 GLOBUS_EN_10002087
+*          If the common variable OFS$CLIENT.PRINT is set then we don't want to test for locking
+*          This indicates that there is a propriatery print of a contract in progress, by the client
+*
+* 26/02/04 BG_100006313
+*          In the call to OPF pass the FN.FILENAME var in not FN.FILENAME:FM:"NO.FATAL"
+*
+* 17/03/04 GLOBUS_BG_100006348
+*         If we are setting up a new lock then we are accessing a record for the first time, so set the
+*         OFS$STATUS(STAT.FLAG.FIRST.TIME) to 1.
+*
+* 08/03/06 GLOBUS_BG_100010235
+*          Rewrote this routine to get rid of ineficient code and to ensure that routine follows coding standards.
+*          And to get rid of various anomolies effecting locking.
+*
+* 11/04/06 GLOBUS_ BG_100010914/ TTS0651962
+*         Check for null ID
+*
+* 02/05/06 GLOBUS_BG_100011107
+*          Validate was not holding lock
+*
+* 23/05/06 GLOBUS_EN_10002942
+*          Included new insert for record.lock file. And replaced hard coded field numbers for their equilevent equates reference.
+*          Added new fields to record.lock record - application, file name and record id.
+*
+* 31/05/06 GLOBUS_BG_100011369
+*          record not unlocking when window is closed via X - window name was not being passed from browser. WAR file change needed as well.
+*
+* 09/06/06 - GLOBUS_BG_100011428 (HD0608350)
+*            Added seconds TO the last sign ON TIME IN the user record TO be used FOR record locking
+*
+* 11/07/06 - GLOBUS_BG_100011645
+*            User opening same record, record gets deleted as Browser sends back unlock command in wrong sequence.
+*
+* 26/07/06 - BG_100011765
+*            Clear all users locks - call comes from os.switch.user when time out is reached - this option will come in from
+*            OS.SWITCH.USER
+*
+* 04/08/06 - BG_100011821
+*            Clear all users locks when another user tires to access a locked record and the record lock's user has timed out/
+*
+*
+* 15/08/06 - BG_100011856 TTS0652349
+*            Initialise OFS$LOCK.DATE.TIME var for classic
+*
+* 26/02/07 - EN_10003192
+*            DAS Implementation
+*
+* 10/09/07 - CI_10051245
+*            Avoid Record Locks when system is under Batch mode.
+*            Ref : HD0715101
+*
+* 26/09/07 - CI_10051556
+*            RECORD.LOCK not deleted when an error is encountered.
+*            Ref:HD0716288
+*
+* 05/12/07 - BG_100016193
+*            Replaced F1 with proper dictionary name
+*
+* 24/12/07 - GLOBUS_BG_100016435    TTS0755118
+*            Removed reporting of "LOCK TAKEN OVER FROM PREVIOUS SESSION"
+*            message as no longer required.
+*
+* 14/03/08 - GLOBUS_BG_100017717
+*            "DELETE" not removed while fixing CI_10051556
+*
+* 29/07/08 - BG_100019377
+*            Record lock to use External User ID for ARC
+*
+* 25/10/08 - EN_10003892/EN_10003908
+*            1)Don't update RECORD.LOCK for mini transaction within the Bulk.
+*            2)Call EB.DETERMINE.FIRST.REQUEST to determine the First Request
+*            REF:SAR-2008-08-29-0004
+*
+* 28/09/09 - CI_10066397
+*            Fast path enquiry does the record processing for locked records.
+*
+* 29/06/10 - Task 62821
+*            Record lock not requried for transactions through OGM
+*            Defect : 59962
+*
+* 24/01/11 - Task 133295
+*            Introduced the new lock type CHECK.LOCK it will inform whether anybody locked this ID or not
+*
+*
+* 29/09/11 - Task : 284361 / Ref Defect : 279878
+*            In Desktop, Donot update the RECORD.LOCK with current user details, 
+*            when the user tries to open the timed out lock record. 
+*
+****************************************************************************
+*
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.USER
+    $INSERT I_GTS.COMMON
+    $INSERT I_F.SPF
+    $INSERT I_F.OFS.STATUS.FLAG         ;*GLOBUS_BG_100006348
+    $INSERT I_F.OFS.SOURCE    ;* BG_100010235
+    $INSERT I_F.RECORD.LOCK   ;* EN_100011369
+    $INSERT I_DAS.COMMON      ;*EN_10003192 S
+    $INSERT I_DAS.RECORD.LOCK
+    $INSERT I_DAS.OS.TOKEN    ;*EN_10003192 E
+    $INSERT I_EB.TRANS.COMMON
+*
+*----------------------------------------------------------------------------
+*
+* Main processing
+*
+    BEGIN CASE      ;* BG_100010914
+    CASE RUNNING.UNDER.BATCH  ;*Check system is in Online or Batch mode
+        TYPE = '1'
+    CASE FILENAME.ID = ''     ;* BG_100010914 no point in writing or deleting with null file id's
+        TYPE = '1'
+    CASE R.SPF.SYSTEM<SPF.BROWSER.REC.LOCK> = "YES"         ;* If this is not set, get out as fast as possible
+        GOSUB INITIALISE
+        BEGIN CASE
+        CASE NOT(FIRST.REQUEST)         ;* If it is not a first request in MultiRequests
+            RETURN.VALUE = '1'          ;* Set Type
+        CASE OFS$GLOBMAN.ACTIVE         ;* OGM invoked transaction
+            IF TYPE = "LOCK" THEN
+                GOSUB ATTEMPT.LOCK      ;* Check whether record is locked
+            END ELSE
+                RETURN.VALUE = 1        ;* Noneed to unlock as Record lock will not be updated for OGM
+            END
+        CASE OFS$OPERATION = "POPULATE" OR OFS$CLIENT.PRINT ;* Do nothing these arn't looking to lock  GLOBUS_EN_10002087
+            RETURN.VALUE = "1"
+        CASE TYPE = "UNLOCK"
+            GOSUB UNLOCK.RECORD
+        CASE TYPE = "LOCK" OR TYPE = "CHECK.LOCK" ;* CHECK.LOCK will inform whether the some one have the lock or not
+            GOSUB ATTEMPT.LOCK
+        CASE TYPE = 'UNLOCK.ALL'        ;* BG_100011765
+            LOCKS.OPERATOR = THE.USER.ID          ;* BG_100011821
+            GOSUB UNLOCK.ALL
+        END CASE
+        TYPE = RETURN.VALUE
+    CASE OTHERWISE
+
+        TYPE = '1'
+    END CASE        ;* BG_100010914
+*
+    RETURN
+*
+****************************************************************************
+*
+* See IF the record is locked. IF it is, THEN check the expiry. IF the LOCK
+* has expired and it is locked for the same user then re-lock it with new expiry time and return with no locking error set.
+* If it is not locked then lock it with a expiry and return true
+*
+ATTEMPT.LOCK:
+*
+    GOSUB READ.THE.RECORD.LOCK          ;* BG_100010235/S
+    IF IS.LOCKED THEN         ;* Lock already exists
+        BEGIN CASE
+        CASE R.RECORD.LOCK<EB.RL.EXPIRE.TIME> < R.USER<EB.USE.TIME.LAST.SIGN.ON> AND R.RECORD.LOCK<EB.RL.EXPIRE.TIME> AND THE.USER.ID = R.RECORD.LOCK<EB.RL.USER>         ;* Lock has expired EN_10002942
+            GOSUB SET.LOCK    ;* so reset it
+*
+* Check to see if we are the user that has the lock
+*
+        CASE THE.USER.ID = R.RECORD.LOCK<EB.RL.USER>        ;* EN_10002942
+            BEGIN CASE
+* Incase of FASTPATH enquiry request, OFS.SOURCE doesnot have SESSION as a source type.
+            CASE OFS$BROWSER
+                GOSUB BROWSER.CHECK     ;* need to check that we are from the same window
+            CASE OTHERWISE
+
+* Classic, desktop or OFS. Potentially, we could have multiple sessions with the same user
+* ie. from an OFS interface. So we need to check that the TNO is the same
+
+                IF OFS$WINDOW.NAME THEN ;* Browser check is needed when FASTPATH enquiry request comes as OFS.
+                    GOSUB BROWSER.CHECK ;* it has window name, because these requests are being send by browser.
+                END ELSE
+                    IF TNO = R.RECORD.LOCK<EB.RL.TNO> THEN  ;* EN_10002942
+                        RETURN.VALUE = 1
+                    END ELSE
+                        GOSUB LOCK.REJECTED
+                    END
+                END
+            END CASE
+
+        CASE OTHERWISE        ;* Someone else has lock
+
+* BG_100011821 check if this lock's operator has timed out and if they have go and delete all their locks
+
+            LOCKS.OPERATOR = R.RECORD.LOCK<EB.RL.USER>      ;* BG_100011821/S
+            GOSUB GET.LOCK.TIME.OUT
+            IF LOCKS.OPERATOR #  R.RECORD.LOCK<EB.RL.USER> THEN       ;* previous lock owner not who has lock now so lock must have ti
+                RETURN.VALUE = 1
+            END ELSE
+                RETURN.VALUE = ''
+            END     ;* BG_100011821/E
+        END CASE
+
+    END ELSE        ;* No lock, lock it
+        GOSUB SET.LOCK
+    END   ;* BG_100010235/E
+*
+    RETURN
+*
+****************************************************************************
+* Browser can have multiple windows, so need to check that we are from the same
+* window as the window that got the lock in the first place
+*
+BROWSER.CHECK:
+**************
+    IF OFS$WINDOW.NAME = R.RECORD.LOCK<EB.RL.WINDOW.NAME> THEN        ;* EN_10002942
+        RETURN.VALUE = 1
+    END ELSE
+        GOSUB LOCK.REJECTED   ;* Different window
+    END
+
+    RETURN
+****************************************************************************
+* BG_100010235
+LOCK.REJECTED:
+*
+    RETURN.VALUE = ''
+*
+    RETURN
+*
+****************************************************************************
+*
+* Set the locking record. If we are in OFS then use the expiring record with
+* the window name. If not leave it blank
+*
+SET.LOCK:
+*
+* Don't update the  record lock for transactions invoked through OGM or with the type 'CHECK.LOCK'
+    IF TYPE EQ "CHECK.LOCK" OR OFS$GLOBMAN.ACTIVE THEN        ;* OGM invoked transactions or 'CHECK.LOCK' for checking only so don't create any record in RECORD.LOCK
+        RETURN.VALUE = 1      ;* Record lock update is not required 
+    END ELSE
+        R.RECORD.LOCK<EB.RL.EXPIRE.TIME> = LOCK.TIME        ;* BG_100010235/S EN_10002942/S / BG_100011428
+        R.RECORD.LOCK<EB.RL.USER> = THE.USER.ID
+        R.RECORD.LOCK<EB.RL.WINDOW.NAME> = OFS$WINDOW.NAME
+        R.RECORD.LOCK<EB.RL.TNO> = TNO
+        R.RECORD.LOCK<EB.RL.FILE.NAME> = FILE.NAME
+        R.RECORD.LOCK<EB.RL.RECORD.ID> = FILENAME.ID
+        R.RECORD.LOCK<EB.RL.APPLICATION> = APPLICATION      ;* EN_10002942/E
+
+        IF OFS$SOURCE.REC<OFS.SRC.SOURCE.TYPE> # 'SESSION' THEN       ;* Don't expire the lock
+            R.RECORD.LOCK<EB.RL.EXPIRE.TIME> = '' ;* EN_10002942
+        END
+
+        X = OCONV(DATE(),"D-")          ;* BG_100011645/S
+        Y.TM = OCONV(TIME(),'MTS')
+        Y.DATE.TIME = X[9,2]:X[1,2]:X[4,2]:Y.TM[1,2]:Y.TM[4,2]
+
+        Y.FULL.DATE.TIME = Y.DATE.TIME : Y.TM[7,2]
+        R.RECORD.LOCK<EB.RL.DATE.TIME.SEC> = Y.FULL.DATE.TIME
+
+
+        R.RECORD.LOCK<EB.RL.RECORD.STATUS> = ''
+        IF R.RECORD.LOCK<EB.RL.CURR.NO> THEN
+            R.RECORD.LOCK<EB.RL.CURR.NO> += 1
+        END ELSE
+            R.RECORD.LOCK<EB.RL.CURR.NO> = '1'
+        END
+        R.RECORD.LOCK<EB.RL.INPUTTER> = THE.USER.ID
+        R.RECORD.LOCK<EB.RL.DATE.TIME> = Y.DATE.TIME
+        R.RECORD.LOCK<EB.RL.AUTHORISER> = '1_EB.RECORD.LOCK'
+        R.RECORD.LOCK<EB.RL.CO.CODE> = ID.COMPANY
+        R.RECORD.LOCK<EB.RL.DEPT.CODE> = R.USER<EB.USE.DEPT.CODE>     ;* BG_100011645/E
+
+        RETURN.VALUE = 1      ;* BG_100010235/E
+
+        GOSUB WRITE.RECORD    ;* BG_100011428
+
+*Set a flag to indicate that this is the first pass for the contract taking the lock
+        OFS$STATUS<STAT.FLAG.FIRST.TIME> = "1"    ;*GLOBUS_BG_100006348
+
+        OFS$LOCK.DATE.TIME = Y.FULL.DATE.TIME     ;* BG_100011645
+    END
+*
+    RETURN
+*
+****************************************************************************
+*
+* If the record we are unlocking is tfor the same operator and from same window.TNO only then unlock.
+*
+UNLOCK.RECORD:
+*
+    RETURN.VALUE = ''
+    GOSUB READ.THE.RECORD.LOCK          ;* Here we lock the RECORD.LOCK record.
+    BEGIN CASE      ;* BG_100011626/S
+    CASE OFS$LOCK.DATE.TIME AND OFS$LOCK.DATE.TIME < R.RECORD.LOCK<EB.RL.DATE.TIME.SEC>   ;* do not unlock as this lock was created for same record that is being send now
+    CASE R.RECORD.LOCK<EB.RL.USER>  = THE.USER.ID ;* EN_10002942  BG_100011645/E
+
+* If in browser and are from the same window as the locked record is for then delete.
+
+        IF OFS$SOURCE.REC<OFS.SRC.SOURCE.TYPE> = 'SESSION' THEN
+            IF OFS$WINDOW.NAME = R.RECORD.LOCK<EB.RL.WINDOW.NAME> THEN          ;* BG_100011369
+                GOSUB DELETE.RECORD
+            END     ;* BG_100011369
+        END ELSE
+
+*If in desktop or classic ! then only delete lock if same TNO
+            IF OFS$WINDOW.NAME THEN     ;* incase of FASTPATH enquiry UNLOCK requests comes from browsers
+                IF OFS$WINDOW.NAME = R.RECORD.LOCK<EB.RL.WINDOW.NAME> THEN
+                    GOSUB DELETE.RECORD
+                END
+            END ELSE
+                IF TNO = R.RECORD.LOCK<EB.RL.TNO> THEN      ;* EN_10002942
+                    GOSUB DELETE.RECORD
+                END
+            END
+        END
+    END CASE        ;* BG_100011645
+
+    RELEASE F.RECORD.LOCK, RECORD.LOCK.ID         ;* In case we didnt delete, get rid of the hard lock
+*
+    RETURN
+*
+*****************************************************************************
+* BG_100010235
+*
+DELETE.RECORD:
+*
+    CALL LOG.WRITE('F.RECORD.LOCK',RECORD.LOCK.ID,'DELETE','')        ;*Write to log
+*   DELETE F.RECORD.LOCK, RECORD.LOCK.ID        ;*Operation already performed by LOG.WRITE & hence commented
+    RETURN.VALUE = 1
+*
+    RETURN
+******************************************************************************
+*
+WRITE.RECORD:
+*
+* BG_100011428
+*
+    WRITE R.RECORD.LOCK TO F.RECORD.LOCK, RECORD.LOCK.ID ON ERROR
+        RETURN.VALUE = ''
+    END
+*
+    RETURN
+*
+* *
+***********************************************************************************************
+*BG_100011765/S
+UNLOCK.ALL:
+*
+    THE.LIST = dasRecordLock$USER       ;* EN_10003192 S
+    THE.ARGS = LOCKS.OPERATOR
+    TABLE.SUFFIX = ""
+    CALL DAS("RECORD.LOCK",THE.LIST,THE.ARGS,TABLE.SUFFIX)
+    KEY.LIST = THE.LIST       ;*EN_10003192 E
+    LOOP
+        REMOVE RECORD.LOCK.ID FROM KEY.LIST SETTING KEY.MARK
+    WHILE RECORD.LOCK.ID : KEY.MARK
+        GOSUB DELETE.RECORD
+    REPEAT
+*
+    RETURN          ;* GLOBUS_BG_100011765/E
+
+****************************************************************************
+*
+GET.LOCK.TIME.OUT:
+*
+* BG_100011821/S
+
+    IF INDEX(TTYPE,'GUI',1) THEN       ;* For the Desktop
+        RETURN               ;* just return, no need to check the time out minutes and update the RECORD.LOCK record with current user details   
+    END
+    THE.LIST = DAS.OS.TOKEN.USER.ID     ;*EN_10003192 S BG_100016193 S E
+    THE.ARGS = LOCKS.OPERATOR
+    TABLE.SUFFIX = ""
+    CALL DAS("OS.TOKEN",THE.LIST,THE.ARGS,TABLE.SUFFIX)
+    KEY.LIST = THE.LIST       ;*EN_10003192 E
+    REMOVE TOKEN.ID FROM KEY.LIST SETTING KEY.MARK
+    GOSUB OPEN.READ.TOKEN
+
+    USER.ID = R.OS.TOKEN<1>
+    GOSUB GET.USER
+
+    LAST.ACTIVE.TIME = R.OS.TOKEN<4>
+    LAST.DATE = R.OS.TOKEN<5>
+    TIME.OUT.MODE = R.SPF.SYSTEM<SPF.TIMEOUT.MODE>
+    TIME.OUT = R.SPF.SYSTEM<SPF.AUTOLOG.TIME.MINS>
+    CUR.DATE = DATE()
+
+    IF NOT(TIME.OUT.MODE) OR NOT(TIME.OUT) THEN
+        TIME.OUT.MODE = 'PASSIVE'
+        TIME.OUT = R.TEMP.USER<EB.USE.TIME.OUT.MINUTES>
+    END
+
+    TIME.OUT = (TIME.OUT * 60)
+    CUR.TIME = TIME()
+
+    IF LAST.DATE LT CUR.DATE OR (LAST.ACTIVE.TIME + TIME.OUT) LE CUR.TIME THEN  ;* lock out of date
+        GOSUB SET.LOCK        ;* transfer lock to this current operator
+        GOSUB UNLOCK.ALL      ;* delete all the locks for the timed out user
+        RETURN.TYPE = 1
+    END
+*
+    RETURN
+*
+*****************************************************************************
+*
+OPEN.READ.TOKEN:
+*
+    FN.OS.TOKEN = 'F.OS.TOKEN'
+    F.OS.TOKEN = ''
+    CALL OPF(FN.OS.TOKEN, F.OS.TOKEN)
+
+    R.OS.TOKEN = ''
+    READ R.OS.TOKEN FROM F.OS.TOKEN, TOKEN.ID ELSE R.OS.TOKEN = ''
+*
+    RETURN          ;* BG_100011821/E
+*
+****************************************************************************
+*
+INITIALISE:
+*
+    CALL GET.USER(THE.USER.ID)          ;* BG_100019377
+    HHMMSS = TIMEDATE()       ;* BG_100011428
+    LOCK.TIME = HHMMSS[1,2]:HHMMSS[4,2]:HHMMSS[7,2]         ;* BG_100011428
+    TIME.DELAY = R.USER<EB.USE.TIME.OUT.MINUTES>
+    RETURN.VALUE = ''
+
+    FN.RECORD.LOCK = "F.RECORD.LOCK"
+    F.RECORD.LOCK = ""
+    CALL OPF (FN.RECORD.LOCK, F.RECORD.LOCK)
+
+    FILE.NAME = FN.FILENAME
+    FN.FILENAME := FM : "NO.FATAL.ERROR"          ;* BG_100006313
+    CALL OPF (FN.FILENAME, F.FILENAME)  ;* We do not want to fatal here, just report it EN_10002005
+    RECORD.LOCK.ID = FN.FILENAME : "." : FILENAME.ID
+
+    IF OFS$SOURCE.REC<OFS.SRC.SOURCE.TYPE> # 'SESSION' THEN ;* BG_100011856
+        OFS$LOCK.DATE.TIME = 0
+    END
+    FIRST.REQUEST = ''        ;* Variable to store first Request
+    CALL EB.DETERMINE.FIRST.REQUEST(FIRST.REQUEST)          ;* ;* Determine if Request is a first Request
+*
+    RETURN
+*
+*****************************************************************************
+*
+READ.THE.RECORD.LOCK:
+*
+    R.RECORD.LOCK = ''        ;* BG_100010235/S
+    ER = ''
+    IF TYPE EQ "CHECK.LOCK" OR OFS$GLOBMAN.ACTIVE THEN        ;* Check the lock type OR Transaction invoked by OGM
+        READ R.RECORD.LOCK FROM F.RECORD.LOCK,RECORD.LOCK.ID THEN     ;* for checking purpose only READ not READU
+            IS.LOCKED = 1     ;* The record is present on the record lock file
+        END ELSE
+            IS.LOCKED = 0     ;* There is no record on the record lock file
+        END
+    END ELSE
+        READU R.RECORD.LOCK FROM F.RECORD.LOCK,RECORD.LOCK.ID THEN
+            IS.LOCKED = 1     ;* The record is present on the record lock file
+        END ELSE
+            IS.LOCKED = 0     ;* There is no record on the record lock file
+        END
+    END
+*
+    RETURN
+*
+***************************************************************************
+*
+GET.USER:
+*
+* BG_100011821/S
+
+    FN.USER = 'F.USER'
+    F.USER = ''
+    CALL OPF(FN.USER, F.USER)
+    R.TEMP.USER = ''
+    READ R.TEMP.USER FROM F.USER, USER.ID ELSE R.TEMP.USER = ''
+
+*
+    RETURN          ;* BG_100011821/E
+*
+****************************************************************************
+*
+END
+

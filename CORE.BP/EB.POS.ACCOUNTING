@@ -1,0 +1,291 @@
+*-----------------------------------------------------------------------------
+* <Rating>-129</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE EB.POS.ACCOUNTING(CONTRACT.ID)
+****************************************************************************
+* This program used to Generate the position accounting routines for
+* FX and SWAP applications that calls CURRENCY.POSITION directly.
+* This is getting called both online and cob, used to raise the AL
+* position entries and revese the ALFWD if exists.
+* At present it is getting called from
+* 1) FX.CALL.ACCOUNTING during authorisation of FX
+* 2) EOD.FX during COB.
+* 3) EOD.FX1 during start of Day.
+****************************************************************************
+* 30/08/07 - EN_10003487
+*            Initial Version
+*            Ref : SAR-2007-03-14-0005
+* 19/09/07 - BG_100015202
+*            Bug fixes
+*
+* 25/09/07 - BG_100015255
+*            Bug fixes for Value Dated accounting
+*
+* 08/10/07 - BG_10005341
+*            The value EB.POS has been included in PGM<2> before EB.ACCOUNTING
+*
+* 11/10/07 - BG_100015405
+*            The START.DATE has to be changed to cover split month end.
+*
+* 29/10/07 - BG_100015608
+*            1)To avod extra position entries during swap processing
+*            2)Restructuring of the processing.
+*
+* 30/10/07 - BG_100015632
+*            The value in STMT.NO field has to be saved and restored
+*            before EB.ACCOUNTING.
+*
+* 28/01/08 - BG_100016848
+*            On Maturity date the system is not raising the position accounting entries properly
+*            because the variable EB.DAT.PERIOD.END is not assigned properly.
+*
+* 04/03/08 - BG_100017460/Ref:TTS0800877
+*            Forex SP deal with today's value date and with same day reversal does not post the
+*            reversal position entries correctly.
+*
+* 18/05/09 - BG_100023665
+*            Forex SP deal amended on value date then reversed, does not post
+*            reversal entries. Add back CASE statement removed by above change.
+*            Set POS.ACC.TYPE to AL if AL entries have already been raised.
+*
+* 12/11/09 - BG_100025791
+*            If a date is passed by the calling routines in field 2 of the
+*            CONTRACT.ID, use this as the period end date.
+*
+* 17/03/10 - Task: 31747 , Defect - 31343.
+*            When a FX with 0 authoriser version,is inputted through OFS.POST.MESSAGE it updates F.OFS.MESSAGE.QUEUE.
+*            Subsequently when OFS.MESSAGE.SERVICE is executed FX gets created.
+*            In those FX, STMT.NOS are updated with the Position entry ids, which cause problem
+*            during the reversal of FX.
+*
+****************************************************************************
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.STMT.ENTRY
+    $INSERT I_F.DATES
+    $INSERT I_F.EB.POSITION.PARAMETER
+    $INSERT I_F.EB.DIRECT.POS.ACCTS
+    $INSERT I_F.CONSOLIDATE.COND
+*
+
+    GOSUB INITIALISE          ;* Initialise the variables here
+    BEGIN CASE
+    CASE PROCESS.ACCOUNT
+        IF R.EB.DIRECT.POS.ACCTS THEN   ;* Process only when the record exists in EB.DIRECT.POS.ACCTS
+            GOSUB PROCESS     ;* Actual Processing
+        END
+    CASE OTHERWISE
+        RETURN
+    END CASE
+    RETURN
+
+*-----------------------------------------------------------------------------
+
+*** <region name= INITIALISE>
+INITIALISE:
+*** <desc> </desc>
+    AMOUNT.SIGN = 1
+    NEW.ENTRIES = ''
+    CURRENT.PERIOD = CONTRACT.ID<2>
+    IF CURRENT.PERIOD = '' THEN
+        CURRENT.PERIOD = R.DATES(EB.DAT.PERIOD.END)
+    END
+    CONTRACT.ID = CONTRACT.ID<1>
+    PGM = CONTRACT.ID[1,2]
+
+    FN.EB.DIRECT.POS.ACCTS = 'F.EB.DIRECT.POS.ACCTS'
+    F.EB.DIRECT.POS.ACCTS = ''
+    CALL OPF(FN.EB.DIRECT.POS.ACCTS,F.EB.DIRECT.POS.ACCTS)
+
+    R.EB.DIRECT.POS.ACCTS = ''
+    YERR = ''
+    CALL F.READ(FN.EB.DIRECT.POS.ACCTS,CONTRACT.ID, R.EB.DIRECT.POS.ACCTS,F.EB.DIRECT.POS.ACCTS,YERR)
+*
+    COND.ID =  'ASSET&LIAB'
+    COND.REC = ''
+    CALL RE.READ.CONSOLIDATE.COND(COND.ID,COND.REC,ERR.MSG)
+    IF COND.REC THEN
+        POS.ENTRY = COND.REC<RE.CON.POSITION.ENTRY>
+        BEGIN CASE
+        CASE POS.ENTRY = 'ACCOUNT'
+            PROCESS.ACCOUNT = 1
+        CASE OTHERWISE
+            PROCESS.ACCOUNT = 0
+        END CASE
+    END
+*
+    RETURN
+*** </region>
+*
+*-----------------------------------------------------------------------------
+*
+*** <region name= GOSUB PROCESS>
+PROCESS:
+*** <desc> </desc>
+
+    NO.OF.DATE.INPUT = DCOUNT(R.EB.DIRECT.POS.ACCTS<POS.AC.DATE.INPUT>,VM)
+    VAL.POS = ''
+    FOR VAL.POS = 1 TO NO.OF.DATE.INPUT
+
+        GOSUB INIT.DATE.VARIABLES       ;*Initialise the various Date fields
+        VALUE.DATE = R.EB.DIRECT.POS.ACCTS<POS.AC.VALUE.DATE,VAL.POS>
+        BEGIN CASE
+        CASE (VALUE.DATE GT R.DATES(EB.DAT.LAST.PERIOD.END)) AND (VALUE.DATE LE CURRENT.PERIOD)   ;* On VALUE/MAT date
+            GOSUB PROCESS.VALUE.DATES
+*
+        CASE DATE.ACC.FWD.RAISED
+            GOSUB CHECK.REV.ENTRIES     ;*Check and Raise the Reversal entries if DATE.REVERSED is set
+
+        CASE DATE.ACC.AL.RAISED
+            GOSUB CHECK.REV.ENTRIES     ;*Check and Raise the Reversal entries if DATE.REVERSED is set
+
+        CASE OTHERWISE
+            REV.MARK = ''
+            GOSUB GET.ENTRIES ;* Get Accounting entries for the reversed amount
+            GOSUB SET.DATES
+        END CASE
+    NEXT VAL.POS
+*
+    IF NEW.ENTRIES THEN
+        GOSUB RAISE.ENTRIES
+        GOSUB UPDATE.DIRECT.POS         ;*Update the EB.DIRECT.POS.ACCS file with the date fields
+    END
+
+    RETURN
+*** </region>
+*  -----------------------------------------------------------------------
+*** <region name= PROCESS.VALUE.DATES>
+PROCESS.VALUE.DATES:
+*** <desc>Check each value date and Raise AL and reverse the FWD entries </desc>
+
+    BEGIN CASE
+    CASE DATE.ACC.AL.RAISED AND NOT(DATE.ACC.FWD.RAISED)    ;* Don't do anything already AL entry raised
+        GOSUB CHECK.REV.ENTRIES
+
+    CASE DATE.ACC.FWD.RAISED AND NOT(DATE.ACC.AL.RAISED)
+        IF DATE.REVERSED AND NOT(DATE.ACC.REVERSED) THEN
+            AMOUNT.SIGN = -1  ;* To reverse the FWD pos movements
+            REV.MARK = 'REMOVE'         ;* Used to get the proper transaction code
+            GOSUB GET.ENTRIES
+            R.EB.DIRECT.POS.ACCTS<POS.AC.DATE.ACC.REVERSED,VAL.POS> = TODAY
+        END
+        IF NOT(DATE.REVERSED) THEN
+            AMOUNT.SIGN = -1  ;* To reverse the FWD pos movements
+            REV.MARK = 'REMOVE'         ;* Used to get the proper transaction code
+            GOSUB GET.ENTRIES
+            AMOUNT.SIGN = 1   ;* To raise the Al pos entries
+            POS.ACC.TYPE = ''
+            REV.MARK = ''
+            GOSUB GET.ENTRIES
+            R.EB.DIRECT.POS.ACCTS<POS.AC.DATE.ACC.AL.RAISED,VAL.POS> = TODAY
+        END
+* The following code will be used to generate the entry during FX accrual.  Because during FX accrual
+* the EB.DIRECT.POS.ACCTS with AL field gets updated during cob by CCY.POS.
+    CASE DATE.INPUT AND NOT(DATE.ACC.AL.RAISED)   ;* During FX accrual etc
+        REV.MARK = ''
+        GOSUB GET.ENTRIES     ;* Get Accounting entries for the reversed amount
+        GOSUB SET.DATES       ;* Set the Date fields in EB.DIRECT.POS.ACCTS
+*
+    CASE DATE.ACC.AL.RAISED
+        GOSUB CHECK.REV.ENTRIES
+    END CASE
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= INIT.DATE.VARIABLES>
+INIT.DATE.VARIABLES:
+*** <desc>Initialise the various Date fields </desc>
+    POS.ACC.TYPE         = R.EB.DIRECT.POS.ACCTS<POS.AC.POS.ACC.TYPE,VAL.POS>
+    DATE.INPUT           = R.EB.DIRECT.POS.ACCTS<POS.AC.DATE.INPUT,VAL.POS>
+    VALUE.DATE           = R.EB.DIRECT.POS.ACCTS<POS.AC.VALUE.DATE,VAL.POS>
+    DATE.ACC.FWD.RAISED  = R.EB.DIRECT.POS.ACCTS<POS.AC.DATE.ACC.FWD.RAISED,VAL.POS>
+    DATE.ACC.AL.RAISED   = R.EB.DIRECT.POS.ACCTS<POS.AC.DATE.ACC.AL.RAISED,VAL.POS>
+    DATE.REVERSED        = R.EB.DIRECT.POS.ACCTS<POS.AC.DATE.REVERSED,VAL.POS>
+    DATE.ACC.REVERSED    = R.EB.DIRECT.POS.ACCTS<POS.AC.DATE.ACC.REVERSED,VAL.POS>
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= GET.ENTRIES>
+GET.ENTRIES:
+*** <desc>Raise accounting entries by using the work file </desc>
+    ACT            = ''
+    NEG.REF        = ''
+    CCYMKT.PTYPE   = R.EB.DIRECT.POS.ACCTS<POS.AC.CCYMKT.POSTYPE,VAL.POS>
+    DD             = R.EB.DIRECT.POS.ACCTS<POS.AC.DEALER.DESK,VAL.POS>
+    VAL            = R.EB.DIRECT.POS.ACCTS<POS.AC.VALUE.DATE,VAL.POS>
+    MKT            = CCYMKT.PTYPE[1,1]
+    PTYPE          = CCYMKT.PTYPE[2,2]
+    CCY            = R.EB.DIRECT.POS.ACCTS<POS.AC.CURRENCY.1,VAL.POS>
+    SID            = CONTRACT.ID[1,2]
+    ACTG.DATE      = ''
+    VD.SYS         = ''
+    IF CCY NE LCCY THEN
+        CCY2     = LCCY
+        FGN      = R.EB.DIRECT.POS.ACCTS<POS.AC.AMOUNT.1,VAL.POS> * AMOUNT.SIGN
+        FGN2     = R.EB.DIRECT.POS.ACCTS<POS.AC.LCY.AMOUNT.1,VAL.POS>   * AMOUNT.SIGN
+        CALL AC.RAISE.POSITION.ENTRIES(ACT,NEG.REF,PTYPE,DD,MKT,CCY,CCY2,FGN,FGN2,VAL,CONTRACT.ID,POS.ACC.TYPE,SID,VD.SYS,ACTG.DATE,REV.MARK,POS.ENTRIES,ER)
+        NEW.ENTRIES<-1> = POS.ENTRIES
+    END
+    CCY      = R.EB.DIRECT.POS.ACCTS<POS.AC.CURRENCY.2,VAL.POS>
+    IF CCY NE LCCY THEN
+        CCY2     = LCCY
+        FGN      = R.EB.DIRECT.POS.ACCTS<POS.AC.AMOUNT.2,VAL.POS>  * AMOUNT.SIGN
+        FGN2     = R.EB.DIRECT.POS.ACCTS<POS.AC.LCY.AMOUNT.2,VAL.POS> * AMOUNT.SIGN
+        CALL AC.RAISE.POSITION.ENTRIES(ACT,NEG.REF,PTYPE,DD,MKT,CCY,CCY2,FGN,FGN2,VAL,CONTRACT.ID,POS.ACC.TYPE,SID,VD.SYS,ACTG.DATE,REV.MARK,POS.ENTRIES,ER)
+        NEW.ENTRIES<-1> = POS.ENTRIES
+    END
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= RAISE.ENTRIES>
+RAISE.ENTRIES:
+*** <desc>Raise acctng entries by calling EB.ACCOUNTING </desc>
+    NO.OF.ENTRIES = DCOUNT(NEW.ENTRIES,FM)
+    FOR I = 1 TO NO.OF.ENTRIES
+        NEW.ENTRIES<I,AC.STE.SUPPRESS.POSITION> = "Y"
+    NEXT I
+    PGM<1> =  PGM
+    PGM<2> = 'EB.POS'         ;* Indicate that the entries have passed from the resource
+    SAVE.STMT.NO = R.NEW(V-10)          ;* Save and restore the stmt nos to avoid overwriting
+    CALL EB.ACCOUNTING(PGM,'VALAUT',NEW.ENTRIES,'')
+    R.NEW(V-10) = SAVE.STMT.NO
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+*
+SET.DATES:
+    IF POS.ACC.TYPE EQ 'AL' THEN
+        R.EB.DIRECT.POS.ACCTS<POS.AC.DATE.ACC.AL.RAISED,VAL.POS> = TODAY
+    END ELSE
+        R.EB.DIRECT.POS.ACCTS<POS.AC.DATE.ACC.FWD.RAISED,VAL.POS> = TODAY
+    END
+    RETURN
+*
+*------------------------------------------------------------------------------
+*** <region name= UPDATE.DIRECT.POS>
+UPDATE.DIRECT.POS:
+*** <desc>Update the EB.DIRECT.POS.ACCS file with DATE.AL.RAISED </desc>
+    CALL F.WRITE(FN.EB.DIRECT.POS.ACCTS,CONTRACT.ID,R.EB.DIRECT.POS.ACCTS)
+*
+    RETURN
+*** </region>
+*
+*-----------------------------------------------------------------------------
+*
+*** <region name= RAISE.REV.ENTRIES>
+CHECK.REV.ENTRIES:
+*** <desc>Raise the Reversal entries </desc>
+    IF DATE.REVERSED AND NOT(DATE.ACC.REVERSED) THEN
+        AMOUNT.SIGN = -1      ;* Reverse the existing entries
+        REV.MARK = ''
+        IF DATE.ACC.AL.RAISED # '' AND POS.ACC.TYPE # '' THEN
+            POS.ACC.TYPE = 'AL'
+        END
+        GOSUB GET.ENTRIES     ;*Get accounting entries
+        R.EB.DIRECT.POS.ACCTS<POS.AC.DATE.ACC.REVERSED,VAL.POS> = TODAY
+    END
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+END

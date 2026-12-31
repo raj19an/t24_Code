@@ -1,0 +1,448 @@
+* Version 4 07/06/01  GLOBUS Release No. 200511 31/10/05
+*-----------------------------------------------------------------------------
+* <Rating>613</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE ATM.ENTRY.USW(ATM.MESSAGE)
+*========================================================================
+* Routine to post dr/cr to client accounts from ATM.
+*
+*========================================================================
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_ATM.MESSAGE.USW
+    $INSERT I_F.STMT.ENTRY
+    $INSERT I_F.ACCOUNT
+    $INSERT I_F.CARD.ISSUE
+    $INSERT I_F.SPF
+    $INSERT I_F.EB.PHANTOM
+    $INSERT I_F.ACCOUNT.CLASS
+    $INSERT I_F.TRANSACTION
+    $INSERT I_F.CUSTOMER
+    $INSERT I_ATM.COMMON
+    $INSERT I_AccountService_OnlineActualBalance
+    $INSERT I_AccountService_OnlineClearedBalance
+*
+* 23/11/98 - GB9801141 & GB9900573
+*            Allow new payment types of DST and VISA
+*            like HP
+*
+* 11/09/02 - GLOBUS_EN_10001099
+*          Conversion Of all Error Messages to Error Codes
+*
+* 25/05/11 - Enhancement - 182581 / Task- 191536
+*            Moving Balances to ECB from Account Balance Fields.
+*
+*========================================================================
+*
+    GOSUB INITIALISATION
+    GOSUB ENTRY.SIDE1
+    GOSUB ENTRY.SIDE2
+    GOSUB CALL.ACCOUNTING
+*
+    RETURN
+*========================================================================
+INITIALISATION:
+* Open files, etc
+*
+    CALL OPF("F.ACCOUNT",F.ACCOUNT)
+    CALL OPF('F.ACCOUNT.CLASS', F.ACCOUNT.CLASS)
+    CALL OPF('F.CARD.ISSUE', F.CARD.ISSUE)
+    CALL OPF('F.CARD.ISSUE.ACCOUNT', F.CARD.ISSUE.ACCOUNT)
+    CALL OPF('F.TRANSACTION', F.TRANSACTION)
+    CALL OPF("F.CUSTOMER", F.CUSTOMER)
+    CALL OPF("F.LIMIT", F.LIMIT)
+*
+** Determine the ATM account officer from the run params file
+*
+    V = 11                             ; * Set for call to accounting
+    MAT R.NEW = ''
+*
+    ATM.DEPT = ""
+    LOCATE "ATM.DEPT" IN R.EB.PHANTOM<GTS.RUN.PARAM,1> SETTING POS THEN
+        ATM.DEPT = R.EB.PHANTOM<GTS.RUN.VALUE,POS>
+    END
+    BEGIN CASE
+        CASE ATM.DEPT
+        CASE SWX.TP.SUN MATCHES "4N"
+            ATM.DEPT = SWX.TP.SUN        ; * 4 digit number identifies ATM
+        CASE 1
+            ATM.DEPT = 1                 ; * Default
+    END CASE
+*
+** The ATM account category is a user defined ACCOUNT.CLASS record
+** U-ATM and also that an account has been opened
+*
+    READ ATM.ACCT.CLASS FROM F.ACCOUNT.CLASS, 'U-ATM' ELSE
+        ETEXT ='AT.RTN.CANT.READ.ACCOUNT.CLASS.UATM.2'
+        GOTO PROGRAM.ABORT
+    END
+*
+    ATM.ACCT.CAT = ATM.ACCT.CLASS<AC.CLS.CATEGORY>
+*
+** Locate HP account number in the EB.PHANTOM record
+** and similar for VISA and DST accounts
+*
+    LOCATE "ATM.HP.ACCT" IN R.EB.PHANTOM<GTS.RUN.PARAM,1> SETTING POS THEN
+        HP.ACCT = R.EB.PHANTOM<GTS.RUN.VALUE,POS>
+    END ELSE
+        HP.ACCT = ""
+    END
+*
+    LOCATE "ATM.DST.ACCT" IN R.EB.PHANTOM<GTS.RUN.PARAM,1> SETTING POS THEN
+        DST.ACCT = R.EB.PHANTOM<GTS.RUN.VALUE,POS>
+    END ELSE
+        DST.ACCT = ""
+    END
+*
+    LOCATE "ATM.VISA.ACCT" IN R.EB.PHANTOM<GTS.RUN.PARAM,1> SETTING POS THEN
+        VISA.ACCT = R.EB.PHANTOM<GTS.RUN.VALUE,POS>
+    END ELSE
+        VISA.ACCT = ""
+    END
+*
+*
+    BEGIN CASE
+        CASE SWX.REENTRY GT 0
+            FORCE.POST = 1               ; * Stored and forwarded
+        CASE SWX.TYPECODE = '0015'      ; * System reversal
+            FORCE.POST = 1
+        CASE 1
+            FORCE.POST = ''
+    END CASE
+*
+    POSITIVE.BAL.SIGN = "0"            ; * Set to 0 if required
+    TXN.TYPE = TRIM(SWX.PRMTRANCD)
+    SEC.TXN.TYPE = TRIM(SWX.SECTRANCD)
+    MARKET = 1
+    ENTRIES = ''
+    GOSUB BUILD.BASE.ENTRY
+*
+    RETURN
+*=======================================================================
+BUILD.BASE.ENTRY:
+*============
+** Base entry items
+*
+    BASE.ENTRY = ''
+    BASE.ENTRY<AC.STE.COMPANY.CODE> = ID.COMPANY
+    BASE.ENTRY<AC.STE.CURRENCY.MARKET> = MARKET  ; * May need to be made soft
+    BASE.ENTRY<AC.STE.SYSTEM.ID> = 'ATM'
+    BASE.ENTRY<AC.STE.TRANS.REFERENCE> = SWX.SYSSEQNBR
+
+    IF SWX.POS.MERCH.NBR THEN          ; * Store details of POS terminal
+        BASE.ENTRY<AC.STE.NARRATIVE> = SWX.POS.MERCH.NBR+0:" ":SWX.POS.MERCH.ID
+    END ELSE                           ; * Details of ATM
+        BASE.ENTRY<AC.STE.NARRATIVE> = TRIM(SWX.TP.LOC):" ":SWX.TP.SUN:" ":TRIM(SWX.TP.SEQ)
+    END
+    FMT.DATE = '' ; IN.DATE = SWX.TP.DATE
+    CALL DIETER.DATE(IN.DATE,FMT.DATE,'D2E/')
+    BASE.ENTRY<AC.STE.NARRATIVE,-1> = FMT.DATE:" ":FMT(SWX.TP.TIME,'R##:##:##')
+    BASE.ENTRY<AC.STE.BOOKING.DATE> = TODAY
+    IF SWX.TYPECODE = '00015' THEN
+        BASE.ENTRY<AC.STE.REVERSAL.MARKER> = "R"  ; * Reversal by switchware
+    END
+*
+    RETURN
+*
+*-------------------------------------------------------------------
+*
+ENTRY.SIDE1:
+*
+    R.ACCOUNT = ''
+    CALL F.READ('F.ACCOUNT', TRIM(SWX.ACCT.1), R.ACCOUNT, F.ACCOUNT, '')
+    IF NOT(R.ACCOUNT) THEN
+        ETEXT ="AT.RTN.CANT.READ.AC.REC":@FM:TRIM(SWX.ACCT.1)
+        GOTO PROGRAM.ABORT              ; * Return with error
+    END
+    R.ACCOUNT1 = R.ACCOUNT
+    ACCT.ID = TRIM(SWX.ACCT.1)
+    IF TXN.TYPE = "DEP" THEN
+        SIGN = 1
+    END ELSE
+        SIGN = -1
+    END
+    AMOUNT = SWX.AMT.REQ * SIGN        ; * Correctly signed amount
+    AMOUNT = OCONV(AMOUNT,"MD":SWX.NBR.DEC)
+    IF BASE.ENTRY<AC.STE.REVERSAL.MARKER> THEN AMOUNT = AMOUNT * -1
+*
+    BEGIN CASE
+        CASE TXN.TYPE = "TRN"           ; * Transfer
+            TXN.ITEM = "TXN.TRN1"
+            THEIR.REF = TRIM(SWX.ACCT.2)
+        CASE TXN.TYPE MATCHES "PAY":VM:"PAID" AND SEC.TXN.TYPE = "HP"           ; * HP payment
+            TXN.ITEM = "TXN.HP1"
+            THEIR.REF = TRIM(SWX.ACCT.2)
+        CASE TXN.TYPE MATCHES "PAY":VM:"PAID" AND SEC.TXN.TYPE = "VISA"         ; * Visa Payment
+            TXN.ITEM = "TXN.VISA1"
+            THEIR.REF = TRIM(SWX.ACCT.2)
+        CASE TXN.TYPE MATCHES "PAY":VM:"PAID" AND SEC.TXN.TYPE = "DST"          ; * Mobile phone payment
+            TXN.ITEM = "TXN.DST1"
+            THEIR.REF = TRIM(SWX.ACCT.2)
+        CASE 1
+            TXN.ITEM = "TXN.WDL1"
+            THEIR.REF = ""
+    END CASE
+*
+    ENTRY = BASE.ENTRY
+    GOSUB BUILD.DEFAULT.ENTRY
+    ENTRIES<-1> = LOWER(ENTRY)
+*
+    RETURN
+*========================================================================
+ENTRY.SIDE2:
+* Entry to SWITCH Account
+*
+    BEGIN CASE
+        CASE TXN.TYPE MATCHES "PAY":VM:"PAID" AND SEC.TXN.TYPE MATCHES "HP":VM:"VISA":VM:"DST"
+            PAY.ACCT = ''
+            BEGIN CASE
+                CASE SEC.TXN.TYPE = 'HP'
+                    PAY.ACCT = HP.ACCT
+                CASE SEC.TXN.TYPE = 'DST'
+                    PAY.ACCT = DST.ACCT
+                CASE SEC.TXN.TYPE = 'VISA'
+                    PAY.ACCT = VISA.ACCT
+            END CASE
+            *
+            IF NOT(PAY.ACCT) THEN        ; * Use the ATM acct
+                ACCT.ID = CCY:ATM.ACCT.CAT:FMT(ATM.DEPT,'4"0"R')
+            END ELSE
+                ACCT.ID = PAY.ACCT
+            END
+            THEIR.REF = TRIM(SWX.ACCT.2)
+        CASE TXN.TYPE = "TRN"
+            ACCT.ID = TRIM(SWX.ACCT.2)
+            THEIR.REF = TRIM(SWX.ACCT.1)
+        CASE 1                          ; * 	Withdrawal ATM acct
+            ACCT.ID = CCY:ATM.ACCT.CAT:FMT(ATM.DEPT,'4"0"R')
+            THEIR.REF = TRIM(SWX.ACCT.1)
+    END CASE
+*
+    R.ACCOUNT = ''
+    CALL F.READ('F.ACCOUNT', ACCT.ID, R.ACCOUNT, F.ACCOUNT, '')
+    IF NOT(R.ACCOUNT) THEN
+        IF ACCT.ID MATCHES "1N0N" THEN  ; * Internal A/c may be created
+            ETEXT ="AT.RTN.CANT.READ.AC.REC.1":@FM:ACCT.ID
+            GOTO PROGRAM.ABORT
+        END
+    END
+*
+    BEGIN CASE
+        CASE TXN.TYPE = "TRN"           ; * Transfer
+            TXN.ITEM = "TXN.TRN2"
+        CASE TXN.TYPE MATCHES "PAY":VM:"PAID" AND SEC.TXN.TYPE = "HP"           ; * HP payment
+            TXN.ITEM = "TXN.HP2"
+        CASE TXN.TYPE MATCHES "PAY":VM:"PAID" AND SEC.TXN.TYPE = "DST"          ; * HP payment
+            TXN.ITEM = "TXN.DST2"
+        CASE TXN.TYPE MATCHES "PAY":VM:"PAID" AND SEC.TXN.TYPE = "VISA"         ; * HP payment
+            TXN.ITEM = "TXN.VISA2"
+        CASE 1
+            TXN.ITEM = "TXN.WDL2"
+    END CASE
+*
+    R.ACCOUNT2 = R.ACCOUNT
+    ENTRY = BASE.ENTRY
+    AMOUNT = AMOUNT * -1               ; * Deposit amount opposite of side 1
+    GOSUB BUILD.DEFAULT.ENTRY
+    ENTRIES<-1> = LOWER(ENTRY)
+*
+    RETURN
+*========================================================================
+CALL.ACCOUNTING:
+* Pass entries to accounting. Accept all override if the transaction is
+* to be forced
+*
+    IF FORCE.POST THEN
+        TYPE = "SAO"
+    END ELSE
+        TYPE = "SNP"                    ; * Return on overrides
+    END
+    CALL START.TRANSACTION             ; *?????????????????
+    ID.NEW = ENTRY<AC.STE.TRANS.REFERENCE>
+    CALL EB.ACCOUNTING("ATM",TYPE,ENTRIES,"")
+    IF TEXT THEN                       ; * Transaction refused override condition
+        GOSUB MESSAGE.REJECTION
+        GOTO PROGRAM.ABORT
+    END ELSE
+        CALL EB.ACCOUNTING("ATM","AUT","","")
+        GOSUB MESSAGE.ACCEPTED
+    END
+*
+    CALL JOURNAL.UPDATE("ATM":SWX.SYSSEQNBR)     ; * Update database
+*
+    RETURN
+*
+*----------------------------------------------------------------------
+BUILD.DEFAULT.ENTRY:
+*------------------
+** Work out the basic amount and the local equivalent if required
+** Populate category, account officer, customer etc from the account
+** record
+*
+    ENTRY<AC.STE.ACCOUNT.NUMBER> = ACCT.ID
+*
+** Determine Value Date etc from the Transaction Code
+*
+    GOSUB DETERMINE.TXN.CODE
+    ENTRY<AC.STE.TRANSACTION.CODE> = TXN.CODE
+    READ TXN.REC FROM F.TRANSACTION, TXN.CODE ELSE
+        ETEXT ='AT.RTN.CANT.READ.TRANSACTION.CODE':FM:TXN.CODE
+    END
+    BEGIN CASE
+        CASE TXN.REC<AC.TRA.DEFAULT.VALUE.DATE>[1,1] = "N"  ; * No default
+        CASE TXN.REC<AC.TRA.DEFAULT.VALUE.DATE>[1,1] = "Y"  ; * Today
+            ENTRY<AC.STE.VALUE.DATE> = TODAY
+        CASE TXN.REC<AC.TRA.DEFAULT.VALUE.DATE>   ; * Default based on TODAY
+            YDATE = TODAY ; YFIELD = TXN.REC<AC.TRA.DEFAULT.VALUE.DATE>
+            CALL CDT("", YDATE, YFIELD)
+            IF ETEXT THEN
+                GOTO PROGRAM.ABORT
+            END ELSE
+                ENTRY<AC.STE.VALUE.DATE> = YDATE
+            END
+    END CASE
+*
+    BEGIN CASE
+        CASE AMOUNT LT 0 AND NOT(ENTRY<AC.STE.REVERSAL.MARKER>)       ; * No exposure for debits
+        CASE AMOUNT GT 0 AND ENTRY<AC.STE.REVERSAL.MARKER>  ; * Reversal of Debit
+        CASE TXN.REC<AC.TRA.EXPOSURE.DATE> = "" ; ENTRY<AC.STE.EXPOSURE.DATE> = ""
+        CASE TXN.REC<AC.TRA.EXPOSURE.DATE> = "Y" ; ENTRY<AC.STE.EXPOSURE.DATE> = TODAY
+        CASE TXN.REC<AC.TRA.EXPOSURE.DATE> = "NO" ; ENTRY<AC.STE.EXPOSURE.DATE> = ""
+        CASE OTHERWISE
+            YDATE = TODAY ; CALL CDT ("", YDATE, TXN.REC<AC.TRA.EXPOSURE.DATE>)
+            IF ETEXT THEN
+                DATE.ERROR = 1
+            END ELSE
+                ENTRY<AC.STE.EXPOSURE.DATE> = YDATE
+            END
+            * ETEXT can be 'HOLIDAY TABLE MISSING' only
+    END CASE
+*
+    CCY = R.ACCOUNT<AC.CURRENCY>
+    NO.DECS = "NO.OF.DECIMALS"
+    CALL UPD.CCY(CCY,NO.DECS)
+*
+    ENTRY<AC.STE.CURRENCY> = CCY
+    IF CCY = LCCY THEN
+        ENTRY<AC.STE.AMOUNT.LCY> = AMOUNT
+    END ELSE
+        ENTRY<AC.STE.AMOUNT.FCY> = AMOUNT
+        EXRATE = '' ; AMOUNT.LCY = ''
+        CALL MIDDLE.RATE.CONV.CHECK(AMOUNT, CCY, EXRATE, MARKET, AMOUNT.LCY, '', '')
+        ENTRY<AC.STE.AMOUNT.LCY> = AMOUNT.LCY
+        ENTRY<AC.STE.EXCHANGE.RATE> = EXRATE
+    END
+*
+    ENTRY<AC.STE.ACCOUNT.OFFICER> = R.ACCOUNT<AC.ACCOUNT.OFFICER>
+    ENTRY<AC.STE.PRODUCT.CATEGORY> = R.ACCOUNT<AC.CATEGORY>
+    ENTRY<AC.STE.CUSTOMER.ID> = R.ACCOUNT<AC.CUSTOMER>
+    ENTRY<AC.STE.THEIR.REFERENCE> = THEIR.REF
+*
+    RETURN
+*
+*=======================================================================
+MESSAGE.REJECTION:
+*================
+*
+    SWX.TYPECODE = "0013"
+*
+** Determine the VOIDCODE based on the value in TEXT
+*
+    BEGIN CASE
+        CASE R.ACCOUNT1<AC.POSTING.RESTRICT> GT 90          ; * Closure
+            SWX.VOIDCODE = "0425"
+***!         CASE R.ACCOUNT1<AC.POSTING.RESTRICT>
+***!            SWX.VOIDCODE = "0423"
+***!         CASE R.ACCOUNT1<AC.LIMIT.REF> MATCHES '1N0N'
+***!            SWX.VOIDCODE = "0434"
+        CASE R.ACCOUNT2<AC.POSTING.RESTRICT> GT 90
+            SWX.VOIDCODE = "0425"
+***!         CASE R.ACCOUNT2<AC.POSTING.RESTRICT>
+***!            SWX.VOIDCODE = "0423"
+***!         CASE R.ACCOUNT1<AC.LIMIT.REF> MATCHES '1N0N'
+***!            SWX.VOIDCODE = "0434"
+        CASE 1
+            SWX.VOIDCODE = "0420"        ; * May need to be more specific
+    END CASE
+    SWX.VOIDCODE = FMT(SWX.VOIDCODE,"4'0'R")
+    SWX.AMT.ATH = STR('0',18)          ; * Set auth amount to zero
+*
+    CALL F.RELEASE("F.ACCOUNT", "", F.ACCOUNT)
+    CALL F.RELEASE("F.LIMIT", "", F.LIMIT)
+*
+    RETURN
+*
+*======================================================================
+MESSAGE.ACCEPTED:
+*===============
+** Accounting has successfully processed the message so return the
+** correct codes
+*
+    IF SWX.TYPECODE NE "0015" THEN
+        SWX.TYPECODE = "0011"           ; * Processed
+    END
+    SWX.VOIDCODE = "0000"
+    IF SWX.REENTRY = '3' THEN SWX.REENTRY = '4'  ; * Set for succesful force post
+*
+** Return the updated balances
+*
+    R.ACCOUNT = ''
+    CALL F.READ("F.ACCOUNT", TRIM(SWX.ACCT.1), R.ACCOUNT, F.ACCOUNT, '')
+    BAL1 = '' ; BAL2 = ''
+    accountKey = TRIM(SWX.ACCT.1)
+    GOSUB GET.ONLINE.CLEARED.BAL
+    BAL1 = onlineClearedBal<Balance.onlineClearedBal>
+** Pass the current balance, i.e. the WOKRING balance
+*
+    IF TXN.TYPE = 'TRN' THEN
+        R.ACCOUNT = ''
+        CALL F.READ("F.ACCOUNT", TRIM(SWX.ACCT.2), R.ACCOUNT, F.ACCOUNT, '')
+        accountKey = TRIM(SWX.ACCT.2)
+        GOSUB GET.ONLINE.CLEARED.BAL
+        BAL2 = onlineClearedBal<Balance.onlineClearedBal>
+    END ELSE
+        response.Details = '' ; onlineActualBal = ''
+        CALL AccountService.getOnlineActualBalance(accountKey,onlineActualBal,response.Details)
+        BAL2 = onlineActualBal<Balance.onlineActualBal>
+    END
+*     IF BAL GT 0 THEN
+*        SWX.BAL.2.SIGN = POSITIVE.BAL.SIGN
+*     END ELSE
+*        SWX.BAL.2.SIGN = "-"
+*     END
+*     BAL = ABS(BAL) * 10 ** NO.DECS
+*     SWX.BAL.2 = FMT(BAL,"15'0'R")
+
+    CALL ATM.SET.BAL.USW(BAL1, BAL2, NO.DECS, ATM.MESSAGE)
+    SWX.UPD.STANDBY = "3"              ; * Update balances in SWITCHware
+*
+    RETURN
+*
+*=======================================================================
+GET.ONLINE.CLEARED.BAL:
+*======================
+* Get ONLINE.CLEARED.BAL using the service routine
+    response.Details = ''
+    onlineClearedBal = ''
+    CALL  AccountService.getOnlineClearedBalance(accountKey, onlineClearedBal,response.Details)
+
+    RETURN
+*******************************************************************************************************
+DETERMINE.TXN.CODE:
+*=================
+** Get the transaction code from the EB.PHANTOM record
+*
+    LOCATE TXN.ITEM IN R.EB.PHANTOM<GTS.RUN.PARAM,1> SETTING TPOS THEN
+        TXN.CODE = R.EB.PHANTOM<GTS.RUN.VALUE,TPOS>
+    END ELSE
+        GOTO PROGRAM.ABORT
+    END
+*
+    RETURN
+*
+*========================================================================
+PROGRAM.ABORT:
+    RETURN TO PROGRAM.ABORT
+*========================================================================
+    END
+

@@ -1,0 +1,466 @@
+*-----------------------------------------------------------------------------
+* <Rating>74</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE EOD.CHEQUE.REORDER(CHQ.REG.ID)
+
+*----------------------------------------------------------------------------------
+*  EOD job process to reorder cheque.issue request if Used.To.Date (in Chque.Register)
+*  is less than or equal to Min.Holding (in Cheque.Type). A new request will be made
+*  with the status equal to in Request.Status field in Cheque.Type.
+*
+*  This new request will be made only if
+*     (a) Auto.Request is 'YES' in Cheque.Type          and
+*     (b) Cheque.Issue does not have a record with less than 90
+*
+*  Input Parameter - Cheque.Register.ID
+*
+* 22/10/01 - GLOBUS_CI_10000413
+*            No updation of cheque.issue.account & cheque.register records
+*            for status # 90.
+*
+* 23/10/01 - GLOBUS_BG_100000159
+*            - Charges are debited to cheque issue account and not to charge account
+*            - Changed variable EXCH.RATE to CQ$EXCH.RATE
+*            - Reading cheque.type & cheque.charge record correctly for the given cheque type
+*
+* 14/02/02 - GLOBUS_EN_10000353
+*            Enhancement for stock control
+*            If AUTO.CHEQUE.NUMBER is populated and not equal to REQUESTED
+*            read for that cheque number in CHEQUES.PRESENTED. If foound set
+*            a found flag. If the AUTO.CHEQUE.NUMBER field has more than
+*            1 value delete the entry. If AUTO.CHEQUE.NUMBER has only one enty
+*            replace with 'REQUESTED'.
+*            If AUTO.CHEQUE.NUMBER is not populated get NO.HELD and if NO.HELD
+*            LE MIN.HOLDING set found flag. If found.flag find out the lastest
+*            cheque issue record and if the status is not requested then
+*            create a new cheque issue record with status equal to requested.
+*
+* 15/04/02 - GLOBUS_BG_100000887
+*            Bug fixes in STOCK control application.
+* 10/01/03 - GLOBUS_BG_10003164
+*            Common variables CT.ID.LIST and CI.ID.LIST are loaded
+*
+* 22/03/04 - CI_10018333
+*            Do not process new cheque issue when the NO.HELD -
+*            in cheque register is greater than
+*            MIN.HOLDING in cheque.type
+*
+* 16/09/04 - BG_100007243
+*            Call to F.READ of CHEQUE.TYPE,CHEQUE.ISSUE and CHEQUE.REGISTER has been replaced
+*            by CACHE.READ to improve performance.
+*
+* 07/02/07 - EN_10003189
+*            When LAST.EVENT.SEQ of CHEQUE.REGISTER reaches 99999, no new cheque issue record
+*            is being allowed to input.
+*
+* 20/02/07 - EN_10003213
+*            The file EOD.CHQ.LIST is no longer being used. PRE.PROCESS routine will check all
+*            the conditions and if the conditions satisfy then will return the id. If it
+*            returns NULL then no processing will be carried out. The .LIST and .DESC
+*            common variables are assigned in PRE.PROCESS routine. If AUTO.REORDER.TYPE is
+*            "" then apart from checking CHEQUES.PRESENTED, CHEQUES.STOPPED and
+*            RETURNED.CHEQUES are also checked to see if the cheque number is being used
+*            anywhere.
+*
+*
+* 01/07/09 - CI_10064156
+*            Performance issue
+*            1. Repetitive reads on CHEQUE.TYPE, CHEQUE.REGISTER and CHEQUE.CHARGE removed.
+*            2. CHARGE processing to be removed when no chg.code is found to do the cheque issue charges.
+*            3. CHARGE accounting is also to be skipped if no charge code found.
+*
+* 30/06/10 - D-60989 / T-63037
+*            Lock in CHEQUE.REGISTER makes other sessions time out during OFS bulk clearing
+* 22/10/10 - Task - 84420
+*            Replace the enterprise(customer service api)code into  Banking framework related 
+*            routines which reads CUSTOMER.
+*
+* 31/01/11 - 120329
+*            Banker's Draft Management.
+*            CHEQUE.REGISTER.SUPPLEMENT is table is used instead of CHEQUES.PRESENTED.
+*
+* 08/08/11 - Task 257419
+*            Performance issue
+*            1.Instead of F.READ on CHEQUE.STATUS have used CACHE.READ
+*            2.Instead of CACHE.READ on CHEQUE.ISSUE have used F.READ.
+*
+*----------------------------------------------------------------------------------
+
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.CHEQUE.REGISTER
+    $INSERT I_F.CHEQUE.ISSUE
+    $INSERT I_F.CHEQUE.TYPE
+    $INSERT I_F.CHEQUE.CHARGE
+    $INSERT I_F.CHEQUE.STATUS
+    $INSERT I_F.ACCOUNT
+    $INSERT I_F.CUSTOMER
+    $INSERT I_F.USER
+    $INSERT I_F.STMT.ENTRY
+    $INSERT I_F.FT.CHARGE.TYPE
+    $INSERT I_F.FT.COMMISSION.TYPE
+    $INSERT I_EOD.CHEQUE.REORDER.COMMON
+    $INSERT I_F.CURRENCY
+    $INSERT I_CI.COMMON
+    $INSERT I_F.CHEQUE.REGISTER.SUPPLEMENT
+
+
+    CHECK.ID = '' ; CHECK.ID = CHQ.REG.ID         ;* EN_10003213 - S
+    CALL EOD.CHEQUE.REORDER.PRE.PROCESS(CHECK.ID)
+    IF CHECK.ID = '' THEN
+        RETURN
+    END   ;* EN_10003213 - E
+
+
+
+    DIM CHQ.REC(CHEQUE.IS.AUDIT.DATE.TIME)
+    MAT CHQ.REC = ''
+    GOSUB RAISE.CHEQUE.REQUEST          ;* Raise a request if request is not been made
+
+    RETURN
+*----------- (Main.Process)
+
+
+*-----------------------------------------------------------------------------
+RAISE.CHEQUE.REQUEST:
+*--------------------
+    FOUND.FLAG =''
+*     Get Cheque.Issue ID sequence from Cheque.Register
+
+    CHQ.TYPE = FIELD(CHQ.REG.ID,".",1)
+
+    AUTO.REORDER.TYP = CHQ.TYP.REC<CHEQUE.TYPE.AUTO.REORDER.TYPE>
+    MIN.HOLD = CHQ.TYP.REC<CHEQUE.TYPE.MIN.HOLDING>
+    ALLOW.FCY = CHQ.TYP.REC<CHEQUE.TYPE.ALLOW.FCY.ACCT>
+    IF AUTO.REORDER.TYP THEN
+        FOUND.FLAG = 0
+
+        AUTO.CHQ.CNT = DCOUNT(CHQ.REG.REC<CHEQUE.REG.AUTO.CHEQUE.NO>,VM)
+        IF AUTO.CHQ.CNT EQ 0 AND AUTO.REORDER.TYP NE "CHEQUE.NUMBER" THEN
+**CI_10018333 S
+            NO.HELD = CHQ.REG.REC<CHEQUE.REG.NO.HELD>
+            IF NO.HELD GT MIN.HOLD THEN
+                RETURN
+            END
+**CI_10018333 E
+        END ELSE
+            AUTO.CHQ.NO = CHQ.REG.REC<CHEQUE.REG.AUTO.CHEQUE.NO><1,1>
+
+            FOR I.CNT = 1 TO AUTO.CHQ.CNT
+                AUTO.CHQ.NO = CHQ.REG.REC<CHEQUE.REG.AUTO.CHEQUE.NO><1,I.CNT>
+                IF AUTO.CHQ.NO NE "REQUESTED" THEN
+                    
+                    CRS.ID = CHQ.REG.ID:".":AUTO.CHQ.NO
+                    CALL F.READ(FN.CHEQ.REG.SUPP,CRS.ID,R.CHEQ.REG.SUPP,F.CHEQ.REG.SUPP,ERR)
+                    IF R.CHEQ.REG.SUPP<CC.CRS.STATUS> EQ 'PRESENTED' OR R.CHEQ.REG.SUPP<CC.CRS.STATUS> EQ 'CLEARED' THEN
+                        FOUND.FLAG = 1
+                        EXIT  ;* exit the loop if any of the auto.cheque.no is presented
+                    END
+                END ELSE
+                    RETURN
+                END
+            NEXT I.CNT
+            IF FOUND.FLAG THEN
+                CHQ.REG.REC<CHEQUE.REG.AUTO.CHEQUE.NO> = ""
+                CHQ.REG.REC<CHEQUE.REG.AUTO.CHEQUE.NO,-1> = "REQUESTED"
+                CALL F.WRITE("F.CHEQUE.REGISTER",CHQ.REG.ID,CHQ.REG.REC)
+            END
+        END
+    END   ;* GLOBUS_BG_100000887
+
+    IF AUTO.REORDER.TYP EQ "CHEQUE.NUMBER" AND NOT(FOUND.FLAG) THEN
+        RETURN      ;* GLOBUS_BG_100000887
+    END
+
+* filter conditions
+
+    NEW.SEQ = FMT(CHQ.REG.REC<CHEQUE.REG.LAST.EVENT.SEQ> +1, '7"0"R') ;* EN_10003189 - S
+    IF NOT(NUM(NEW.SEQ)) THEN
+        GOSUB WRITE.EXCEPTION.LOG
+        RETURN
+    END   ;* EN_10003189 - E
+    NEW.ID = CHQ.REG.ID:'.':NEW.SEQ
+
+* A read on the account is moved to EOD.CHEQUE.REORDER.PRE.PROCESS
+*     If Cheque.Type.Allow.Fcy.Acct = 'NO' and Account.Currency not equal to LCCY,
+*     do not raise cheque request and charge entries
+    IF (ALLOW.FCY = 'NO')  AND ( YR2.ACCOUNT<AC.CURRENCY> NE LCCY)  THEN
+        RETURN
+    END
+
+*     Check if Cheque can be issued to this customer
+*     If Cheque>Chq.Is.Restrict = 'NO' then do not issue cheque
+    ISSUE = ''
+    custId = YR2.ACCOUNT<AC.CUSTOMER>
+    custRec = ''
+    CALL CustomerService.getRecord(custId, custRec)
+    ISSUE = custRec<EB.CUS.ISSUE.CHEQUES>    
+    IF ISSUE EQ 'NO' THEN
+        RETURN      ;* Return & do not raise cheque request
+    END
+
+*     Read Cheque.Charge Record
+    CALL CACHE.READ(FN.CC,CHQ.TYPE,CHQ.CHG.REC,CC.READ.ERR) ;*BG_100007243 S
+    CHRG.ACCT = CHEQUE.ACC.ID
+    YR.ACCOUNT = YR2.ACCOUNT
+    ACCT.CURR = YR.ACCOUNT<AC.CURRENCY>
+*  If currency of Yr.Account is not lccy then set the exch.rate
+    IF YR.ACCOUNT<AC.CURRENCY> NE LCCY THEN
+        GOSUB GET.EXCH.RATE
+    END ELSE
+* BG_100000159 -s
+*         EXCH.RATE = ''                  ; * BG_100000159 - commented
+        CQ$EXCH.RATE<1> = ''
+        CQ$EXCH.RATE<4> = ''
+* BG_100000159 - e
+    END
+
+* Read Cheque.Issue and Write with new issue values
+    CALL F.READ(FN.CI, NEW.ID, CHQ.IS.REC , FV.CI , CI.READ.ERR)
+* Update Record
+    CHQ.IS.REC<CHEQUE.IS.ISSUE.DATE> = ''
+    CHQ.IS.REC<CHEQUE.IS.NUMBER.ISSUED> = ''
+    CHQ.IS.REC<CHEQUE.IS.CURRENCY> = YR.ACCOUNT<AC.CURRENCY>
+    CHQ.IS.REC<CHEQUE.IS.CHARGES> = ''
+    CHQ.IS.REC<CHEQUE.IS.CHARGE.DATE> = ''
+    CHQ.IS.REC<CHEQUE.IS.CHEQUE.STATUS> = CHQ.TYP.REC<CHEQUE.TYPE.REQUEST.STATUS>
+
+*     Select Cheque.Charge IDs and Charges List
+
+    REQ.STS = CHQ.TYP.REC<CHEQUE.TYPE.REQUEST.STATUS>
+    LOCATE REQ.STS IN CHQ.CHG.REC<CHEQUE.CHG.CHEQUE.STATUS,1> SETTING JSH.POS THEN
+        CHQ.IS.REC<CHEQUE.IS.CHG.CODE> = RAISE(CHQ.CHG.REC<CHEQUE.CHG.CHARGE.CODE><1,JSH.POS>)
+    END ELSE
+        CHQ.IS.REC<CHEQUE.IS.CHG.CODE> = ''
+    END
+    CHQ.IS.REC<CHEQUE.IS.CHG.AMOUNT> = ''
+    CHQ.IS.REC<CHEQUE.IS.TAX.CODE> = ''
+    CHQ.IS.REC<CHEQUE.IS.TAX.AMT> = ''
+    CHQ.IS.REC<CHEQUE.IS.WAIVE.CHARGES> = 'NO'
+
+* Build charge array, prepare accounting only if charge code is found
+    IF CHQ.IS.REC<CHEQUE.IS.CHG.CODE> THEN
+        GOSUB CHECK.CHRG.CODE
+        GOSUB PREPARE.ACCOUNTING.ENTRIES
+
+* Reinit Charges
+        CHQ.IS.REC<CHEQUE.IS.CHG.CODE> = ''
+        CHQ.IS.REC<CHEQUE.IS.CHG.AMOUNT> = ''
+        CHQ.IS.REC<CHEQUE.IS.TAX.CODE> = ''
+        CHQ.IS.REC<CHEQUE.IS.TAX.AMT> = ''
+    END
+* Write Cheque.Issue, Cheque.Register, Cheque.Issue.Account Records
+    GOSUB WRITE.CHEQUE.RECORDS
+    IF NOT(RUNNING.UNDER.BATCH) THEN
+        CALL JOURNAL.UPDATE('EOD.CHEQUE.REORDER')
+    END
+
+*    END                                ; * GLOBUS_EN_10000353
+
+RAISE.CHEQUE.REQUEST.EXIT:
+*-------------------------
+    RETURN
+*-----------(Raise.Cheque.Request)
+
+
+*-----------------------------------------------------------------------------
+WRITE.CHEQUE.RECORDS:
+*--------------------
+*     Write into Cheque.Issue and Cheque.Issue.Account
+*     Update audit fields
+    CHQ.IS.REC<CHEQUE.IS.CURR.NO> = 1
+    CHQ.IS.REC<CHEQUE.IS.INPUTTER> = TNO:"_EOD.REORDER"
+    CHQ.IS.REC<CHEQUE.IS.AUTHORISER> = TNO:"_EOD.REORDER"
+    CHQ.IS.REC<CHEQUE.IS.CO.CODE> = ID.COMPANY
+    CHQ.IS.REC<CHEQUE.IS.DEPT.CODE> = R.USER<EB.USE.DEPARTMENT.CODE>
+    TIME.STAMP = TIMEDATE()
+    J.X = OCONV(DATE(),"D-")
+    DT = J.X[9,2]:J.X[1,2]:J.X[4,2]:TIME.STAMP[1,2]:TIME.STAMP[4,2]
+    CHQ.IS.REC<CHEQUE.IS.DATE.TIME> = DT
+    CALL F.WRITE(FN.CI, NEW.ID, CHQ.IS.REC)
+
+
+    RETURN
+*-----------------------------------------------------------------------------
+CHECK.CHRG.CODE:
+*---------------
+    CNT.CHRG = DCOUNT(CHQ.IS.REC<CHEQUE.IS.CHG.CODE>,VM)
+    CQ$J.CHARGES = '' ; J.CHARGE.DATE = '' ; J.TTL.CHARGES = 0 ; J.TTL.TAX = 0
+    BUILD.ENTRY = ''
+    CHG.DATA= ''
+    CQ$CUST.COND=''
+    EXCH.RATE = ''
+*  Initialise Tax details from R.NEW
+    R.NEW(CHEQUE.IS.TAX.CODE) = ''
+    R.NEW(CHEQUE.IS.TAX.AMT) = ''
+
+    FOR CNT = 1 TO CNT.CHRG
+        CHG.DATA<1,CNT> = CHQ.IS.REC<CHEQUE.IS.CHG.CODE,CNT>
+        CHG.DATA<2,CNT> = ''
+
+        EXCH.RATE<1,CNT> = CQ$EXCH.RATE<1>
+        EXCH.RATE<4> = CQ$EXCH.RATE<4>
+    NEXT CNT
+
+    ACT.CUST = YR.ACCOUNT<AC.CUSTOMER>
+    ACT.CURR = YR.ACCOUNT<AC.CURRENCY>
+
+* CALCULATE.CHARGE currently doesn't return the tax amt in LCY correctly when an
+* userdefined EXCH rate is passed.  It is calculated with MID rate at present.
+    CALL CALCULATE.CHARGE(ACT.CUST, '', ACT.CURR, CCY.MKT, EXCH.RATE, '', ACT.CURR, CHG.DATA, '', '', '')
+
+    CQ$CHG.DATA = CHG.DATA
+    CNT.CHRG = DCOUNT(CHG.DATA<2>,VM)
+    T.CNT = 1
+    C.CNT = 1
+    FOR CNT = 1 TO CNT.CHRG
+
+        IF ACCT.CURR EQ LCCY THEN
+            IF CHG.DATA<2,CNT> EQ 'TAX' THEN
+                CHQ.IS.REC<CHEQUE.IS.TAX.AMT,T.CNT> = CHG.DATA<4,CNT>
+                CHQ.IS.REC<CHEQUE.IS.TAX.CODE,T.CNT> = CHG.DATA<1,CNT>
+                T.CNT += 1
+            END ELSE
+                CHQ.IS.REC<CHEQUE.IS.CHG.AMOUNT,C.CNT> = CHG.DATA<4,CNT>
+                C.CNT += 1
+            END
+        END ELSE
+            IF CHG.DATA<2,CNT> EQ 'TAX' THEN
+                CHQ.IS.REC<CHEQUE.IS.TAX.AMT,T.CNT> = CHG.DATA<5,CNT>
+                CHQ.IS.REC<CHEQUE.IS.TAX.CODE,T.CNT> = CHG.DATA<1,CNT>
+                T.CNT += 1
+            END ELSE
+                CHQ.IS.REC<CHEQUE.IS.CHG.AMOUNT,C.CNT> = CHG.DATA<5,CNT>
+                C.CNT += 1
+            END
+        END
+
+    NEXT CNT
+
+
+    RETURN
+*-----------(Check.Chrg.Code)
+
+
+
+*-----------------------------------------------------------------------------
+PREPARE.ACCOUNTING.ENTRIES:
+*--------------------------
+    YR.MULTI.STMT = ''
+    STMT.ENTRY = ''
+    LCY.AMT = ''
+    ACCOUNTING = ''
+
+*     Build Array for Additional Charges
+    IF CHQ.IS.REC<CHEQUE.IS.CHG.AMOUNT> THEN
+        GOSUB BUILD.ADDNL.CHARGE.ENTRIES
+        ACCOUNTING = 1
+    END
+
+    MATPARSE R.NEW FROM CHQ.IS.REC
+    V = CHEQUE.IS.AUDIT.DATE.TIME
+
+    IF ACCOUNTING THEN
+        CRT 'Accounting : ' : NEW.ID : '<----'
+        CALL EB.ACCOUNTING('CC', 'SAO', YR.MULTI.STMT, '')
+    END
+
+*     Update Cheque.Charge.Bal with charges collected
+    CQ$FUNCTION = 'EOD'
+    CALL CHEQUE.CHARGE.BAL.UPDATE(NEW.ID, MAT R.NEW, CHRG.ACCT, ACCT.CURR)
+
+*     Delivery Messages
+
+    CH.STS = R.NEW(CHEQUE.IS.CHEQUE.STATUS)
+    CALL CACHE.READ(FN.CS,CH.STS,CHQ.STS.REC,CS.ERR)
+    R.NEW(CHEQUE.IS.CLASS.TYPE) = CHQ.STS.REC<CHEQUE.STS.CLASS.TYPE>
+    R.NEW(CHEQUE.IS.MESSAGE.CLASS) = CHQ.STS.REC<CHEQUE.STS.MESSAGE.CLASS>
+
+    BAL.CHG.CODE = '' ; BAL.CHG.AMT = '' ; BAL.TAX.AMT = '' ; CHG.DATE = ''
+    ID.NEW = NEW.ID
+
+    CALL CHEQUE.ISSUE.DELIV.CHG.DETS(CHARGE.ARRAY,BAL.CHG.CODE,BAL.CHG.AMT,BAL.TAX.AMT,CHG.DATE)
+    IF CHARGE.ARRAY THEN
+        CALL CHEQUE.ISSUE.DELIVERY(CHARGE.ARRAY)
+    END ELSE
+        R.NEW(CHEQUE.IS.ACTIVITY) = ''
+        R.NEW(CHEQUE.IS.DELIVERY.REF) = ''
+    END
+
+
+    MATBUILD CHQ.IS.REC FROM R.NEW
+
+    RETURN
+*-----------(Prepare.Accounting.Entries)
+
+
+
+*----------------------------------------------------------------
+BUILD.ADDNL.CHARGE.ENTRIES:
+*--------------------------
+    CNT.CHG.CODE = DCOUNT(CHQ.IS.REC<CHEQUE.IS.CHG.CODE>,VM)
+    BUILD.ENTRY=1
+    MATPARSE CHQ.REC FROM CHQ.IS.REC
+    CALL CHEQUE.ISSUE.ADDNL.CHARGES(CHRG.ACCT, YR.ACCOUNT, MAT CHQ.REC, EXCH.RATE, NEW.ID, YR.MULTI.STMT)
+
+    RETURN
+*-----------(Build.Addnl.Charge.Entries)
+
+*-----------------------------------------------------------------------------
+GET.EXCH.RATE:
+*-------------
+    EXCH.RATE = ''
+    CCY.MKT = CHQ.CHG.REC<CHEQUE.CHG.CURRENCY.MARKET>
+    IF CCY.MKT EQ '' THEN CCY.MKT = 1
+    RATE.TYPE = CHQ.CHG.REC<CHEQUE.CHG.RATE.TYPE>
+
+* If Currency market and rate type is not mentioned in cheque.Charge,
+* default exch.rate to mid.rate
+
+    JFCY = YR.ACCOUNT<AC.CURRENCY> : CCY.MKT
+    BEGIN CASE
+    CASE RATE.TYPE = 'BUY'
+        JRATE.TYPE = 'BUY.RATE'
+    CASE RATE.TYPE = 'SELL'
+        JRATE.TYPE = 'SELL.RATE'
+    CASE OTHERWISE
+        JRATE.TYPE = 'MID.REVAL.RATE'
+    END CASE
+    ETEXT = ''
+    CALL UPD.RAT(JFCY, JRATE.TYPE)
+
+* BG_100000159 -s
+*      EXCH.RATE<1> = JRATE.TYPE          ; * BG_100000159 - commented
+*      EXCH.RATE<4> = 'Y'                 ; * BG_100000159 - commented
+
+    CQ$EXCH.RATE<1> = JRATE.TYPE
+    CQ$EXCH.RATE<4> = 'Y'
+* BG_100000159 -e
+
+GET.EXCH.RATE.EXIT:
+    RETURN
+*------------(Get.Exch.Rate)
+
+
+*-----------------------------------------------------------------------------
+FATAL.ERROR:
+*-----------
+    CALL FATAL.ERROR('EOD.CHEQUE.REORDER')
+
+    RETURN
+*-----------(Fatal.Error)
+*-----------------------------------------------------------------------------
+* EN_10003189 - S
+WRITE.EXCEPTION.LOG:
+*-------------------
+
+    EXCEP.MESSAGE = "Exceeded max Sequence no - Cannot issue Reordering"
+    CALL EXCEPTION.LOG("S","ST","EOD.CHEQUE.REORDER","CHEQUE.ISSUE","","",FN.CI,CHQ.REG.ID,"",EXCEP.MESSAGE,"")
+
+    RETURN
+* EN_10003189 - E
+*-----------(Write in exception log file)
+
+END
+*-----(End of Eod.Cheque.Reorder)
+

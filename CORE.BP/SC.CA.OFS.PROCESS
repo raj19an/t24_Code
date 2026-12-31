@@ -1,0 +1,422 @@
+*-----------------------------------------------------------------------------
+* <Rating>152</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE SC.CA.OFS.PROCESS(APP.NAME,OPERATION,PROC.TYPE,RECORD,TRANSACTION.ID,PROC.STATUS)
+*****************************************************************************
+*Description:
+*------------
+*This routine has been designed to handel OFS process for corporate actions.
+*Its purpose is to build the ofs record and pass it to
+*OFS.GLOBUS.MANAGER and check the result of the process.
+*
+*INCOMING PARAMETERS:
+* - APP.NAME       the application for which ofs will be called. It must be
+*                  a valid standard selection record
+*
+* - OPERATION      the type of the operation that should be performed by ofs.
+*                  it can be     the record will be
+*                  ---------     ------------------
+*                  INPUT         created in INAU status
+*                  INPAUT        created and authorised
+*                  AUTHORISE     authorised
+*                  HOLD          created in IHLD
+*                  REVERSE       reversed and the reversal goes in RNAU
+*                  REVAUT        reversed and the reversal will be authorised
+*                  DELETE        deleted from $NAU file
+*                  EXECUTE       processed from the record variable
+*
+* - PROC.TYPE      ONLINE        processed immediately
+*                  QUEUE         queued in the OFS$QUEUE.REC common variable
+*                                and processed later but online
+*                                ! another call with operation = "EXECUTE" should
+*                                  be performed from the same process
+*                  PHANTOM       queued in the OFS in directory
+*                                and processed via EB.PHANTOM
+*
+* - RECORD                  the record to be sent to OFS (dynamic array)
+*
+*
+* - TRANSACTION.ID the ID to be used in the OFS process (optional IF
+*                  OPERATION = INPUT,INPAUT or HOLD)
+*
+*OUTGOING PARAMETERS:
+*
+* - TRANSACTION.ID will be populated for processes with OPTION = INPUT,
+*                  INPAUT or HOLD
+*
+* - PROC.STATUS    will contain "SUCCESS" if no errors occurs during the
+*                  process, otherwise an error message will be populated
+*
+*SPECIFIC COMMON VARIABLES:
+*
+* - OFS$QUEUE.REC : all records will be queued in this variable when
+*                   PROC.TYPE is set to "QUEUE"
+*
+******************************************************************************
+*** <region name= Modification History>
+*** <desc>Modification History </desc>
+*CHANGES:
+*--------
+*
+* 10/01/03 - EN_10001576 - CREATION
+*
+* 06/02/03 - BG_100003403
+*            Compilation error on JBase.
+*            STATUS is a reserved word
+*            Write statement should not use "then"
+*
+* 30/09/03 - EN_10001999
+*            Implementation of OFS in Corporate Actions.
+*
+* 21/06/04 - CI_10020347
+*            NO.OF.AUTH should be passed as null and not as 0
+*            when we want the entitlement to be generated in
+*            authorised state. This is because,if it is passed
+*            with some value, then PGM.VERSION variable is set to
+*            null in UNAUTH.RECORD.WRITE and hence the MESSAGE is
+*            also null when it comes from UNAUTH.RECORD.WRITE.
+*            For it to proceed further to AUTH.RECORD.WRITE,MESSAGE
+*            should have the value as AUT.
+*
+* 28/07/04 - GLOBUS_BG_100006992
+*            Write the errors to exception log, not DIARY this will never work!!!
+*
+* 07/07/05 - CI_10032032
+*            Unable to reverse Entitlement record.
+*
+* 23/04/08 - GLOBUS_BG_100018230 - dgearing@temenos.com
+*            fatal errors don't report file or record id.
+*            Use core subroutine to get ss record.
+*
+* 13/01/09 - GLOBUS_BG_100021602 - dadkinson@temenos.com
+*            Log ETEXT if core fails due to invalid file path in the OFS record
+*
+* 05/03/09 - GLOBUS_BG_100022497 - dgearing@temenos.com
+*            Infinite loop in matrix.alter caused by inheritence of common
+*            variable t.val.assoc. This needs to be reset to null to prevent
+*            the loop.
+*
+* 23/11/09 - 8086
+*            Reversal of DIARY for COUPON event not generate acc entries
+*** </region>
+************************************************************************************
+*** <region name= Inserts>
+*** <desc>Inserts </desc>
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.SC.CA.PARAMETER
+    $INSERT I_F.OFS.SOURCE
+    $INSERT I_GTS.COMMON
+    $INSERT I_F.USER          ;* BG_100006992
+*** </region>
+
+    GOSUB INITIALISE
+    GOSUB PROCESS.PARAMETERS
+
+    IF OPERATION <> "EXECUTE" THEN
+        GOSUB BUILD.OFS.RECORD
+        GOSUB PROCESS.OFS
+        GOSUB RESTORE.COMMON
+    END
+
+    RETURN          ;* to calling application
+
+***************************************************************
+PROCESS.PARAMETERS:
+
+    E = ""
+    ER = ""
+
+*app.name should have a valid SC.CA.PARAMETER entry to allow OFS to
+*be processed
+
+    CALL CACHE.READ('F.SC.CA.PARAMETER',APP.NAME,R.CA.PARAM,ER)
+    IF ER THEN
+        E = 'CANNOT READ ':SQUOTE(APP.NAME):' FROM F.SC.CA.PARAMETER' ;* BG_100018230
+        GOSUB FATAL.ERR
+    END
+    OFSSOURCE= R.CA.PARAM<SC.CA.OFS.SOURCE>
+
+*how to manage overrides
+    IF R.CA.PARAM<SC.CA.OFS.OVERR.ACCEPT> = "YES" THEN
+        DEF.GTS.MODE = 1      ;* overrides will be accepted
+    END ELSE
+        DEF.GTS.MODE = 3      ;* overrides will be rejected and the record goes in HOLD
+    END
+
+    CALL CACHE.READ('F.OFS.SOURCE',OFSSOURCE,R.OFS.SOURCE,ER)
+    IF ER THEN
+        E = 'CANNOT READ ':SQUOTE(OFSSOURCE):' FROM F.OFS.SOURCE'     ;* BG_100018230
+        GOSUB FATAL.ERR
+    END
+    OFS.IN.DIR = R.OFS.SOURCE<OFS.SRC.IN.QUEUE.DIR>
+
+    IF R.CA.PARAM<SC.CA.OFS.SRC.PHANTOM> THEN
+        R.OFS.SRC.PHANTOM = ""
+        CALL CACHE.READ('F.OFS.SOURCE',R.CA.PARAM<SC.CA.OFS.SRC.PHANTOM>,R.OFS.SRC.PHANTOM,ER)
+        IF ER THEN
+            E = 'CANNOT READ ':SQUOTE(R.CA.PARAM<SC.CA.OFS.SRC.PHANTOM>):' FROM F.OFS.SOURCE'       ;* BG_100018230
+            GOSUB FATAL.ERR
+        END
+        OFS.IN.DIR = R.OFS.SRC.PHANTOM<OFS.SRC.IN.QUEUE.DIR>
+    END
+
+    IF R.CA.PARAM<SC.CA.OFS.VERSION> THEN
+        OFSVERSION = R.CA.PARAM<SC.CA.OFS.VERSION>
+    END ELSE
+        OFSVERSION = R.OFS.SOURCE<OFS.SRC.VERSION>
+    END
+
+*app.name should be a valid STANDARD.SELECTION record
+    CALL GET.STANDARD.SELECTION.DETS(APP.NAME,SS.REC)       ;* BG_100018230 s
+    IF SS.REC = '' THEN
+        E = 'CANNOT READ ':SQUOTE(APP.NAME):' FROM F.STANDARD.SELECTION'        ;* BG_100018230 e
+        GOSUB FATAL.ERR
+    END
+    APPLICATION = APP.NAME
+
+*check operation and record
+    BEGIN CASE
+        CASE OPERATION = ""
+            E = "OPERATION MISSING"
+
+        CASE OPERATION = "EXECUTE"
+            IF PROC.TYPE = "QUEUE" THEN
+                E = "CANNOT EXECUTE WITH PROC.TYPE = QUEUE"
+            END
+            GOSUB EXECUTE.OFS
+            RETURN
+
+        CASE OPERATION = "INPUT"
+            OFSFUNCT = "I"
+            GTSMODE = DEF.GTS.MODE
+            NO.OF.AUTH = 1
+            IF RECORD = "" THEN
+                E = "INVALID RECORD PARAMETER"
+            END
+
+        CASE OPERATION = "INPAUT"
+            OFSFUNCT = "I"
+            GTSMODE = DEF.GTS.MODE
+            NO.OF.AUTH = ''   ;* CI_10020347 SE - Replaced 0 with null
+            IF RECORD = "" THEN
+                E = "INVALID RECORD PARAMETER"
+            END
+
+        CASE OPERATION = "AUTHORISE"
+            OFSFUNCT = "A"
+            GTSMODE = DEF.GTS.MODE
+            NO.OF.AUTH = ''   ;* CI_10020347 SE - Replaced 0 with null
+            RECORD = ""
+            IF TRANSACTION.ID = "" THEN
+                E = "TRANSACTION.ID MISSING"
+            END
+
+        CASE OPERATION = "HOLD"
+            OFSFUNCT = "I"
+            GTSMODE = 4       ;* 4 forces the record to go in IHLD
+            NO.OF.AUTH = 1
+            IF RECORD = "" THEN
+                E = "INVALID RECORD PARAMETER"
+            END
+
+        CASE OPERATION = "REVERSE"
+            OFSFUNCT = "R"
+            GTSMODE = DEF.GTS.MODE
+            NO.OF.AUTH = 1
+            RECORD = ""
+            IF TRANSACTION.ID = "" THEN
+                E = "TRANSACTION.ID MISSING"
+            END
+
+        CASE OPERATION = "REVAUT"
+            OFSFUNCT = "R"
+            GTSMODE = 1
+            NO.OF.AUTH = 0    ;* CI_10020347 SE - Replaced 0 with null ;* CI_10032032 - Reverted back to 0.
+            RECORD = ""
+            IF TRANSACTION.ID = "" THEN
+                E = "TRANSACTION.ID MISSING"
+            END
+
+        CASE OPERATION = "DELETE"
+            OFSFUNCT = "D"
+            GTSMODE = DEF.GTS.MODE
+            NO.OF.AUTH = ''   ;* CI_10020347 SE - Replaced 0 with null
+            RECORD = ""
+            IF TRANSACTION.ID = "" THEN
+                E = "MISSING TRANSACTION.ID"
+            END
+
+        CASE 1
+            E = "INVALID OPERATION"
+
+    END CASE
+
+    IF E THEN
+        GOSUB FATAL.ERR
+    END
+
+    RETURN
+
+***************************************************************
+BUILD.OFS.RECORD:
+
+    OFSRECORD = ""  ;* will contain the ofs record on return
+    PROCESS = "PROCESS"
+
+    CALL OFS.BUILD.RECORD(APP.NAME,OFSFUNCT,PROCESS,OFSVERSION,GTSMODE,NO.OF.AUTH,TRANSACTION.ID,RECORD,OFSRECORD)
+
+    RETURN
+
+***************************************************************
+PROCESS.OFS:
+
+* Iinitialse common variables to prevent problems in processing
+* of the ofs,
+    T.VAL.ASSOC = ''          ;* must be null otherwise we can get an infinite loop in matrix.alter
+    AF = ''         ;* must be null otherwise we can get an infinite loop in matrix.alter
+    AV = ''         ;* must be null otherwise we can get an infinite loop in matrix.alter
+    AS = ''         ;* must be null otherwise we can get an infinite loop in matrix.alter
+
+    BEGIN CASE
+        CASE PROC.TYPE = "ONLINE"       ;* process immediately
+            CALL OFS.GLOBUS.MANAGER(OFSSOURCE,OFSRECORD)
+            OFSSTATUS = FIELD(OFSRECORD,",",1)
+            OFSSTATUS = FIELD(OFSSTATUS,"/",3)
+            TRANSACTION.ID = FIELD(OFSRECORD,"/",1)
+            GOSUB HANDEL.ERRORS
+
+        CASE PROC.TYPE = "QUEUE"        ;* process later with OPERATION = "EXECUTE"
+            OFS$QUEUE.REC := OFSRECORD:FM
+            *BG_100003403 S
+            PROC.STATUS = "SUCCESS"
+            *BG_100003403 E
+
+        CASE PROC.TYPE = "PHANTOM"      ;* write record to OFS.SOURCE's in dir for phantom process
+            OPEN OFS.IN.DIR TO F.OFS.IN.DIR ELSE
+                E = "UNABLE TO OPEN ":OFS.IN.DIR
+                GOSUB FATAL.ERR
+            END
+
+            INDIR.KEY = ""
+            CALL SC.ALLOCATE.UNIQUE.TIME(INDIR.KEY)
+            OFSIN.ID = INDIR.KEY
+            *BG_100003403 S
+            PROC.STATUS = "SUCCESS"
+            WRITE OFSRECORD TO F.OFS.IN.DIR,OFSIN.ID ON ERROR
+            PROC.STATUS = "FAILED"
+            *BG_100003403 E
+        END
+
+    END CASE
+
+    RETURN
+
+***************************************************************
+EXECUTE.OFS:
+*-----------
+
+    LOOP
+        REMOVE OFSRECORD FROM OFS$QUEUE.REC SETTING MORE
+    WHILE OFSRECORD:MORE
+        GOSUB PROCESS.OFS
+    REPEAT
+
+    RETURN
+
+***************************************************************
+HANDEL.ERRORS:
+
+    BEGIN CASE
+        CASE OFSSTATUS = "-1" ;* mainly validation errors
+            *BG_100003403 S
+            PROC.STATUS = "FAILED"
+            *BG_100003403 E
+            FAILED.REASON = FIELD(OFSRECORD,",",2)
+            FAILED.REASON = FIELD(FAILED.REASON,"=",2)
+            FAILED.REASON = TRANSACTION.ID:" - ":FAILED.REASON
+
+        CASE OFSSTATUS = ""
+            *BG_100003403 S
+            PROC.STATUS = "FAILED"
+            *BG_100003403 E
+            FAILED.REASON = TRANSACTION.ID:" ":OFSRECORD
+
+        CASE OFSSTATUS = "1"  ;* no errors
+            *BG_100003403 S
+            PROC.STATUS = "SUCCESS"
+            *BG_100003403 E
+            FAILED.REASON = ""
+    END CASE
+
+    IF FAILED.REASON OR ETEXT THEN      ;* If ETEXT is returned by core then pass it to EXCEPTION.LOG
+        IF ETEXT THEN
+            FAILED.REASON<1,-1> = ETEXT
+        END
+        GOSUB LOG.EXCEPTION   ;* BG_100006992
+    END
+
+    RETURN
+
+***************************************************************
+RESTORE.COMMON:
+
+    APPLICATION = APPLICATION.BCK
+
+    RETURN
+
+***************************************************************
+LOG.EXCEPTION:
+* UPDATE EXCEPTION LOG FILE, BG_100006992 new subroutine
+*
+    FKEY = TRANSACTION.ID
+    FNAME = 'SC.CA.OFS.PROCESS'
+    TYPE = 'S'
+    APP = 'SC'
+    ROUTINE = 'SC.CA.OFS.PROCESS'
+    MODULE = 'SC.CA.OFS.PROCESS'
+    CODE = '920'
+    VALUE = ''
+    CURR.NO = '1'
+    DEPT = R.USER<EB.USE.DEPARTMENT.CODE>
+    CALL EXCEPTION.LOG(TYPE,APP,ROUTINE,MODULE,CODE,VALUE,FNAME,FKEY,CURR.NO,FAILED.REASON,DEPT)
+    EXCP.FLAG = '1'
+*
+    RETURN
+
+***************************************************************
+INITIALISE:
+
+    OFS$QUEUE.REC = ""        ;* EN_10001999 S/E
+*open files
+    F.DIARY = ""
+    FN.DIARY = "F.DIARY"
+    CALL OPF(FN.DIARY,F.DIARY)
+
+*initialise variables
+    OFSFUNCT = ""   ;* function to be used in OFS
+    GTSMODE = 1     ;* overrides the VERSION's GTS.MODE
+    NO.OF.AUTH = 0  ;* overrides the VERSION's NO.OF.AUTH
+    OFSSOURCE = ""  ;* OFS.SOURCE record to be used
+    OFSVERSION = "" ;* version to be used in the OFS process
+    OFS.IN.DIR = "" ;* in directory
+    FAILED.REASON = ""        ;* why the process failed
+
+    IF OFS$QUEUE.REC = 0 THEN
+        OFS$QUEUE.REC = ""
+    END
+
+*preserve common
+    APPLICATION.BCK = APPLICATION
+
+    RETURN
+
+***************************************************************
+FATAL.ERR:
+
+    TEXT = E
+    CALL FATAL.ERROR("SC.CA.OFS.PROCESS")
+
+    RETURN
+
+    END

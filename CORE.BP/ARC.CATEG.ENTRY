@@ -1,0 +1,391 @@
+* Version 9 02/06/00  GLOBUS Release No. G10.2.01 25/02/00
+*-----------------------------------------------------------------------------
+* <Rating>5</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE ARC.CATEG.ENTRY(ID)
+*
+*****************************************************************************************
+* ARC.CATEG.ENTRY - Archives records from the CATEG.ENT.ACTIVITY, CATEG.ENTRY
+* and RE.CONSOL.PROFIT files to the standard $ARC files.  The
+* CATEG.ENT.ACTIVITY file will be selected for records older than the purge
+* date.  These records will then be archived, also archiving the
+* corresponding CATEG.ENTRY records.  Once all records on CATEG.ENT.ACTIVITY
+* have been processed, RE.CONSOL.PROFIT will be examined for any
+* records older than the purge date and these records will also be
+* archived.
+****************************************************************************************
+* MODIFICATION LOG:
+******************
+* EN_10002967 - Archiving core as service.ARC.CATEG.ENTRY is made a MULTI-THREADED job
+*
+* 18/07/06 - BG_100011689
+*            Flag ARCHIVE.DATA declared to be session specific for select and
+*            is not available to the main record routine.
+*
+* 20/01/09 - CI_10060144
+*            R.NEW populated with values in R.ARCHIVE before calling the rotuine ARC.OPEN
+*            as it relies on R.NEW for getting the details of the Archival records.
+*
+* 26/03/09 - CI_10061635
+*             Code included to archive CATEG.MONTH record.
+*
+* 03/04/09 - CI_10061876
+*            RE.CONSOL.PROFIT records that falls within the purge date should be deleted
+*            from the file even it not archived.
+* 5/2/10   - CI_10068948
+*            The records in the file CATEG.ENT.MONTH have not been included
+*            in the process of archival of CATEG.ENTRY.Code added to
+*            archive CATEG.ENT.MONTH file.
+*
+*
+* 31/05/10 - Defect 53540
+*            After completing the process for CONTROL.LIST - ARCHIVE.RCP Stop the archive process.
+*            Then start the service in a new session continue with the CONTROL.LIST 'UPDATE',now
+*            service crashes with READ error because the file ARC.CATEG.PROCESSED opened in the
+*            previous CONTROL.LIST processing. Fix is move this OPF code into .LOAD
+*
+*
+* 11/07/11 - DEFECT 241284 / CI_10073639
+*              Re.Consol.Profit records were not archived for year end processing
+*
+* 26/09/11 - Defect 281177 / Task 282973
+*            Categ entries present in the first position of split records in CATEG.ENT.ACTIVITY
+*            are not archived.
+*
+****************************************************************************************
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.ARCHIVE
+    $INSERT I_SCREEN.VARIABLES
+    $INSERT I_ARC.CATEG.ENTRY.COMMON
+    $INSERT I_BATCH.FILES
+    $INSERT I_TSA.COMMON
+    $INSERT I_F.CATEG.ENTRY
+    $INSERT I_F.CATEG.ENT.MONTH
+********************************************************************************
+*--   INITIALISE
+    GOSUB INITIALISE
+*--   process based on control.list
+    BEGIN CASE
+        CASE PROCESS = 'CREATE'
+            GOSUB CREATE.FILE
+        CASE PROCESS = 'ARCHIVE.CATEG'
+            GOSUB ARCHIVE.CATEG.PROCESS
+        CASE PROCESS = 'ARCHIVE.CATEG.MONTH'
+            GOSUB ARCHIVE.CATEG.MONTH
+        CASE PROCESS = 'ARCHIVE.CATEG.ENT.MONTH'
+            GOSUB ARCHIVE.CATEG.ENT.MONTH
+        CASE PROCESS = 'ARCHIVE.RCP'
+            GOSUB ARCHIVE.RCP.PROCESS
+        CASE PROCESS = 'UPDATE'
+            GOSUB UPDATE.CONCAT
+    END CASE
+
+    RETURN
+************************************************************************************
+INITIALISE:
+**********
+*--   INITIALISE
+    R.CATEG.PROC.REC = ""
+    STOP.REQ = ''
+    PROCESS = CONTROL.LIST<1,1>['-',1,1]
+    ARCHIVE.ID = CONTROL.LIST<1,1>['-',2,1]
+    PURGE.DATE = CONTROL.LIST<1,1>['-',3,1]
+
+    COMP.PURGE.DATE = PURGE.DATE[1,6]
+*--   Read archive record
+    R.ARCHIVE = ""
+    ERR = ""
+    CALL F.READ(FN.ARCHIVE,ARCHIVE.ID,R.ARCHIVE,F.ARCHIVE,ERR)
+    IF R.ARCHIVE<ARC.ARCHIVE.DATA> = 'Y' THEN
+        ARCHIVE.DATA = 1
+    END ELSE
+        ARCHIVE.DATA = 0
+    END
+    RETURN
+*****************************************************************************************
+CREATE.FILE:
+***********
+
+    IF RUNNING.UNDER.BATCH THEN
+        ID.NEW = ARCHIVE.ID
+        MATPARSE R.NEW FROM R.ARCHIVE
+    END
+    ARC.FILES = DCOUNT(R.ARCHIVE<ARC.ARC.FILENAME>,VM)
+    FOR ARC.COUNT = 1 TO ARC.FILES
+        FILE.TO.OPEN = R.ARCHIVE<ARC.ARC.FILENAME,ARC.COUNT>
+        ERR.TEXT = ''
+        FILE.TO.OPEN = 'F.':FILE.TO.OPEN
+        CALL ARC.OPEN(FILE.TO.OPEN,ERR.TEXT)
+        FILE.TO.OPEN = 1
+        IF ERR.TEXT THEN
+            TEXT = ERR.TEXT
+            GOSUB FATAL.ERROR
+        END
+    NEXT ARC.COUNT
+*--   Create CONCAT file ARC.CATEG.PROCESSED
+    ARC.ERR = ''
+    FILES.CREATED = 'F.ARC.CATEG.PROCESSED'
+    CALL EBS.CREATE.FILE(FILES.CREATED,"",ARC.ERR)
+    FILES.CREATED = 1
+    IF ARC.ERR THEN
+        TEXT = ARC.ERR
+        GOSUB FATAL.ERROR
+    END
+
+    RETURN
+*********************************************************************************
+ARCHIVE.CATEG.PROCESS:
+*********************
+*--   Open files
+    FN.CATEG.ENT.ACTIVITY$ARC = 'F.CATEG.ENT.ACTIVITY$ARC'
+    F.CATEG.ENT.ACTIVITY$ARC = ''
+    CALL OPF(FN.CATEG.ENT.ACTIVITY$ARC,F.CATEG.ENT.ACTIVITY$ARC)
+*
+    GOSUB OPEN.CATEG.ARC
+*
+*--   Process the CATEG.ENT.ACTIVITY file
+    GOSUB DELETE.CATEG.ENTRY
+*--   Update the concat file
+    GOSUB UPDATE.ARC.CATEG.PROCESSED
+    RETURN
+*********************************************************************************
+ARCHIVE.CATEG.MONTH:
+*******************
+    FN.CATEG.MONTH$ARC = 'F.CATEG.MONTH$ARC'
+    F.CATEG.MONTH$ARC = ''
+    CALL OPF(FN.CATEG.MONTH$ARC,F.CATEG.MONTH$ARC)
+*
+    GOSUB OPEN.CATEG.ARC
+    GOSUB DELETE.CATEG.MONTH
+    GOSUB UPDATE.ARC.CATEG.PROCESSED
+    RETURN
+*********************************************************************************
+ARCHIVE.RCP.PROCESS:
+*****************
+*--   Open files
+    FN.RE.CONSOL.PROFIT$ARC = 'F.RE.CONSOL.PROFIT$ARC'
+    F.RE.CONSOL.PROFIT$ARC = ''
+    CALL OPF(FN.RE.CONSOL.PROFIT$ARC,F.RE.CONSOL.PROFIT$ARC)
+*
+* Find the date in the RE.CONSOL.PROFIT id.  This will be the last part
+* of the key, but before the ";sequence no" suffix, if present
+    NUM.OF.DOTS = COUNT(ID,'.')
+    COMP.DATE = FIELD(ID,'.',NUM.OF.DOTS + 1)
+    COMP.DATE = FIELD(COMP.DATE,';',1)[1,8]
+*--   Process records where the date in the key is before the purge date
+*
+    IF LEN(COMP.DATE) = 8 AND COMP.DATE < PURGE.DATE THEN
+        *
+        IF ARCHIVE.DATA THEN
+            *--   If data is to be archived, copy the record to the archive file
+            CALL F.READ(FN.RE.CONSOL.PROFIT,ID,R.RE.CONSOL.PROFIT,F.RE.CONSOL.PROFIT,R.ERR)
+            WRITE R.RE.CONSOL.PROFIT TO F.RE.CONSOL.PROFIT$ARC,ID
+        END
+        *--   Delete the record RE.CONSOL.PROFIT
+        DELETE F.RE.CONSOL.PROFIT,ID
+    END
+    RETURN
+***************************************************************************************
+UPDATE.CONCAT:
+**************
+    REC.PROCESSED = 0
+    REC.DELETED = 0
+    R.ARCHIVE = ""
+    ERR = ""
+    CALL F.READ(FN.ARCHIVE,ARCHIVE.ID,R.ARCHIVE,F.ARCHIVE,ERR)
+    SEL.CMD = "SELECT ":FN.ARC.CATEG.PROCESSED
+    CALL EB.READLIST(SEL.CMD,TSA.LIST,"","","")
+    LOOP
+        REMOVE Y.TSA FROM TSA.LIST SETTING POS
+    WHILE Y.TSA:POS
+        R.CATEG.PROC.REC = ''
+        Y.ERR = ''
+        CALL F.READ(FN.ARC.CATEG.PROCESSED,Y.TSA,R.CATEG.PROC.REC,F.ARC.CATEG.PROCESSED,Y.ERR)
+        *--   get processed and deleted records from concat file
+        REC.PROCESSED += R.CATEG.PROC.REC<1>
+        REC.DELETED += R.CATEG.PROC.REC<2>
+        *--   Update the archive file with the date and time started and the user id
+        GOSUB UPDATE.ARCHIVE
+    REPEAT
+    RETURN
+********************************************************************************
+UPDATE.ARCHIVE:
+**************
+    R.ARCHIVE<ARC.RECS.PROCESSED,1> = REC.PROCESSED
+    R.ARCHIVE<ARC.RECS.DELETED,1> = REC.DELETED
+*--   Archival process end time
+    YDATE = DATE() ; SYS.DATE = ""
+    CALL DIETER.DATE(SYS.DATE, YDATE, "")
+    NOW = OCONV(TIME(),'MT')
+    CONVERT ':' TO '' IN NOW
+    R.ARCHIVE<ARC.TIME.ENDED,1> = SYS.DATE[3,6]:NOW
+*--   Curr number evaluation
+    CURR.NO = R.ARCHIVE<ARC.CURR.NO>
+    IF CURR.NO THEN
+        CURR.NO +=1
+    END ELSE
+        CURR.NO = 1
+    END
+    R.ARCHIVE<ARC.CURR.NO> = CURR.NO
+*--   Update stop requested flag
+    STOP.REQ = R.ARCHIVE<ARC.STOP.INDICATOR>
+    R.ARCHIVE<ARC.STOP.REQUESTED,1> = STOP.REQ
+    CALL F.WRITE(FN.ARCHIVE,ARCHIVE.ID,R.ARCHIVE)
+    RETURN
+*******************************************************************************
+DELETE.CATEG.ENTRY:
+******************
+    YYYYMM = FIELD(ID,'.',2)
+    YYYYMM = YYYYMM[1,6]
+*--   Check if the date of the CATEG.ENTRY record is before the purge date
+    IF YYYYMM < COMP.PURGE.DATE THEN
+        *--   Read the record from the CATEG.ENT.ACTIVITY file
+
+        READ R.CATEG.ENT.ACTIVITY FROM F.CATEG.ENT.ACTIVITY,ID ELSE R.CATEG.ENT.ACTIVITY = ''
+            *--   Delete the first value in CATEG.ENT.ACTIVITY for main records only, as it is a sequence number
+            IF FIELD(ID,';',2) EQ '' THEN
+                DEL R.CATEG.ENT.ACTIVITY<1>
+            END
+            *--   For each categ entry on the CATEG.ENT.ACTIVITY file, delete the record from the
+            *--   CATEG.ENTRY file and write it to the CATEG.ENTRY$ARC file, if required
+
+            LOOP
+                REMOVE CATEG.ID FROM R.CATEG.ENT.ACTIVITY SETTING POS
+            WHILE CATEG.ID:POS
+                *--   If data is to be archived, copy the CATEG.ENTRY record to the $ARC file
+
+                IF ARCHIVE.DATA THEN
+                    RECORDS.PROCESSED += 1
+                    CALL F.READ(FN.CATEG.ENTRY,CATEG.ID,R.CATEG.ENTRY,F.CATEG.ENTRY,C.ERR)
+                    WRITE R.CATEG.ENTRY TO F.CATEG.ENTRY$ARC,CATEG.ID
+                END
+                *--   Delete the record from the CATEG.ENTRY file
+                DELETE F.CATEG.ENTRY,CATEG.ID
+                RECORDS.DELETED += 1
+            REPEAT
+            *--   If data is to be archived, copy the CATEG.ENT.ACTIVITY record to the $ARC file
+            IF ARCHIVE.DATA THEN
+                WRITE R.CATEG.ENT.ACTIVITY TO F.CATEG.ENT.ACTIVITY$ARC,ID
+            END
+            *--   Delete the record from the CATEG.ENT.ACTIVITY file
+            DELETE F.CATEG.ENT.ACTIVITY,ID
+        END
+        RETURN
+*****************************************************************************
+DELETE.CATEG.MONTH:
+*******************
+        YYYYMM = FIELD(ID,'.',2)
+        YYYYMM = YYYYMM[1,6]
+        IF YYYYMM < COMP.PURGE.DATE THEN
+            READ R.CATEG.MONTH FROM F.CATEG.MONTH,ID ELSE R.CATEG.MONTH = ''
+                SEQ.NO = INDEX(R.CATEG.MONTH<1>,'.',1)
+                IF NOT(SEQ.NO) THEN
+                    DEL R.CATEG.MONTH<1>
+                END
+                LOOP
+                    REMOVE CATEG.ID FROM R.CATEG.MONTH SETTING ID.POS
+                WHILE CATEG.ID:ID.POS
+                    IF ARCHIVE.DATA THEN
+                        RECORDS.PROCESSED += 1
+                        CALL F.READ(FN.CATEG.ENTRY,CATEG.ID,R.CATEG.ENTRY,F.CATEG.ENTRY,C.ERR)
+                        WRITE R.CATEG.ENTRY TO F.CATEG.ENTRY$ARC,CATEG.ID
+                    END
+                    DELETE F.CATEG.ENTRY,CATEG.ID
+                    RECORDS.DELETED += 1
+                REPEAT
+                IF ARCHIVE.DATA THEN
+                    WRITE R.CATEG.MONTH TO F.CATEG.MONTH$ARC,ID
+                END
+                DELETE F.CATEG.MONTH,ID
+            END
+            RETURN
+*****************************************************************************
+OPEN.CATEG.ARC:
+***************
+            FN.CATEG.ENTRY$ARC = 'F.CATEG.ENTRY$ARC'
+            F.CATEG.ENTRY$ARC = ''
+            *
+            CALL OPF(FN.CATEG.ENTRY$ARC,F.CATEG.ENTRY$ARC)
+            *
+            RETURN
+*****************************************************************************
+UPDATE.ARC.CATEG.PROCESSED:
+**************************
+            *--   Update the respective concat file
+            Y.ARC.CATEG.PROC.ID = "tSA":'-':AGENT.NUMBER:'-':ID.COMPANY
+            R.CATEG.PROC.REC<1> = RECORDS.PROCESSED
+            R.CATEG.PROC.REC<2> = RECORDS.DELETED
+            CALL F.WRITE(FN.ARC.CATEG.PROCESSED,Y.ARC.CATEG.PROC.ID,R.CATEG.PROC.REC)
+            RETURN
+******************************************************************************
+FATAL.ERROR:
+***********
+            *--   Display the error message and record it
+            CALL FATAL.ERROR("ARC.CATEG.ENTRY")
+            RETURN
+*************************************************************************
+ARCHIVE.CATEG.ENT.MONTH:
+************************
+            * Decide whether we should archive Current incomming record or not
+            CATEGORY = ID['.',1,1]
+            YYYYMM = ID['.',2,1]
+            COMPANY.CD = ID['.',3,1]
+            IF YYYYMM[1,4] < COMP.PURGE.DATE[1,4] THEN
+                GOSUB PROCESS.CATEG.ENT.MONTH
+            END ELSE
+                IF YYYYMM[1,4] = COMP.PURGE.DATE[1,4] THEN
+                    IF YYYYMM[5,2] < COMP.PURGE.DATE[5,2] THEN
+                        GOSUB PROCESS.CATEG.ENT.MONTH
+                    END ELSE
+                        RETURN
+                    END
+                END ELSE
+                    RETURN
+                END
+
+            END
+            RETURN
+
+PROCESS.CATEG.ENT.MONTH:
+************************
+            * First read the record from CATEG.ENT.MONTH and for each  day loop through the threads
+
+            GOSUB OPEN.FILES
+
+            CALL F.READ(FN.CATEG.ENT.MONTH,ID,R.CATEG.ENT.MONTH,F.CATEG.ENT.MONTH,ERR)
+
+            IF ERR THEN
+                R.CATEG.ENT.MONTH = ''
+            END
+
+            GOSUB DELETE.CATEG.ENT.MONTH
+            RETURN
+
+
+OPEN.FILES:
+***********
+            R.CATEG.ENT.MONTH = ''
+            ERR = ''
+            FN.CATEG.ENT.MONTH$ARC = 'F.CATEG.ENT.MONTH$ARC'
+            F.CATEG.ENT.MONTH$ARC = ''
+
+            CALL OPF(FN.CATEG.ENT.MONTH$ARC,F.CATEG.ENT.MONTH$ARC)
+
+            RETURN
+
+
+DELETE.CATEG.ENT.MONTH:
+***********************
+            * Archive the CATEG.ENT.MONTH record
+            *
+            IF ARCHIVE.DATA THEN
+                CALL F.WRITE(FN.CATEG.ENT.MONTH$ARC,ID,R.CATEG.ENT.MONTH)
+            END
+            *
+            * Delete the CATEG.ENT.MONTH
+            *
+            DELETE F.CATEG.ENT.MONTH,ID
+            RETURN
+        END
+

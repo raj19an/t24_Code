@@ -1,0 +1,419 @@
+*-----------------------------------------------------------------------------
+* <Rating>69</Rating>
+*-----------------------------------------------------------------------------
+* Version n dd/mm/yy  GLOBUS Release No. G14.2.00 28/04/04
+*************************************************************
+    SUBROUTINE PD.EOD.CONTRACT(CONTRACT.ID)
+*************************************************************
+* This routine will perform the following processing
+* for each PD contract in the system. The routine
+* will call directly the record routine that handles
+* each element of PD Processing which was previously
+* handled as individual batch jobs. The overhead of
+* repeatedly selecting the PD.PAYMENT.DUE file has led
+* to consolidate this as a single batch process.
+*
+***************************************************************
+*MOdifications  :
+*--------------
+* 28/04/04 - EN_10002209 - Creation
+*
+* 21/05/04 - EN_10002267
+*            PD Provision Enhancement
+*
+* 25/06/04 - BG_100006721
+*            Process all LD and MG records (which have PD)
+*            for provisioning.
+*
+* 06/07/04 - BG_100006901
+*            When the underlying contract has moved to History,
+*            do not process PD.EOD.STATIC.CHANGES for that
+*            contract.
+*
+* 14/10/04 - BG_100007445
+*            Code restructured. Check category of the underlying
+*            contract.
+*
+* 25/02/05 - CI_10027747
+*            Variable READ.FAILED initialised.
+*
+* 28/03/05 - EN_10002467
+*            Non-stop processing for PD(Phase-1)
+*
+* 06/09/05 - CI_10034302
+*            capitalisation does not occur since variable PD.PARAM.LIST is lost
+*
+* 20/01/06 - CI_10038336
+*            Problem in PDAZ contract due to NS changes.
+*
+* 06/04/06 - CI_10040384
+*            Set CACHE.OFF to 0, it is ok to read from cache for COB also
+*            since this routine only uses F.WRITE and F.READ.
+*            Multiple reads of PD.BALANCES (for each task) from disk
+*            is not needed.
+*
+* 30/05/06 - CI_10041469
+*            PD.LIMIT.LIST updation is prevented during online
+*            except for PARAMETER change.
+*
+* 25/05/07 - EN_10003346
+*            Considering rate change when the PD is in NAB
+*
+* 02/06/08 - BG_100018377
+*            Reduction of Compiler ratings
+*
+* 08/09/08 - CI_10057631
+*            PDMD record doesn't get repaid automatically, eventhough there is sufficient
+*            amount available in the settlement account
+*
+* 08/01/09 - CI_10059950
+*            OVERDUE.STATUS field in LD contracts is updated as "CUR" without the settlement of PDLD.
+*
+* 05/02/09 - CI_10060429
+*            PD not moved from GRA to PDO for PDAC
+*
+* 13/05/10 - Defect # 43504
+*            Task # 48703
+*            Performance improvement in PD jobs.
+*
+***************************************************************
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.PD.PAYMENT.DUE
+    $INSERT I_PD.COMMON
+    $INSERT I_PD.EOD.CONTRACT.COMMON
+    $INSERT I_F.MG.MORTGAGE
+    $INSERT I_F.SWAP
+    $INSERT I_F.MM.MONEY.MARKET
+    $INSERT I_F.LD.LOANS.AND.DEPOSITS
+    $INSERT I_F.DRAWINGS
+    $INSERT I_F.BL.REGISTER
+    $INSERT I_F.ACCOUNT
+    $INSERT I_F.MD.DEAL
+    $INSERT I_F.DATES
+    $INSERT I_F.PD.PARAMETER
+    $INSERT I_PD.CACHE.COMMON
+    $INSERT I_PROVISION.COMMON
+*
+
+    CONT.ID = CONTRACT.ID     ;* EN_10002467-S
+    NS.CHK = ''
+
+    IF CONT.ID[3,2] = 'AZ' THEN
+        CALL AZ.NS.CHECK(CONT.ID[5,LEN(CONT.ID)],'NS.CONTRACT',NS.CHK)          ;* CI_10038336 S/E
+        IF NS.CHK = 'NO' THEN
+            NS.CHK = ''
+        END
+    END ELSE
+        IF CONT.ID[3,2] NE 'AC' THEN
+            CALL NS.CONTRACT.CHECK(CONT.ID, NS.CHK)
+        END
+    END
+
+    IF NS.CHK THEN
+        RETURN      ;* EN_10002467-E
+    END
+
+    GOSUB INITIALISATION
+    GOSUB GET.UNDERLYING.CONTRACT
+
+    IF NOT(R$PD.PAYMENT.DUE<PD.STATUS> MATCHES "WOF":VM:"FWOF":VM:"CUR") THEN
+        GOSUB PD.RECALC.LIMIT ;* CI_10041468 S/E
+        GOSUB PD.RETRY.PAYMENT
+        GOSUB PD.FLOATING.RATES
+        GOSUB PD.PROCESS.SCHEDULES
+    END
+
+
+    IF (R$PD.PARAMETER<PD.PAR.PE.CAP.FREQ>[1,8] >= R.DATES(EB.DAT.TODAY) AND R$PD.PARAMETER<PD.PAR.PE.CAP.FREQ>[1,8] <= R.DATES(EB.DAT.PERIOD.END)) OR (R$PD.PARAMETER<PD.PAR.PS.CAP.FREQ>[1,8] >= R.DATES(EB.DAT.TODAY) AND R$PD.PARAMETER<PD.PAR.PS.CAP.FREQ>[1,8] <=  R.DATES(EB.DAT.PERIOD.END)) THEN   ;*  CI_10034302 S/E
+        GOSUB PD.CAPITALISATION
+    END
+
+    IF R$PD.PAYMENT.DUE<PD.STATUS> NE "FWOF" THEN
+        GOSUB PD.PERFORM.ACCRUALS
+        GOSUB PD.PEN.INT.CALC
+    END
+
+	IF R$ASSET.CLASS.PARAM THEN
+    	GOSUB PD.PROCESS.PROVISION          ;* EN_10002267
+    END
+
+    GOSUB PD.LIQ.TO.HIS
+
+    GOSUB PD.STATIC.CHANGES
+    
+    GOSUB PD.FINAL.UPDATES
+
+    C$SKIP.SAVE.UPDATE = 0    ;* reset back
+    
+    RETURN
+
+!*******************
+INITIALISATION:
+!*******************
+
+  	C$SKIP.SAVE.UPDATE = 1    ;* Skip any updates to PD.BALANCES.SAVE, PD.RATES.SAVE etc
+    C$PD.LOAD.CACHE = 0
+    C$PD.LIQ.TO.HIS.CONFIRMED = 0
+    CACHE.OFF = 0   ;* Read from CACHE, routine always uses F.READ and F.WRITE
+    C$PD.ID = ''
+    V$LOCK = ''
+    R$PD.PAYMENT.DUE = ''
+    CALL PD.LOAD.COMMON(V$LOCK)         ;* Make sure we open the necessary files
+*
+    C$PD.ID = CONTRACT.ID
+    CALL PD.LOAD.COMMON(V$LOCK)
+    LIQ.MODE = ''
+    UL.LIQ.MODE = ''
+    UL.REC = ''     ;* Assigning NULL value to the common variable
+    UNDERLYING.CONTRACT = ''
+*==========================================================================
+* Variable READ.FAILED is declared in COMMON and is used by other PD EOD
+* routines -PD.EOD.LIQ.TO.HIS and PD.EOD.RETRY.PAYMENT- as a Local variable.
+* To prevent the variable from getting carried across the routines, the variable
+* is initialised here.
+*===========================================================================
+    READ.FAILED = ''          ;* CI_10027747
+    C$PD.LOAD.CACHE = 1       ;* CI_10056428 S/E. Variable set to 1 to indicate
+*   that we need to read from cache during call to PD.OAD.COMMON
+*
+   CALL LN.LOAD.PROV.COMMON('LOAD')
+*   
+    RETURN
+
+!***************
+PD.RECALC.LIMIT:
+!***************
+
+    IF RECALC.LIMIT THEN
+        CALL PD.EOD.RECALC.LIMIT(CONTRACT.ID)
+    END
+
+    RETURN
+
+!*******************
+PD.RETRY.PAYMENT:
+!*******************
+
+* IF condition which blocks PDMD retry payment, is removed  CI_10057631 S/E
+
+    IF NOT(UL.REC) AND READ.FAILED THEN
+        RETURN
+    END
+
+    LIQ.MODE = UL.REC<UL.LIQ.MODE>
+
+    IF LIQ.MODE MATCHES "SEMI-AUTOMATIC":VM:'' AND R$PD.PAYMENT.DUE<PD.PREVENT.RETRY> = "" THEN
+        CALL PD.EOD.RETRY.PAYMENT(CONTRACT.ID)
+    END
+
+    RETURN
+
+!*******************
+PD.FLOATING.RATES:
+!*******************
+
+* During retry PD might be repaid, so don't process
+    IF NOT(R$PD.PAYMENT.DUE<PD.STATUS> MATCHES "CUR":VM:"RPD":VM:"MAT") AND R$PD.PAYMENT.DUE<PD.PENALTY.KEY> NE "" THEN ;* EN_10003346 S/E
+        CALL PD.EOD.FLOATING.RATES(CONTRACT.ID)
+    END
+
+    RETURN
+
+!*******************
+PD.PROCESS.SCHEDULES:
+!*******************
+
+* During retry PD might be repaid, so don't process
+    IF NOT(R$PD.PAYMENT.DUE<PD.STATUS> MATCHES "CUR":VM:"RPD":VM:"MAT") THEN
+        CALL PD.EOD.PROCESS.SCHEDULES(CONTRACT.ID)
+    END
+
+    RETURN
+
+
+!*******************
+PD.CAPITALISATION:
+!*******************
+
+    CALL PD.EOD.CAPITALISATION(CONTRACT.ID)
+
+
+    RETURN
+
+
+!*******************
+PD.PERFORM.ACCRUALS:
+!*******************
+
+
+    CALL PD.EOD.PERFORM.ACCRUALS(CONTRACT.ID)
+
+
+    RETURN
+
+!*******************
+PD.PEN.INT.CALC:
+!*******************
+
+
+    IF NOT(R$PD.PAYMENT.DUE<PD.STATUS> MATCHES "RPD":VM:"MAT":VM:"WOF":VM:"CUR") THEN
+        CALL PD.EOD.PEN.INT.CALC(CONTRACT.ID)
+    END
+
+    RETURN
+
+************************
+PD.PROCESS.PROVISION:         * EN_10002267-S
+************************
+    CALL PD.PROCESS.PROVISION(CONTRACT.ID)
+    CALL LN.LOAD.PROV.COMMON('INIT')    ;* Reset Common Variables ; * BG_100006721-S
+
+
+    BEGIN CASE
+    CASE UNDERLYING.CONTRACT[1,2] = 'LD'
+        CALL LD.PROCESS.PROVISION.LOAD
+        CALL LD.PROCESS.PROVISION(UNDERLYING.CONTRACT)
+    CASE UNDERLYING.CONTRACT[1,2] = 'MG'
+        CALL MG.PROCESS.PROVISION.LOAD
+        CALL MG.PROCESS.PROVISION(UNDERLYING.CONTRACT)
+    END CASE
+
+    RETURN          ;* EN_10002267-E ; BG_100006721-E
+
+!*******************
+PD.LIQ.TO.HIS:
+!*******************
+
+    CALL PD.EOD.LIQ.TO.HIS(CONTRACT.ID)
+    RETURN
+
+!*******************
+PD.STATIC.CHANGES:
+!*******************
+
+    CALL PD.EOD.STATIC.CHANGES(CONTRACT.ID)
+
+    RETURN
+!***********************
+GET.UNDERLYING.CONTRACT:      * EN_10002209 S
+!***********************
+    ID.NEW = C$PD.ID
+    BEGIN CASE
+*
+* Load category of the underlying contract also (done to remove
+* code duplication during static changes)
+    CASE ID.NEW[3,2] = 'LD'
+        UL.STATUS.FILE = FV.LD.LOANS.AND.DEPOSITS
+        UL.STATUS.FILE.NAME = "F.LD.LOANS.AND.DEPOSITS"
+        UL.STATUS.POS = LD.OVERDUE.STATUS
+        UL.LIQ.MODE = LD.LIQUIDATION.MODE
+        UL.CATEGORY.POS = LD.CATEGORY
+*
+    CASE ID.NEW[3,2] = 'MM'
+        UL.STATUS.FILE = FV.MM.MONEY.MARKET
+        UL.STATUS.FILE.NAME = "F.MM.MONEY.MARKET"
+        UL.STATUS.POS = MM.OVERDUE.STATUS
+        UL.LIQ.MODE = MM.LIQUIDATION.MODE
+        UL.CATEGORY.POS = MM.CATEGORY
+*
+    CASE ID.NEW[3,2] = 'MG'
+        UL.STATUS.FILE = FV.MG.MORTGAGE
+        UL.STATUS.FILE.NAME = "F.MG.MORTGAGE"
+        UL.STATUS.POS = MG.OVERDUE.STATUS
+        UL.LIQ.MODE = MG.LIQUIDATION.MODE
+        UL.CATEGORY.POS = MG.CATEGORY
+
+    CASE ID.NEW[3,2] = 'SW'
+        UL.STATUS.FILE = FV.SWAP
+        UL.STATUS.FILE.NAME = "F.SWAP"
+        UL.STATUS.POS = SW.OVERDUE.STATUS
+        UL.LIQ.MODE = SW.LIQUIDATION.MODE 
+        UL.CATEGORY.POS = SW.PRODUCT.CATEGORY
+
+    CASE ID.NEW[3,2] = 'TF'
+        UL.STATUS.FILE = FV.DRAWINGS
+        UL.STATUS.FILE.NAME = 'F.DRAWINGS'
+        UL.STATUS.POS = TF.DR.OVERDUE.STATUS
+        UL.LIQ.MODE = TF.DR.LIQUIDATION.MODE
+
+    CASE ID.NEW[3,2] = 'BR'
+        UL.STATUS.FILE = FV.BL.REGISTER
+        UL.STATUS.FILE.NAME = 'F.BL.REGISTER'
+        UL.STATUS.POS = BL.REG.OVERDUE.STATUS
+        UL.LIQ.MODE = BL.REG.LIQUIDATION.MODE
+        UL.CATEGORY.POS = BL.REG.CATEGORY
+
+    CASE ID.NEW[3,2] MATCHES 'AC':VM:'AZ'
+        UL.STATUS.FILE = FV.ACCOUNT
+        UL.STATUS.FILE.NAME = 'F.ACCOUNT'
+        UL.STATUS.POS = AC.OVERDUE.STATUS
+        UL.LIQ.MODE = AC.LIQUIDATION.MODE
+        UL.CATEGORY.POS = AC.CATEGORY
+
+    CASE ID.NEW[3,2] = 'MD'
+        UL.STATUS.POS = MD.DEA.OVERDUE.STATUS
+        UL.STATUS.FILE = FV.MD.DEAL
+        UL.STATUS.FILE.NAME = 'F.MD.DEAL'
+        UL.CATEGORY.POS = MD.DEA.CATEGORY
+
+    CASE OTHERWISE
+        RETURN
+*
+    END CASE
+*
+    IF C$PD.ID[3,2] = 'AC' OR C$PD.ID[3,2] = 'AZ' THEN
+        UNDERLYING.CONTRACT = C$PD.ID[5,LEN(C$PD.ID)]
+    END ELSE
+        UNDERLYING.CONTRACT = C$PD.ID[3,LEN(C$PD.ID)]
+    END
+    READ.FAILED = ''
+    CALL F.READ(UL.STATUS.FILE.NAME, UNDERLYING.CONTRACT, UL.REC, UL.STATUS.FILE, READ.FAILED)
+
+UL.EXIT:
+
+    RETURN          ;* EN_10002209 E
+
+!*******************
+PD.FINAL.UPDATES:
+!*******************
+
+    IF C$PD.LOAD.CACHE LE 1 THEN
+        C$PD.LOAD.CACHE =0    ;* Reset Back
+        RETURN      ;*No processing has happened today
+    END
+
+    C$PD.LOAD.CACHE =0        ;* Reset Back
+
+* C$PD.BALANCES.IDS.DELETE contains the PD.BALANCES IDs that needs
+* to be deleted. At this stage, R$PD.BALANCES will contain only the
+* active PD.BALANCES for which no deletion is required. Hence add both
+* the IDs and call PD.UPDATE.FILES so that appropriate action of either
+* deleting or updating PD.BALANCES files can happen.
+
+    IF C$PD.BALANCES.IDS.DELETE THEN
+        IF C$PD.BALANCES.IDS THEN
+            C$PD.BALANCES.IDS = C$PD.BALANCES.IDS:FM:C$PD.BALANCES.IDS.DELETE
+            R$PD.BALANCES = R$PD.BALANCES:FM:R$PD.BALANCES.DELETE
+        END ELSE
+            C$PD.BALANCES.IDS = C$PD.BALANCES.IDS.DELETE
+            R$PD.BALANCES = R$PD.BALANCES.DELETE
+        END
+    END
+    IF C$PD.BALANCES.IDS THEN
+        CALL PD.UPDATE.FILES('FINAL')
+    END
+    C$PD.LIQ.TO.HIS.CONFIRMED = 0       ;* Reset back
+    
+    RETURN
+    
+!*************
+FATAL.ERROR:
+!*************
+
+    TEXT = "UNDERLYING DEAL & MISSING":FM:UNDERLYING.CONTRACT
+    CALL FATAL.ERROR('PD.PAYMENT.DUE')
+    RETURN
+
+END
+

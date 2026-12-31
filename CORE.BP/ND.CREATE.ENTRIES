@@ -1,0 +1,777 @@
+*-----------------------------------------------------------------------------
+* <Rating>50</Rating>
+*-----------------------------------------------------------------------------
+* Version x xx/xx/02  GLOBUS Release No. G1x.x.xx xx/xx/02
+*-----------------------------------------------------------------------
+* PURPOSE: create entries and maintain balances for NDF transaction
+*-----------------------------------------------------------------------
+*
+    SUBROUTINE ND.CREATE.ENTRIES(pFunction, pParam, pEntries)
+*
+*-----------------------------------------------------------------------
+* INCOMING:
+*
+*  pFunction  function selector
+*               ONLINE.INPUT  online accounting entries
+*               ONLINE.REVERSE  online reversals
+*               ONLINE.DELETE online deletion
+*               EOD  end of day entries and balance maintenance
+*               SOD  start of day entries and balance maintenance
+*               AMR  only EOD amortisation
+*  pParam     parameter record
+*  pEntries   array of entries so far
+*
+*  R.NEW  current transaction
+*  R.OLD  last approved version (if any)
+*  V$FUNCTION  user function
+*
+* OUTGOING:
+*  pEntries   array with additional entries appended
+*-----------------------------------------------------------------------
+*
+* 24/09/03 - CI_10012937
+*            Credit is afforded to the customer on the fixing date
+*            in respect of ND Deals of Vanilla Type.
+*
+* 12/02/04 - CI_10017340
+*            Profit and Loss Entries are generated wrongly.
+*
+* 24/06/04 - CI_10020849
+*            TRANS.JOURNAL Report displays incorrect balances.
+*
+* 05/08/04 - CI_10021857
+*            Internal Account containing Discount Received is NOT fully amortised
+*
+* 13/10/04 - CI_10023965
+*            ND.DEALs with Loss Situation are amortised wrongly
+*
+* 17/01/05 - CI_10026374
+*            Position record generated with wrong Dealer Desk key.
+*
+* 23/02/05 - CI_10027675
+*            Amortization entries not raised for the total discount amount
+*
+* 24/02/05 - CI_10027716
+*            AMORT.TO.EOD and EOD.AS.OF fields in ND.BALANCES not
+*            getting updated after crossing the fixed date.
+*
+* 19/09/05 - CI_10034776
+*            When a reversal of ND.DEAL is made and there is no ND.BALANCES
+*            then ND.BALANCES gets updated. Because of this when the contract
+*            is in RNAU, no spec entries are raised during COB.
+*
+* 21/10/05 - CI_10035914
+*            Problems with reversal of deals.
+*
+* 11/11/05 - CI_10036388
+*            ND - Daily PL variation - Problem in value.date.accounting
+*
+* 08/08/08 - BG_100019501
+*            In an Exotic Deal, the discount amount amortised in a split month end
+*            scenario falls short by one day.
+*
+* 11/08/08 - EN_10003774
+*            ND to update ECB instead of the CRF file RE.CONTRACT.BALANCES.
+*            So CONSOL.KEY is taken from ECB now.
+*
+* 16/10/08 - EN_10003888
+*            Removal of non standard APIs.
+*
+* 19/06/09 - CI_10063944
+*            ND.BALANCE file is not rebuilt when contract is deleted from INAU status
+*
+* 07/07/09 - BG_100024383
+*            Deletion of RNAU record(ND.DEAL) leads to the creation of ND.BALANCES record.
+*
+* 07/07/09 - EN_10004164
+*            Support Non Deliverables with Start of Day and non Stop processing.
+*
+* 03/08/09 - BG_100024746
+*            Consol Key is updated on ND.BALANCES not consistently.
+*            Changes done in EN_10003774 cd reversed.
+*
+* 05/08/09 - BG_100024778
+*            The value date of Static Change Entries are not equal to original value date.
+*
+* 11/05/11 - Defect 204906 / Task 207390
+*            Build entry for field PRODUCT.CATEGORY in statement entry is cleared to 
+*            hold the account's category code.
+*-----------------------------------------------------------------------
+*
+* GLOBAL SYMBOLS:
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.STMT.ENTRY
+*
+* FIELD DEFINITIONS:
+    $INSERT I_F.ND.DEAL
+    $INSERT I_F.ND.BALANCES
+    $INSERT I_F.ND.PARAMETER
+    $INSERT I_F.ACCOUNT.CLASS
+    $INSERT I_F.DATES
+    $INSERT I_F.SPF
+    $INSERT I_F.EB.CONTRACT.BALANCES
+*
+*-----------------------------------------------------------------------
+*
+    DIM Txn(500)
+    Source = ""
+    New = ""
+    Prior = ""
+    GSystemID = "ND"
+    Reverse = ""
+    ExchRate = ""
+    COB.MODE = R.SPF.SYSTEM<SPF.OP.MODE> EQ "B"
+    BEGIN CASE
+    CASE pFunction = "ONLINE.INPUT"
+        MAT Txn = MAT R.NEW
+        Reverse = ""
+        GOSUB GEN.ONLINE.ENTRIES
+    CASE pFunction = "ONLINE.DELETE"
+*To rebuilt ND.BALANCE file when contract id deleted in INAU
+        MAT Txn = MAT R.OLD
+        GOSUB CHECK.ND.BALANCES
+        IF Prior THEN
+* Only rebuilding of ND.BALANCES record, not to create.
+            GOSUB UPDATE.BALANCES
+        END
+    CASE pFunction = "ONLINE.REVERSE"
+        MAT Txn = MAT R.OLD
+        Reverse = "OK"
+        GOSUB GEN.ONLINE.ENTRIES
+        MAT Txn = MAT R.NEW
+        Reverse = "OK"
+        GOSUB GEN.REV.ACCRUE.ENTRIES
+* Raise on-line CET entries for reversal after the DEAL.DATE.
+        IF ID.NEW[3,5] <> R.DATES(EB.DAT.JULIAN.DATE)[3,5] AND V$FUNCTION = "R" THEN
+            GOSUB CHECK.ND.BALANCES
+            IF NOT(ETEXT) THEN
+                Source = Prior
+                GOSUB GEN.EXPOSURE.ENTRIES
+            END
+        END
+    CASE pFunction = "EOD" OR pFunction = "AMR"
+        MAT Txn = MAT R.NEW
+        GOSUB CHECK.ND.BALANCES
+        GOSUB UPDATE.BALANCES
+*------ maintain exposure entries
+        GOSUB COMPARE.EXPOSURES
+        IF Changed THEN
+            Reverse = "OK"
+            Source = Prior
+            GOSUB GEN.EXPOSURE.ENTRIES
+            Reverse = ""
+            Source = New
+            GOSUB GEN.EXPOSURE.ENTRIES
+        END
+*------ maintain accrual entries
+        GOSUB COMPARE.ACCRUALS
+        IF Changed THEN
+            GOSUB GEN.ACCRUAL.ENTRIES
+        END
+        IF pFunction = "EOD" THEN
+*--- REVERSE EXPOSURE ENTRIES
+            Reverse = ""
+            GOSUB REVERSE.CONSOL
+            IF Reverse THEN
+                Source = New
+                GOSUB GEN.EXPOSURE.ENTRIES
+            END
+        END
+    CASE pFunction = "SOD"
+        MAT Txn = MAT R.NEW
+        GOSUB CHECK.ND.BALANCES
+        GOSUB UPDATE.BALANCES
+*------ maintain accrual entries
+        GOSUB COMPARE.ACCRUALS
+        IF Changed THEN
+            GOSUB GEN.ACCRUAL.ENTRIES
+        END
+
+    END CASE
+*
+    RETURN
+*
+********************
+GEN.EXPOSURE.ENTRIES:
+********************
+
+*--- zero exposure : no entries required
+    IF Source<ND.BAL.STATUS> <> "OPN" AND Source<ND.BAL.STATUS> <> "FIX" AND Source<ND.BAL.STATUS> <> "REV" THEN
+        RETURN
+    END
+    BEGIN CASE
+    CASE Source<ND.BAL.STATUS> = "OPN"
+        ExpBuyTxnCode = pParam<ND.PARA.OPN.BUY.CODE>
+        ExpSellTxnCode = pParam<ND.PARA.OPN.SELL.CODE>
+    CASE Source<ND.BAL.STATUS> = "FIX"
+        ExpBuyTxnCode = pParam<ND.PARA.FIXED.BUY.CODE>
+        ExpSellTxnCode = pParam<ND.PARA.FIXED.SELL.CODE>
+    CASE Source<ND.BAL.STATUS> = "REV"
+        ExpBuyTxnCode = pParam<ND.PARA.NDF.REV.CODE>
+        ExpSellTxnCode = ExpBuyTxnCode
+    END CASE
+    ValueDate = Source<ND.BAL.EXP.DATE>
+    ProductCategory = Source<ND.BAL.CATEGORY>
+    DAO = Source<ND.BAL.ACCOUNT.OFFICER>
+    MaturityDate = ValueDate
+
+    CcyList = Txn(ND.DEAL.DEAL.CURRENCY) : VM : Txn(ND.DEAL.SETTLEMENT.CCY)
+
+*--- forward buy and sell
+    CRFType = "FXFWDBUY"
+    Currency = Source<ND.BAL.BUY.CURRENCY>
+    Amount = -Source<ND.BAL.BUY.AMOUNT>
+    LcyAmount = -Source<ND.BAL.EXP.LCY.AMT>
+    TxnCode = ExpBuyTxnCode
+    TranID = ID.NEW : ".B"
+    GOSUB BUILD.CONSOL.ENTRY
+
+    CRFType = "FXFWDSELL"
+    Currency = Source<ND.BAL.SELL.CURRENCY>
+    Amount = Source<ND.BAL.SELL.AMOUNT>
+    LcyAmount = Source<ND.BAL.EXP.LCY.AMT>
+    TxnCode = ExpSellTxnCode
+    TranID = ID.NEW : ".S"
+    GOSUB BUILD.CONSOL.ENTRY
+*
+    RETURN
+*
+******************
+GEN.ONLINE.ENTRIES:
+******************
+
+* entries on transaction record should be signed
+*   + for profit or account credit
+*   - for loss or account debit
+
+* Settlement (bank's profit)
+*  CR NDF profit on fixing
+*  DR interest paid in advance (discount to be amortised)
+*  DR settlement a/c
+* Settlement (bank's loss)
+*  DR NDF loss on fixing
+*  CR interest received in advance (discount to be amortised)
+*  CR settlement a/c
+
+*--- zero PL : no entries required
+    PLAmount = Txn(ND.DEAL.SETTLEMENT.AMT)
+    IF NOT(PLAmount) THEN
+        RETURN
+    END
+
+    IF (Txn(ND.DEAL.NDF.METHOD) EQ "OPTION" AND NOT(Txn(ND.DEAL.SETTLEMENT.DATE))) OR (Txn(ND.DEAL.NDF.METHOD) EQ "FIXED" AND NOT(Txn(ND.DEAL.SETTLEMENT.DATE))) THEN
+        ValueDate = Txn(ND.DEAL.VALUE.DATE)
+    END ELSE
+        ValueDate = Txn(ND.DEAL.SETTLEMENT.DATE)
+    END
+
+    Currency = Txn(ND.DEAL.SETTLEMENT.CCY)
+    ProductCategory = Txn(ND.DEAL.CATEGORY)
+    DiscountAmount = Txn(ND.DEAL.DISCOUNT.PL)
+    PayAmount = PLAmount + DiscountAmount
+    PLLcyAmt = Txn(ND.DEAL.SETTL.LCY.EQUIV)
+    DiscountLcyAmt = DiscountAmount * PLLcyAmt / PLAmount
+    CALL EB.ROUND.AMOUNT(LCCY, DiscountLcyAmt, "", "")
+    PayLcyAmt = PLLcyAmt + DiscountLcyAmt
+
+    CcyList = Txn(ND.DEAL.DEAL.CURRENCY) : VM : Txn(ND.DEAL.SETTLEMENT.CCY)
+
+    IF Reverse THEN
+        IF PayAmount < 0 THEN
+            CategTxnCode = pParam<ND.PARA.REV.CR.CODE>
+            StmtTxnCode = pParam<ND.PARA.REV.DR.CODE>
+        END ELSE
+            CategTxnCode = pParam<ND.PARA.REV.DR.CODE>
+            StmtTxnCode = pParam<ND.PARA.REV.CR.CODE>
+        END
+    END ELSE
+        Sign = -1
+        IF PayAmount > 0 THEN
+            CategTxnCode = pParam<ND.PARA.SETL.CR.CODE>
+            StmtTxnCode = pParam<ND.PARA.SETL.DR.CODE>
+        END ELSE
+            CategTxnCode = pParam<ND.PARA.SETL.DR.CODE>
+            StmtTxnCode = pParam<ND.PARA.SETL.CR.CODE>
+        END
+    END
+
+*--- profit/loss on fixing
+    Amount = Sign * PLAmount
+    LcyAmount = Sign * PLLcyAmt
+    DAO = Txn(ND.DEAL.ACCOUNT.OFFICER)
+    IF Amount > 0 THEN
+        PLCategory = pParam<ND.PARA.AMORT.INC.CATEG>
+    END ELSE
+        PLCategory = pParam<ND.PARA.AMORT.EXP.CATEG>
+    END
+    SAVE.VALUE.DATE = ValueDate
+    ValueDate = Txn(ND.DEAL.FIXED.DATE)
+    GOSUB BUILD.CATEG.ENTRY
+    ValueDate = SAVE.VALUE.DATE
+
+    PLCategory = ""
+
+*--- payment
+    Amount = -Sign * PayAmount
+    LcyAmount = -Sign * PayLcyAmt
+    Account = Txn(ND.DEAL.SETTLEMENT.ACCT)
+    GOSUB BUILD.STMT.ENTRY
+
+*--- discount on fixing
+    Sign = 1
+    IF Amount > 0 THEN
+        Sign = 1
+    END ELSE
+        Sign = -1
+    END
+    Amount = Sign * ABS(DiscountAmount)
+    LcyAmount = Sign * ABS(DiscountLcyAmt)
+    IF Amount THEN
+        IF Amount > 0 THEN
+            AccountClass = "NDFGIVEN"
+            StmtTxnCode = pParam<ND.PARA.AMORT.CR.CODE>
+        END ELSE
+            AccountClass = "NDFTAKEN"
+            StmtTxnCode = pParam<ND.PARA.AMORT.DR.CODE>
+        END
+        GOSUB LOOK.UP.ACCOUNT
+        GOSUB BUILD.STMT.ENTRY
+    END
+*
+    RETURN
+*
+*******************
+GEN.ACCRUAL.ENTRIES:
+*******************
+
+* Accrual (bank's profit)
+*   CR interest paid in advance
+*   DR interest expense
+* Accrual (bank's loss)
+*   DR interest received in advance
+*   CR interest income
+
+    ValueDate = TODAY
+    Currency = New<ND.BAL.FIX.CURRENCY>
+    ProductCategory = New<ND.BAL.CATEGORY>
+    Amount = New<ND.BAL.FIX.AMORT.TO.DATE> - Prior<ND.BAL.FIX.AMORT.TO.DATE>
+    CcyList = Txn(ND.DEAL.DEAL.CURRENCY) : VM : Txn(ND.DEAL.SETTLEMENT.CCY)
+    IF Currency <> LCCY THEN
+        ExchRate = ""
+        CALL EXCHRATE("1", Currency, Amount, LCCY, "", "", ExchRate, "", LcyAmount, "")
+    END ELSE
+        LcyAmount = Amount
+    END
+
+    IF NOT(Amount) THEN
+        RETURN
+    END
+
+*--- interest income / expense
+    DAO = New<ND.BAL.ACCOUNT.OFFICER>
+    IF New<ND.BAL.FIX.DISC.AMOUNT> > 0 THEN
+        PLCategory = pParam<ND.PARA.AMORT.INC.CATEG>
+        CategTxnCode = pParam<ND.PARA.AMORT.CR.CODE>
+    END ELSE
+        PLCategory = pParam<ND.PARA.AMORT.EXP.CATEG>
+        CategTxnCode = pParam<ND.PARA.AMORT.DR.CODE>
+    END
+
+    Sign = 1
+    SettlmntAmt = Txn(ND.DEAL.SETTLEMENT.AMT)
+    IF SettlmntAmt < 0 THEN
+        Sign = -1
+    END
+
+    IF (Txn(ND.DEAL.DISCOUNT.PL)) THEN
+        IF Txn(ND.DEAL.DISCOUNT.PL) < 0 THEN
+            Sign = -1
+        END
+    END
+
+    Amount = Sign * Amount
+    LcyAmount = Sign * LcyAmount
+    GOSUB BUILD.CATEG.ENTRY
+
+*--- amortisation
+    Amount = - Amount
+    LcyAmount = -LcyAmount
+    IF Amount < 0 THEN
+        AccountClass = "NDFGIVEN"
+        StmtTxnCode = pParam<ND.PARA.AMORT.DR.CODE>
+    END ELSE
+        AccountClass = "NDFTAKEN"
+        StmtTxnCode = pParam<ND.PARA.AMORT.CR.CODE>
+    END
+    GOSUB LOOK.UP.ACCOUNT
+    GOSUB BUILD.STMT.ENTRY
+*
+    RETURN
+*
+**********************
+GEN.REV.ACCRUE.ENTRIES:
+**********************
+
+* Accrual (bank's profit)
+*   CR interest expense (amort to date)
+*   DR interest paid in advance (amort to date)
+* Accrual (bank's loss)
+*   DR interest income (amort to date)
+*   CR interest received in advance (amort to date)
+
+    GOSUB CHECK.ND.BALANCES
+    IF NOT(ETEXT) THEN
+* Update BALANCES only if it is found when generating REV.ACCRUAL Entries
+        GOSUB UPDATE.BALANCES
+    END
+
+    IF NOT(Prior) OR NOT(Prior<ND.BAL.FIX.AMORT.TO.DATE>) THEN
+        RETURN
+    END
+
+    ValueDate = TODAY
+    Currency = Prior<ND.BAL.FIX.CURRENCY>
+    ProductCategory = Prior<ND.BAL.CATEGORY>
+    Amount = Prior<ND.BAL.FIX.AMORT.TO.DATE>
+    CcyList = Txn(ND.DEAL.DEAL.CURRENCY) : VM : Txn(ND.DEAL.SETTLEMENT.CCY)
+    IF Currency <> LCCY THEN
+        ExchRate = ""
+        CALL EXCHRATE("1", Currency, Amount, LCCY, "", "", ExchRate, "", LcyAmount, "")
+    END ELSE
+        LcyAmount = Amount
+    END
+
+*--- interest income / expense
+    DAO = New<ND.BAL.ACCOUNT.OFFICER>
+    IF Prior<ND.BAL.FIX.AMORT.TO.DATE> > 0 THEN
+        PLCategory = pParam<ND.PARA.AMORT.EXP.CATEG>
+        CategTxnCode = pParam<ND.PARA.AMORT.DR.CODE>
+    END ELSE
+        PLCategory = pParam<ND.PARA.AMORT.INC.CATEG>
+        CategTxnCode = pParam<ND.PARA.AMORT.CR.CODE>
+    END
+    GOSUB BUILD.CATEG.ENTRY
+
+*--- amortisation
+    Amount = - Amount
+    LcyAmount = -LcyAmount
+    IF Amount < 0 THEN
+        AccountClass = "NDFTAKEN"
+        StmtTxnCode = pParam<ND.PARA.AMORT.CR.CODE>
+    END ELSE
+        AccountClass = "NDFGIVEN"
+        StmtTxnCode = pParam<ND.PARA.AMORT.DR.CODE>
+    END
+    GOSUB LOOK.UP.ACCOUNT
+    GOSUB BUILD.STMT.ENTRY
+*
+    RETURN
+*
+*****************
+CHECK.ND.BALANCES:
+*****************
+
+    ETEXT = ''
+    FNBalances = "F.ND.BALANCES"
+    CALL OPF(FNBalances, FHBalances)
+    IF R.NEW(ND.DEAL.BUY.SELL.IND) = "BUY" THEN
+        Ind = "B"
+    END ELSE
+        Ind = "S"
+    END
+    NDBalID = ID.NEW : "." : Ind
+    CALL F.READ(FNBalances, NDBalID, Prior, FHBalances, ETEXT)
+    IF ETEXT THEN
+        Prior = ""
+    END
+*
+    RETURN
+*
+***************
+UPDATE.BALANCES:
+***************
+
+*--- used in comparing exposures changes
+    New = Prior
+    Status = Txn(ND.DEAL.STATUS)
+    ValueDate = Txn(ND.DEAL.VALUE.DATE)
+    PaymentDate = Txn(ND.DEAL.SETTLEMENT.DATE)
+    PLAmount = Txn(ND.DEAL.SETTLEMENT.AMT)
+    PLLcyAmt = Txn(ND.DEAL.SETTL.LCY.EQUIV)
+    DiscountAmount = Txn(ND.DEAL.DISCOUNT.PL)
+    IF Txn(ND.DEAL.BUY.SELL.IND) = "BUY" THEN
+        New<ND.BAL.BUY.CURRENCY> = Txn(ND.DEAL.DEAL.CURRENCY)
+        New<ND.BAL.BUY.AMOUNT> = Txn(ND.DEAL.DEAL.AMOUNT)
+        New<ND.BAL.SELL.CURRENCY> = Txn(ND.DEAL.SETTLEMENT.CCY)
+        New<ND.BAL.SELL.AMOUNT> = Txn(ND.DEAL.NOTIONAL.SETTL.AMT)
+    END ELSE
+        New<ND.BAL.BUY.CURRENCY> = Txn(ND.DEAL.SETTLEMENT.CCY)
+        New<ND.BAL.BUY.AMOUNT> = Txn(ND.DEAL.NOTIONAL.SETTL.AMT)
+        New<ND.BAL.SELL.CURRENCY> = Txn(ND.DEAL.DEAL.CURRENCY)
+        New<ND.BAL.SELL.AMOUNT> = Txn(ND.DEAL.DEAL.AMOUNT)
+    END
+    New<ND.BAL.NDF.TYPE> = Txn(ND.DEAL.NDF.TYPE)
+    New<ND.BAL.COUNTERPARTY> = Txn(ND.DEAL.COUNTERPARTY)
+    New<ND.BAL.CATEGORY> = Txn(ND.DEAL.CATEGORY)
+    New<ND.BAL.ACCOUNT.OFFICER> = Txn(ND.DEAL.ACCOUNT.OFFICER)
+    New<ND.BAL.EXP.LCY.AMT> = Txn(ND.DEAL.NDF.LCY.EQUIV)
+    New<ND.BAL.EXP.DATE> = ValueDate
+    New<ND.BAL.FIX.CURRENCY> = Txn(ND.DEAL.SETTLEMENT.CCY)
+    New<ND.BAL.FIX.PAY.DATE> = PaymentDate
+*--- get Amort date
+    GOSUB GET.AMORT.DATE
+    IF Status = "OPN" OR Status = "REV" OR PLAmount = 0 THEN
+        New<ND.BAL.FIX.PL.AMOUNT> = 0
+        New<ND.BAL.FIX.LCY.AMT> = 0
+        New<ND.BAL.FIX.DISC.AMOUNT> = 0
+        New<ND.BAL.FIX.AMORT.TO.DATE> = 0
+        New<ND.BAL.AMORT.TO.EOD> = 0
+        New<ND.BAL.EOD.AS.OF> = ""
+        New<ND.BAL.AMORT.AS.OF> = ""
+    END ELSE
+        New<ND.BAL.FIX.PL.AMOUNT> = PLAmount
+        New<ND.BAL.FIX.LCY.AMT> = PLLcyAmt
+        New<ND.BAL.FIX.DISC.AMOUNT> = DiscountAmount
+        BEGIN CASE
+        CASE TODAY >= ValueDate
+            New<ND.BAL.FIX.AMORT.TO.DATE> = DiscountAmount
+        CASE TODAY < PaymentDate OR NOT(DiscountAmount)
+            New<ND.BAL.FIX.AMORT.TO.DATE> = 0
+        CASE -1
+*--- amortisation to date = discount amount * day factor
+*--- where day factor = days to date / total days
+            TotalDays = "C"
+            CALL CDD ("",PaymentDate,ValueDate,TotalDays)
+            Days = "C"
+            CALL CDD ("",PaymentDate,AmortDate,Days)
+            AmortAmt = DiscountAmount * Days / TotalDays
+            CALL EB.ROUND.AMOUNT(New<ND.BAL.FIX.CURRENCY>, AmortAmt, "", "")
+            New<ND.BAL.FIX.AMORT.TO.DATE> = AmortAmt
+        END CASE
+    END
+
+    IF pFunction = "EOD" OR pFunction = "AMR" THEN
+        New<ND.BAL.AMORT.TO.EOD> = New<ND.BAL.FIX.AMORT.TO.DATE>
+        New<ND.BAL.EOD.AS.OF> = TODAY
+    END
+    New<ND.BAL.STATUS> = Status
+    CALL F.WRITE(FNBalances, NDBalID, New)
+*--- copy balances from another leg leaving CONSOL.KEY to be updated later.
+    IF Ind = "B" THEN
+        Ind = "S"
+    END ELSE
+        Ind = "B"
+    END
+    NDBalID = ID.NEW : "." : Ind
+*--- read balance with NDBalID, keep ND.BAL.STMT.NO
+    CALL F.READ(FNBalances, NDBalID, Prior, FHBalances, ETEXT)
+    IF ETEXT THEN
+        StmtNo = ""
+    END ELSE
+        StmtNo = Prior<ND.BAL.STMT.NO>
+    END
+    SecondBal = ""
+    FOR i = 1 TO ND.BAL.CONSOL.KEY - 1
+        IF SecondBal THEN
+            SecondBal := FM : New<i>
+        END ELSE
+            SecondBal = New<i>
+        END
+    NEXT i
+    SecondBal<ND.BAL.STMT.NO> = StmtNo
+    CALL F.WRITE(FNBalances, NDBalID, SecondBal)
+*
+    RETURN
+*
+*****************
+COMPARE.EXPOSURES:
+*****************
+
+    Changed = ""
+    FOR i = ND.BAL.BUY.CURRENCY TO ND.BAL.SELL.AMOUNT
+        IF New<i> <> Prior<i> THEN
+            Changed = "OK"
+            EXIT
+        END
+    NEXT
+*
+    RETURN
+*
+****************
+COMPARE.ACCRUALS:
+****************
+
+    Changed = New<ND.BAL.FIX.AMORT.TO.DATE> <> Prior<ND.BAL.FIX.AMORT.TO.DATE>
+*
+    RETURN
+*
+******************
+BUILD.CONSOL.ENTRY:
+******************
+
+    IF LCCY MATCHES CcyList THEN
+        ExchRate = Txn(ND.DEAL.NOTIONAL.RATE)
+    END ELSE
+        ExchRate = ""
+        CALL EXCHRATE("1", Currency, Amount, LCCY, "", "", ExchRate, "", LcyAmt, "")
+    END
+
+    GOSUB BUILD.ENTRY
+    Entry<AC.STE.VALUE.DATE> = TODAY
+    Entry<AC.STE.CRF.MAT.DATE> = Txn(ND.DEAL.VALUE.DATE)
+    Entry<AC.STE.ACCOUNT.OFFICER> = DAO
+    Entry<AC.STE.CRF.TYPE> = CRFType
+    Entry<AC.STE.CRF.TXN.CODE> = TxnCode
+    Entry<AC.STE.CRF.PROD.CAT>=ProductCategory
+
+    GOSUB APPEND.ENTRY
+*
+    RETURN
+*
+****************
+BUILD.STMT.ENTRY:
+****************
+
+    IF LCCY MATCHES CcyList THEN
+        ExchRate = Txn(ND.DEAL.FIXED.RATE)
+    END ELSE
+        ExchRate = ""
+        CALL EXCHRATE("1", Currency, Amount, LCCY, "", "", ExchRate, "", LcyAmt, "")
+    END
+    TranID = ID.NEW
+    GOSUB BUILD.ENTRY
+    Entry<AC.STE.VALUE.DATE> = ValueDate
+    Entry<AC.STE.EXPOSURE.DATE> = ValueDate
+    Entry<AC.STE.ACCOUNT.NUMBER> = Account
+    Entry<AC.STE.TRANSACTION.CODE> = StmtTxnCode
+    GOSUB APPEND.ENTRY
+*
+    RETURN
+*
+*****************
+BUILD.CATEG.ENTRY:
+*****************
+
+    IF LCCY MATCHES CcyList THEN
+        ExchRate = Txn(ND.DEAL.FIXED.RATE)
+    END ELSE
+        ExchRate = ""
+        CALL EXCHRATE("1", Currency, Amount, LCCY, "", "", ExchRate, "", LcyAmt, "")
+    END
+    TranID = ID.NEW
+    GOSUB BUILD.ENTRY
+    Entry<AC.STE.VALUE.DATE> = ValueDate
+    Entry<AC.STE.TRANSACTION.CODE> = CategTxnCode
+    Entry<AC.STE.ACCOUNT.OFFICER> = DAO
+    Entry<AC.STE.PL.CATEGORY> = PLCategory
+    GOSUB APPEND.ENTRY
+*
+    RETURN
+*
+***********
+BUILD.ENTRY:
+***********
+
+    Entry = ""
+    Entry<AC.STE.ACCOUNT.NUMBER> = ""
+    Entry<AC.STE.COMPANY.CODE> = ID.COMPANY
+    Entry<AC.STE.AMOUNT.LCY> = ""
+    Entry<AC.STE.TRANSACTION.CODE> = ""
+    Entry<AC.STE.THEIR.REFERENCE> = ""
+    Entry<AC.STE.NARRATIVE> = ""
+    Entry<AC.STE.PL.CATEGORY> = ""
+    Entry<AC.STE.CUSTOMER.ID> = Txn(ND.DEAL.COUNTERPARTY)
+    Entry<AC.STE.ACCOUNT.OFFICER> = ""
+*Clear the value in PROUCT.CATEGORY  to capture the account's category code by core routine.      
+    Entry<AC.STE.PRODUCT.CATEGORY> = ""
+    Entry<AC.STE.CURRENCY> = Currency
+    Entry<AC.STE.AMOUNT.FCY> = ""
+    Entry<AC.STE.EXCHANGE.RATE> = ExchRate
+    Entry<AC.STE.POSITION.TYPE> = "TR"
+    Entry<AC.STE.OUR.REFERENCE> = TranID
+    Entry<AC.STE.EXPOSURE.DATE> = ""
+    Entry<AC.STE.CURRENCY.MARKET> = "1"
+    Entry<AC.STE.DEPARTMENT.CODE> = "1"
+    Entry<AC.STE.TRANS.REFERENCE> = ID.NEW
+    Entry<AC.STE.SYSTEM.ID> = "ND"
+    Entry<AC.STE.BOOKING.DATE> = TODAY
+    Entry<AC.STE.CRF.TYPE> = ""
+    Entry<AC.STE.CRF.TXN.CODE> = ""
+    Entry<AC.STE.CRF.MAT.DATE> = ""
+    Entry<AC.STE.DEALER.DESK> = Txn(ND.DEAL.DEALER.DESK)
+    IF Currency = LCCY THEN
+        Entry<AC.STE.AMOUNT.LCY> = Amount
+    END ELSE
+        Entry<AC.STE.AMOUNT.LCY> = LcyAmount
+        Entry<AC.STE.AMOUNT.FCY> = Amount
+    END
+*
+    RETURN
+*
+************
+APPEND.ENTRY:
+************
+
+    IF Reverse THEN
+        Entry<AC.STE.AMOUNT.LCY> = - Entry<AC.STE.AMOUNT.LCY>
+        Entry<AC.STE.AMOUNT.FCY> = - Entry<AC.STE.AMOUNT.FCY>
+    END
+    Entry = LOWER(Entry)
+    IF pEntries THEN
+        pEntries := FM : Entry
+    END ELSE
+        pEntries = Entry
+    END
+*
+    RETURN
+*
+***************
+LOOK.UP.ACCOUNT:
+***************
+
+*--- determine internal account number by lookup in ACCOUNT.CLASS
+    CALL DBR('ACCOUNT.CLASS':FM:AC.CLS.CATEGORY, AccountClass, AccountCategory)
+    IF ETEXT THEN
+        E = 'ACCOUNT.CLASS - ':AccountClass
+    END
+    Account = Currency : AccountCategory : "0001"
+*
+    RETURN
+*
+**************
+REVERSE.CONSOL:
+**************
+
+*--- determine which event should reverse consol entry at EOD
+*--- set reverse with value, system will reverse it.
+*--- case 1 : reverse re.consol due to fix of deal
+    IF Txn(ND.DEAL.STATUS) = "FIX" OR Txn(ND.DEAL.STATUS) = "REV" THEN
+        Reverse = "OK"
+    END
+*
+    RETURN
+*
+**************
+GET.AMORT.DATE:
+**************
+
+    BEGIN CASE
+    CASE NOT(COB.MODE)
+        AmortDate = TODAY
+        New<ND.BAL.AMORT.AS.OF> = AmortDate
+    CASE pFunction = 'SOD'
+        AmortDate = TODAY
+        CALL CDT("",AmortDate,"-1C")
+        New<ND.BAL.AMORT.AS.OF> = AmortDate
+        AmortDate = TODAY
+    CASE 1
+        AmortDate = R.DATES(EB.DAT.PERIOD.END)
+        New<ND.BAL.AMORT.AS.OF> = AmortDate
+        CALL CDT("",AmortDate,"+1C")    ;* Amortisation includes the period end
+    END CASE
+*
+    RETURN
+*
+END
+

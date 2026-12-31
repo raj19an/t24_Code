@@ -1,0 +1,398 @@
+* Version 8 15/05/01  GLOBUS Release No. 200511 31/10/05
+*-----------------------------------------------------------------------------
+* <Rating>-145</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE E.PM.GET.TXN.DTLS
+
+*  This routine will obtain the amount used to update PM for a given
+*  transaction on a PM.DLY.POSN.CLASS record
+*
+*  INPUT
+*  =====
+*  ID          -  Record ID for PM.DLY.POSN.CLASS
+*  O.DATA      -  Transaction ID
+*
+*  OUTPUT
+*  ======
+*  O.DATA      - Transaction amount in txn currency
+*
+* 14/08/97 - GB9700938
+*            The E.PMGTA common has had new fields added to
+*            it they are to be set to null in the setup routine
+*
+* 22/03/00 - GB0000352
+*            Cater for drilldown from multiple currency enquiries
+*            If sel. field TXN.TOT is set then use it like enquiry
+*            main currency
+*
+* 16/08/00 - GB0002037 RPK.
+*            If PM.ENQ.PARAM has a value of FX in ENQ.TYPE it is necessary
+*            to reverse the sign applied for ASST.LIAB values.
+*
+* 12/03/08 - CI_10054095
+*            For contracts in FD.FID.ORDER, PM.TRAN.ACTIVITY id will be delimited by "-".
+*            Hence when arriving at id from records in PM.DRILL.DOWN, all parameters
+*            after first "-" need to be retrieved.
+*
+* 03/08/09 - CI_10065057
+*            remove the date suffix for drill down; store the DPC key minus suffix so that we don't repeat the dirll down
+*
+* 26/03/10 - Defect-32886/Task-34208
+*            EXECUTE changed to DAS
+*
+
+
+    COM /E.PMGTA/ FLD.LIST, F.PM.DPC, F.PM.TRAN.ACTIVITY, SIGN, RUNNING.BALANCE, CCY.DECIMALS, DPC.KEYS
+
+
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_ENQUIRY.COMMON
+    $INSERT I_F.COMPANY
+    $INSERT I_F.PM.TRAN.ACTIVITY
+    $INSERT I_F.PM.DLY.POSN.CLASS
+    $INSERT I_PM.ENQ.COMMON
+    $INSERT I_F.EU.FIXED.CURRENCY
+    $INSERT I_F.PM.ENQ.PARAM
+    $INSERT I_DAS.PM.DRILL.DOWN
+
+
+* GB0000352 - start
+
+    YCCY = ''
+    LOCATE "TXN.TOT" IN ENQ.SELECTION<2,1> SETTING YCCY.POS THEN
+        YCCY = ENQ.SELECTION<4, YCCY.POS>
+    END
+
+    IF YCCY THEN
+        PM$CCY = YCCY
+    END
+
+* GB0000352 - end
+
+    IF O.DATA = "SETUP" THEN
+        GOSUB SETUP.COMMON
+        RETURN
+    END
+
+* Initialise the fields to be used on R.RECORD.
+
+    R.RECORD<10> = ""
+    R.RECORD<11> = ""
+    R.RECORD<12> = ""
+    R.RECORD<13> = PM$CCY     ;* Original selected currency
+    R.RECORD<14> = ''         ;* Amount in PM$CCY
+    R.RECORD<15> = ''         ;* Transaction ccy
+* Add the current ID back into ENQ.KEYS.
+
+    CHECK.DATE = FIELD(ID, ".", 6)
+    SAVE.ID = ID
+    INS ID BEFORE ENQ.KEYS<1>
+
+* Now loop through each of the PM.DLY.POSN.CLASS ids passed until the
+* date changes. For all DPC records for a given date (CHECK.DATE)
+* assemble a list of transcations and their details and return in
+* R.RECORD.
+
+    EXIT.LOOP = ""
+    LOOP
+        DP.ID = ENQ.KEYS<1>
+        DPC.ID = FIELD(DP.ID,'*',1)
+        MNE = FIELD(DP.ID,'*',2)
+        DPC.CLASS = FIELD(DPC.ID, ".", 1)
+        DPC.DATE = FIELD(DPC.ID, ".", 6)
+        IF DPC.DATE > CHECK.DATE THEN
+            EXIT.LOOP = 1
+        END ELSE
+            DEL ENQ.KEYS<1>
+        END
+    UNTIL EXIT.LOOP OR DPC.ID = ""
+        DPC.MKT = DPC.ID['.',2,1]
+        DPC.CCY = DPC.ID['.',5,1]
+        GOSUB READ.DPC.REC
+        IF DPC.ID[1,2] = "AC" OR DPC.ID[1,2] = "AL" THEN
+            GOSUB GET.AC.TXNS
+        END ELSE
+            GOSUB SELECT.DRILL.DOWN
+        END
+    REPEAT
+
+    ID = SAVE.ID
+    O.DATA = ID
+
+    VM.COUNT = DCOUNT(R.RECORD<10>, VM)
+    RETURN
+
+
+**************************************************************************
+*                           INTERNAL ROUTINES
+**************************************************************************
+
+
+GET.AC.TXNS:
+*===========
+
+* There are no PM.TRAN.ACTIVITY records for accounts therefore store
+* details based on the PM.DLY.POSN.CLASS record under the general
+* transaction ref of the position class.
+
+    TXN.AMT = 0
+    VM.POS = 0
+    NO.VMS = DCOUNT(DPC.REC<PM.DPC.ASST.LIAB.CD>, VM)
+    LOOP
+        VM.POS += 1
+        ASST.OR.LIAB = DPC.REC<PM.DPC.ASST.LIAB.CD, VM.POS>
+        AMT.STR = DPC.REC<PM.DPC.AMT.CODE, VM.POS>
+        LOCATE "1" IN AMT.STR<1,1,1> SETTING YY THEN
+            GOSUB SET.TXN.AMT
+
+        END
+    UNTIL VM.POS = NO.VMS
+    REPEAT
+
+* Use the position class as the transaction ID.
+
+    SEARCH.CLASS = DPC.CLASS:'-':DPC.CCY
+    LOCATE SEARCH.CLASS IN R.RECORD<10,1> BY "AR" SETTING POS ELSE
+        NULL
+    END
+    INS SEARCH.CLASS BEFORE R.RECORD<10,POS>
+    INS DPC.CLASS BEFORE R.RECORD<11,POS>
+    INS TXN.AMT BEFORE R.RECORD<12,POS>
+*
+** If the TXN ccy is different to the selected ccy (PM$CCY)
+** then convert it using the fixed rate if available
+*
+    IF DPC.CCY NE PM$CCY AND PM$CCY THEN
+        GOSUB CONVERT.TXN.AMT
+    END ELSE
+        OTHER.AMT = TXN.AMT
+    END
+*
+    INS OTHER.AMT BEFORE R.RECORD<14,POS>
+    INS DPC.CCY BEFORE R.RECORD<15,POS>
+
+    RETURN
+******************************************************************
+SET.TXN.AMT:
+************
+*
+* GB0002037 Reverse signs for Forex Deals
+*
+    IF R$PM.ENQ.PARAM(PM.ENQ.ENQ.TYPE) = "FX" THEN
+        IF ASST.OR.LIAB = 1 THEN
+            TXN.AMT += DPC.REC<PM.DPC.AMOUNT, VM.POS, YY>
+        END ELSE
+            TXN.AMT -= DPC.REC<PM.DPC.AMOUNT, VM.POS, YY>
+        END
+    END ELSE
+        IF ASST.OR.LIAB = 1 THEN
+            TXN.AMT -= DPC.REC<PM.DPC.AMOUNT, VM.POS, YY>
+        END ELSE
+            TXN.AMT += DPC.REC<PM.DPC.AMOUNT, VM.POS, YY>
+        END
+    END
+
+    RETURN
+
+*******************************************************************
+SELECT.DRILL.DOWN:
+******************
+
+    DPC.CHK = DPC.ID['.',1,6]
+    LOCATE DPC.CHK:MNE IN DPC.KEYS SETTING DP.POS THEN
+        RETURN
+    END
+    DPC.KEYS<-1> = DPC.CHK:MNE
+    COMP.LIST = DPC.ID['.',1,6]
+    CONVERT "." TO FM IN COMP.LIST
+* DAS for selection of PM.DRILL.DOWN
+    FN.PM.DRILL.DOWN = "F.PM.DRILL.DOWN"
+    F.PM.DRILL.DOWN = ""
+    CALL OPF(FN.PM.DRILL.DOWN,F.PM.DRILL.DOWN) 
+    
+     THE.ARGS = ''
+     DAS.TABLE.SUFFIX = ''
+     PM.LIST = ''
+     THE.ARGS<1> = "@ID"
+     THE.ARGS<2> = "LK"
+     THE.ARGS<3> = DPC.CHK:"..."
+
+     PM.LIST = dasPmDrillDownGeneralSel
+     CALL DAS("PM.DRILL.DOWN",PM.LIST,THE.ARGS,DAS.TABLE.SUFFIX)
+
+     LOOP
+         REMOVE DP.ID FROM PM.LIST SETTING PM.POS
+     WHILE DP.ID : PM.POS
+         TXN.ID = FIELD(DP.ID,"-",2,99)
+         GOSUB STORE.TXN.DTLS
+     REPEAT                                                               
+*    
+
+    RETURN
+
+**************************************************************************
+
+STORE.TXN.DTLS:
+*==============
+
+*
+* GB9600737
+*
+    IF MNE = R.COMPANY(EB.COM.FINANCIAL.MNE) THEN
+        READ PM.TRAN.REC FROM F.PM.TRAN.ACTIVITY, TXN.ID ELSE
+            CALL F.DELETE(FN.PM.DRILL.DOWN,DP.ID)
+            RETURN
+        END
+    END ELSE
+        PM.CO2.TRAN.FILE = "F":MNE:".PM.TRAN.ACTIVITY"
+        FCO2.PM.TRAN = ""
+        CALL OPF(PM.CO2.TRAN.FILE, FCO2.PM.TRAN)
+        READ PM.TRAN.REC FROM FCO2.PM.TRAN, TXN.ID ELSE
+            CALL F.DELETE(FN.PM.DRILL.DOWN,DP.ID)
+            RETURN
+        END
+    END
+*
+* GB9600737
+*
+    XX = 0
+    LOOP
+        XX += 1 ; OK = 0
+        COMP.LIST = COMP.LIST
+        FLD.LIST = FLD.LIST
+        LOOP
+            REMOVE COMP.ID FROM COMP.LIST SETTING DELIM
+            REMOVE COMP.FLD FROM FLD.LIST SETTING DELIM2
+            OK = COMP.ID = PM.TRAN.REC<COMP.FLD, XX>
+        UNTIL DELIM = 0 OR NOT(OK)
+        REPEAT
+        IF OK THEN
+            GOSUB UPDATE.RECORD
+        END
+    UNTIL PM.TRAN.REC<PM.CURRENCY, XX> = ""
+    REPEAT
+
+    RETURN
+
+************************************************************************
+UPDATE.RECORD:
+**************
+    TXN.AMT = SUM(PM.TRAN.REC<PM.CCY.AMT, XX>)
+*
+* GB0002037 If Forex Param, reverse sign for ASST.LIAB
+*
+    IF R$PM.ENQ.PARAM(PM.ENQ.ENQ.TYPE) = "FX" THEN
+        IF PM.TRAN.REC<PM.ASST.LIAB.CD, XX> = 2 THEN        ;*2=SELL
+            TXN.AMT = TXN.AMT * -1
+        END
+    END ELSE
+        IF PM.TRAN.REC<PM.ASST.LIAB.CD, XX> = 1 THEN        ;*1=BUY
+            TXN.AMT = TXN.AMT * -1
+        END
+    END
+*
+* GB9600737
+*
+    IF MNE = R.COMPANY(EB.COM.FINANCIAL.MNE) THEN
+        LOCATE TXN.ID IN R.RECORD<10,1> BY "AR" SETTING POS ELSE
+            NULL
+        END
+        INS TXN.ID BEFORE R.RECORD<10,POS>
+    END ELSE
+        LOCATE TXN.ID:'\':MNE IN R.RECORD<10,1> BY "AR" SETTING POS ELSE
+            NULL
+        END
+        INS TXN.ID:'\':MNE BEFORE R.RECORD<10,POS>
+    END
+*
+* GB9600737
+*
+    INS DPC.CLASS BEFORE R.RECORD<11,POS>
+    INS TXN.AMT BEFORE R.RECORD<12,POS>
+    INS DPC.CCY BEFORE R.RECORD<15,POS>
+*
+** If the TXN ccy is different to the selected ccy (PM$CCY)
+** then convert it using the fixed rate if available
+*
+    IF DPC.CCY NE PM$CCY AND PM$CCY THEN
+        GOSUB CONVERT.TXN.AMT
+    END ELSE
+        OTHER.AMT = TXN.AMT
+    END
+    INS OTHER.AMT BEFORE R.RECORD<14,POS>
+
+    RETURN
+
+READ.DPC.REC:
+*============
+
+*
+* GB9600737
+*
+    IF MNE = R.COMPANY(EB.COM.FINANCIAL.MNE) THEN
+        READ DPC.REC FROM F.PM.DPC, DPC.ID ELSE
+            DPC.REC = ""
+        END
+    END ELSE
+*
+* For the secondary companies open the file with the menmonic set
+*
+        PM.CO2.DPC.FILE = "F":MNE:".PM.DLY.POSN.CLASS"
+        FCO2.PM.DPC = ""
+        CALL OPF(PM.CO2.DPC.FILE, FCO2.PM.DPC)
+        READ DPC.REC FROM FCO2.PM.DPC, DPC.ID ELSE
+            DPC.REC = ""
+        END
+    END
+*
+* GB9600737
+*
+
+    RETURN
+
+SETUP.COMMON:
+*============
+
+    FLD.LIST = PM.POSN.CLASS
+    FLD.LIST<-1> = PM.CURRENCY.MARKET
+    FLD.LIST<-1> = PM.DEALER.DESK
+    FLD.LIST<-1> = PM.POSN.TYPE
+    FLD.LIST<-1> = PM.CURRENCY
+    FLD.LIST<-1> = PM.VALUE.DATE
+
+
+    PM.DPC.FILE = "F.PM.DLY.POSN.CLASS"
+    F.PM.DPC = ""
+    CALL OPF(PM.DPC.FILE, F.PM.DPC)
+
+    PM.TRAN.ACTIVITY.FILE = "F.PM.TRAN.ACTIVITY"
+    F.PM.TRAN.ACTIVITY = ""
+    CALL OPF(PM.TRAN.ACTIVITY.FILE, F.PM.TRAN.ACTIVITY)
+
+* GB9700938 Set new common filds to Null
+    SIGN = ''
+    RUNNING.BALANCE = ''
+    CCY.DECIMALS = ''
+    R.RECORD<13> = PM$CCY
+    DPC.KEYS = ""
+
+    RETURN
+*
+*---------------------------------------------------------------------
+CONVERT.TXN.AMT:
+*===============
+**
+    OTHER.AMT = ''
+    LOCATE DPC.CCY IN R$EU.FIXED.CCY<EU.FC.CURRENCY.CODE,1> SETTING CPOS THEN
+        FIXED.RATE = R$EU.FIXED.CCY<EU.FC.FIXED.RATE,CPOS>
+    END ELSE
+        FIXED.RATE = ''
+    END
+    CALL EXCHRATE(DPC.MKT, DPC.CCY, TXN.AMT, PM$CCY, OTHER.AMT, '', FIXED.RATE, '', '', '')
+*
+    RETURN
+
+
+******
+END

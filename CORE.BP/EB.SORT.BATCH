@@ -1,0 +1,477 @@
+* Version 2 02/06/00  GLOBUS Release No. 200505 07/04/05
+*-----------------------------------------------------------------------------
+* <Rating>578</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE EB.SORT.BATCH(SERVICE.NAME, BATCH.LIST)
+*-----------------------------------------------------------------------------
+*
+* in: SERVICE.NAME  can be a batch or COB, COB-COMP or COMP-GRP
+*
+* 18/11/02 - BG_100002722
+*            Routine to sort the BATCH records into the
+*            correct order for running.
+*            Hence extra argument is added
+*
+* 21/11/02 - BG_100002832
+*           Correction for building of BATCH.LIST
+*
+*            Only include batch jobs from the company list in common
+*            if running in a GLOBAL PROCESS mode
+* 15/07/03 - EN_100001913
+*            Global Processing
+*            Only include batch jobs from the company list in common
+*            if running in a GLOBAL PROCESS mode
+*            Daily jobs supply no next run date
+*
+* 27/10/03 - BG_100005512
+*            To check the correct frequency from the Batch record
+* 27/10/03 - BG_10005480
+*            Cater for a single BATCH being run from TSA for online services
+*
+* 10/12/03 - BG_100005796
+*            Changes done to stop the Batch Processes (online services) with
+*            BATCH.STAGE as NULL getting selected when running a COB.
+*
+* 20/01/04 - CI_10016686
+*            If the COB is restarted from a crash, the crashed process(Job)
+*            should be the first one to run in its STAGE.
+*            Ref: HD0400075
+*
+* 28/04/04 - CI_10019149
+*            When a crashed session is restarted there is a possibility of
+*            COB running some of the jobs for the next day. So we select
+*            only those batch records whose PROCESS.STATUS NE 2.
+*            Ref: HD0405497
+*
+* 07/05/04 - CI_10019620
+*            When same job.name occurs more than once in a batch record we have
+*            problem in getting its position in the batch record. Changes done
+*            to handle this. We pass the postion of the job along with other details
+*            in the BATCH.LIST array to S.JOB.RUN
+*            Ref :HD0401950
+*
+* 09/07/04 - BG_100006900
+*            Record the number of jobs to be processed in the BATCH.STATUS file keyed
+*            by service. This will be updated by S.JOB.RUN as a job is complete
+*            and will be used to show progress. It's deleted when the
+*            service finishes.
+*            Add the process status to the job info - then SJR can skip it if the
+*            status is set to 2 (completed already). Must hand back full list of jobs
+*            otherwise desktop EODs don't work.
+*
+* 25/07/05 - CI_10030546
+*            Activation file processing
+*
+* 15/03/08 - CI_10055058
+*            Implementing select ahead mechanism
+*
+* 7/11/08 -  CI_10058700
+*            Error when launching an enquiry COB.PROGRESS
+*
+* 05/10/09 - EN_10004366( SAR-2009-03-05-0010)
+*            Include the ADDITIONAL.INFO,KEY.FILE,KEY.COMPONENT of the job as well in
+*            the information being passed back to S.JOB.RUN.
+*
+* 06/01/10 - BG_100026447
+*            Include JOB.RATING in job information
+*            REF:TTS0911143
+*
+* 27/01/10 - Task:16504(Defect Ref:16501)
+*            Need to replace the SESSION.NO by AGENT.NUMBER
+*
+* 03/06/10 - Defect : 40773 / Task : 55008
+*            1. Batch list has to be randomised when there are less number of jobs in a batch stage.
+*            2. Restrict the number of .SELECT being run in parallel to 1/3 rd of total agents
+*               running the service (COB)
+*
+* 21/4/2011 - Defect : 190154 / Task : 196702
+*            When the failier in select on batch file returns null id list, then the system
+*            should ensure to fatal outs and should not continue to perform resetting process/stopping COB.
+*
+*--------------------------------------------------------------------------
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_BATCH.FILES
+    $INSERT I_TSA.COMMON
+    $INSERT I_F.BATCH
+    $INSERT I_F.PGM.FILE
+    $INSERT I_F.COMPANY.CHECK
+    $INSERT I_F.SPF
+    $INSERT I_F.JOB.TIMES
+    $INSERT I_F.DATES
+    $INSERT I_F.TSA.SERVICE
+    $INSERT I_F.TSA.WORKLOAD.PROFILE
+    $INSERT I_F.TSA.PARAMETER
+    $INSERT I_F.COMPANY    
+*--------------------------------------------------------------------------
+
+    GOSUB INITIALISE
+    GOSUB PRODUCE.LIST
+*
+    CONVERT @VM TO @FM IN BATCH.LIST    ;* BG_100002722
+    RETURN
+*--------------------------------------------------------------------------
+INITIALISE:
+
+    F.BATCH = ''
+    CALL OPF('F.BATCH', F.BATCH)
+    STAGE.LIST = ''
+*CI_10058700
+
+    CALL TSA.INIT   ;*to open files and read in parameter settings
+*
+    CALL OPF('F.MNEMONIC.COMPANY',F.MNEMONIC.COMPANY)
+    F.COMPANY.CHECK = ''
+    CALL OPF("F.COMPANY.CHECK", F.COMPANY.CHECK)
+*
+    F.PGM.FILE = ""
+    CALL OPF("F.PGM.FILE", F.PGM.FILE)
+    CALL OPF('F.BATCH.STATUS',F.BATCH.STATUS)
+    CALL OPF('F.JOB.TIMES',F.JOB.TIMES)
+*
+    READ MASTER.CO.REC FROM F.COMPANY.CHECK, "MASTER" THEN
+        MASTER.CO.CODE = MASTER.CO.REC<EB.COC.COMPANY.MNE>
+    END ELSE
+        MASTER.CO.CODE = ''
+    END
+
+    READ R.TSA.SERVICE FROM F.TSA.SERVICE, SERVICE.NAME ELSE          ;* The service record
+        R.TSA.SERVICE = ""    ;* Very odd
+    END
+*
+* Determine what sort of we list want to create
+*
+    BATCH.LIST = '' ;* Can be set if online job requested
+    PROCESS.LIST = ''
+    I.AM.COB.AGENT = 1        ;* Flag will be set only for COB    
+    BEGIN CASE
+        CASE SERVICE.NAME MATCHES "COB":VM:""         ;* Run BATCH for All
+            STAGE.LIST = "ASRDO"
+        CASE SERVICE.NAME MATCHES "'COB-'2A7N"        ;* Specific company
+            STAGE.LIST = 'ASRDO'
+        CASE SERVICE.NAME MATCHES "'COB-'1-3N"
+            STAGE.LIST = "ASRDO"
+        CASE 1          ;* Specific JOB
+            STAGE.LIST = ''
+            I.AM.COB.AGENT = ''   ;* Clear the flag for an online service            
+            PROCESS.LIST = SERVICE.NAME
+    END CASE
+*
+    JOB.COUNT = 0   ;* Number of jobs to process
+  
+    PROCESS.ARRAY = ""        ;* Array to hold process name lying in same batch stage
+    BAT.PROCESS.STATUS.ARRAY = ""       ;* Array to hold process status of Process with same batch stage
+    BAT.JOB.NAME.ARRAY = ""   ;* Array to hold jobs of Process with same batch stage
+    BAT.DATA.ARRAY  = ""      ;* Array to hold data of Process with same batch stage
+    BAT.FREQUENCY.ARRAY  = "" ;* Array to hold frequncy of Process with same batch stage
+    BAT.NEXT.RUN.DATE.ARRAY = ""        ;* Array to hold next run date of Process with same batch stage
+    BAT.SELECT.AHEAD.ARRAY = ""  ;* Array to hold Select Ahead stage   
+    BAT.STATIC.CACHE.ARRAY = "" ;* Array to hold the flag set for Clearing Static cache
+  
+    RETURN
+*--------------------------------------------------------------------------
+PRODUCE.LIST:
+* Build list of processes in sorted order by batch stage. Note the use of a random
+* suffix on the sort key - this allows the threads to run different processes, with the
+* same batch stage, at the same time.
+* BatchList<n> - PROCESS_JOB_ROUTINE_DATA_COMPANY_NEXT.RUN.DATE
+
+    PROCESS.COUNT = ''
+*
+    CALL EB.GET.BATCH.CO.LIST(SERVICE.NAME)
+*
+    PROCESS.SORT = ''
+    SEQ.NO = 0      ;* Used to sort processes in a different order per session
+    LAST.STAGE.SEQ = ''       ;* Used to reset sort sequence
+    IF PROCESS.LIST = '' THEN ;* Work out jobss
+        SCMD = "SSELECT F.BATCH BY BATCH.STAGE"   ;* Must come in sorted sequence by stage for the session
+        CALL EB.READLIST(SCMD,ID.LIST,'','','')   ;* Return with sorted list
+    END ELSE
+        *
+        ** Set the company list to that in the key of the job or the
+        ** MASTER if not specified
+        *
+        ID.LIST = PROCESS.LIST
+    END
+    
+* If there is a possibility in select on batch fails, then system should ensure to fatal outs.
+* And should not proceed to do date reset(S.PROCESS.RESET) or to stop the COB in S.JOB.RUN.
+* This is to avoid the interruption on other agents processing COB.
+
+    IF ID.LIST EQ '' THEN     ;* There is no ids
+        TEXT = 'NO BATCH RECORDS SELECTED'
+        CALL FATAL.ERROR("EB.SORT.BATCH")         ;* Do fatalout
+    END
+    
+    IF I.AM.COB.AGENT THEN    ;* If i am a COB agent, then
+        GOSUB GET.NUMBER.OF.AGENTS      ;* Extract the number of agents running COB
+    END
+
+    LOOP 
+        REMOVE PROCESS.NAME FROM ID.LIST SETTING D 
+    WHILE PROCESS.NAME:D        ;* Extract each batch process
+        *
+        ** Extract the company code for checking to see if it's in the
+        ** company list
+        *
+        PROCESS.COUNT += 1
+        IF PROCESS.NAME[1,4] MATCHES "3X'/'" THEN
+            COMP.MNE = PROCESS.NAME["/",1,1]
+        END ELSE
+            COMP.MNE = MASTER.CO.CODE ;* Assign company mnemonic from Master company
+        END
+        
+        *
+        LOCATE COMP.MNE IN C$COMP.EOD.LIST<2,1> SETTING YPOS THEN     ;* To be processed
+            *
+            COMPANY.ID = C$COMP.EOD.LIST<1,YPOS>
+            READ R.BATCH FROM F.BATCH, PROCESS.NAME THEN
+                STAGE = 0     ;* BG_100005796 S/E
+                IF STAGE.LIST THEN
+                    IF R.BATCH<BAT.PROCESS.STATUS> = "2" THEN         ;* Process is completed
+                        CONTINUE        ;* Skip the completed process
+                    END                
+                    IF R.BATCH<BAT.BATCH.STAGE> <> "" THEN
+                        STAGE = INDEX(STAGE.LIST, R.BATCH<BAT.BATCH.STAGE>[1,1], 1)       ;* BG_100005796 S/E
+                    END
+                END ELSE      ;* Online process with no stage
+                    IF R.BATCH<BAT.BATCH.STAGE> = "" THEN
+                        STAGE = 1       ;* Check that this is not part of COB
+                    END
+                END
+                IF STAGE > 0 THEN
+                    STAGE.SEQ = R.BATCH<BAT.BATCH.STAGE>[1,4]         ;* A100, S101 etc
+                    IF LAST.STAGE.SEQ AND (STAGE.SEQ # LAST.STAGE.SEQ) THEN     ;* Stage has changed                
+                       GOSUB BUILD.SORT.SEQUENCE     ;* Put the process in the correct sort sequence for running
+                    END
+                    LAST.STAGE.SEQ = STAGE.SEQ    ;* So we know when its changed
+                    LAST.STAGE = STAGE  ;* Store Last stage
+                    PROCESS.ARRAY            := @FM:PROCESS.NAME      ;* Store Process with same batch stage
+                    BAT.PROCESS.STATUS.ARRAY := @FM:R.BATCH<BAT.PROCESS.STATUS> ;* Status of batch
+                    BAT.JOB.NAME.ARRAY       := @FM:R.BATCH<BAT.JOB.NAME>       ;* Jobs defined in Batch
+                    BAT.DATA.ARRAY           := @FM:R.BATCH<BAT.DATA> ;* Data defined in Batch
+                    BAT.FREQUENCY.ARRAY      := @FM:R.BATCH<BAT.FREQUENCY>     ;* Frequency of Batch
+                    BAT.NEXT.RUN.DATE.ARRAY  := @FM:R.BATCH<BAT.NEXT.RUN.DATE> ;* Next run date of a Batch
+                    BAT.SELECT.AHEAD.ARRAY   := @FM:R.BATCH<BAT.SELECT.AHEAD> ;* Select Ahead stage defined in batch
+                    BAT.STATIC.CACHE.ARRAY   := @FM:R.BATCH<BAT.CLEAR.STATIC.CACHE> ;* Flag that indicates whether to clear the static cache while processing each job in the batch process
+                END
+            END
+        END
+    REPEAT
+*
+    IF PROCESS.ARRAY THEN     ;* Process array left for Last stage
+        GOSUB BUILD.SORT.SEQUENCE       ;* Sort Batch in order
+    END
+    
+    RETURN
+*
+*-----------------------------------------------------------------------------------------------------
+BUILD.SORT.SEQUENCE:
+*===================
+* Put the process in the correct sort sequence for running
+*
+*Remove the first value as it will be null
+    SAVE.STAGE = STAGE    ;* Save the Stage 
+    DEL PROCESS.ARRAY<1>      ;* List of Process with same batch stage
+    DEL BAT.PROCESS.STATUS.ARRAY<1>     ;* Status of Batch
+    DEL BAT.JOB.NAME.ARRAY<1> ;* jobs in Batch
+    DEL BAT.DATA.ARRAY<1>     ;* Data in Batch
+    DEL BAT.FREQUENCY.ARRAY<1>          ;*  Frequency of Batch
+    DEL BAT.NEXT.RUN.DATE.ARRAY<1>      ;* Next run date of Batch
+    DEL BAT.SELECT.AHEAD.ARRAY<1> ;* Select Ahead stage defined in batch
+    DEL BAT.STATIC.CACHE.ARRAY<1> ;* Flag that says whether to clear Static cache for this batch process
+        
+    SEQ.NO = 0  ;* Reset at beginning of stage
+    PIDX   = 0      ;* Pointer used in Process array
+    SESSION.TRIM = AGENT.NUMBER ;* Store Agent no
+    TOT.PROCESS  = DCOUNT(PROCESS.ARRAY,@FM)      ;* Get the Total no of Process
+*    
+    IF TOT.PROCESS GT 1 THEN
+        BEGIN CASE
+        CASE TOT.PROCESS LE INT(NO.OF.AGENTS/3)   ;* If Total no of processes is <= 1/3rd of agents running COB    
+            IF AGENT.NUMBER GT TOT.PROCESS THEN   ;* when session no is higher than total process
+               SESSION.TRIM = MOD(AGENT.NUMBER, TOT.PROCESS) + 1     ;* Reframe session no
+            END
+        CASE 1
+            MAX.SELECT = INT(NO.OF.AGENTS/3)      ;* Allow only a maximum of 1/3 rd of agents to runs .SELECT in parallel
+            IF SESSION.TRIM GT MAX.SELECT THEN    ;* When session no is higher than max select agent count
+                SESSION.TRIM = MOD(SESSION.TRIM,MAX.SELECT) + 1
+            END
+        END CASE
+    END
+*            
+    SFX.FMT = LEN(SESSION.TRIM):"'0'R"  ;* Format reframed session no used in Process sort
+
+    LOOP
+        REMOVE PROCESS.ID FROM PROCESS.ARRAY SETTING PROC.POS         ;* for each batch
+    WHILE PROCESS.ID:PROC.POS
+        PIDX   = PIDX   + 1   ;* Increment pointer variable    
+        SEQ.NO = SEQ.NO + 1       ;* Used to sort by stage, session etc
+        IF SEQ.NO GE SESSION.TRIM THEN  ;* When session number = seq then this process will be first    
+           SEQ.NO = 0  ;* Means this process will be first in the sorted sequence
+        END
+        SFX = FMT(SEQ.NO,SFX.FMT) ;* Ready for sort key
+        STAGE = LAST.STAGE    ;* Restore it back if been set to zero; Multiple Process records can be processed    
+
+* CI_10016686 s
+        IF BAT.PROCESS.STATUS.ARRAY<PIDX> = 1 OR BAT.PROCESS.STATUS.ARRAY<PIDX> = 3 THEN    
+           STAGE = '0' ;* Make sure this is at the start of the list - important when having to restart an agent otherwise populated list files can get re-assigned to the wrong job
+        END
+* CI_10016686 e
+
+        SORT.KEY = STAGE:LAST.STAGE.SEQ[2,3]:SFX:PROCESS.ID ;* Used to sort the batch order
+        LOCATE SORT.KEY IN PROCESS.SORT<1> BY 'AL' SETTING POS ELSE
+            INS PROCESS.ID BEFORE PROCESS.LIST<POS>         ;*Include process id in sorted order
+            INS '' BEFORE BATCH.LIST<POS>   ;* BG_100002832
+            INS SORT.KEY BEFORE PROCESS.SORT<POS>
+            GOSUB ADD.JOBS    ;* Add the jobs to run to BATCH.LIST              
+        END
+    REPEAT
+    
+    STAGE  = SAVE.STAGE  ; * Restore the orginal stage of the Batch
+* Clear all Batch variables for the next stage
+    PROCESS.ARRAY           = ""
+    BAT.PROCESS.STATUS.ARRAY = ""
+    BAT.JOB.NAME.ARRAY      = ""
+    BAT.DATA.ARRAY          = ""
+    BAT.FREQUENCY.ARRAY     = ""
+    BAT.NEXT.RUN.DATE.ARRAY = ""
+    BAT.SELECT.AHEAD.ARRAY = ""  
+    BAT.STATIC.CACHE.ARRAY = ""          
+*
+    RETURN
+*
+*-----------------------------------------------------------------------------------------------------
+ADD.JOBS:
+*========
+* Add the jobs to run to BATCH.LIST
+*
+    JIDX = 0
+    LOOP
+        JIDX+=1     ;* Now add the jobs
+        JOB.NAME = BAT.JOB.NAME.ARRAY<PIDX,JIDX>  ;* get the Job name
+    UNTIL BAT.JOB.NAME.ARRAY<PIDX, JIDX> = ""     ;* Add all Jobs
+        JOB.DATA = BAT.DATA.ARRAY<PIDX, JIDX>     ;* get the data defined in job    
+        SELECT.AHEAD = ""     ;* Will be set if select ahead is enabled in pgm.file
+        BEGIN CASE
+        CASE BAT.FREQUENCY.ARRAY<PIDX, JIDX> = 'D'          ;* Daily so run it  BG_100005513    
+            NEXT.RUN.DATE = ''          ;* S.JOB.RUN will run it
+        CASE 1
+            NEXT.RUN.DATE = BAT.NEXT.RUN.DATE.ARRAY<PIDX, JIDX>       ;* Date for running
+        END CASE
+        ACTIVATION.FILE = ''  ;* For now - change when online services become operational
+        RTN = ""
+
+        ADDITIONAL.INFO = ''  ;* contains the additional info of the job
+        KEY.FILE = ''         ;* contains the key file
+        KEY.COMPONENT = ''    ;* contains the key component
+        JOB.RATING = ''       ;* Holds JOB.RATING of the Job
+        READ R.PGM.FILE FROM F.PGM.FILE, JOB.NAME THEN
+            RTN = R.PGM.FILE<EB.PGM.BATCH.JOB,1>  ;* Name of routine to call
+            IF RTN[1,1]='@' THEN        ;* Routines to call are prefixed by an @
+                RTN = RTN['@',2,1]      ;* Drop the @
+            END
+            IF RTN = 'BATCH.JOB.CONTROL' THEN     ;* Standard multi-thread job
+                RTN = ""      ;* No need to send this back
+            END
+            IF RTN = "" AND SERVICE.NAME[1,3] = 'COB' THEN  ;* Standard multi-thread job and this service allows select ahead
+                SELECT.AHEAD = BAT.SELECT.AHEAD.ARRAY<PIDX,JIDX>         ;* Set to the stage after which we can prepare the list file in advance
+            END
+            IF PROCESS.ID['/',2,1] # "" THEN      ;* Multi-company batch
+                COMPANY.MNEMONIC = PROCESS.ID['/',1,1]      ;* The mnemonic
+                CALL CACHE.READ("F.MNEMONIC.COMPANY",COMPANY.MNEMONIC,R.MNEMONIC.COMPANY,"")        ;* Read Mnemonic Company from cache
+                IF R.MNEMONIC.COMPANY THEN        ;* if record exist   
+                    COMPANY.ID = R.MNEMONIC.COMPANY<1>      ;* The key to COMPANY
+                END
+            END
+            ACTIVATION.FILE = R.PGM.FILE<EB.PGM.ACTIVATION.FILE>
+            ADDITIONAL.INFO = R.PGM.FILE<EB.PGM.ADDITIONAL.INFO>      ;* additional info of the job
+            KEY.FILE = R.PGM.FILE<EB.PGM.MT.KEY.FILE>       ;* key file of the job
+            KEY.COMPONENT = R.PGM.FILE<EB.PGM.MT.KEY.COMPONENT>       ;* key component of the job
+ 
+            JOB.RATING = R.PGM.FILE<EB.PGM.JOB.RATING>
+        END
+        JOB.INFO = PROCESS.ID:'_':JOB.NAME:'_':RTN:'_':JOB.DATA:'_':COMPANY.ID:'_' ;* Add information in JOB.INFO
+        JOB.INFO := NEXT.RUN.DATE:'_':ACTIVATION.FILE:'_':LAST.STAGE.SEQ:'_'
+        JOB.INFO:= JIDX:'_':BAT.PROCESS.STATUS.ARRAY<PIDX>:'_':SELECT.AHEAD:'_':ADDITIONAL.INFO:'_':KEY.FILE:'_':KEY.COMPONENT:'_':BAT.STATIC.CACHE.ARRAY<PIDX>:"_":JOB.RATING         ;* Pass the additional info , key file and key component of the job as well.
+        BATCH.LIST<POS,-1> = JOB.INFO
+        JOB.COUNT +=1         ;* Keep a count of the total number of jobs to process for BATCH.STATUS
+    REPEAT
+*
+    RETURN
+*
+*-----------------------------------------------------------------------------------------------------
+GET.NUMBER.OF.AGENTS:
+*********************
+*
+* This paragraph calculates the no of agents running COB by reading the TSA.WORKLOAD.PROFILE
+* record
+
+    R.TSA.WORKLOAD.PROFILE = ""
+    PROFILE.ID = ""
+    NO.OF.SRVS = 1  ;* In case of Multi-App Server
+    NO.OF.AGENTS = 0
+
+    CALL OPF('F.TSA.WORKLOAD.PROFILE',F.TSA.WORKLOAD.PROFILE)         ;* Open Workload profile file
+
+    R.TSA.SERVICE = '' ; NEXT.SERVICE = ''
+    READ R.TSA.SERVICE FROM F.TSA.SERVICE, SERVICE.NAME THEN
+        IF R.TSA.SERVICE<TS.TSM.SERVICE.CONTROL> = 'STOP' THEN        ;* Service has been stopped
+            GOSUB PROGRAM.ABORT         ;* So stop then
+        END
+    END ELSE
+        GOSUB PROGRAM.ABORT   ;* Can't read the service record so stop
+    END
+
+*
+    LOCATE "MS" IN R.COMPANY(EB.COM.APPLICATIONS)<1,1> SETTING MS.INTALLED THEN ;* If MS is installed
+        IF R.TSA.SERVICE<TS.TSM.SERVER.NAME,1> = '' THEN    ;* If servers are not defined in TSA.SERVICE - COB  record
+            READ R.TSM.SERVICE FROM F.TSA.SERVICE, 'TSM' ELSE  ;* Read the TSM record to get no of servers
+                GOSUB PROGRAM.ABORT     ;* Can't read the service record so stop
+            END
+            IF R.TSM.SERVICE<TS.TSM.SERVER.NAME> THEN
+                NO.OF.SRVS = DCOUNT(R.TSM.SERVICE<TS.TSM.SERVER.NAME>,VM)       ;* Count the number of servers from TSM record
+            END ELSE
+                NO.OF.SRVS = 1          ;* Even not defined
+            END
+        END ELSE    ;* If servers are defined in TSA.SERVICE - COB  record
+            NO.OF.SRVS = DCOUNT(R.TSA.SERVICE<TS.TSM.SERVER.NAME>,VM) ;* Count the no of servers from TSA.SERVICE - COB record
+        END
+    END
+*
+* Following loop calculates the total number of agents required for running COB by
+* reading the TSA.WORKLOAD.PROFILE record for each server.
+*
+    FOR I = 1 TO NO.OF.SRVS
+        IF R.TSA.SERVICE<TS.TSM.SERVER.STATUS,I> NE 'INACTIVE' THEN  ;* Calculate the No of agents for active servers.
+           PROFILE.ID = R.TSA.SERVICE<TS.TSM.WORK.PROFILE,I>   ;* Get the TSA.WORKLOAD.PROFILE record ID
+
+           IF PROFILE.ID = "" THEN         ;* No profile specified at all
+               PROFILE.ID = 'DEFAULT'      ;* Use the default
+           END
+
+           READ R.TSA.WORKLOAD.PROFILE FROM F.TSA.WORKLOAD.PROFILE, PROFILE.ID ELSE          ;* Read the TSA.WORKLOAD.PROFILE record
+               R.TSA.WORKLOAD.PROFILE = "" ;* odd
+               R.TSA.WORKLOAD.PROFILE<TS.WLP.AGENTS.REQUIRED> = R.SPF.SYSTEM<SPF.BATCH.SESSIONS>       ;*If Profile record is not found, get no.of agents from SPF record
+           END
+ 
+           NO.OF.AGENTS.1 = R.TSA.WORKLOAD.PROFILE<TS.WLP.AGENTS.REQUIRED,1>       ;* Get the number of agents from TSA.WORKLOAD.PROFILE record
+
+           IF NO.OF.AGENTS.1 = "" THEN     ;* If no of agents not defined in profile record
+               NO.OF.AGENTS.1 = R.TSA.PARAMETER<TS.PARM.HIGHEST.AGENT>   ;* Get the No of agents from TSA.PARAMETER record
+           END
+           NO.OF.AGENTS += NO.OF.AGENTS.1  ;* Calculate the number of agents running COB
+        END
+    NEXT I
+
+*
+    RETURN
+*-----------------------------------------------------------------------------
+PROGRAM.ABORT:
+*-----------------------------------------------------------------------------
+    RETURN TO PROGRAM.ABORT
+
+    RETURN
+*-----------------------------------------------------------------------------
+    END
+

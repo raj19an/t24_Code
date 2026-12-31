@@ -1,0 +1,363 @@
+*-----------------------------------------------------------------------------
+* <Rating>-101</Rating>
+*-----------------------------------------------------------------------------
+* Version 25 06/06/01  GLOBUS Release No. G12.0.00 29/06/01
+*
+*************************************************************************
+*
+    SUBROUTINE LC.DRAW.ENTRIES.REV(ACTION,RETURN.CODE,CONSOL.REC)
+*
+*************************************************************************
+*
+*      This routine controls the processing for a/c entries
+*      related to drawing reversals, and reverses out any
+*      positions related to Discount/Load ammortisation
+*
+*      ACTION can take the following values :-
+*
+*         "1" - Normal reversal processing
+*         "2" - Authorisation of reversal
+*         "3" - Deletion of reversal processing
+*
+*************************************************************************
+* 15/08/96 - GB9601109
+*            When reversing a drawing that has drawings in different
+*            currency and a booked rate the Local CCY FX reval entry
+*            is not raised as the Cat code is not passed to
+*            LC.GEN.ENTRIES
+*
+* 23/10/96 - GB9601387
+*            Add a call to LC.BROKER.ENTRIES to reverse out any broker
+*            entries.
+*
+* 10/10/99 - GB9901268
+*            Make REDUCE.LIMIT.BAL function properly. On the top of that
+*            it will be employed to incorporate with Transferred Drawing.
+*
+* 03/03/00 - GB0000329
+*            When Reversing take PROFIT from the file rather than
+*            recalculating
+* 25/09/00 - GB0002323
+*             Whenever a usance drawing is amended the charges get lost
+*            because it gets cleared in this program
+*
+* 06/08/01 - BG_100000015
+*            Marketing exchg profit was not getting reversed out
+*            drawing contract is reversed.
+* 02/02/02 - EN_10000330
+*           Introduced new call to LC.CREATE.ROUNDING.DIFF pgm
+*           which posts either LC-DIFF or MKT.EXCH.PROFIT.
+*
+* 19/07/02 - CI_10002571
+*            While reversing a discounted contract, the discount.amt
+*            and load.amt accrued gets reversed using mid-rate instead
+*            of TREASURY.RATE/RATE.BOOKED.
+*
+* 06/01/03 - EN_10001559
+*            Different Exchange rate for Document / Discount amount
+*
+* 29/07/03 - CI_10011247
+*            Changes to LC routines to support soft PM for MKB
+*
+* 30/06/05 - CI_10031773
+*            Reversal of DRAWINGS does not update value dated balance in
+*            accounts.
+*
+* 19/02/07 - BG_100013043
+*            CODE.REVIEW changes.
+*
+* 13/03/09 - CI_10061238
+*            While reversing the discounted drawings, system raises the reversal categ entry
+*            with  current exchange rate instead of the old exchange rate and
+*            hence self balancing entry raised on LCDIFF category account.
+*            REF :  HD0832825
+*
+*************************************************************************
+*
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_LC.COMMON
+    $INSERT I_F.LETTER.OF.CREDIT
+    $INSERT I_F.DRAWINGS
+    $INSERT I_F.LC.ACCOUNT.BALANCES
+    $INSERT I_F.LC.PARAMETERS
+    $INSERT I_F.ACCOUNT
+    $INSERT I_F.ACCOUNT.CLASS
+*
+*************************************************************************
+*
+    GOSUB INITIALISE
+    REDUCED.FLG = (R.NEW(TF.DR.REDUCE.LIMIT.BAL)[1,1] # 'N')
+    REDUCED.FLG = 1
+
+    BEGIN CASE
+
+    CASE ACTION EQ "1"
+        GOSUB GEN.REVERSE.ENT
+    CASE ACTION EQ "2"
+        GOSUB AUT.REVERSE.ENT
+    CASE ACTION EQ "3"
+        GOSUB DEL.REVERSE.ENT
+
+    END CASE
+
+    RETURN
+*
+*************************************************************************
+*==========
+INITIALISE:
+*==========
+    ENTRIES.ARRAY = ''
+    CONSOL.REC = ''
+    FWD.ARRAY = ''
+    YR.MULTI.STMT = ''
+    ACCBALREC.NEW = ''
+    PAY.LCY = 0
+    TOT.CREDIT.LCY = 0
+    TOT.ASSN.LCY = 0
+    TOT.REIMB.LCY = 0
+    MARGIN.EXCH.PRFT = 0
+    FWD.PARAM = ''  ;*CI_11247
+    RETURN
+*
+*************************************************************************
+*===============
+AUT.REVERSE.ENT:
+*===============
+* Authorise the accounting entries created as part of the reversal
+*
+    CALL EB.ACCOUNTING("LC",'AUT','','')
+
+    FWD.PARAM<1> = '1'        ;*CI_11247
+    FWD.PARAM<2> = 'IND'      ;*CI_11247
+    CALL EB.ACCOUNTING("LC","REV.AUT",'',FWD.PARAM)         ;*CI_11247 ; * CI_10031773 S/E
+*
+* Delete the charge details from the account balance record
+*
+    GOSUB READ.LC.ACCOUNT.BALANCES
+    GOSUB UPD.OTHER.PAY.CHRG
+    CALL LC.DEL.CHRG.VALUES(ACCBALREC,ACCBALREC.NEW,ID.NEW[13,2])
+
+* Write the record to history before creating the new one
+
+    ACCBALID$HIS = ACCBALREC<LCAC.CURR.NO>
+    IF ACCBALID$HIS = '' THEN
+        ACCBALID$HIS = 1      ;* BG_100013043 - S
+    END   ;* BG_100013043 - E
+    ACCBALID$HIS = ACCBALID:";":ACCBALID$HIS
+
+    CALL F.WRITE("F.LC.ACCOUNT.BALANCES$HIS",ACCBALID$HIS,ACCBALREC)
+    ACCBALREC<LCAC.CURR.NO> = ACCBALREC<LCAC.CURR.NO> + 1
+    CALL F.WRITE("F.LC.ACCOUNT.BALANCES",ACCBALID,ACCBALREC.NEW)
+
+    RETURN
+*
+*************************************************************************
+*===============
+DEL.REVERSE.ENT:
+*===============
+* Delete the accounting entries created as part of the reversal
+*
+    CALL EB.ACCOUNTING("LC","DEL",'','')
+
+    FWD.PARAM<1> = '1'        ;*CI_11247
+    FWD.PARAM<2> = 'IND'      ;*CI_11247
+
+    CALL EB.ACCOUNTING("LC","DEL",'',FWD.PARAM)   ;*CI_11247
+*
+    RETURN
+*
+*************************************************************************
+*===============
+GEN.REVERSE.ENT:
+*===============
+* Reverse all charges paid for this drawing
+*
+    FCY.BALANCE.ENTRY = ''
+    CALL LC.CHARGE.ENTRIES.REV(ENTRIES.ARRAY,CONSOL.REC, FWD.ARRAY )
+*
+* Reverse out any payments made
+*
+    DO.PAY = '' ; DO.REIMB = '' ; DO.MARGIN = '' ; DO.BROKER = ''
+
+    BEGIN CASE
+    CASE R.NEW(TF.DR.DRAWING.TYPE) MATCHES 'AC':VM:'DP'
+        IF R.NEW(TF.DR.DISCOUNT.AMT) NE '' THEN
+            DO.PAY = 1
+            DO.BROKER = 1
+        END
+
+    CASE R.NEW(TF.DR.DRAWING.TYPE) EQ 'MA'
+        DO.PAY = 1
+        DO.REIMB = REDUCED.FLG
+        DO.MARGIN = REDUCED.FLG
+        DO.BROKER = 1
+
+    CASE R.NEW(TF.DR.DRAWING.TYPE) EQ 'MD'
+        DO.PAY = 1
+        DO.REIMB = REDUCED.FLG
+        DO.MARGIN = REDUCED.FLG
+        DO.BROKER = 1
+
+    CASE R.NEW(TF.DR.DRAWING.TYPE) EQ 'SP'
+        DO.PAY = 1
+        DO.REIMB = REDUCED.FLG
+        DO.MARGIN = REDUCED.FLG
+        DO.BROKER = 1
+
+    CASE OTHERWISE
+        DO.PAY = 0
+        DO.REIMB = 0
+        DO.MARGIN = 0
+        DO.BROKER = 0
+
+    END CASE
+
+*
+* Now the Broker entries.
+*
+    IF DO.BROKER THEN
+        CALL LC.BROKER.ENTRIES("R", RETURN.CODE, ENTRIES.ARRAY, CONSOL.REC, FWD.ARRAY)
+    END
+
+    IF DO.PAY THEN
+        TOT.ASSN.LCY = 0
+        CALL LC.ASSIGN.ENTRIES('R',RETURN.CODE,ENTRIES.ARRAY,CONSOL.REC,FWD.ARRAY,TOT.ASSN.LCY)
+        PAY.LCY = 0
+        CALL LC.PAY.ENTRIES("R",RETURN.CODE,ENTRIES.ARRAY,CONSOL.REC, FWD.ARRAY,PAY.LCY)  ;* BG_100013043 - S / E
+    END
+    TOT.CREDIT.LCY = ABS(TOT.ASSN.LCY) + ABS(PAY.LCY)
+
+    IF DO.REIMB THEN
+        TOT.REIMB.LCY = 0
+        CALL LC.REIMB.ENTRIES("R",RETURN.CODE,ENTRIES.ARRAY,CONSOL.REC, FWD.ARRAY,TOT.REIMB.LCY)    ;* BG_100013043 - S / E
+    END
+*
+    IF DO.MARGIN THEN
+        MARGIN.EXCH.PRFT = 0
+        CALL LC.MARGIN.ENTRIES("",RETURN.CODE,ENTRIES.ARRAY,CONSOL.REC, FWD.ARRAY, MARGIN.EXCH.PRFT)          ;* BG_100013043 - S / E
+    END
+    PROFIT.LCY = TOT.CREDIT.LCY - ABS(TOT.REIMB.LCY) + MARGIN.EXCH.PRFT
+    TOTAL.CHARGE.LCY = 0
+    CALL LC.CALC.AMOUNT.CHARGE(TOTAL.CHARGE.LCY)
+    IF PROFIT.LCY LT 0 THEN
+        PROFIT.LCY += TOTAL.CHARGE.LCY
+    END ELSE
+        PROFIT.LCY -= TOTAL.CHARGE.LCY
+    END
+    PROFIT.LCY = R.NEW(TF.DR.MKTG.EXCH.PROFIT.2)
+    IF PROFIT.LCY NE 0 AND PROFIT.LCY NE '' THEN
+*         CALL LC.PROFIT.ENTRIES('R',RETURN.CODE,ENTRIES.ARRAY,CONSOL.REC,FWD.ARRAY,PROFIT.LCY)
+    END
+*
+* Now reverse out the CRF entries that were raised
+*
+    CALL LC.REVERSE.DRAW.CRF(CONSOL.REC,MAT R.NEW, FWD.ARRAY)
+*
+* If any P/L entries were made for discount and load then reverse these
+*
+    IF R.NEW(TF.DR.DIS.AMORT.TO.DTE) THEN
+        AMOUNT.LCY = -R.NEW(TF.DR.DIS.AMRT.DTE.LCY)
+        AMOUNT.FCY = -R.NEW(TF.DR.DIS.AMORT.TO.DTE)
+        XRATE = ''
+        IF R.NEW(TF.DR.DRAW.CURRENCY) EQ LCCY THEN
+            AMOUNT.LCY = AMOUNT.FCY
+            AMOUNT.FCY = ''
+        END ELSE
+            GOSUB DO.EXCHANGE
+        END
+        CALL LC.GEN.ENTRIES("G",RETURN.CODE,"",R$PARAMETER(LC.PARA.DISC.CAT.CODE),R$PARAMETER(LC.PARA.DISC.TRAN.CODE.DR),R.NEW(TF.DR.DRAW.CURRENCY),AMOUNT.LCY,AMOUNT.FCY,XRATE,LC.REC(TF.LC.CATEGORY.CODE),TODAY,"","",'C',ENTRIES.ARRAY,CONSOL.REC, FWD.ARRAY )   ;* BG_100013043 - S / E
+*
+        FCY.BALANCE.ENTRY += AMOUNT.LCY
+    END
+
+
+    IF R.NEW(TF.DR.LD.AMORT.TO.DTE) THEN
+        AMOUNT.LCY = -R.NEW(TF.DR.LD.AMRT.DTE.LCY)
+        AMOUNT.FCY = -R.NEW(TF.DR.LD.AMORT.TO.DTE)
+        XRATE = ''
+        IF R.NEW(TF.DR.DRAW.CURRENCY) EQ LCCY THEN
+            AMOUNT.LCY = AMOUNT.FCY
+            AMOUNT.FCY = ''
+        END ELSE
+            GOSUB DO.EXCHANGE
+        END
+        CALL LC.GEN.ENTRIES("G",RETURN.CODE,"",R$PARAMETER(LC.PARA.LOAD.CAT.CODE),R$PARAMETER(LC.PARA.LOAD.TRAN.CODE.DR),R.NEW(TF.DR.DRAW.CURRENCY),AMOUNT.LCY,AMOUNT.FCY,XRATE,LC.REC(TF.LC.CATEGORY.CODE),TODAY,"","",'C',ENTRIES.ARRAY,CONSOL.REC, FWD.ARRAY )
+*
+        FCY.BALANCE.ENTRY += AMOUNT.LCY
+    END
+*
+    IF FCY.BALANCE.ENTRY THEN
+        CALL LC.CREATE.ROUNDING.DIFF(ENTRIES.ARRAY,CONSOL.REC,FWD.ARRAY)
+    END
+* Now post the entries
+*
+    IF ENTRIES.ARRAY OR CONSOL.REC OR FWD.ARRAY THEN
+        CALL LC.GEN.ENTRIES("P",RETURN.CODE,"","","","","","","","","","","","",ENTRIES.ARRAY,CONSOL.REC, FWD.ARRAY )
+        ENTRIES.ARRAY = '' ; FWD.ARRAY = ''
+        CONSOL.REC = ''
+        IF TEXT = "NO" THEN
+            RETURN.CODE = 'N'
+        END
+    END
+
+    RETURN
+*
+*************************************************************************
+*=======================
+READ.LC.ACCOUNT.BALANCES:
+*=======================
+    ACCBALID = ID.NEW[1,12]
+    ACCBALREC = ""
+    IO.ERR = ''
+    CALL F.READU("F.LC.ACCOUNT.BALANCES",ACCBALID,ACCBALREC,F$LC.ACCOUNT.BALANCES,IO.ERR,"")
+
+    RETURN
+*
+*************************************************************************
+*==================
+UPD.OTHER.PAY.CHRG:
+*==================
+* Update all the other benificiary charge statuses that were claimed
+* under this drawings payment
+*
+    DRAW.DIG = ID.NEW[13,2]
+    NO.OF.C = COUNT(ACCBALREC<LCAC.CHRG.CODE>,VM) + 1
+
+    RETURN
+*
+*************************************************************************
+*===========
+DO.EXCHANGE:
+*===========
+
+    IF R.NEW(TF.DR.DRAW.CURRENCY) NE LCCY THEN
+        XRATE = ''
+        RETURN.CD = ''
+        XRATE = ""  ;*CI_10002571+
+        DEBIT.ACCT = R.NEW(TF.DR.DRAWDOWN.ACCOUNT)
+        CREDIT.ACCT = R.NEW(TF.DR.PAYMENT.ACCOUNT)
+        DEBIT.CCY = ''
+        CREDIT.CCY = ''
+        CALL DBR('ACCOUNT':FM:AC.CURRENCY,DEBIT.ACCT,DEBIT.CCY)
+        CALL DBR('ACCOUNT':FM:AC.CURRENCY,CREDIT.ACCT,CREDIT.CCY)
+        IF DEBIT.CCY EQ LCCY THEN
+            XRATE = R.NEW(TF.DR.RATE.BOOKED)
+        END
+        IF CREDIT.CCY EQ LCCY THEN
+            XRATE = R.NEW(TF.DR.TREASURY.RATE)
+        END
+* Calculate the INT.CALC.COND equivalent DISCOUNT.AMT to be reversed.
+        IF R.NEW(TF.DR.INT.CALC.COND) THEN        ;*EN_1559 +
+            RATE = ''
+            CALL DR.DETERMINE.CALC.DISCOUNT("","",AMOUNT.FCY,RATE,"","","","","","")
+            XRATE = RATE
+        END         ;*EN_1559 -
+        RET.CODE = ""
+        ETEXT = ""  ;*CI_10002571-
+        CALL EXCHRATE (LC.REC(TF.LC.CURRENCY.MARKET), R.NEW(TF.DR.DRAW.CURRENCY),AMOUNT.FCY, LCCY, AMOUNT.LCY, '', XRATE, '' , LCY.AMOUNT, RETURN.CD )
+    END
+    RETURN
+*************************************************************************
+*
+END

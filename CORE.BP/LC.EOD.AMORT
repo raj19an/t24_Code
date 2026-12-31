@@ -1,0 +1,515 @@
+* Version 17 06/06/01  GLOBUS Release No. G12.0.00 29/06/01
+*-----------------------------------------------------------------------------
+* <Rating>-192</Rating>
+*
+*************************************************************************
+*
+    SUBROUTINE LC.EOD.AMORT( FWD.MODE , V$ERROR )
+*
+*************************************************************************
+*
+* If  charges are amortised over a period of months, then
+* see if an amortisation is required ( ie end of month ) , if so
+* then pass a category entry for this months portion.
+*
+*-----------------------------------------------------------------------
+!                    M O D I F I C A T I O N S
+*-----------------------------------------------------------------------
+!
+! 28/01/98 - GB9800065
+!            Cannot Specify LETTERS.OF.CREDIT or DRAWINGS in the
+!            OVERRIDE.CLASS application.
+*19/04/01 - GB0101101
+*         - When amortisation is set to 'Y' and charge amt is
+*          - collected in eod irresoective of whether we set
+*          - internal a/c or category in FT.CHARGE.TYPE it
+*          - produces only categ.entry.
+!
+* 09/02/04 - BG_100006162
+*            Multi-book changes.
+*
+* 17/03/04 - EN_10002211
+*            Since this routine is called during EOD only, no need to
+*            call Journal Update
+* 18/08/04 - CI_10022227
+*            Call EB.ACCOUNTING with SAO mode in case FWD.MODE Is null
+*
+* 19/09/06 - CI_10044189
+*            During amortisation of charges in drawings, should debit the
+*            CHARGE.ACC.CCY int.susp ac instead of CHARGE.CCY int.susp ac.
+*
+* 27/02/07 - BG_100013043
+*            CODE.REVIEW changes.
+*
+* 24/06/07 - BG_100014391
+*            Self Balancing entries raised during charge amortisation
+*
+* 22/10/07 - EN_10003508/Ref: SAR-2007-02-08-0002
+*            LC to Update EB.CONTRACT.BALANCES.
+*
+* 27/03/08 - CI_10054408
+*            In drawings amortization happens wrongly when charge ccy is different from A/C ccy .
+*            This is because the suspence account which involved in amortisation, is created in
+*            charge account currency.
+*            REF   :     HD0803898
+*
+* 04/06/08 - CI_10055858
+*            During amortisation of charge in DRAWINGS in COB, CATEG.ENTRY gets raised with
+*            incorrect CURRENCY.
+*            REF    :   HD0812693
+*
+* 31/12/09 - CI_10068540
+*            Credit entry to internal account defined in FT.COMMISSION.TYPE for
+*            charge amortization entry holds exchange rate and amount fcy.
+*            REF : HD0948212
+*
+* 28/05/10 - TASK : 53186
+*            In Categ (credit) entry's for Charge amortization, system id is hard coded as 'LCCH'
+*            but another leg (debit) entry has 'LCM/LCD'  
+*            DEFECT : 51900  
+*
+* 24/06/10 - TASK : 61329
+*            Value date in CATEG entry is not populated.
+*            REF : HD1025503/61198
+*
+* 08/07/10 - TASK : 65531
+*            Enquiry TXN.ENTRY fails to display the categ entry raised for the contract after amortisation.
+*            REF : HD1024914/60669
+*
+*-----------------------------------------------------------------------
+
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.DATES
+    $INSERT I_F.CURRENCY
+    $INSERT I_F.ACCOUNT
+    $INSERT I_F.COMPANY
+    $INSERT I_F.LETTER.OF.CREDIT
+    $INSERT I_F.FT.CHARGE.TYPE
+    $INSERT I_F.FT.COMMISSION.TYPE
+    $INSERT I_F.LC.ACCOUNT.BALANCES
+    $INSERT I_LC.COMMON
+    $INSERT I_F.STMT.ENTRY
+    $INSERT I_F.ACCOUNT.CLASS
+    $INSERT I_F.LC.PARAMETERS
+*
+*************************************************************************
+*
+* Main Control
+*
+    AMORT.TRANS = ''
+    GOSUB INITIALISE
+
+    GOSUB AMORT.CHARGES
+*
+    IF CATEG.ENTRY THEN
+        GOSUB CALL.EOD.ACCOUNTING
+        CONSOL.REC = ''
+        CATEG.ENTRY = ''
+        GOSUB WRITE.ACCBAL
+    END
+
+    RETURN
+*
+*************************************************************************
+*
+INITIALISE:
+*
+    TRUE = 1
+    FALSE = NOT(TRUE)
+    CATEG.ENTRY = "" ; ENTRIES.ARRAY = '' ; FWD.ARRAY = ''
+    E = ""
+    TEXT = ""
+    ETEXT = ""
+    CONSOL.REC = ''
+    LC.CCY = ''
+    LC.CCY = LC.REC(TF.LC.LC.CURRENCY)
+
+    IF NOT(AMORT.TRANS) THEN
+        YF.LC.PARAMETERS = 'F.LC.PARAMETERS'
+*       F.LC.PARAMETERS = ''
+*       CALL OPF(YF.LC.PARAMETERS, F.LC.PARAMETERS )
+*       CALL F.MATREAD('F.LC.PARAMETERS', 'SYSTEM', MAT R$PARAMETER,
+*       LC.PARA.AUDIT.DATE.TIME, F.LC.PARAMETERS, '')
+        ID.COMP = ''          ;* BG_6162 +
+        CALL EB.READ.PARAMETER(YF.LC.PARAMETERS,'',MAT R$PARAMETER,'',ID.COMP,F.LC.PARAMETERS,ER)
+        IF ER THEN
+            CALL FATAL.ERROR("MISSING LC.PARAMETERS RECORD ":ID.COMP)
+        END         ;* BG_6162 -
+        AMORT.TRANS = R$PARAMETER(LC.PARA.AMORT.TRANS)
+
+    END
+    F.ACCOUNT = ''  ;* CI_10044189 S
+    CALL OPF('F.ACCOUNT', F.ACCOUNT)    ;* CI_10044189 E
+
+    RETURN
+*
+*************************************************************************
+*
+AMORT.CHARGES:
+*
+    NUM.OF.CHARGES = DCOUNT(R.NEW(LCAC.CHRG.AMT.DUE),VM)
+
+    FOR CHARGE = 1 TO NUM.OF.CHARGES
+
+        IF NOT(R.NEW(LCAC.AMORT.ORIGN.MTH)<1,CHARGE>) THEN
+            R.NEW(LCAC.AMORT.ORIGN.MTH)<1,CHARGE> = R.NEW(LCAC.NO.OF.MTHS.LEFT)<1,CHARGE>
+        END
+        IF R.NEW(LCAC.NO.OF.MTHS.LEFT)<1,CHARGE> > 0 THEN
+*
+* If last period then adjust for rounding errors
+*
+            GOSUB PROCESS.LAST.PERIOD   ;* BG_100013043 - S / E
+        END
+    NEXT CHARGE
+
+    RETURN
+*
+*************************************************************************
+*
+BUILD.ENTRY:
+*
+* Build categ entry for given amount.
+*
+    GOSUB GET.CATEGORY
+
+    IF AMORT.ERROR THEN
+        RETURN
+    END
+
+    ACCREC=""
+    YDRAW.NO = R.NEW(LCAC.CHRG.REL.DRAW)<1,CHARGE>[1,2]
+    IF YDRAW.NO = '00' THEN
+        YDRAW.NO = ''         ;* BG_100013043 - S
+    END   ;* BG_100013043 - E
+*GB0101101s
+    IF CAT.CODE[1,3] EQ LCCY THEN
+        ACCREC<AC.STE.ACCOUNT.NUMBER> = CAT.CODE
+        ACCREC<AC.STE.PL.CATEGORY> = ""
+    END ELSE
+        ACCREC<AC.STE.ACCOUNT.NUMBER> = ""
+        ACCREC<AC.STE.PL.CATEGORY> = CAT.CODE
+    END
+*GB0101101e
+
+*      ACCREC<AC.STE.ACCOUNT.NUMBER> = ""  ;*GB0101101
+    ACCREC<AC.STE.COMPANY.CODE> = ID.COMPANY
+    ACCREC<AC.STE.TRANSACTION.CODE> = AMORT.TRANS
+*      ACCREC<AC.STE.PL.CATEGORY> = CAT.CODE  ;*GB0101101
+    ACCREC<AC.STE.CUSTOMER.ID> = LC.REC(TF.LC.CON.CUS.LINK)
+    ACCREC<AC.STE.ACCOUNT.OFFICER> = LC.REC(TF.LC.ACCOUNT.OFFICER)
+    ACCREC<AC.STE.PRODUCT.CATEGORY> = LC.REC(TF.LC.CATEGORY.CODE)
+    ACCREC<AC.STE.VALUE.DATE> = TODAY ;*To populate the value date in categ entry as TODAY.
+    ACCREC<AC.STE.CURRENCY> = R.NEW(LCAC.CHRG.CCY)<1,CHARGE>
+    ACCREC<AC.STE.POSITION.TYPE> = LC.REC(TF.LC.POSITION.TYPE)
+    ACCREC<AC.STE.OUR.REFERENCE> = R.NEW(LCAC.TF.REFERENCE)<1,CHARGE>
+    ACCREC<AC.STE.CURRENCY.MARKET> = LC.REC(TF.LC.CURRENCY.MARKET)
+    ACCREC<AC.STE.DEPARTMENT.CODE> = LC.REC(TF.LC.DEPT.CODE)
+    ACCREC<AC.STE.TRANS.REFERENCE> = ID.NEW[1,12]:YDRAW.NO
+    ACCREC<AC.STE.SYSTEM.ID> = 'LCM'
+    IF LC.REC(1) AND LEN(ID.NEW) EQ 14 THEN ;*TO check it is called from drawing or lc.
+        ACCREC<AC.STE.SYSTEM.ID> = 'LCD'
+    END
+    ACCREC<AC.STE.BOOKING.DATE> = R.DATES(EB.DAT.TODAY)
+    ACCREC<AC.STE.SUPPRESS.POSITION> = ''
+
+*As per the changes done through the issue HD0611973,  the CATEG.ENTRY currency is getting updated with CHARGE.ACCT ccy.
+*But the changes done for  the issue HD0803898,  the charge amortization should be in CHARGE.CCY  instead of CHARGE.ACCT ccy
+*Hence the below code has been removed to raise the CATEG.ENTRY ccy in CHARGE.CCY.
+
+    LOCAL.CCY = R.COMPANY(EB.COM.LOCAL.CURRENCY)
+    IF ACCREC<AC.STE.CURRENCY> = LOCAL.CCY AND R.NEW(LCAC.CHRG.CCY)<1,CHARGE> = LOCAL.CCY THEN      ;* CI_10044189 S/E
+        ACCREC<AC.STE.AMOUNT.LCY> = AMOUNT
+    END ELSE
+        IF LEN(R.NEW(LCAC.TF.REFERENCE)<1,CHARGE>) = 14 THEN          ;* CI_10044189 S
+            BEGIN CASE
+
+            CASE (R.NEW(LCAC.CHRG.CCY)<1,CHARGE> NE LOCAL.CCY AND ACCREC<AC.STE.CURRENCY> NE LOCAL.CCY) AND (ACCREC<AC.STE.CURRENCY> NE R.NEW(LCAC.CHRG.CCY)<1,CHARGE>)
+                GOSUB GET.Y.LCY.AMOUNT  ;* BG_100013043 - S
+            CASE (R.NEW(LCAC.CHRG.CCY)<1,CHARGE> EQ LOCAL.CCY AND ACCREC<AC.STE.CURRENCY> NE LOCAL.CCY)
+                GOSUB GET.BUY.AND.SELL.AMOUNT     ;* BG_100013043 - S
+            CASE OTHERWISE
+                GOSUB CALL.EXCH.RATE    ;* BG_100013043 - S
+            END CASE
+        END ELSE    ;* CI_10044189 E
+            BUY.CCY=LOCAL.CCY
+            BUY.AMT=""
+            SELL.CCY= ACCREC<AC.STE.CURRENCY>
+            SELL.AMT=AMOUNT
+            XRATE=""
+            CCY.MKT=LC.REC(TF.LC.CURRENCY.MARKET)
+            RET.CODE=""
+            ETEXT=""
+            CALL EXCHRATE(CCY.MKT,BUY.CCY,BUY.AMT,SELL.CCY,SELL.AMT,"",XRATE,"","",RET.CODE)
+            IF ETEXT THEN
+                ERROR.VALUE="Error returned by EXCHRATE"
+                ERROR.KEY=ID.NEW[1,12]
+                ERROR.MESSAGE=ETEXT:" ":ERROR.VALUE:" ":ERROR.KEY
+                GOSUB EXCEPTION.LOG.PROC
+                RETURN
+            END
+            ACCREC<AC.STE.AMOUNT.LCY> = BUY.AMT
+            ACCREC<AC.STE.AMOUNT.FCY> = SELL.AMT
+            ACCREC<AC.STE.EXCHANGE.RATE> = XRATE
+        END         ;* CI_10044189 S/E
+    END
+
+    ACCREC<AC.STE.AMOUNT.LCY> = ABS(ACCREC<AC.STE.AMOUNT.LCY>)
+
+    IF ACCREC<AC.STE.AMOUNT.FCY> THEN
+        ACCREC<AC.STE.AMOUNT.FCY> = ABS(ACCREC<AC.STE.AMOUNT.FCY>)
+    END
+*****No need to maintain the separete ECB record as LCID-CCY for the categ entries.
+*****TXN.ENTRY  enquiry always takes the entries from the ECB record with id as LC id.
+
+    ACCREC<AC.STE.CONTRACT.BAL.ID> = ACCREC<AC.STE.OUR.REFERENCE>
+    GOSUB PASS.DEBIT
+    CONVERT FM TO VM IN ACCREC
+    CATEG.ENTRY<-1>=ACCREC
+
+    RETURN
+*
+*************************************************************************
+*
+GET.CATEGORY:
+*
+* Get then category from the charge conditions file for this charge ***
+*
+    AMORT.ERROR=FALSE
+
+    IF NOT(CATEG.ENTRY) THEN
+        F.FT.CHARGE.TYPE="F.FT.CHARGE.TYPE"
+        F.CHARGE.COND=""
+        CALL OPF(F.FT.CHARGE.TYPE,F.CHARGE.COND)
+        F.FT.COMMISSION.TYPE="F.FT.COMMISSION.TYPE"
+        F.COMMISSION.COND=""
+        CALL OPF(F.FT.COMMISSION.TYPE,F.COMMISSION.COND)
+    END
+
+    CHARGE.CODE = R.NEW(LCAC.CHRG.CODE)<1,CHARGE>
+    READV CAT.CODE FROM F.CHARGE.COND,CHARGE.CODE,FT5.CATEGORY.ACCOUNT ELSE
+        READV CAT.CODE FROM F.COMMISSION.COND,CHARGE.CODE,FT4.CATEGORY.ACCOUNT ELSE
+            ERROR.KEY=CHARGE.CODE
+            ERROR.FILE="CHARGE.CONDITIONS"
+            ERROR.MESSAGE="FATAL - cant read file":" ":ERROR.FILE:" ":ERROR.KEY
+            GOSUB EXCEPTION.LOG.PROC
+        END
+    END
+
+    RETURN
+*
+*************************************************************************
+*
+PASS.DEBIT:
+*
+*
+    CHARGE.CCY = R.NEW(LCAC.CHRG.CCY)<1,CHARGE>
+    TR.CODE.DR =AMORT.TRANS
+    AMOUNT.LCY = -ACCREC<AC.STE.AMOUNT.LCY>
+    AMOUNT.FCY = -ACCREC<AC.STE.AMOUNT.FCY>
+    EXCH.RATE.LC = ACCREC<AC.STE.EXCHANGE.RATE>
+    CALL DBR('ACCOUNT.CLASS':FM:AC.CLS.CATEGORY, 'LCAMORT',
+    AMORT.CATEGORY)
+    IF AMORT.CATEGORY THEN
+        AMORT.ACCOUNT = CHARGE.CCY:AMORT.CATEGORY:'0001'
+        RETURN.1133 = ''
+        SAVE.ID.NEW = ID.NEW
+        ID.NEW = R.NEW(LCAC.TF.REFERENCE)<1,CHARGE>
+        CALL LC.GEN.ENTRIES("G", RETURN.1133, AMORT.ACCOUNT, "",
+        TR.CODE.DR, CHARGE.CCY, AMOUNT.LCY, AMOUNT.FCY, EXCH.RATE.LC,
+        AMORT.CATEGORY, TODAY, "", "", '',
+        ENTRIES.ARRAY, CONSOL.REC , FWD.ARRAY )
+        ID.NEW = SAVE.ID.NEW
+    END
+**
+** update internal data fields
+*
+* BUILD.ENTRY para builds entry array for both PL and Internal accounts.
+* Building entry array is based on Charge currency and not based on Account currency.
+* So make the AMOUNT.FCY, EXCHANGE.RATE as null here
+
+    IF ACCREC<AC.STE.ACCOUNT.NUMBER>[1,3] EQ LCCY THEN
+        ACCREC<AC.STE.EXCHANGE.RATE> = ''
+        ACCREC<AC.STE.AMOUNT.FCY> = ''
+        ACCREC<AC.STE.CURRENCY> = LCCY
+    END
+
+    GOSUB UPDATE.INTERNAL
+    RETURN
+*
+*************************************************************************
+*
+WRITE.ACCBAL:
+*
+* Write updated accbal
+*
+    CALL F.MATWRITE ( 'F.LC.ACCOUNT.BALANCES', ID.NEW , MAT R.NEW,
+    LCAC.AUDIT.DATE.TIME )
+
+    RETURN
+*
+*************************************************************************
+*
+UPDATE.INTERNAL:
+*
+* Update the internal fields .
+*
+*GB9900899
+*      IF ACCREC<12> NE LCCY THEN
+    R.NEW(LCAC.AMRT.AMT.DTE.LC)<1,CHARGE> = R.NEW(LCAC.AMRT.AMT.DTE.LC)<1,CHARGE> + ACCREC<AC.STE.AMOUNT.LCY>
+*      END
+    R.NEW(LCAC.AMORT.AMT.TO.DT)<1,CHARGE> = R.NEW(LCAC.AMORT.AMT.TO.DT)<1,CHARGE> + AMOUNT
+*
+    RETURN
+*
+************************************************************************
+*
+CALL.EOD.ACCOUNTING:
+*
+* Call accounting
+* If accounting has been called before for this contract then an
+* entry in the STMT field will be present.This value will be
+* overwritten by this call to accounting therefore write this rec
+* to history afterwards.
+*
+    OVERS = COUNT(R.NEW(LCAC.OVERRIDE) , VM ) + 1 ;* GB9800065
+
+    V = LCAC.AUDIT.DATE.TIME
+* CI_10022227 S
+    IF NOT(FWD.MODE) THEN
+        FWD.MODE = "SAO"      ;* BG_100013043 - S
+    END   ;* BG_100013043 - E
+* CI_10022227 E
+* BG_100014391 S
+    ENTRY = ''
+    ENTRY = CATEG.ENTRY
+    IF ENTRIES.ARRAY THEN
+        ENTRY := FM:ENTRIES.ARRAY
+    END
+    CALL EB.ACCOUNTING("LC",FWD.MODE,ENTRY,"")
+* BG_100014391 E
+
+* Call AUTH and HIST.WRITE
+
+    FULL.FNAME = "F.LC.ACCOUNT.BALANCES"
+    F.FILE = F$LC.ACCOUNT.BALANCES
+    R.NEW(LCAC.AUTHORISER) = "SYS_EOD.AMORT"
+    F(1) = ""
+    SAVE.APPLICATION = APPLICATION
+    APPLICATION = "LC.ACCOUNT.BALANCES"
+
+    CALL AUTH.AND.HIST.WRITE
+
+    APPLICATION = SAVE.APPLICATION
+
+    RETURN
+*
+*************************************************************************
+*
+* Exception log.
+*
+EXCEPTION.LOG.PROC:
+*
+    TEXT = ERROR.MESSAGE
+    CALL FATAL.ERROR("LC.EOD.AMORT")
+    AMORT.ERROR = TRUE
+    V$ERROR=TRUE
+
+    RETURN
+*
+*************************************************************************
+GET.Y.LCY.AMOUNT:
+    Y.LCY.AMOUNT = ''
+    BUY.CCY=ACCREC<AC.STE.CURRENCY>
+    BUY.AMT=""
+    SELL.CCY= R.NEW(LCAC.CHRG.CCY)<1,CHARGE>
+    SELL.AMT=AMOUNT
+    XRATE=""
+    CCY.MKT=LC.REC(TF.LC.CURRENCY.MARKET)
+    RET.CODE=""
+    ETEXT=""
+    CALL EXCHRATE(CCY.MKT,BUY.CCY,BUY.AMT,SELL.CCY,SELL.AMT,"",XRATE,"",Y.LCY.AMOUNT,RET.CODE)
+    IF ETEXT THEN
+        ERROR.VALUE="Error returned by EXCHRATE"
+        ERROR.KEY=ID.NEW[1,12]
+        ERROR.MESSAGE=ETEXT:" ":ERROR.VALUE:" ":ERROR.KEY
+        GOSUB EXCEPTION.LOG.PROC
+        RETURN
+    END
+    XRATE = ''
+    CALL CALC.ERATE.LOCAL(Y.LCY.AMOUNT,BUY.CCY,BUY.AMT,XRATE)
+    ACCREC<AC.STE.AMOUNT.LCY> = Y.LCY.AMOUNT
+    ACCREC<AC.STE.AMOUNT.FCY> = BUY.AMT
+    ACCREC<AC.STE.EXCHANGE.RATE> = XRATE
+    RETURN
+*************************************************************************
+*
+GET.BUY.AND.SELL.AMOUNT:
+    BUY.CCY=ACCREC<AC.STE.CURRENCY>
+    BUY.AMT=""
+    SELL.CCY= R.NEW(LCAC.CHRG.CCY)<1,CHARGE>
+    SELL.AMT=AMOUNT
+    XRATE=""
+    CCY.MKT=LC.REC(TF.LC.CURRENCY.MARKET)
+    RET.CODE=""
+    ETEXT=""
+    CALL EXCHRATE(CCY.MKT,BUY.CCY,BUY.AMT,SELL.CCY,SELL.AMT,"",XRATE,"","",RET.CODE)
+    IF ETEXT THEN
+        ERROR.VALUE="Error returned by EXCHRATE"
+        ERROR.KEY=ID.NEW[1,12]
+        ERROR.MESSAGE=ETEXT:" ":ERROR.VALUE:" ":ERROR.KEY
+        GOSUB EXCEPTION.LOG.PROC
+        RETURN
+    END
+    ACCREC<AC.STE.AMOUNT.LCY> = SELL.AMT
+    ACCREC<AC.STE.AMOUNT.FCY> = BUY.AMT
+    ACCREC<AC.STE.EXCHANGE.RATE> = XRATE
+
+    RETURN
+*************************************************************************
+CALL.EXCH.RATE:
+    BUY.CCY=LOCAL.CCY
+    BUY.AMT=""
+    SELL.CCY= R.NEW(LCAC.CHRG.CCY)<1,CHARGE>
+    SELL.AMT=AMOUNT
+    XRATE=""
+    CCY.MKT=LC.REC(TF.LC.CURRENCY.MARKET)
+    RET.CODE=""
+    ETEXT=""
+    CALL EXCHRATE(CCY.MKT,BUY.CCY,BUY.AMT,SELL.CCY,SELL.AMT,"",XRATE,"","",RET.CODE)
+    IF ETEXT THEN
+        ERROR.VALUE="Error returned by EXCHRATE"
+        ERROR.KEY=ID.NEW[1,12]
+        ERROR.MESSAGE=ETEXT:" ":ERROR.VALUE:" ":ERROR.KEY
+        GOSUB EXCEPTION.LOG.PROC
+        RETURN
+    END
+    ACCREC<AC.STE.AMOUNT.LCY> = BUY.AMT
+    ACCREC<AC.STE.AMOUNT.FCY> = SELL.AMT
+    ACCREC<AC.STE.EXCHANGE.RATE> = XRATE
+    RETURN
+*************************************************************************
+* BG_100013043 - S
+*====================
+PROCESS.LAST.PERIOD:
+*====================
+    IF R.NEW(LCAC.NO.OF.MTHS.LEFT)<1,CHARGE> = 1 THEN
+        AMORT.OVERALL = R.NEW(LCAC.AMORT.MTHLY.AMT)<1,CHARGE> * R.NEW(LCAC.AMORT.ORIGN.MTH)<1,CHARGE>
+        EXTRA = R.NEW(LCAC.CHG.PAID.IN.ADV)<1,CHARGE> - AMORT.OVERALL
+        AMOUNT=R.NEW(LCAC.AMORT.MTHLY.AMT)<1,CHARGE> + EXTRA
+    END ELSE
+        AMOUNT=R.NEW(LCAC.AMORT.MTHLY.AMT)<1,CHARGE>
+    END
+
+    CALL EB.ROUND.AMOUNT(R.NEW(LCAC.CHRG.CCY)<1,CHARGE>,AMOUNT,'1','')
+
+    IF AMOUNT THEN
+        CHARGE.CODE=R.NEW(LCAC.CHRG.CODE)<1,CHARGE>
+        GOSUB BUILD.ENTRY
+        IF NOT(AMORT.ERROR) THEN
+            R.NEW(LCAC.NO.OF.MTHS.LEFT)<1,CHARGE> = R.NEW(LCAC.NO.OF.MTHS.LEFT)<1,CHARGE> - 1
+        END
+    END
+    RETURN          ;* BG_100013043 - E
+*************************************************************************
+END

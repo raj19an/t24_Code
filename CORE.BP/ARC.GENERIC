@@ -1,0 +1,560 @@
+* Version 5 07/06/01  GLOBUS Release No. 200512 09/12/05
+*-----------------------------------------------------------------------------
+* <Rating>-208</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE ARC.GENERIC(CONTRACT.ID)
+*
+*************************************************************************
+*
+* A generic routine that will Check the DATE.TIME of the last history
+* record, if earlier than the retention period then archive.
+*
+*************************************************************************
+*
+* 12/01/99 - GB9900040
+*            Add extract validation to ensure the program doesn't stop
+*            with a fatal error.
+*
+* 06/04/99 - GB9900443
+*            The RECORDS.PROCESSED is changed to reflect the total number
+*            of history files as opposed to the unique number of contracts
+*
+* 04/05/99 - GB9900619
+*            The como for ARC.STATEMENT shows aload of messages
+*            & RECORDS PROCESSED & RECORDS DELETED.
+*            So the DISPLAY.MESSAGE and PRINT of the unwanted MSG are removed
+*            which is used in the lower version.
+*
+* 05/10/05 - CI_10035307
+*            Problem in archiving forward value dated FTs, crash in PM.EOD2.
+*
+* 01/03/06 - EN_10002836
+*            Archiving Core as a service.
+*
+* 05/10/09 - EN_10004376
+*            Single generic Archival service,to replace all individual
+*            application specific archival services.
+*            REF:SAR-2009-03-05-0020
+*
+* 13/10/09 - BG_100025444
+*            Bug fixes for SAR-2009-03-05-0020
+*
+* 24/02/10 - Task - 22688 (Defect 20247)
+*			 ID of the ARC.RECORDS.SEL formed with session number and ID.COMPANY
+*
+*------------------------------------------------------------------------
+
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.DATES
+    $INSERT I_F.ARCHIVE
+    $INSERT I_F.STANDARD.SELECTION
+    $INSERT I_ARC.GENERIC.COMMON
+    $INSERT I_F.FUNDS.TRANSFER
+    $INSERT I_BATCH.FILES
+    $INSERT I_DAS.COMMON
+    $INSERT I_DAS.ARC.RECORDS.SEL
+
+    GOSUB GET.GENERIC.INFO    ;* get the Generic method info from archive record
+
+    IF GENERIC.PROCESS EQ "Y" THEN      ;* Generic process need to triggered
+        GOSUB INITIALISATION  ;*  Initialise the required variables
+        IF CONTROL.LIST.INFO NE "UPDATE.ARCHIVE" THEN       ;* Start the archival process
+            GOSUB GENERIC.ARCHIVE.PROCESS         ;*  Trigger generic archive process
+        END ELSE
+            GOSUB UPDATE.LOG.INFORMATION          ;*  Update the log information with end time, record processed ,record deleted etc...
+        END
+    END ELSE
+        GOSUB MODIFY.CONTROL.LIST       ;*       Not a generic process so modify the control list as per the Arc routine
+        ARC.RECORD.ROUTINE = R.ARCHIVE<ARC.ROUTINE>         ;* Get the application archival routine
+        CALL @ARC.RECORD.ROUTINE(CONTRACT.ID)     ;* Call the routine with contract id
+        CONTROL.LIST<1,1> = SAVE.CONTROL.LIST     ;* Restore the Control list as before
+    END
+
+    RETURN
+
+*-------------------------------------------------------------------------
+
+*** <region name= CHECK.HIST.RECORD>
+CHECK.HIST.RECORD:
+*** <desc>Set the Skip variable for history id with curr no more than one / or when live file still exists </desc>
+
+    HIST.CURR.NO = FIELD(HIST.ID,';',2) ;* History record Curr no
+
+    IF HIST.CURR.NO EQ 1 THEN ;* if the history id is with curr no as 1
+        CALL F.READ(FN.MAIN.LIVE.FILE,LIVE.ID,R.LIVE.FILE,F.MAIN.LIVE.FILE,ERR.L)         ;* check if live exists
+        IF R.LIVE.FILE THEN   ;* Record exist
+            SKIP.RECORD = 1   ;* Skip Record
+        END
+    END ELSE
+        SKIP.RECORD = 1       ;* Not with curr no "1"
+    END
+
+    RETURN
+
+*** </region>
+*-------------------------------------------------------------------------
+
+*** <region name= FIELD.TO.CHECK.PROCESSING>
+FIELD.TO.CHECK.PROCESSING:
+*** <desc> Get the contract date from field given in archive record </desc>
+
+    FIELD.TO.CHECK = R.ARCHIVE<ARC.FIELD.TO.CHECK>          ;* Get the fieldname from  archive record
+
+    IF FIELD.TO.CHECK THEN    ;* Field to check exist
+
+        LOCATE FIELD.TO.CHECK IN SS.REC<SSL.SYS.FIELD.NAME, 1> SETTING SS.POSITION THEN   ;* Get the field position
+            FIELD.CHECK.NO= SS.REC<SSL.SYS.FIELD.NO, SS.POSITION>     ;* Field no of field name
+        END
+        IF R.FILE<FIELD.CHECK.NO> THEN  ;* If Date exists
+            CONTRACT.DATE = R.FILE<FIELD.CHECK.NO>          ;* Set contract date
+        END ELSE
+            CONTRACT.DATE = R.FILE<DATE.TIME.FIELD.NO>[1,6] ;* Get the contract date from DATE.TIME
+            CALL EB.CHECK.DATE(CONTRACT.DATE)     ;* Check if it is a valid date
+        END
+    END ELSE
+        CONTRACT.DATE = R.FILE<DATE.TIME.FIELD.NO>[1,6]     ;* Get the contract date from DATE.TIME
+        CALL EB.CHECK.DATE(CONTRACT.DATE)         ;* Check if it is a valid date
+    END
+
+    RETURN
+*** </region>
+*--------------------------------------------------------------------------
+
+*** <region name= FILTER.RECORDS>
+FILTER.RECORDS:
+*** <desc> Run the filter routine and get the contract date and Skip information </desc>
+
+
+    CONTRACT.DATE = ''        ;* Actual contract date to be checked with purge date
+    SKIP = ''       ;* Skip the record when it is set
+    FILTER.RTN = R.ARCHIVE<ARC.FILTER.RTN>        ;* Get the filter routine
+
+    IF NOT(FILTER.RTN) THEN   ;* No filter routine
+        RETURN      ;*  exit and check FIELD.TO.CHECK
+    END
+
+    CALL @FILTER.RTN(CONTRACT.ID,R.FILE,CONTRACT.DATE,SKIP,'','')     ;* Run filter routine
+    SKIP.RECORD = SKIP        ;* Store Skip information
+
+    RETURN
+*** </region>
+*------------------------------------------------------------------------------
+*** <region name= ARCHIVE.FILES>
+ARCHIVE.FILES:
+*** <desc>Actual archive process,move the file to "$ARC" file and delete it from the History record </desc>
+*
+
+    FOR TT = 1 TO TOT.ITEMS   ;* No of Items to be archived
+
+        IF CURRENT.FILE.SUFFIX EQ "HIS" THEN      ;* Suffix of Main file
+            FILE.ID = LIVE.ID:';':TT    ;* form the History Id
+        END ELSE
+            FILE.ID = LIVE.ID ;* form Live Id
+        END
+
+        ERR.F = ''  ;* Error message returned from read
+
+        CALL F.READ(FN.MAIN.FILE,FILE.ID,R.ITEM,F.MAIN.FILE,ERR.F)    ;* Read the File content
+
+        IF R.ITEM THEN        ;* If record exists
+            IF ARCHIVE.DATA EQ "Y" THEN ;* Check if data need to moved to "$arc" file
+                CALL F.WRITE(FN.MAIN.ARCHIVE,FILE.ID,R.ITEM)          ;* Write the content in ARchive file
+            END
+            CALL F.DELETE(FN.MAIN.FILE,FILE.ID)   ;* Delete the History/live file
+            IF ADD.IN.REC.DEL THEN      ;* Add in Record in Records deleted count
+                RECORDS.DELETED += 1    ;* Increment Records deleted
+            END
+        END
+
+    NEXT TT
+
+
+    RETURN
+*** </region>
+
+*------------------------------------------------------------------------------
+*** <region name= ARCHIVE.RELATED.FILES>
+ARCHIVE.RELATED.FILES:
+*** <desc>Call the related files routine and archive related files</desc>
+
+    GOSUB GET.RELATED.FILES   ;* Get the related files from the hook routine
+
+    NO.OF.RELATED.FILES = DCOUNT(RELATED.FILES,FM)          ;* No of Related files
+
+    FOR REL.CNT = 1 TO NO.OF.RELATED.FILES
+
+        RELATED.FILE.NAME = RELATED.FILES<REL.CNT,1>        ;*  Related File name
+        RELATED.FILE.NAME.ID.SET = RELATED.FILES<REL.CNT,2> ;* Related File name Key list
+        RELATED.FILE.ARCHIVE = RELATED.FILES<REL.CNT,3>     ;* Related Files archive information
+        REL.ADD.IN.REC.DEL   = RELATED.FILES<REL.CNT,4>     ;* Related File records can be added in RECORDS.DELETED
+
+        RELATED.FILE.SUFFIX = FIELD(RELATED.FILE.NAME,"$",2)          ;* Related File Suffix
+
+        F.REL.FILE = ''       ;* file path of Related file
+        FN.REL.FILE = RELATED.FILE.NAME ;* Related File name
+        CALL OPF(FN.REL.FILE,F.REL.FILE)          ;* Open Related File name
+
+        IF RELATED.FILE.ARCHIVE EQ "Y" THEN       ;* Related File should be archive
+            F.REL.ARCHIVE = ''          ;* file path of Arc file
+            FN.REL.ARCHIVE = FIELD(RELATED.FILE.NAME,'$',1):"$ARC"    ;* filename of Arc file
+            CALL OPF(FN.REL.ARCHIVE,F.REL.ARCHIVE)          ;* Open arc file
+        END
+
+        NO.OF.REL.IDS = DCOUNT(RELATED.FILE.NAME.ID.SET,SM) ;* Count of Related file Ids
+
+        FOR REL.ID = 1 TO NO.OF.REL.IDS ;* for each Key
+
+            RELATED.FILE.NAME.ID = RELATED.FILE.NAME.ID.SET<1,1,REL.ID>         ;* Get the related file name key
+            LIVE.ID = FIELD(RELATED.FILE.NAME.ID,';',1)     ;* get the live id
+            REL.HIST.LATEST = LIVE.ID   ;* Used to get the latest history id
+            R.RELATED.FILE = ''         ;* contents of Latest History record
+            ERR.T = ''        ;* Error when not able to read History
+
+            IF RELATED.FILE.SUFFIX EQ "HIS" THEN  ;* it is a History file
+                CALL EB.READ.HISTORY.REC(F.REL.FILE,REL.HIST.LATEST,R.RELATED.FILE,ERR.T) ;* Read Latest History record
+                TOT.ITEMS = FIELD(REL.HIST.LATEST,';',2)    ;* Get the Total items to be processed
+            END ELSE
+                TOT.ITEMS = 1 ;* for live file
+            END
+
+            FN.MAIN.FILE = FN.REL.FILE  ;* Set with related file name
+            F.MAIN.FILE  = F.REL.FILE   ;* Set with related file name path
+
+            FN.MAIN.ARCHIVE = FN.REL.ARCHIVE      ;* Set with related arc file name
+            F.MAIN.ARCHIVE = F.REL.ARCHIVE        ;* Set with related arc file name path
+
+            CURRENT.FILE.SUFFIX = RELATED.FILE.SUFFIX       ;* Set with Related file suffix
+            ADD.IN.REC.DEL = REL.ADD.IN.REC.DEL   ;* Add in Records deleted
+            ARCHIVE.DATA = RELATED.FILE.ARCHIVE   ;* Archive information of Related files
+
+            GOSUB ARCHIVE.FILES         ;* Archive related files
+        NEXT REL.ID
+
+    NEXT REL.CNT
+
+    RETURN
+
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= INITIALISATION>
+INITIALISATION:
+*** <desc> Initialise all required variables for Generic archival process </desc>
+
+    SS.MAIN.FILE = R.ARCHIVE<ARC.MAIN.FILE,1>     ;*get the Standard selection Key from main file
+
+    SS.MAIN.FILE = FIELD(SS.MAIN.FILE,"$",1)      ;* Extract the file name without suffix
+    SS.REC = ''     ;* Standart selection record of Main file
+    CALL GET.STANDARD.SELECTION.DETS(SS.MAIN.FILE,SS.REC)   ;* Get Standard selection details
+    CONTROL.LIST.INFO = ''
+    CONTROL.LIST.INFO = FIELD(CONTROL.LIST<1,1>,"**",3)     ;* Main file to be archived
+
+    IF CONTROL.LIST.INFO = "UPDATE.ARCHIVE" THEN  ;* Check if we need to update Archive or archive main file
+        RETURN      ;* Go to update process
+    END ELSE
+        CURRENT.FILE = CONTROL.LIST.INFO          ;* Load Current file name from the control list
+    END
+
+    CURRENT.FILE.SUFFIX = FIELD(CURRENT.FILE,"$",2)         ;* File suffix of the MAin file
+
+    IF CURRENT.FILE.SUFFIX EQ "HIS" THEN          ;* Main file is a History file
+
+        FN.MAIN.FILE = "F.":CURRENT.FILE          ;* File name of Main file
+        F.MAIN.FILE = ''      ;* file path of Main file
+        CALL OPF(FN.MAIN.FILE,F.MAIN.FILE)        ;* Open main file
+
+        FN.MAIN.LIVE.FILE = "F.":CURRENT.FILE["$",1,1]      ;* Live file name
+        F.MAIN.LIVE.FILE = '' ;* Live file path
+        CALL OPF(FN.MAIN.LIVE.FILE,F.MAIN.LIVE.FILE)        ;* Open live file
+
+    END ELSE
+        FN.MAIN.FILE = "F.":CURRENT.FILE          ;* Main file is a Live file
+        F.MAIN.FILE = ''
+        CALL OPF(FN.MAIN.FILE,F.MAIN.FILE)        ;* Open the Main file
+    END
+
+    ARCHIVE.DATA = R.ARCHIVE<ARC.ARCHIVE.DATA>    ;* Determines whether record to be deleted and stored in archive file
+
+    IF ARCHIVE.DATA = "Y" THEN
+        FN.MAIN.ARCHIVE = FN.MAIN.FILE["$",1,1]:"$ARC"      ;* Open Archive File
+        F.MAIN.ARCHIVE = ''
+        CALL OPF(FN.MAIN.ARCHIVE,F.MAIN.ARCHIVE)
+    END
+
+    SKIP.RECORD = ''          ;* Flag variable,set when contract need to be skipped
+    DO.ARCHIVE = 0  ;* Flag variable,set when record can be purged
+
+    DATE.TIME.FIELD.NO = DATETIME<1,ARC.POS>      ;* Date time field no
+
+    TOT.ITEMS = ''  ;*   No of Items to be processed in a Key
+    PURGE.DATE = R.ARCHIVE<ARC.PURGE.DATE>        ;* Get the purge date from archive record
+
+    RELATED.FILE.NAME = ''    ;* Variable to hold related file name
+
+    RELATED.FILE.NAME.ID = '' ;* Variable to hold related file name id
+    RELATED.FILE.NAME.ID.SET = ''       ;* Variable to hold list of related file keys
+
+    RELATED.FILE.ARCHIVE = '' ;* Variable to hold related file archive information
+
+    RELATED.FILE.SUFFIX  = '' ;* Variable to hold related file suffix
+    REL.ADD.IN.REC.DEL = ''   ;* flag ,to determine whether related files records need to be added in RECORD.DELETED
+
+    IF LAST.ARCHIVE.ID NE ARCHIVE.ID THEN         ;* When the next archive Id comes for processing
+        RECORDS.PROCESSED = 0 ;* Reset the RECORDS.PROCESSED common
+        RECORDS.DELETED = 0   ;* Reset the RECORDS.DELETED common
+        LAST.ARCHIVE.ID = ARCHIVE.ID    ;* Set the previous archive id with current archive id
+    END
+
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= GET.CONTRACT.RECORD>
+GET.CONTRACT.RECORD:
+*** <desc> get the content of the contract selected </desc>
+
+    BEGIN CASE
+
+        CASE CURRENT.FILE.SUFFIX = "HIS"    ;* Current one is History file
+            LIVE.ID = FIELD(CONTRACT.ID,';',1)        ;* Get the live Id
+            HIST.LATEST = LIVE.ID ;* Used to get the latest history record
+            HIST.ID = CONTRACT.ID ;* Orginal contract Id
+            GOSUB CHECK.HIST.RECORD         ;* Check if this record can be skipped
+            IF NOT(SKIP.RECORD) THEN        ;* Record can be archived
+                CALL EB.READ.HISTORY.REC(F.MAIN.FILE,HIST.LATEST,R.FILE,ERR.T)      ;* Get the latest Id and Record
+                IF ERR.T # '' THEN          ;* Not able to Read the record
+                    TEXT = ERR.T  ;* Set the Text
+                    GOTO FATAL.ERROR        ;* Exit with Fatal error
+                END
+                TOT.ITEMS = FIELD(HIST.LATEST,';',2)  ;* Get the no of Items to be processed
+            END
+        CASE OTHERWISE  ;* Current one is  Live file
+            LIVE.ID = CONTRACT.ID ;* Set it as Live id
+            CALL F.READ(FN.MAIN.FILE,LIVE.ID,R.FILE,F.MAIN.FILE,ERR.T)    ;* Read the record of live file
+            IF ERR.T THEN         ;* Not able to Read the record
+                TEXT = "ERR.T"    ;* Set the Text
+                GOTO FATAL.ERROR  ;* Exit with Fatal error
+            END
+            TOT.ITEMS = 1         ;* No of Items processed is one
+    END CASE
+
+    RETURN
+*** </region>
+
+*----------------------------------------------------------------------------
+*** <region name= FATAL.ERROR>
+FATAL.ERROR:
+*** <desc>Fatal error in service </desc>
+*
+    CALL FATAL.ERROR("ARC.GENERIC")
+
+    RETURN
+*** </region>
+
+*-------------------------------------------------------------------------
+
+*** <region name= GET.GENERIC.INFO>
+GET.GENERIC.INFO:
+*** <desc> Get the Generic method information from Archive record </desc>
+
+    ARCHIVE.ID = FIELD(CONTROL.LIST<1,1>,'*',1)   ;* Get the archive id from the control list
+    LOCATE ARCHIVE.ID IN ARC.ID.NEW<1,1> SETTING ARC.POS ELSE         ;* get the archive id position
+        ARC.POS = ''          ;* Not in Archive id list
+    END
+    IF ARC.POS THEN ;* Found the archive id in Archive Ids list
+        R.ARCHIVE = ARCHIVE.DETAILS(ARC.POS)      ;* get the archive record
+        GENERIC.PROCESS =R.ARCHIVE<ARC.GENERIC.METHOD>      ;* get Generic info
+    END
+
+    RETURN
+*** </region>
+
+
+*-----------------------------------------------------------------------------
+
+*** <region name= MODIFY.CONTROL.LIST>
+MODIFY.CONTROL.LIST:
+*** <desc> Modify the control list as per application specific for non generic method</desc>
+
+    SAVE.CONTROL.LIST = CONTROL.LIST<1,1>         ;* Save Control list
+
+    MOD.CONTROL.LIST = FIELD(SAVE.CONTROL.LIST,'**',3)      ;* Get the control list formed from non generic method
+    CONTROL.LIST<1,1> = MOD.CONTROL.LIST          ;* Set Control list with modified information
+
+    RETURN
+*** </region>
+
+
+*-----------------------------------------------------------------------------
+
+*** <region name= GET.RELATED.FILES>
+GET.RELATED.FILES:
+*** <desc>Call Related Files routine and Get the Related files to be archived with main file</desc>
+
+    RELATED.FILES.ROUTINE = R.ARCHIVE<ARC.RELATED.FILES.RTN>          ;* get the Related files routine
+    RELATED.FILES = ''        ;* Variable to store Related file information
+
+    IF NOT(RELATED.FILES.ROUTINE) THEN  ;* No related files
+        RETURN      ;* Return when no related files routine
+    END
+
+    CALL @RELATED.FILES.ROUTINE(CONTRACT.ID,R.FILE,RELATED.FILES,'','')         ;* Run Related Files routine
+
+    RETURN
+*** </region>
+
+
+*-----------------------------------------------------------------------------
+
+*** <region name= UPDATE.LOG.INFORMATION>
+UPDATE.LOG.INFORMATION:
+*** <desc>Selects all ARC.RECORDS.SEL created for a archival and update RECORDS.PROCESSED,RECORDS.DELETED and END.TIME in
+*** archive record </desc>
+*
+    REC.PROCESSED = 0         ;* Total records processed
+    REC.DELETED = 0 ;* Total records deleted
+
+    THE.LIST = dasArcRecordSelIdLike    ;* for all IDs
+    THE.ARGS = dasWildcard : ID.COMPANY ;* Select the ID COMPANY wise
+    TABLE.SUFFIX = ""
+    CALL DAS("ARC.RECORDS.SEL",THE.LIST,THE.ARGS,TABLE.SUFFIX)        ;* select all IDs from ARC.RECORDS.SEL
+    ID.LIST = THE.LIST        ;* selected IDs
+
+    LOOP
+        REMOVE ID.VAR FROM ID.LIST SETTING POS    ;* for each id
+    WHILE ID.VAR:POS
+        IF FIELD(ID.VAR,'-',1) EQ ARCHIVE.ID THEN ;* check the work file ID is match with archive ID
+            R.ARC.RECORDS.SEL = ''
+            Y.ERR = ''
+            CALL F.READ(FN.ARC.RECORDS.SEL,ID.VAR,R.ARC.RECORDS.SEL,F.ARC.RECORDS.SEL,Y.ERR)        ;* read the work file
+            *
+            * Get processed and deleted records from concat file
+            *
+            REC.PROCESSED += R.ARC.RECORDS.SEL<1> ;* get the processed record
+            REC.DELETED += R.ARC.RECORDS.SEL<2>   ;* get the deleted record
+        END
+    REPEAT
+*
+* Update the archive file with the date and time started and the user id
+*
+    GOSUB UPDATE.ARCHIVE      ;* Update the archive record
+*
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+*** <region name= UPDATE.ARCHIVE>
+UPDATE.ARCHIVE:
+*** <desc> </desc>
+*
+* Archival process end time
+*
+    ARC.ERR = ''
+    R.ARCHIVE.REC = ''
+
+    CALL F.READU(FN.ARCHIVE,ARCHIVE.ID,R.ARCHIVE.REC,F.ARCHIVE,ARC.ERR,"")      ;* Read the Archive record
+    IF NOT(ARC.ERR) THEN
+*
+        YDATE = DATE()        ;* get the date time
+        SYS.DATE = ""         ;* Varible to store System date
+        CALL DIETER.DATE(SYS.DATE, YDATE, "")     ;* System date conversion
+        NOW = OCONV(TIME(),'MT')        ;* Convert the time to system date time format
+        CONVERT ':' TO '' IN NOW        ;* Conver the ":" to spaces
+*
+*  Curr number evaluation
+*
+        CURR.NO = R.ARCHIVE.REC<ARC.CURR.NO>      ;* Get the current curr no
+        IF CURR.NO THEN
+            CURR.NO +=1       ;* Increment by one
+        END ELSE
+            CURR.NO = 1
+        END
+*
+        LOCATE ID.COMPANY IN R.ARCHIVE.REC<ARC.COMPANY.RUN.IN, 1> SETTING FILE.POS THEN   ;* find the position to update the log info
+            R.ARCHIVE.REC<ARC.RECS.PROCESSED,FILE.POS> = REC.PROCESSED    ;* Total record processed
+            R.ARCHIVE.REC<ARC.RECS.DELETED,FILE.POS> = REC.DELETED        ;* Total record deleted
+            R.ARCHIVE.REC<ARC.TIME.ENDED,FILE.POS> = SYS.DATE[3,6]:NOW    ;* end time of current archive id
+            R.ARCHIVE.REC<ARC.CURR.NO> = CURR.NO      ;* new curr no
+        END
+*
+        CALL F.WRITE(FN.ARCHIVE,ARCHIVE.ID,R.ARCHIVE.REC)   ;* write it the log details
+    END ELSE
+        CALL F.RELEASE(FN.ARCHIVE,ARCHIVE.ID,F.ARCHIVE)     ;* Release it if the record not found
+    END
+*
+    RETURN
+*
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= UPDATE.CONCAT.FILE>
+UPDATE.CONCAT.FILE:
+*** <desc>Update ARC.RECORD.SEL</desc>
+*
+    R.ARC.RECORDS.SEL = ''    ;* Workfile that storees Records Processed/Records archived and end time
+
+    ARC.RECORDS.SEL.ID = ARCHIVE.ID:"-":SESSION.NO:"-":ID.COMPANY     ;* form the work file id
+    R.ARC.RECORDS.SEL<1> = RECORDS.PROCESSED      ;* Records selected for archival
+    R.ARC.RECORDS.SEL<2> = RECORDS.DELETED        ;* Records archived
+
+    WRITE R.ARC.RECORDS.SEL TO F.ARC.RECORDS.SEL,ARC.RECORDS.SEL.ID   ;* Write in to the workfile
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= GENERIC.ARCHIVE.PROCESS>
+GENERIC.ARCHIVE.PROCESS:
+*** <desc>Generic Archive process***</desc>
+
+
+    RECORDS.PROCESSED += 1    ;* Records selected for Archival process
+    GOSUB GET.CONTRACT.RECORD ;*  Read the content of contract
+
+    IF SKIP.RECORD THEN       ;* If Live exists or History id with curr no > 1
+        GOSUB UPDATE.CONCAT.FILE        ;* Update RECORDS.PROCESSED information in workfile
+        RETURN      ;* Dont archive
+    END
+
+    GOSUB FILTER.RECORDS      ;* Call filter routine to get the contract date
+    IF SKIP.RECORD = 1 THEN   ;* Dont archive when Skip is requested by filter routine
+        GOSUB UPDATE.CONCAT.FILE        ;* Update RECORDS.PROCESSED information in workfile
+        RETURN      ;* Exit
+    END
+
+    IF CONTRACT.DATE EQ '' THEN         ;* No contract date from filter routine
+        GOSUB FIELD.TO.CHECK.PROCESSING ;* Check if Field to check is given
+    END
+
+
+    CONTRACT.DATE.LENGTH = LEN(CONTRACT.DATE)     ;* Get the Contract date length
+
+    IF CONTRACT.DATE AND (CONTRACT.DATE < PURGE.DATE[1,CONTRACT.DATE.LENGTH]) THEN        ;* Check if it can be purged
+        DO.ARCHIVE = 1        ;* Set the flag
+    END ELSE
+        DO.ARCHIVE = 0        ;* Dont archive
+        GOSUB UPDATE.CONCAT.FILE        ;* Update RECORDS.PROCESSED information in workfile
+        RETURN
+    END
+
+    IF DO.ARCHIVE THEN        ;* When record can be purged
+        ARCHIVE.DATA = R.ARCHIVE<ARC.ARCHIVE.DATA>          ;* Archive the Files
+        IF SKIP.RECORD NE 2 THEN        ;* Check whether we need to archive main file
+            ADD.IN.REC.DEL = 1          ;* Increment Record Deleted when record is deleted
+            GOSUB ARCHIVE.FILES         ;* Archive main files
+        END
+        GOSUB ARCHIVE.RELATED.FILES
+    END
+
+    GOSUB UPDATE.CONCAT.FILE  ;* Update the workfile ARC.RECORDS.SEL
+
+    RETURN
+*** </region>
+
+    END

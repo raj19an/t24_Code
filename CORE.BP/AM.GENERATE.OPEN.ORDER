@@ -1,0 +1,926 @@
+*-----------------------------------------------------------------------------
+* <Rating>565</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE AM.GENERATE.OPEN.ORDER(SCENARIO.LIST, MODE, TAB.SOO, RETURN.ARRAY)
+*========================================================================
+* This program generate SEC.OPEN.ORDER (SOO) record from a list of
+* proposed orders found in AM.SCENARIO records. System must build one SOO
+* by security, transaction and depository with all portfolios in
+* multivalued capabilities.
+*
+* Call AM.GET.DEPO to get a list of depositories to be used to Buy/Sell.
+* After generating the order, move all scenarios for which orders have
+* been generated to AM.SCENARIO.SAVED and delete then from AM.SCENARIO
+* Also update the order number in AM.SCENARIO.SAVED
+* in  : SCENARIO.LIST
+* in  : MODE GENERATE_PREVIEW PREVIEW do not save any data
+* out : TAB.SOO table of SEC.OPEN.ORDER record shift to a lower level
+* OUT : RETURN.ARRAY other information required for output
+*     : 1) The ID of the historically stored scenario record.
+*
+*     Author : CMS - GLOBUS_EN_10000186 - BULK ORDER
+*     Date   : 14/09/2001
+*========================================================================
+
+*** <region name= Modifications>
+***
+* Details of all modifications:
+*
+* 11/12/2001 - GLOBUS_EN_10000316
+*              Settings of all TIME fields changed to include seconds.
+*
+* 14/01/2002 - GLOBUS_BG_100000340
+*              For writing back SEC.OPEN.ORDER key to LOCKING file
+*              Avoiding GOTO statements and replacing with LOOP-REPEAT
+*
+* 28/02/2002 - GLOBUS_EN_10000479 - Main change for G12.2.00
+*              Populate field SC.OPERATOR in AM.SCENARIO.
+*              Populate fields LIM.EXP.DATE & NARRATIVE in SEC.OPEN.ORDER.
+*              Correct bug fatal error if no SOO is created.
+*
+* 24/06/2002 - GLOBUS_BG_100001446 - Append SOO.AGGREGATE option.
+*              Replace WHILE by IF for position who have change depository.
+*              Check violation before generating order.
+*
+* 08/07/2002 - GLOBUS_EN_10000809 - Append PREVIEW mode.
+*
+* 26/09/02 - GLOBUS_EN_10001220
+*             Conversion Of all Error Messages to Error Codes
+*
+* 18/12/02 - GLOBUS_EN_10001548
+*            Change TIMESTAMP to V$TIMESTAMP as it is now a keyword
+*
+* 21/04/03 - GLOBUS_CI_10007859
+*            Message generate when Modelling trying to generate more
+*            than 200 SOO
+*
+* 15/09/03 - EN_10002011
+*            Remove hardcoding of ORDER.TYPE.
+*
+* 20/09/04 - CI_10023295
+*          - Change where "RECORD NOT FOUND" is used for checking.
+*
+* 22/10/04 - BG_100007519
+*          - Error In Looping
+*
+* 29/07/05 - EN_10002615
+*            Remove/Replace AM.LOCKING and replace with specific record
+*            locks for files being updated.*
+*
+* 22/09/05 - CI10034911
+*            Stock exchange not updated in the generated order.
+*
+* 12/04/06 - EN_10002900
+*            SC Parameter records to be read using EB.READ.PARAMETER
+*
+* 21/05/07 - EN_10003328
+*            SAR-2006-10-28-0001
+*            Rebalancing Service
+*
+* 17/09/07 - BG_100015190
+*            Uninitialised variable error
+*
+* 03/10/07 - EN_10003482
+*            Modified to allow a batch routine to use this subroutine.
+*            If MODE is 'BATCH', the variable SCENARIO.LIST, formatted as
+*            an AM.SCENARIO record will be used instead of a list.
+*            MODE is reset to GENERATE in routine
+*
+* 07/11/07 - BG_100015739
+*            Use AM.LIQ.SWEEP.REQUEST ID in high volume thread ID
+*
+* 31/01/08 - CI_10053520
+*            Write originating request ID in SEC.OPEN.ORDER record
+*
+* 20/11/08 - CI_10058948 - aleggett@temenos.com
+*            Populate TRADE.CCY, ORDER.TYPE and LIMIT.EXP.DATE
+*            on SC.SOO.CUST.DETAIL (Ref: HD0827773)
+*
+* 24/11/08 - BG_100020984 - aleggett@temenos.com
+*            Uninitialised variable in AM.GENERATE.OPEN.ORDER when running
+*            as part of AM.SC.MOVMEMENT job.  (Ref: TTS0804591)
+*
+* 04/12/08 - CI_10059275
+*            AM.SCE.PREVIEW.SOO enquiry is not working
+*
+* 23/02/09 - CI_10060866
+*            Populate CUST.ACC.NO and SETTLEMENT.CCY on SC.SOO.CUST.DETAIL
+*
+* 22/02/2010 - RTC WI 23833
+*              Forex and SOO gets created in lead company when SAM belongs to book company
+*
+* 25/02/2010 - DEFECT-159556, TASK 161182
+*			   The field EXT.CUSTODIAN is added to orders that are created and transactions
+*			   code is defaulted from SC.PARAMETER.
+*
+*  26/07/2011 - DEFECT 50193
+*               Low Volume Order Bulking
+*
+*
+*** </region>
+
+*========================================================================
+
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.DATES
+    $INSERT I_F.USER
+    $INSERT I_SCREEN.VARIABLES
+    $INSERT I_F.SEC.OPEN.ORDER
+    $INSERT I_F.AM.COMPARE
+    $INSERT I_F.AM.SCENARIO
+    $INSERT I_F.SECURITY.MASTER
+    $INSERT I_F.SC.STD.SEC.TRADE
+    $INSERT I_F.AM.PARAMETER
+    $INSERT I_F.COMPANY
+    $INSERT I_F.CUSTOMER.SECURITY
+    $INSERT I_F.SECURITY.POSITION
+    $INSERT I_F.AM.SCENARIO.SAVED
+    $INSERT I_F.AM.SC.BROKER.MOVEMENT
+    $INSERT I_F.SC.SOO.CUST.DETAIL
+    $INSERT I_F.SC.PARAMETER
+
+    RETURN.ARRAY = ""
+
+    EQU TRUE TO @TRUE, FALSE TO @FALSE
+
+    EQU MAX.SCENARIO TO 999
+    EQU MAX.SOO TO 200
+
+*========================================================================
+*              Check parameters and default values section              *
+*========================================================================
+
+    TAB.SOO = ''
+    IF SCENARIO.LIST = '' THEN
+        RETURN
+    END
+
+* CALL OCOMO("SCENARIO.LIST=":SQUOTE(SCENARIO.LIST))
+
+* EN_10003482 - Start
+    IF MODE EQ 'BATCH' THEN
+        BATCH.MODE = @TRUE    ;* Do not deal with AM.SCENARIO records
+        MODE = 'GENERATE'     ;* Otherwise behave the same as GENERATE
+    END ELSE
+        BATCH.MODE = @FALSE
+    END
+* EN_10003482 - End
+
+    IF MODE MATCH 'GENERATE':VM:'PREVIEW' ELSE
+        RETURN
+    END
+
+*CALL OCOMO("MODE=":SQUOTE(MODE))
+
+    GOSUB INITIALISE          ;* Open files and set up variables
+
+*========================================================================
+* Main controlling section
+*========================================================================
+*
+    IF NOT(BATCH.MODE) THEN
+        * Check the maximum capacity of the program
+        NB.SCENARIO = DCOUNT(SCENARIO.LIST,@FM)   ;* This will always be 1 in BATCH mode
+        IF NB.SCENARIO GT MAX.SCENARIO THEN
+            E = 'AM.RTN.NO.SCENARIOS.EXCEEDS.LIMIT':FM:NB.SCENARIO:VM:MAX.SCENARIO
+            GOTO FATAL.ERROR
+        END
+    END ELSE
+        NB.SCENARIO = 1       ;* In batch mode a single 'scenario' record is passed
+    END
+
+* Build one SOO by security with all portfolios
+    FOR I = 1 TO NB.SCENARIO
+        *CALL OCOMO("PROCESS SCENARIO ":I)
+        GOSUB PROCESS.SCENARIO          ;* Process the scenario and generate orders
+    NEXT I
+
+    GOSUB UPDATE.SOO          ;*
+
+* Move generated orders from AM.SCENARIO to AM.SCENARIO.SAVED
+    NO.OF.ORDERS = DCOUNT(ORDER.ARR<2>, @VM)
+    IF NO.OF.ORDERS GE 1 THEN
+        YPROCESS = TRUE
+    END ELSE
+        YPROCESS = FALSE
+    END
+
+* Only deal with AM.SCENARIO records if NOT running in batch mode
+    IF NOT(BATCH.MODE) THEN
+        GOSUB UPDATE.SCENARIOS
+    END
+
+* screen display
+    IF MODE = 'GENERATE' THEN
+        IF YPROCESS = TRUE THEN
+            YTEXT = ' CREATING OPEN ORDER(S) : '
+            CALL TXT(YTEXT)
+            ORDER.TXT = ORDER.ARR<2>
+            ORDER.TXT = CHANGE(ORDER.TXT,@VM,' ')
+            IF LEN(ORDER.TXT) > 35 THEN ORDER.TXT = NO.OF.ORDERS:' ORDERS GENERATED '
+            TEXT = YTEXT : ORDER.TXT
+        END ELSE
+            YTEXT = 'COULD NOT GENERATE OPEN ORDERS '
+            CALL TXT(YTEXT)
+            TEXT = YTEXT
+        END
+        *      CALL REM
+    END
+
+    RETURN
+
+
+*========================================================================
+*                         S u b r o u t i n e s                         *
+*========================================================================
+
+*** <region name= SOO.NEW>
+*** <desc> </desc>
+*-------
+SOO.NEW:
+*-------
+* R.AM.SCENARIO, J, DEPOSITORY must be initialise
+
+    R.SEC.OPEN.ORDER = ''
+    R.SEC.OPEN.ORDER<SC.SOO.SECURITY.NO> = R.AM.SCENARIO<AM.SCE.SCA.SECURITY,J>
+
+    GOSUB READ.SECURITY.MASTER
+
+    SECURITY.CCY = R.SM<SC.SCM.SECURITY.CURRENCY>
+    IF R.SM<SC.SCM.STOCK.EXCHANGE> NE '' THEN
+        R.SEC.OPEN.ORDER<SC.SOO.STOCK.EXCHANGE> = R.SM<SC.SCM.STOCK.EXCHANGE>
+    END
+
+    R.SEC.OPEN.ORDER<SC.SOO.TRADE.CCY> = SECURITY.CCY
+
+    GOSUB GET.DEBIT.CREDIT.CODE
+    IF R.AM.SCENARIO<AM.SCE.SC.DIRECTION,J> = "BUY" THEN
+        R.SEC.OPEN.ORDER<SC.SOO.TRANSACTION.CODE> = CR.CODE
+    END ELSE
+        R.SEC.OPEN.ORDER<SC.SOO.TRANSACTION.CODE> = DR.CODE
+    END
+    R.SEC.OPEN.ORDER<SC.SOO.TYPE.OF.TRADE> = 'SEC.TRADE'
+
+    IF DEPOSITORY EQ 'NONE' THEN
+        R.SEC.OPEN.ORDER<SC.SOO.DEPOSITORY> = ''
+    END ELSE
+        R.SEC.OPEN.ORDER<SC.SOO.DEPOSITORY> = DEPOSITORY
+    END
+
+    R.SEC.OPEN.ORDER<SC.SOO.ORDER.DATE> = R.DATES(EB.DAT.TODAY)
+
+    R.SEC.OPEN.ORDER<SC.SOO.ORDER.TYPE> = ORDER.TYPE
+
+    R.SEC.OPEN.ORDER<SC.SOO.ORDER.TIME> = OCONV(TIME(),'MTS')         ;* EN_10000316 Change TIME format to include seconds
+    R.SEC.OPEN.ORDER<SC.SOO.DEAL.NARRATIVE,1> = 'Created by Modelling - Session ':SESSION.NUMBER
+
+    IF YDAYS = '' THEN
+        R.SEC.OPEN.ORDER<SC.SOO.LIMIT.EXP.DATE> = R.DATES(EB.DAT.TODAY)
+    END ELSE
+        YNEW.DATE = R.DATES(EB.DAT.TODAY)
+        CALL CDT(REGION, YNEW.DATE, "+":YDAYS)
+        IF ETEXT THEN
+            R.SEC.OPEN.ORDER<SC.SOO.LIMIT.EXP.DATE> = R.DATES(EB.DAT.TODAY)
+        END ELSE
+            R.SEC.OPEN.ORDER<SC.SOO.LIMIT.EXP.DATE> = YNEW.DATE
+        END
+    END
+
+    IF R.AM.SCENARIO<AM.SCE.NOTES, J> THEN
+        R.SEC.OPEN.ORDER<SC.SOO.CU.NOTES, J> = R.AM.SCENARIO<AM.SCE.NOTES, J>
+    END
+
+    R.SEC.OPEN.ORDER<SC.SOO.CURR.NO> = '1'
+    R.SEC.OPEN.ORDER<SC.SOO.INPUTTER> = TNO:'_':OPERATOR
+    R.SEC.OPEN.ORDER<SC.SOO.DATE.TIME> = DATE.TIME
+    R.SEC.OPEN.ORDER<SC.SOO.CO.CODE> = ID.COMPANY
+    R.SEC.OPEN.ORDER<SC.SOO.DEPT.CODE> = R.USER<EB.USE.DEPARTMENT.CODE>
+    R.SEC.OPEN.ORDER<SC.SOO.RECORD.STATUS> ='IHLD'
+
+    RETURN
+
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= SOO.APPEND.ORDER>
+*** <desc> </desc>
+
+*----------------
+SOO.APPEND.ORDER:
+*----------------
+* assign customer fields (multivalue)
+* R.AM.SCENARIO, J, YNOMINAL must be initialise
+
+    R.SEC.OPEN.ORDER<SC.SOO.CUST.NUMBER,-1> = FIELD(R.AM.SCENARIO<AM.SCE.SAM.CODE>,'-',1)
+    R.SEC.OPEN.ORDER<SC.SOO.SECURITY.ACCNT,-1> = R.AM.SCENARIO<AM.SCE.SAM.CODE>
+    R.SEC.OPEN.ORDER<SC.SOO.NO.NOMINAL,-1> = YNOMINAL
+    R.SEC.OPEN.ORDER<SC.SOO.CUST.ACC.NO,-1> = R.AM.SCENARIO<AM.SCE.SCP.ACCOUNT,J>
+    R.SEC.OPEN.ORDER<SC.SOO.CU.EX.RATE.ACC,-1> = R.AM.SCENARIO<AM.SCE.SC.EXCH.RATE,J>
+    R.SEC.OPEN.ORDER<SC.SOO.SETTLEMENT.CCY,-1> = R.AM.SCENARIO<AM.SCE.SCP.CURRENCY,J>
+    R.SEC.OPEN.ORDER<SC.SOO.EXT.CUSTODIAN,-1> = EXT.CUSTODIAN
+    R.SEC.OPEN.ORDER<SC.SOO.SUB.ACCOUNT,-1> = EXT.CUSTODIAN
+
+* calculate aggregate data
+    R.SEC.OPEN.ORDER<SC.SOO.ORDER.NOMINAL> = R.SEC.OPEN.ORDER<SC.SOO.ORDER.NOMINAL> + YNOMINAL
+
+    RETURN
+
+
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= SOO.NEXT.KEY>
+*** <desc> </desc>
+*------------
+SOO.NEXT.KEY:
+*------------
+* Get a new SEC.OPEN.ORDER key generate by auto id system
+
+* Save common variables
+    CALL SC.GET.NEXT.APPL.ID("SEC.OPEN.ORDER",SOO.CODE)
+
+    RETURN
+
+
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= FATAL.ERROR>
+*** <desc> </desc>
+*-----------
+FATAL.ERROR:
+*-----------
+    TEXT = E
+    CALL FATAL.ERROR('AM.GENERATE.OPEN.ORDER')
+
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= INITIALISE>
+INITIALISE:
+***
+*========================================================================
+*                        I n i t.   s e c t i o n                       *
+*========================================================================
+
+
+    V$TIMESTAMP = TODAY:'.':OCONV(TIME(),'MT')
+
+*** <region name= OPEN FILES>
+*** <desc>Open the necessary files.</desc>
+
+    FN.AM.SCENARIO = 'F.AM.SCENARIO'
+    F.AM.SCENARIO = ''
+    CALL OPF(FN.AM.SCENARIO,F.AM.SCENARIO)
+
+    FN.AM.SCENARIO.SAVED = 'F.AM.SCENARIO.SAVED'
+    F.AM.SCENARIO.SAVED = ''
+    CALL OPF(FN.AM.SCENARIO.SAVED,F.AM.SCENARIO.SAVED)
+
+    FN.SEC.OPEN.ORDER = 'F.SEC.OPEN.ORDER'
+    F.SEC.OPEN.ORDER = ''
+    CALL OPF(FN.SEC.OPEN.ORDER,F.SEC.OPEN.ORDER)
+
+    FN.SEC.OPEN.ORDER$NAU = 'F.SEC.OPEN.ORDER$NAU'
+    F.SEC.OPEN.ORDER$NAU = ''
+    CALL OPF(FN.SEC.OPEN.ORDER$NAU,F.SEC.OPEN.ORDER$NAU)
+
+    FN.SEC.OPEN.ORDER$HIS = 'F.SEC.OPEN.ORDER$HIS'
+    F.SEC.OPEN.ORDER$HIS = ''
+    CALL OPF(FN.SEC.OPEN.ORDER$HIS,F.SEC.OPEN.ORDER$HIS)
+
+    FN.SC.STD.SEC.TRADE = 'F.SC.STD.SEC.TRADE'
+    F.SC.STD.SEC.TRADE = ''
+    CALL OPF(FN.SC.STD.SEC.TRADE,F.SC.STD.SEC.TRADE)
+
+    FN.SECURITY.MASTER = 'F.SECURITY.MASTER'
+    F.SECURITY.MASTER  = ''
+    CALL OPF(FN.SECURITY.MASTER,F.SECURITY.MASTER)
+
+    FN.AM.SC.BROKER.MOVEMENT = 'F.AM.SC.BROKER.MOVEMENT'
+    F.AM.SC.BROKER.MOVEMENT = ''
+    CALL OPF(FN.AM.SC.BROKER.MOVEMENT,F.AM.SC.BROKER.MOVEMENT)
+
+    FN.SC.SOO.CUST.DETAIL = 'F.SC.SOO.CUST.DETAIL$NAU'
+    F.SC.SOO.CUST.DETAIL = ''
+    CALL OPF(FN.SC.SOO.CUST.DETAIL,F.SC.SOO.CUST.DETAIL)
+
+    FN.SC.PARAMETER = 'F.SC.PARAMETER'
+    F.SC.PARAMETER = ''
+    CALL OPF(FN.SC.PARAMETER,F.SC.PARAMETER)
+
+    IF MODE EQ 'GENERATE' THEN
+        FN.AM.COMPARE = 'F.AM.COMPARE'
+        F.AM.COMPARE = ''
+        CALL OPF(FN.AM.COMPARE,F.AM.COMPARE)
+    END
+
+*** </region>
+
+    COMPANY.ID = ID.COMPANY         ;*RTC WI 23833
+
+    CALL EB.READ.PARAMETER(FN.SC.PARAMETER,'N','',R.SC.PARAMETER,'',F.SC.PARAMETER,ERR.SC.PARAM)
+    CALL EB.READ.PARAMETER(FN.SC.STD.SEC.TRADE,'N','',R.SC.STD.SEC.TRADE,'',F.SC.STD.SEC.TRADE,ETEXT)
+    IF ETEXT THEN
+        E = ETEXT
+        GOTO FATAL.ERROR
+    END
+
+    FN.AM.PARAMETER = 'F.AM.PARAMETER'          ;* RTC WI 23833
+    F.AM.PARAMETER = ''
+    CALL OPF(FN.AM.PARAMETER,F.AM.PARAMETER)
+
+
+    CALL EB.READ.PARAMETER(FN.AM.PARAMETER,'N','',R.AM.PARAMETER,COMPANY.ID,F.AM.PARAMETER,ETEXT)
+
+
+
+    YDAYS = R.AM.PARAMETER<AM.PAR.ORD.EXPIRY.DAY>
+    YSOO.AGGREGATE = R.AM.PARAMETER<AM.PAR.SOO.AGGREGATE>
+    GENERATE.METHOD = R.AM.PARAMETER<AM.PAR.RBL.OUTPUT.TYPE>
+    IF GENERATE.METHOD = "" THEN GENERATE.METHOD = "Default"
+
+    X = OCONV(DATE(),'D-')
+    TIME.STAMP = TIMEDATE()
+    DATE.TIME = X[9,2]:X[1,2]:X[4,2]:TIME.STAMP[1,2]:TIME.STAMP[4,2]
+    JUL.PROCESSDATE = R.DATES(EB.DAT.JULIAN.DATE)[3,5]
+
+    SOO.KEY = ''
+    LIST.SOO.KEY = ''
+    DIM SOO(MAX.SOO) ; MAT SOO = ''
+    DIM SCENARIO(MAX.SCENARIO) ; MAT SCENARIO = ''
+
+    highVolumeProcessingActive = ""
+    IF UPCASE(GENERATE.METHOD[1,1]) = "D" THEN
+        highVolumeProcessingActive = @FALSE
+    END ELSE
+        highVolumeProcessingActive = @TRUE
+    END
+
+    IF R.COMPANY(EB.COM.LOCAL.REGION) = '' THEN
+        REGION = R.COMPANY(EB.COM.LOCAL.COUNTRY):'00'
+    END ELSE
+        REGION = R.COMPANY(EB.COM.LOCAL.COUNTRY):R.COMPANY(EB.COM.LOCAL.REGION)
+    END
+
+    ORDER.TYPE = R.AM.PARAMETER<AM.PAR.SOO.ORDER.TYPE>
+    IF (ORDER.TYPE) THEN
+        V$ERROR = 0
+    END ELSE
+        E = 'AM.GEN.VALID.ORDER.TYPE.IN.AM.PARAMETER'
+        CALL ERR
+        V$ERROR = 1
+    END
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= GENERATE.SC.SOO.CUST.DETAIL>
+GENERATE.SC.SOO.CUST.DETAIL:
+***
+
+    GOSUB READ.SECURITY.MASTER
+
+    R.SC.SOO.CUST.DETAIL = ""
+
+    ID.SECURITY.MASTER = R.AM.SCENARIO<AM.SCE.SCA.SECURITY,J>
+
+    R.SC.SOO.CUST.DETAIL<SC.SCD.SECURITY.NO>     = ID.SECURITY.MASTER
+    R.SC.SOO.CUST.DETAIL<SC.SCD.CUST.NUMBER>     = FIELD(R.AM.SCENARIO<AM.SCE.SAM.CODE>,"-",1)
+    R.SC.SOO.CUST.DETAIL< SC.SCD.CUST.ACC.NO>    = R.AM.SCENARIO<AM.SCE.SCP.ACCOUNT,J>
+    R.SC.SOO.CUST.DETAIL< SC.SCD.SETTLEMENT.CCY> = R.AM.SCENARIO<AM.SCE.SCP.CURRENCY,J>
+
+    BROKER.TRANSACTION.CODE = ""
+
+    GOSUB GET.DEBIT.CREDIT.CODE
+    IF R.AM.SCENARIO<AM.SCE.SC.DIRECTION,J> = "BUY" THEN
+        R.SC.SOO.CUST.DETAIL<SC.SCD.TRANSACTION.CODE> = CR.CODE
+    END ELSE
+        R.SC.SOO.CUST.DETAIL<SC.SCD.TRANSACTION.CODE> = DR.CODE
+    END
+
+    BROKER.TRANSACTION.CODE = R.SC.SOO.CUST.DETAIL<SC.SCD.TRANSACTION.CODE>
+
+    R.SC.SOO.CUST.DETAIL<SC.SCD.SECURITY.ACCNT> = R.AM.SCENARIO<AM.SCE.SAM.CODE>
+    R.SC.SOO.CUST.DETAIL<SC.SCD.NO.NOMINAL> = YNOMINAL
+
+    IF DEPOSITORY EQ 'NONE' THEN
+        R.SC.SOO.CUST.DETAIL<SC.SCD.CU.DEPOSITORY> = ''
+    END ELSE
+        R.SC.SOO.CUST.DETAIL<SC.SCD.CU.DEPOSITORY> = DEPOSITORY
+    END
+
+    GOSUB BUILD.BROKER.MOVEMENT.KEY     ;* Builds the complex broker movement key.
+
+    R.SC.SOO.CUST.DETAIL<SC.SCD.SERVICE.REF> = ID.AM.SC.BROKER.MOVEMENT.PREFIX
+    R.SC.SOO.CUST.DETAIL<SC.SCD.THREAD.KEY> = ID.AM.SC.BROKER.MOVEMENT.PREFIX
+
+    R.SC.SOO.CUST.DETAIL<SC.SCD.TRADE.CCY> = R.SM<SC.SCM.PRICE.CURRENCY>
+    R.SC.SOO.CUST.DETAIL<SC.SCD.ORDER.TYPE> = ORDER.TYPE
+
+    R.SC.SOO.CUST.DETAIL<SC.SCD.EXT.CUSTODIAN> = EXT.CUSTODIAN
+    R.SC.SOO.CUST.DETAIL<SC.SCD.SUB.ACCOUNT> = EXT.CUSTODIAN
+
+    IF YDAYS = '' THEN
+        R.SC.SOO.CUST.DETAIL<SC.SCD.LIMIT.EXP.DATE> = R.DATES(EB.DAT.TODAY)
+    END ELSE
+        YNEW.DATE = R.DATES(EB.DAT.TODAY)
+        CALL CDT(REGION, YNEW.DATE, "+":YDAYS)
+        IF ETEXT THEN
+            R.SC.SOO.CUST.DETAIL<SC.SCD.LIMIT.EXP.DATE> = R.DATES(EB.DAT.TODAY)
+        END ELSE
+            R.SC.SOO.CUST.DETAIL<SC.SCD.LIMIT.EXP.DATE> = YNEW.DATE
+        END
+    END
+
+    R.SC.SOO.CUST.DETAIL<SC.SCD.CURR.NO> = '1'
+    R.SC.SOO.CUST.DETAIL<SC.SCD.INPUTTER> = 'SY_':TNO:'_':OPERATOR
+    R.SC.SOO.CUST.DETAIL<SC.SCD.DATE.TIME> = DATE.TIME
+    R.SC.SOO.CUST.DETAIL<SC.SCD.CO.CODE> = ID.COMPANY
+    R.SC.SOO.CUST.DETAIL<SC.SCD.DEPT.CODE> = R.USER<EB.USE.DEPARTMENT.CODE>
+    R.SC.SOO.CUST.DETAIL<SC.SCD.RECORD.STATUS> = "IHLD"
+
+    CALL SC.GET.NEXT.APPL.ID("SC.SOO.CUST.DETAIL",ID.SC.SOO.CUST.DETAIL)
+*CALL OCOMO("STORE=":ID.SC.SOO.CUST.DETAIL)
+    CALL F.WRITE(FN.SC.SOO.CUST.DETAIL,ID.SC.SOO.CUST.DETAIL,R.SC.SOO.CUST.DETAIL)
+    SOO.CODE = ID.SC.SOO.CUST.DETAIL
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+***<region name = GET.DEBIT.CREDIT.CODE>
+GET.DEBIT.CREDIT.CODE:
+***
+* Here we get the credit and debit transaction code based on external custodian
+    IF EXT.CUSTODIAN THEN
+        DR.CODE = R.SC.PARAMETER<SC.PARAM.EXT.DR.TXN>
+        CR.CODE = R.SC.PARAMETER<SC.PARAM.EXT.CR.TXN>
+    END ELSE
+        DR.CODE = R.SC.STD.SEC.TRADE<SC.SST.OPN.ORD.DR.CODE>
+        CR.CODE = R.SC.STD.SEC.TRADE<SC.SST.OPN.ORD.CR.CODE>
+    END
+
+    RETURN
+
+*-------------------------------------------------------------------------------
+*** <region name= READ.SECURITY.MASTER>
+READ.SECURITY.MASTER:
+***
+
+    R.SM = ''
+    SM.ERR = ''
+    SM.ID = R.AM.SCENARIO<AM.SCE.SCA.SECURITY,J>
+    CALL F.READ(FN.SECURITY.MASTER,SM.ID,R.SM,F.SECURITY.MASTER,SM.ERR)
+
+    RETURN
+
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= GENERATE.BROKER.MOVEMENT>
+GENERATE.BROKER.MOVEMENT:
+***
+* Uses R.SC.SOO.CUST.DETAIL ; ID.SC.SOO.CUST.DETAIL
+*      ID.AM.SC.BROKER.MOVEMENT
+
+    R.AM.SC.BROKER.MOVEMENT = ''
+    YERR = ''
+    CALL F.READ(FN.AM.SC.BROKER.MOVEMENT,ID.AM.SC.BROKER.MOVEMENT,R.AM.SC.BROKER.MOVEMENT,F.AM.SC.BROKER.MOVEMENT,YERR)
+
+    NET.NOMINAL = R.AM.SC.BROKER.MOVEMENT<SC.BM.NOMINAL> + 0
+    NET.NOMINAL += YNOMINAL
+
+    R.AM.SC.BROKER.MOVEMENT<SC.BM.NOMINAL> = NET.NOMINAL
+    R.AM.SC.BROKER.MOVEMENT<SC.BM.SECURITY.NO>  = ID.SECURITY.MASTER
+    R.AM.SC.BROKER.MOVEMENT<SC.BM.TRANSACTION.CODE> = BROKER.TRANSACTION.CODE
+
+    IF DEPOSITORY EQ 'NONE' THEN
+        R.AM.SC.BROKER.MOVEMENT<SC.BM.DEPOSITORY> = ''
+    END ELSE
+        R.AM.SC.BROKER.MOVEMENT<SC.BM.DEPOSITORY> = DEPOSITORY
+    END
+    R.AM.SC.BROKER.MOVEMENT<SC.BM.SERVICE.REF> = ID.AM.SC.BROKER.MOVEMENT.PREFIX
+    R.AM.SC.BROKER.MOVEMENT<SC.BM.THREAD.KEY> = ID.AM.SC.BROKER.MOVEMENT.PREFIX
+
+*CALL OCOMO("STORE=":ID.AM.SC.BROKER.MOVEMENT)
+
+    CALL F.WRITE(FN.AM.SC.BROKER.MOVEMENT,ID.AM.SC.BROKER.MOVEMENT,R.AM.SC.BROKER.MOVEMENT)
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= UPDATE.SCENARIOS>
+UPDATE.SCENARIOS:
+***
+    IF MODE = 'GENERATE' THEN
+        FOR I = 1 TO NB.SCENARIO
+
+            R.SNR = '' ; R.SNR.SVD = ''
+            SCENARIO.CODE = SCENARIO.LIST<I>
+            R.AM.SCENARIO = SCENARIO(I)
+            R.AM.SCENARIO.SAVED = SCENARIO(I)
+
+            FOR FLDS = 1 TO AM.SCE.SC.SELECTED - 1
+                R.SNR<FLDS> = R.AM.SCENARIO<FLDS>
+            NEXT FLDS
+
+            NB.SEC = DCOUNT(R.AM.SCENARIO<AM.SCE.SC.SELECTED>,VM)
+            FOR J = 1 TO NB.SEC
+                IF R.AM.SCENARIO<AM.SCE.SC.ORDER,J> EQ '' THEN
+                    POSN = DCOUNT(R.SNR<AM.SCE.SC.SELECTED>,VM) + 1
+                    FOR FLDS = AM.SCE.SC.SELECTED TO AM.SCE.SC.ORDER
+                        R.SNR<FLDS,POSN> = R.AM.SCENARIO<FLDS,J>
+                    NEXT FLDS
+                END ELSE
+                END
+            NEXT J
+
+            FOR FLDS = AM.SCE.SC.ORDER + 1 TO AM.SCE.RECORD.STATUS - 1
+                R.SNR<FLDS> = R.AM.SCENARIO<FLDS>
+            NEXT FLDS
+
+            LAST.FIELD = DCOUNT(R.AM.SCENARIO,FM)
+            FOR FLDS = AM.SCE.RECORD.STATUS TO LAST.FIELD
+                R.SNR<FLDS> = R.AM.SCENARIO<FLDS>
+                R.AM.SCENARIO.SAVED<FLDS> = ""
+            NEXT FLDS
+
+            CALL F.WRITE(FN.AM.SCENARIO,SCENARIO.CODE,R.SNR)
+            ID.AM.SCENARIO.SAVED = SCENARIO.CODE:'.':V$TIMESTAMP
+            CALL F.WRITE(FN.AM.SCENARIO.SAVED,ID.AM.SCENARIO.SAVED,R.AM.SCENARIO.SAVED)
+            RETURN.ARRAY<1> = ID.AM.SCENARIO.SAVED
+
+        NEXT I
+
+    END
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= UPDATE.SOO>
+UPDATE.SOO:
+***
+* Create SOO as much as orders proposed in LIST.SOO.KEY
+    NB.SOO = DCOUNT(LIST.SOO.KEY,@FM)
+    IF NB.SOO GT MAX.SOO THEN
+        E ='AM.RTN.NO.SEC.OPEN.ORDER.EXCEEDS.LIMIT'
+        GOTO FATAL.ERROR
+    END
+
+    ORDER.ARR = ''
+    IF highVolumeProcessingActive THEN
+
+        FOR I = 1 TO NB.SOO
+
+            IF MODE = 'GENERATE' THEN
+            END ELSE
+                SOO.CODE = I
+            END
+            ORDER.ARR<1,-1> = LIST.SOO.KEY<I>
+            ORDER.ARR<2,-1> = SOO.CODE
+        NEXT I
+
+    END ELSE
+
+        FOR I = 1 TO NB.SOO
+            R.SEC.OPEN.ORDER = SOO(I)
+            IF MODE = 'GENERATE' THEN
+                GOSUB SOO.NEXT.KEY
+                CALL F.WRITE(FN.SEC.OPEN.ORDER$NAU,SOO.CODE,R.SEC.OPEN.ORDER)
+            END ELSE
+                SOO.CODE = I
+            END
+
+            ORDER.ARR<1,-1> = LIST.SOO.KEY<I>
+            ORDER.ARR<2,-1> = SOO.CODE
+        NEXT I
+
+    END
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= PROCESS.SCENARIO>
+PROCESS.SCENARIO:
+*** <desc>Process the scenario and generate orders</desc>
+
+    IF BATCH.MODE THEN
+        R.AM.SCENARIO = SCENARIO.LIST   ;* The record is passed directly in this mode
+        SESSION.NUMBER = 1
+        * NOTE : The AM.LIQ.SWEEP.REQUEST ID is passed in the virtual scenario
+        *        record as <AM.SCE.AUDIT.DATE.TIME + 10>
+        ID.AM.SCENARIO = R.AM.SCENARIO<AM.SCE.AUDIT.DATE.TIME + 10>
+        R.AM.SCENARIO<AM.SCE.AUDIT.DATE.TIME + 10> = ''     ;* Now clear it!
+    END ELSE
+        RETRY = '' ; ER = ''
+        ID.AM.SCENARIO = SCENARIO.LIST<I>
+        CALL F.READU(FN.AM.SCENARIO,ID.AM.SCENARIO,R.AM.SCENARIO,F.AM.SCENARIO,ER,RETRY)
+
+        IF ER THEN
+            E ="AM.RTN.SCENARIO.REC.NOT.FOUND":FM:ID.AM.SCENARIO
+            GOTO FATAL.ERROR
+        END
+
+        SESSION.NUMBER = FIELD(SCENARIO.LIST<I>,".",1)
+    END
+    IF MODE EQ 'GENERATE' THEN
+        CALL F.READ(FN.AM.COMPARE,SESSION.NUMBER,R.AM.COMPARE,F.AM.COMPARE,ERR)
+        GENERATE.METHOD = R.AM.COMPARE<AM.COM.RBL.OUTPUT.TYPE>
+        IF UPCASE(GENERATE.METHOD[1,1]) = "D" THEN
+            highVolumeProcessingActive = @FALSE
+        END ELSE
+            highVolumeProcessingActive = @TRUE
+        END
+    END
+
+    NB.ORDER = DCOUNT(R.AM.SCENARIO<AM.SCE.SCA.SECURITY>, @VM)
+*CALL OCOMO("NB.ORDER=":NB.ORDER)
+
+    FOR J = 1 TO NB.ORDER
+        *CALL OCOMO("PROCESS.ORDER=":J)
+        GOSUB PROCESS.ORDERS  ;*
+    NEXT J
+
+
+    SCENARIO(I) = R.AM.SCENARIO
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= PROCESS.ORDERS>
+PROCESS.ORDERS:
+***
+
+    IF (R.AM.SCENARIO<AM.SCE.SC.SELECTED,J> = 'YES') THEN
+        SC.BLOCKED = FALSE
+        IF R.AM.SCENARIO<AM.SCE.SC.VIOLATION,J> THEN
+            CALL AM.VIO.BLOCKED(SC.BLOCKED,R.AM.SCENARIO<AM.SCE.SC.VIOLATION,J>)
+        END
+
+        *CALL OCOMO("SC.BLOCKED=":SC.BLOCKED)
+
+        IF SC.BLOCKED = FALSE THEN
+
+            *CALL OCOMO("YSOO.AGGREGATE=":YSOO.AGGREGATE)
+
+            BEGIN CASE
+
+                CASE YSOO.AGGREGATE = "EXCLUDE.DEPOSITORY"
+                    DEPO.POS = ''
+                    DEPO.POS<1,-1> = 'NONE'
+                    DEPO.POS<2,-1> = R.AM.SCENARIO<AM.SCE.SCA.NOMINAL,J>
+                    * Default      CASE YSOO.AGGREGATE = "INCLUDE.DEPOSITORY"
+                CASE OTHERWISE
+                    CALL AM.GET.DEPOSITORY(R.AM.SCENARIO<AM.SCE.SAM.CODE>,R.AM.SCENARIO<AM.SCE.SCA.SECURITY,J>,R.AM.SCENARIO<AM.SCE.SC.DIRECTION,J>,DEPO.POS)
+                    IF R.AM.SCENARIO<AM.SCE.SC.DIRECTION,J> EQ 'BUY' THEN
+                        DEPO.POS<2,1> = R.AM.SCENARIO<AM.SCE.SCA.NOMINAL,J>
+                    END ELSE
+                        DEPO.POS<1,-1> = 'NONE'
+                        DEPO.POS<2,-1> = R.AM.SCENARIO<AM.SCE.SCA.NOMINAL,J>
+                    END
+
+            END CASE
+
+            *CALL OCOMO("DEPO.POS":SQUOTE(DEPO.POS))
+
+            remainingNominal = R.AM.SCENARIO<AM.SCE.SCA.NOMINAL,J>
+            *
+            * SELL  -  Sell from each depository in which positions are held until
+            *          desired nominals is met.
+            * BUY   -  Buy from the default depository.
+            *
+            NB.DEPO = DCOUNT(DEPO.POS<1>,VM)
+            *CALL OCOMO("NB.DEPO=":NB.DEPO)
+            FOR K = 1 TO NB.DEPO
+                *CALL OCOMO("PROCESS.DEPO=":K)
+                GOSUB PROCESS.DEPO      ;*
+            NEXT K
+
+        END
+    END
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= PROCESS.DEPO>
+PROCESS.DEPO:
+***
+    IF (remainingNominal AND DEPO.POS<2,K> GT 0) THEN
+        DEPOSITORY = DEPO.POS<1,K>
+
+        IF DEPO.POS<3,K> = 'NONE' THEN
+            EXT.CUSTODIAN = ''
+        END ELSE
+            EXT.CUSTODIAN = DEPO.POS<3,K>
+        END
+
+        IF remainingNominal LE DEPO.POS<2,K> THEN
+            YNOMINAL = remainingNominal
+        END ELSE
+            YNOMINAL = DEPO.POS<2,K>
+        END
+        remainingNominal -= YNOMINAL
+
+        IF highVolumeProcessingActive THEN
+            GOSUB CREATE.SOO.HIGH.VOLUME          ;* Create SEC.TRADEs directly using the high volume processing.
+        END ELSE
+            GOSUB CREATE.SOO.LOW.VOLUME ;* Create SOO's using low volume processing.
+        END
+
+    END
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= CREATE.SOO.LOW.VOLUME>
+CREATE.SOO.LOW.VOLUME:
+*** <desc>Create SOO's using low volume processing.</desc>
+    SOO.KEY = R.AM.SCENARIO<AM.SCE.SCA.SECURITY,J>:'*':R.AM.SCENARIO<AM.SCE.SC.DIRECTION,J>:'*':DEPOSITORY:'*':EXT.CUSTODIAN
+    FIND SOO.KEY IN LIST.SOO.KEY SETTING POS THEN
+    R.SEC.OPEN.ORDER = SOO(POS)
+    END ELSE
+    LIST.SOO.KEY<-1> = SOO.KEY      ;* place the new order at the end of a list
+    POS = DCOUNT(LIST.SOO.KEY,FM)   ;* last POS
+    IF POS GT MAX.SOO THEN
+        YTEXT = 'COULD NOT GENERATE OPEN ORDERS GT ':MAX.SOO
+        CALL TXT(YTEXT)
+        TEXT = YTEXT
+        CALL REM
+        RETURN
+    END
+
+    GOSUB SOO.NEW
+    IF V$ERROR = 1 THEN RETURN      ;* EN_10002011 S/E
+    END
+    GOSUB SOO.APPEND.ORDER
+    IF MODE = 'PREVIEW' THEN
+        TAB.SOO<-1> = LOWER(R.SEC.OPEN.ORDER)
+    END ELSE
+
+        TAB.SOO<-1> = "SEC.OPEN.ORDER"
+    END
+
+    SOO(POS) = R.SEC.OPEN.ORDER
+    R.AM.SCENARIO<AM.SCE.SC.ORDER,J,-1> = SOO.KEY
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= CREATE.SOO.HIGH.VOLUME>
+CREATE.SOO.HIGH.VOLUME:
+*** <desc>Create SEC.TRADEs directly using the high volume processing.</desc>
+
+* Generate the Customer Side
+    GOSUB GENERATE.SC.SOO.CUST.DETAIL
+
+* Generate the Broker Side
+    GOSUB GENERATE.BROKER.MOVEMENT
+
+* Build Reporting Information
+    R.AM.SCENARIO<AM.SCE.SC.ORDER,J,-1> = ID.SC.SOO.CUST.DETAIL
+    TAB.SOO<-1> = ID.SC.SOO.CUST.DETAIL:VM:"HIGH_VOLUME"
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= BUILD.BROKER.MOVEMENT.KEY>
+BUILD.BROKER.MOVEMENT.KEY:
+*** <desc>Builds the complex broker movement key.</desc>
+
+    ID.AM.SC.BROKER.MOVEMENT.PREFIX = ""
+    ID.AM.SC.BROKER.MOVEMENT = ""
+
+    ID.AM.SC.BROKER.MOVEMENT.PREFIX = FIELD(ID.AM.SCENARIO,".",1):"_C_":R.SC.SOO.CUST.DETAIL<SC.SCD.SECURITY.NO>
+    ID.AM.SC.BROKER.MOVEMENT.PREFIX := "_":R.SC.SOO.CUST.DETAIL<SC.SCD.CU.DEPOSITORY>:"_"
+    ID.AM.SC.BROKER.MOVEMENT.PREFIX := BROKER.TRANSACTION.CODE
+    ID.AM.SC.BROKER.MOVEMENT = ID.AM.SC.BROKER.MOVEMENT.PREFIX:"_":TNO
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+    END
+

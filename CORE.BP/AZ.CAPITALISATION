@@ -1,0 +1,370 @@
+*-----------------------------------------------------------------------------
+* <Rating>364</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE AZ.CAPITALISATION(ACC.ID,CAP.DATE,CAP.MODE,INT.AMOUNT)
+*
+*-------------------------------------------------------------------------
+*
+* This routine raises Interest Capitalisation entries for AZ deposits/loans accounts.
+* This routine handles three Cap Modes supported by INT.CHARGE.ENTER routine.
+* When called with 'I' mode, 'INFO' file will be updated. When called with 'S' mode,
+* 'STMT' file will be updated. When called with 'C' mode, Correction entries will be raised.
+*
+*-------------------------------------------------------------------------
+*
+* Incoming Parameter:
+* ACC.ID     - AZ account Id.
+* CAP.DATE   - Capitalisation Date.
+* CAP.MODE   - Capitalisation mode for calling INT.CHARGE.ENTER
+*              'I'  -  To update INFO.ACCT.DR/INFO.ACCT.CR file.
+*              'S'  -  To update STMT.ACCT.DR/STMT.ACCT.CR file.
+*              'C'  -  To raise correction entries.
+*
+* Outgoing Parameter:
+* INT.AMOUNT - Interest amount till the Cap Date.
+*
+*-------------------------------------------------------------------------
+* Modification History *
+*-----------------------
+* 20/06/04 - EN_10002289
+*            Routine to raise Interest Capitalisation entries.
+*
+* 23/09/04 - BG_100007180 / BG_100007171
+*            Return the INT.AMOUNT 'C' mode also (Correction entries)
+*
+* 18/11/04 - CI_10024800
+*            AZ.INTEREST.KEY has been made obsolete. When BI change is made
+*            schedules and ACI,ADI records are not getting updated correctly.
+*
+* 30/11/04 - CI_10025087
+*            Initialiation of 'V' is moved to the routine AZ.SCHEDULES.UPDATE.
+*            This routine would get called during online also and if V is assigned to 20
+*            then AZ record gets corrupted. Therefore "V = 20" is removed from this routine.
+*
+* 08/12/04 - BG_100007379
+*            Partial Withdrawal - IC Changes.
+*
+* 11/01/05 - BG_100007882
+*            Return the Int.Amount during Online also
+*
+* 02/04/05 - CI_10028870
+*            If preclosure is happened immediately after the I schedule INT.AMT is returned wronlgy.
+*
+* 20/05/05 - EN_10002493
+*            Online capitalisation has to be done. if the AZ.ACCOUNT is created initially with AC>WORKING.BALANCE NE 0
+*
+* 20/07/05 - CI_10032499
+*            Set the common variable AZ$INITIALISE when raising the correction entries.
+*
+* 02/08/05 - CI_10032993
+*            CAP.MODE<2> contains 'R' to denote that the system is processing
+*            ONLINE interest repayment process. Here do not consider
+*            LAST DAY INCLUSIVE. Moreover, in case of multiple online
+*            repayments, do not recalcuate Interest again & again.
+*
+* 29/11/05 - CI_10036923
+*            Local routine defined in ACCOUNT.PARAMETER is not getting triggered. This is because during AUTH stage
+*            EB.ACCOUNTING will be called first time and the common variable STMT.ENTRIES.WITH.IDS will be assigned
+*            with entries raised during VAL stage. From here flow of routines will go into AZ.TXN.PROCESS and finally
+*            INT.CHARGE.ENTER will be called from here. INT.CHARGE.ENTER will in turn call EB.ACCOUNTING which will
+*            overwrite the common variable with IC cap entries. Therefore the original entries will be lost and
+*            STMT.ENTRIES.WITH.IDS will have IC entries. Therefore before calling INT.CHARGE.ENTER common variable
+*            is saved and restored back.
+*
+* 09/12/05 - CI_10036858
+*            Set the common variable AZ$INITIALISE when raising the cap entries for the sub account(created during part redemption).
+*
+* 29/03/06 - CI_10040144
+*            AZ Performance changes
+*
+* 27/06/06 - CI_10042241
+*            If IN schedule is given on date before to maturity date with LAST.DAY.INCLUSIVE set to 'Y',
+*            then don't capitalise interest on maturity date.
+*
+* 22/07/06 - CI_10042863
+*            If there is any maturity date and IN schedules falls before the maturity date, then do not
+*            capitalise the interest.
+*
+* 30/04/07 - CI_10048753 / CI_10048838
+*            AZ$INT.REPAY<2> will hold the cap mode.
+*
+*
+* 09/07/07 - CI_10050146
+*            Set the common variable AZ$INITIALISE when raising capitalisation for the accrual during
+*            preclosure. AZ$INITIALISE could have been reset after raising correction entries for already
+*            capitalised period in AZ.TXN.PROCESS routine during preclosure.
+*
+* 30/04/07 - CI_10048753 / CI_10049886
+*            AZ$INT.REPAY<2> will hold the cap mode.
+*-------------------------------------------------------------------------
+*
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.ACCOUNT
+    $INSERT I_F.AZ.ACCOUNT
+    $INSERT I_F.AZ.PRODUCT.PARAMETER
+    $INSERT I_F.INFO.ACCT.CR
+    $INSERT I_F.INFO.ACCT.DR
+    $INSERT I_F.STMT.ACCT.CR
+    $INSERT I_F.STMT.ACCT.DR
+    $INSERT I_AZ.ACCOUNT.COMMON         ;*BG_100007379 S/E
+    $INSERT I_ACCT.COMMON     ;* CI_10036923 - S/E
+    $INSERT I_INFO.ACCT.COMMON          ;*CI_10040144 - S/E
+*
+*-------------------------------------------------------------------------
+*
+*
+    GOSUB INITIALISE
+    GOSUB OPEN.FILES
+    GOSUB ACCOUNT.DETAILS
+    IF NOT(EXIT.STAGE) THEN
+        GOSUB PROCESS.PARA
+    END
+    RETURN
+*
+*-------------------------------------------------------------------------
+*==========
+INITIALISE:
+*==========
+
+    NEW.ACC.CHK = ACC.ID<1,2> ;*EN_10002493 S  ;*This flag will have the value 'NEW.ACC', when called from AZ.DEPOSIT.ACCOUNTING...
+    ACC.ID = ACC.ID<1,1>      ;*EN_10002493 E
+    EQU TRUE TO 1 ; EQU FALSE TO 0
+    EXIT.STAGE = FALSE
+    INT.AMOUNT = ''
+    INFO.DR.REC = ''
+    INFO.CR.REC = ''
+    APP.REC = ''
+    R.ACCOUNT = ''
+    R.AZ.ACCOUNT = ''
+    LOCAL3 = ''     ;*Set this variables, only when INT.CHARGE.ENTER is called in 'S' mode for
+    LOCAL7 = ''     ;*clearing the Accrual related fields in ACCOUNT record during Capitalisation.
+    SAVE.ACC.ID = ''
+    SAVE.CAP.DATE = ''        ;*CI_10028870 S/E
+    IF AZ$MASTER.ACCOUNT THEN ;*Assign the main az account, to get the APP details... ;*BG_100007379 S
+        SAVE.ACC.ID = ACC.ID
+        ACC.ID = AZ$MASTER.ACCOUNT
+    END   ;*BG_100007379  E
+    TEMP.STMT.ENTRIES.WITH.IDS = ''     ;* CI_10036923 - S
+    TEMP.STMT.ENTRIES.WITH.IDS = STMT.ENTRIES.WITH.IDS      ;* CI_10036923 - E
+    R.INFO.ACCT.DR = ''       ;*CI_10040144 - S
+    R.INFO.ACCT.CR = ''       ;*CI_10040144 - E
+*
+    RETURN
+*
+*-------------------------------------------------------------------------
+*==========
+OPEN.FILES:
+*==========
+*
+    FN.ACCOUNT = 'F.ACCOUNT' ; FV.ACCOUNT = ''
+    CALL OPF(FN.ACCOUNT, FV.ACCOUNT)
+*
+    FN.AZ.ACCOUNT = 'F.AZ.ACCOUNT' ; FV.AZ.ACCOUNT = ''
+    CALL OPF(FN.AZ.ACCOUNT, FV.AZ.ACCOUNT)
+*
+    FN.AZ.PRODUCT.PARAMETER = 'F.AZ.PRODUCT.PARAMETER' ; FV.AZ.PRODUCT.PARAMETER = ''
+    CALL OPF(FN.AZ.PRODUCT.PARAMETER, FV.AZ.PRODUCT.PARAMETER)
+*
+*    FN.INFO.ACCT.CR = 'F.INFO.ACCT.CR' ; FV.INFO.ACCT.CR = '' ;* CI_10040144 - S
+*    CALL OPF(FN.INFO.ACCT.CR, FV.INFO.ACCT.CR)
+**
+*    FN.INFO.ACCT.DR = 'F.INFO.ACCT.DR' ; FV.INFO.ACCT.DR = ''
+*    CALL OPF(FN.INFO.ACCT.DR, FV.INFO.ACCT.DR) ;* CI_10040144 - E
+*
+    FN.STMT.ACCT.CR = 'F.STMT.ACCT.CR' ; FV.STMT.ACCT.CR = ''
+    CALL OPF(FN.STMT.ACCT.CR, FV.STMT.ACCT.CR)
+*
+    FN.STMT.ACCT.DR = 'F.STMT.ACCT.DR' ; FV.STMT.ACCT.DR = ''
+    CALL OPF(FN.STMT.ACCT.DR, FV.STMT.ACCT.DR)
+    RETURN
+*
+*-------------------------------------------------------------------------
+*===============
+ACCOUNT.DETAILS:
+*===============
+* Get Account details
+    CALL F.READ(FN.ACCOUNT, ACC.ID, R.ACCOUNT, FV.ACCOUNT, AC.ERR)
+    IF AC.ERR THEN EXIT.STAGE = TRUE ; RETURN
+    LAST.CAP.DATE = ''        ;*CI_10028870 S/E
+* Get AZ account details
+    IF NOT(NEW.ACC.CHK) THEN  ;*EN_10002493 S/E
+        CALL F.READ(FN.AZ.ACCOUNT, ACC.ID, R.AZ.ACCOUNT, FV.AZ.ACCOUNT, AZ.ERR)
+        IF AZ.ERR THEN EXIT.STAGE = TRUE ; RETURN
+        APP.ID = R.AZ.ACCOUNT<AZ.ALL.IN.ONE.PRODUCT>
+        MATURITY.DATE = R.AZ.ACCOUNT<AZ.MATURITY.DATE>      ;* CI_10042241 -S
+        LAST.DAY.INCL = R.AZ.ACCOUNT<AZ.LAST.DAY.INCL>      ;* CI_10042241 -E
+    END ELSE        ;*EN_10002493 S
+        APP.ID = R.NEW(AZ.ALL.IN.ONE.PRODUCT)
+        MATURITY.DATE = R.NEW(AZ.MATURITY.DATE)   ;* CI_10042241 -S
+        LAST.DAY.INCL = R.NEW(AZ.LAST.DAY.INCL)   ;* CI_10042241 -E
+    END   ;*EN_10002493 E
+* Get APP details
+    CALL EB.READ.PARAMETER(FN.AZ.PRODUCT.PARAMETER,'N','',APP.REC,APP.ID,FV.AZ.PRODUCT.PARAMETER,APP.ERR)
+    IF APP.ERR THEN EXIT.STAGE = TRUE ; RETURN
+    L.D.CHK = APP.REC<AZ.APP.LOAN.DEPOSIT>
+    IF L.D.CHK = 'DEPOSIT' THEN         ;*CI_10028870 S
+        LAST.CAP.DATE = R.ACCOUNT<AC.CAP.DATE.CR.INT,1>
+        IF MATURITY.DATE THEN ;*CI_10042863 S/E   ;*In case of main AZ account there will not be any maturity date...
+            PREVIOUS.DATE = MATURITY.DATE         ;* CI_10042241 -S
+            CALL CDT('',PREVIOUS.DATE,'-01C')
+            IF PREVIOUS.DATE EQ LAST.CAP.DATE AND LAST.DAY.INCL EQ 'Y' THEN
+                EXIT.STAGE = TRUE
+                RETURN
+            END     ;* CI_10042241 -E
+        END         ;*CI_10042863 S/E
+    END ELSE
+        LAST.CAP.DATE = R.ACCOUNT<AC.CAP.DATE.DR.INT,1>
+    END   ;*CI_10028870 E
+    IF SAVE.ACC.ID THEN ACC.ID = SAVE.ACC.ID      ;*BG_100007379 S/E  ;*Restore back the sub account id...
+* CI_10032993 S
+
+    AZ$INT.REPAY = CAP.MODE<2>          ;* Contains 'R'
+    CAP.MODE = CAP.MODE<1>
+    AZ$INT.REPAY<2> = CAP.MODE          ;*CI_10048753 S/E
+* GCI_10032993 E
+    RETURN
+*
+*-------------------------------------------------------------------------
+*============
+PROCESS.PARA:
+*============
+*
+*If the capitalisation has happened yesterday, on preclosing the contract today there will not be  ;*CI_10028870 S
+* any accrued interest  so dont do any processing, return the interest amount as null.
+* CI_10032993 S
+* Interest repayment should not consider last day incl and should not post interst
+* amount again.
+    IF AZ$PRECLOSE.FLAG OR ( CAP.DATE AND (CAP.DATE = TODAY)  AND AZ$INT.REPAY<1>) THEN
+* CI_10032993 E
+        SAVE.CAP.DATE = CAP.DATE
+        CALL CDT('',CAP.DATE,'-01C')
+        IF LAST.CAP.DATE GE CAP.DATE THEN
+            INT.AMT = ''
+            CAP.DATE = SAVE.CAP.DATE
+            RETURN
+        END ELSE
+            CAP.DATE = SAVE.CAP.DATE
+        END
+    END   ;*CI_10028870 E
+
+    GOSUB BUILD.YCALC.INFO
+    BEGIN CASE
+    CASE CAP.MODE EQ 'I'
+        YCALC := 'I'
+        LOAD.INFO.ACCT = 'Y'  ;*CI_10040144 - S/E  ;*Set the flag to load the INFO.ACCT.XX record in the common variable R.INFO.ACCT.XX in ICE...
+
+    CASE CAP.MODE EQ 'S'
+        YCALC := 'S'
+        LOCAL3 = "TODAY"
+        LOCAL7 = "CAP"
+        IF ( UNASSIGNED(AZ$INITIALISE) OR NOT(AZ$INITIALISE)) AND APPLICATION NE 'AZ.ACCOUNT' AND (AZ$MASTER.ACCOUNT OR (L.D.CHK EQ 'DEPOSIT' AND AZ$PRECLOSE.FLAG)) THEN ;*CI_10036858 S
+* When capitalising the accrual during preclosure, if AZ$INITIALISE is not set, AZ$TYPE.N.SCH which has been set to raise N entries is also reset to null from AZ.TXN.PROCESS.
+            AZ$INITIALISE = 1
+        END         ;*;*CI_10036858 E
+
+    CASE CAP.MODE EQ 'C'
+        YCALC := 'C'
+
+* CI_10032499 - S // Set the AZ$INITIALISE variable here, so that AZ.TXN.PROCESS routine is not initialize the
+* common variables.
+
+* Calling the AZ.INITIALISE routine in AZ.TXN.PROCESS when application is other than AZ.ACCOUNT.
+* AZ.INITALISE routine has not called when once set the AZ$INITIALISE variable. This variable is
+* initialized before exit the AZ.TXN.PROCESS routine.
+
+* Raising the IC correction entries in AZ.BV.INT.PROCESS routine, when make a backdated PR repayment
+* thru other than AZ (Like FT / TT), which is calling in auth stage in AZ.ENTRY.PROCESS routine.
+* AZ$TYPE.N.SCH common variable has been set when having the Processed N schedule. The corresponding
+* N entries raised by AZ.BUILD.N.ENTRY routine which is called in AZ.ENTRY.PROCESS routine when set
+* the AZ$TYPE.N.SCH routine. The N entry correctly raised in first time and initialize the
+* AZ$INITIALISE variable in AZ.TXN.PROCESS routine. In second time, AZ$TYPE.N.SCH variable
+* has initialized in AZ.TXN.PROCESS routine because AZ.INTIALISE routine called in AZ.TXN.PROCESS
+* when AZ$INITIALISE is not set.
+
+        IF ( UNASSIGNED(AZ$INITIALISE) OR NOT(AZ$INITIALISE)) AND APPLICATION NE 'AZ.ACCOUNT' THEN
+            AZ$INITIALISE = 1
+        END         ;* CI_10032499 - E
+    END CASE
+
+    IF NOT(ETEXT) OR TEXT NE 'NO' THEN
+        CALL INT.CHARGE.ENTER(ACC.ID,CAP.DATE,YCALC)
+        STMT.ENTRIES.WITH.IDS = TEMP.STMT.ENTRIES.WITH.IDS  ;* CI_10036923 - S/E
+        IF ETEXT OR TEXT EQ 'NO' THEN RETURN
+
+        IF CAP.MODE = 'I' OR CAP.MODE = 'C' OR CAP.MODE = 'S' THEN    ;* BG_100007171 -  S ;* BG_100007882 - S // Populate the ACT.I.AMT during online also
+            GOSUB GET.INT.AMOUNT
+        END
+    END
+    RETURN
+*
+*-------------------------------------------------------------------------
+*================
+BUILD.YCALC.INFO:
+*================
+* Build YCALC for calling INT.CHARGE.ENTER
+
+    YCALC = 'N'     ;*Charge calculation is 'N'
+    IF L.D.CHK = "LOAN" THEN
+        YCALC := 'N'          ;*Credit 1 is 'N' for Loans
+    END ELSE
+        YCALC := 'Y'          ;*Credit 1 is 'Y' for Deposits
+    END
+    YCALC := 'N'    ;*Credit 2 will always be 'N'
+    IF L.D.CHK = "LOAN" THEN
+        YCALC := 'Y'          ;*Debit 1 is 'Y' for Loans
+    END ELSE
+        YCALC := 'N'          ;*Debit 1 is 'N' for Deposits
+    END
+    YCALC := 'N'    ;*Debit 2 will always be 'N'
+
+    RETURN
+*
+*-------------------------------------------------------------------------
+*==============
+GET.INT.AMOUNT:
+*==============
+* When INT.CHARGE.ENTER is called in INFO mode return the Interest Amount till Cap date.
+    BEGIN CASE
+    CASE CAP.MODE = 'I'
+        IF L.D.CHK = 'DEPOSIT' THEN
+*            CALL F.READ(FN.INFO.ACCT.CR,ACC.ID,INFO.CR.REC,FV.INFO.ACCT.CR,READ.ERR)  ;*CI_10040144 - S
+*           IF INFO.CR.REC THEN
+            IF R.INFO.ACCT.CR THEN
+*                INT.AMOUNT = INFO.CR.REC<IC.INFCR.GRAND.TOTAL>
+                INT.AMOUNT = R.INFO.ACCT.CR<IC.INFCR.GRAND.TOTAL>     ;*CI_10040144 - E
+            END
+        END ELSE
+*            CALL F.READ(FN.INFO.ACCT.DR,ACC.ID,INFO.DR.REC,FV.INFO.ACCT.DR,READ.ERR)  ;*CI_10040144 - S
+*            IF INFO.DR.REC THEN
+            IF R.INFO.ACCT.DR THEN
+*                INT.AMOUNT = INFO.DR.REC<IC.INFDR.GRAND.TOTAL>
+                INT.AMOUNT = R.INFO.ACCT.DR<IC.INFDR.GRAND.TOTAL>     ;*CI_10040144 - E
+            END
+        END
+        LOAD.INFO.ACCT = ''   ;*CI_10040144 - S/E  ;*Reset the flag once the process is over...
+* When INT.CHARGE.ENTER is called in 'S' mode return the Interest Amount till Cap date.
+    CASE CAP.MODE = 'S' OR CAP.MODE = 'C'         ;* BG_100007171 - S/E Get the Interest from STMT.ACCT.DR file for 'C' mode. It is same as 'S' mode
+        STMT.CR.ID = ACC.ID:"-":CAP.DATE
+        IF L.D.CHK = 'DEPOSIT' THEN
+            CALL F.READ(FN.STMT.ACCT.CR,STMT.CR.ID,STMT.CR.REC,FV.STMT.ACCT.CR,READ.ERR)
+            IF STMT.CR.REC THEN
+                INT.AMOUNT = STMT.CR.REC<IC.STMCR.GRAND.TOTAL>
+            END
+        END ELSE
+            STMT.DR.ID = ACC.ID:"-":CAP.DATE
+            CALL F.READ(FN.STMT.ACCT.DR,STMT.DR.ID,STMT.DR.REC,FV.STMT.ACCT.DR,READ.ERR)
+            IF STMT.DR.REC THEN
+                INT.AMOUNT = STMT.DR.REC<IC.STMDR.GRAND.TOTAL>
+            END
+        END
+    CASE 1
+        RETURN
+*
+    END CASE
+
+    RETURN
+*
+*-------------------------------------------------------------------------
+*
+END

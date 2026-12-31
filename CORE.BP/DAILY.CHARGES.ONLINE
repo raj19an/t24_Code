@@ -1,0 +1,413 @@
+* Version 12 18/05/01  GLOBUS Release No. G15.0.04 29/11/04
+*-----------------------------------------------------------------------------
+* <Rating>-155</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE DAILY.CHARGES.ONLINE(STMT.ID,R.STMT.ENTRY,R.ACCOUNT)
+*
+*********************************************************************
+*
+*********************************************************************
+
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.ACCOUNT
+    $INSERT I_F.ACCOUNT.DEBIT.INT
+    $INSERT I_F.COMPANY
+    $INSERT I_F.ACCR.ACCT.TRAN.CH
+    $INSERT I_F.GROUP.DEBIT.INT
+    $INSERT I_F.STMT.ENTRY
+    $INSERT I_F.TRANSACTION
+    $INSERT I_F.TRANSACTION.CHARGE
+    $INSERT I_F.ACCOUNT.PARAMETER
+    $INSERT I_F.GENERAL.CHARGE
+    $INSERT I_F.REBUILD.TRAN.CHARGES
+**********************************************************************
+
+    GOSUB CHECK.ENTRY
+
+    IF TXN.CHARGE THEN
+        GOSUB PROCESS.ENTRY
+    END
+
+    RETURN
+
+CHECK.ENTRY:
+************
+
+    TXN.CHARGE = ""
+    GEN.CHG.KEYS = "" ; TXN.CHG.KEYS = ""
+
+    CALL BUILD.GEN.CHARGE.KEYS(GEN.CHG.KEYS,TXN.CHG.KEYS)
+
+    IF GEN.CHG.KEYS NE "NONE" THEN      ;* Some daily txn charges set up
+        ACC.ID = R.STMT.ENTRY<AC.STE.ACCOUNT.NUMBER>
+        IF ACC.ID THEN
+            CALL INT.ACC(ACC.ID,INTERNAL)
+            IF NOT(INTERNAL) THEN       ;* its a customer account
+                GOSUB PROCESS.CUSTOMER.ACCOUNT
+            END
+        END
+    END
+
+    RETURN
+**********************************************************************************************
+
+PROCESS.CUSTOMER.ACCOUNT:
+*------------------------
+
+    TXN.CODE = R.STMT.ENTRY<AC.STE.TRANSACTION.CODE>
+    CALL CACHE.READ("F.TRANSACTION",TXN.CODE, R.TRANSACTION, READ.ERR)
+    CHARGE.KEY = R.TRANSACTION<AC.TRA.CHARGE.KEY>
+
+    IF CHARGE.KEY THEN        ;* transaction has charge key(s)
+
+        SYS.ID.IN = R.STMT.ENTRY<AC.STE.SYSTEM.ID>
+        ENTRY.IN = R.STMT.ENTRY
+        BLANK.PARAM = ''
+        VD.SYS = ''
+        CALL AC.VALUE.DATED.ACCTNG(SYS.ID.IN, ENTRY.IN, '', '', BLANK.PARAM, VD.SYS)
+        SYS.ENTRY.DATE = R.STMT.ENTRY<AC.STE.BOOKING.DATE>
+
+        IF VD.SYS THEN
+            SYS.ENTRY.DATE = R.STMT.ENTRY<AC.STE.VALUE.DATE>
+            IF R.STMT.ENTRY<AC.STE.BOOKING.DATE> GT SYS.ENTRY.DATE THEN         ;* For Back Valued use the BOOKING date
+                SYS.ENTRY.DATE = R.STMT.ENTRY<AC.STE.BOOKING.DATE>
+            END
+        END
+
+        IF SYS.ENTRY.DATE GT R.ACCOUNT<AC.CAP.DATE.CHARGE,1> THEN     ;* in current charge period
+            TXN.CODE = R.STMT.ENTRY<AC.STE.TRANSACTION.CODE>
+
+            GOSUB GET.GC.CONDITIONS
+
+            IF R.GENERAL.CHARGE<IC.GCH.TRANS.CODE.CHARGE>[1,1] EQ "Y" THEN      ;* daily transaction charges apply
+                TXN.CHARGE = "Y"
+            END
+        END
+    END
+    RETURN
+
+*---------------------------------------------------------------------------
+GET.GC.CONDITIONS:
+*=================
+** Get the general charge conditions for the appropriate AS.AT.DATE
+*
+    AS.AT.DATE = TODAY
+    CCY = R.ACCOUNT<AC.CURRENCY>
+    R.GENERAL.CHARGE = ""     ;* GC record
+*
+    CALL FIND.CHARGE.CONDS(ACC.ID,R.ACCOUNT,GEN.CHG.KEYS,AS.AT.DATE,GEN.CHARGE.KEY,R.GENERAL.CHARGE)
+*
+    RETURN
+
+*---------------------------------------------------------------------------
+PROCESS.ENTRY:
+**************
+
+*
+    R.ACCR.ACCT.TRAN.CH = ''
+    ER = ''
+    CALL F.READ('F.ACCR.ACCT.TRAN.CH',ACC.ID,R.ACCR.ACCT.TRAN.CH,F.ACCR.ACCT.TRAN.CH,"")
+*
+    LAST.ENTRY.DATE = ""      ;* Used in REBUILD to get conditions
+*
+    LOCATE STMT.ID IN R.ACCR.ACCT.TRAN.CH<IC.ACTC.STMT.ENTRY.ID,1> SETTING POSN ELSE
+        GOSUB PROCESS.STMT
+    END
+    RETURN
+
+*---------------------------------------------------------------------------------
+PROCESS.STMT:
+*************
+*
+    CHARGE.COUNT = 0
+    CHARGE.AMT = ''
+    TEMP.CHG.KEY = LOWER(CHARGE.KEY)
+    CHARGE.KEY.OUT = ""       ;* Expanded list of ids
+    LOOP
+        CHARGE.COUNT += 1
+        TEMP.CHARGE.KEY = TEMP.CHG.KEY<1,1,CHARGE.COUNT>
+    WHILE TEMP.CHARGE.KEY
+*
+* when more than one charge.key is present in TRANSACTION.CHARGE
+* (ex , 1.date , 1.date.1 , etc..) and , in TRANSACTION record ,
+* 1.date & 1.date.1 are attached , then do a call to CALC.CHARGE
+* only once ( ie , for 1.date.1 only)
+*
+        PROCESS.KEY = 'Y'     ;* CI_10004505 S
+        IF FIELD(TEMP.CHARGE.KEY,'.',2) = '' THEN
+            SPECIFIC.GEN.CHARGE.KEY = TEMP.CHARGE.KEY :".":GEN.CHARGE.KEY
+            LOCATE SPECIFIC.GEN.CHARGE.KEY IN CHARGE.KEY<1,1> SETTING POS THEN
+                PROCESS.KEY = 'N'
+            END
+        END
+        IF PROCESS.KEY = 'Y' THEN       ;* CI_10004505 E
+            GOSUB CALC.CHARGE
+            IF AMT THEN       ;* Store the charge details
+                CHARGE.KEY.OUT<1,1,-1> = TEMP.CHARGE.KEY
+                CHARGE.AMT<1,1,-1> = AMT
+            END
+        END         ;* CI_10004505 S/E
+    REPEAT
+*
+    IF CHARGE.AMT THEN
+        GOSUB PROCESS.CHARGE
+    END
+    RETURN
+
+*-----------------------------------------------------------------------------------------
+PROCESS.CHARGE:
+***************
+*
+    IF R.ACCR.ACCT.TRAN.CH<IC.ACTC.STMT.ENTRY.ID> THEN
+        R.ACCR.ACCT.TRAN.CH<IC.ACTC.STMT.ENTRY.ID> := VM:STMT.ID
+        R.ACCR.ACCT.TRAN.CH<IC.ACTC.SYSTEM.DATE> := VM:SYS.ENTRY.DATE
+        R.ACCR.ACCT.TRAN.CH<IC.ACTC.TRANS.CHARGE> := VM:CHARGE.KEY.OUT
+        R.ACCR.ACCT.TRAN.CH<IC.ACTC.CHARGE.AMT> := VM:CHARGE.AMT
+    END ELSE
+        R.ACCR.ACCT.TRAN.CH<IC.ACTC.STMT.ENTRY.ID> = STMT.ID
+        R.ACCR.ACCT.TRAN.CH<IC.ACTC.SYSTEM.DATE> = SYS.ENTRY.DATE
+        R.ACCR.ACCT.TRAN.CH<IC.ACTC.TRANS.CHARGE> = CHARGE.KEY.OUT
+        R.ACCR.ACCT.TRAN.CH<IC.ACTC.CHARGE.AMT> = CHARGE.AMT
+    END
+*
+    TEMP.TRAN = R.STMT.ENTRY<AC.STE.TRANSACTION.CODE>
+*
+    IF R.STMT.ENTRY<AC.STE.REVERSAL.MARKER> EQ 'R' THEN
+        QTY = -1
+    END ELSE
+        QTY = 1
+    END
+*
+    LOCATE TEMP.TRAN IN R.ACCR.ACCT.TRAN.CH<IC.ACTC.TRANSACTION.ID,1> SETTING POSN THEN
+        R.ACCR.ACCT.TRAN.CH<IC.ACTC.QUANTITY,POSN> = R.ACCR.ACCT.TRAN.CH<IC.ACTC.QUANTITY,POSN> + QTY
+        R.ACCR.ACCT.TRAN.CH<IC.ACTC.SUB.TOTAL,POSN> = R.ACCR.ACCT.TRAN.CH<IC.ACTC.SUB.TOTAL,POSN> + SUM(CHARGE.AMT)
+*
+    END ELSE
+        IF R.ACCR.ACCT.TRAN.CH<IC.ACTC.TRANSACTION.ID> THEN
+            R.ACCR.ACCT.TRAN.CH<IC.ACTC.TRANSACTION.ID> := VM:TEMP.TRAN
+            R.ACCR.ACCT.TRAN.CH<IC.ACTC.QUANTITY> := VM:QTY
+            R.ACCR.ACCT.TRAN.CH<IC.ACTC.SUB.TOTAL> := VM:SUM(CHARGE.AMT)
+        END ELSE
+            R.ACCR.ACCT.TRAN.CH<IC.ACTC.TRANSACTION.ID> = TEMP.TRAN
+            R.ACCR.ACCT.TRAN.CH<IC.ACTC.QUANTITY> = QTY
+            R.ACCR.ACCT.TRAN.CH<IC.ACTC.SUB.TOTAL> = SUM(CHARGE.AMT)
+        END
+    END
+
+    GOSUB MAINTAIN.TOTALS
+
+    RETURN
+
+*-------------------------------------------------------------------------
+MAINTAIN.TOTALS:
+****************
+*
+** Maintain totals by TRANS.CHARGE.ID split by Year Month
+*
+    SYS.YEAR.MTH = SYS.ENTRY.DATE[1,6]
+    SMC = DCOUNT(CHARGE.KEY.OUT<1,1>,SM)
+    FOR YS = 1 TO SMC
+        CHG.LOC.ITEM = CHARGE.KEY.OUT<1,1,YS>[".",1,1]
+        IF CHARGE.KEY.OUT<1,1,YS>[".",3,1] THEN
+            CHG.LOC.ITEM := ".":CHARGE.KEY.OUT<1,1,YS>[".",3,1]
+        END
+        LOCATE CHG.LOC.ITEM IN R.ACCR.ACCT.TRAN.CH<IC.ACTC.TRANS.CHRG.ID,1> SETTING POS THEN
+            LOCATE SYS.YEAR.MTH IN R.ACCR.ACCT.TRAN.CH<IC.ACTC.YR.MTH,POS,1> BY "AR" SETTING YMPOS THEN
+                R.ACCR.ACCT.TRAN.CH<IC.ACTC.CHRG.TOT,POS,YMPOS> += CHARGE.AMT<1,1,YS>
+            END ELSE
+                INS SYS.YEAR.MTH BEFORE R.ACCR.ACCT.TRAN.CH<IC.ACTC.YR.MTH,POS,YMPOS>
+                INS CHARGE.AMT<1,1,YS> BEFORE R.ACCR.ACCT.TRAN.CH<IC.ACTC.CHRG.TOT,POS,YMPOS>
+            END
+        END ELSE    ;* New code
+            R.ACCR.ACCT.TRAN.CH<IC.ACTC.TRANS.CHRG.ID,POS> = CHG.LOC.ITEM
+            R.ACCR.ACCT.TRAN.CH<IC.ACTC.YR.MTH,POS> = SYS.YEAR.MTH
+            R.ACCR.ACCT.TRAN.CH<IC.ACTC.CHRG.TOT,POS> = CHARGE.AMT<1,1,YS>
+        END
+    NEXT YS
+*
+    IF R.ACCR.ACCT.TRAN.CH THEN
+        CALL F.WRITE("F.ACCR.ACCT.TRAN.CH",ACC.ID,R.ACCR.ACCT.TRAN.CH)
+    END
+*
+    RETURN
+*
+*---------------------SUBROUTINE CALC.CHARGE---------------------------*
+*
+CALC.CHARGE:
+*
+    AMT = ""        ;* Charge details returned
+    YID.TCH = TEMP.CHARGE.KEY[".",1,1]
+    YID.GC = TEMP.CHARGE.KEY[".",2,1]
+*
+    IF YID.GC AND YID.GC NE GEN.CHARGE.KEY THEN
+        RETURN      ;* Not for this type
+    END
+*
+    CALL FIND.LATEST.TRAN.CHARGE(YID.TCH,YID.GC,AS.AT.DATE)
+*
+** If the above routine could not locate a valid transaction charge
+** record it will make the field YID.TCH nulls
+*
+    IF YID.TCH THEN
+        TEMP.CHARGE.KEY = YID.TCH
+    END ELSE
+        RETURN
+    END
+*
+    R.TRANSACTION.CHARGE = ''
+    ER = ''
+    CALL CACHE.READ('F.TRANSACTION.CHARGE',TEMP.CHARGE.KEY,R.TRANSACTION.CHARGE,ER)
+    IF ER THEN
+        TEXT = 'MISSING TRANSACTION CHARGE RECORD ':CHARGE.KEY
+        CALL FATAL.ERROR('DAILY.CHARGES.EOD')
+    END
+*
+    IF R.TRANSACTION.CHARGE<IC.TCH.CHARGE.PERIOD> EQ 'T' THEN
+*
+        IF CCY EQ LCCY THEN
+            STMT.AMT = R.STMT.ENTRY<AC.STE.AMOUNT.LCY>
+        END ELSE
+            STMT.AMT = R.STMT.ENTRY<AC.STE.AMOUNT.FCY>
+        END
+
+* IF COMMISSION KEY IS NOT DEFINED ON THE TRANSACTION CHARGE RECORD
+* USE THE TRANSACTION CHARGE RECORD DEFINITIONS
+
+        IF R.TRANSACTION.CHARGE<IC.TCH.COMMISSION.KEY> = '' THEN      ;*GB0100233  E
+            GOSUB CALC.TXN.CHARGE
+        END ELSE
+            GOSUB CALC.COMMISSION
+        END
+        IF R.STMT.ENTRY<AC.STE.REVERSAL.MARKER> EQ 'R' THEN
+            AMT = 0 - AMT
+        END
+*
+        CALL EB.ROUND.AMOUNT(CCY, AMT, 1, "")
+    END
+
+    RETURN
+
+*-----------------------------------------------------------------------------------
+CALC.TXN.CHARGE:
+***************
+
+    LOCATE CCY IN R.TRANSACTION.CHARGE<IC.TCH.CURRENCY,1> SETTING POSN THEN
+        GOSUB CALC.CCY.CHARGE
+    END ELSE
+        GOSUB CALC.LCCY.CHARGE
+    END
+
+    RETURN
+
+*------------------------------------------------------------------------------------
+CALC.CCY.CHARGE:
+****************
+
+    IF R.TRANSACTION.CHARGE<IC.TCH.CHARGE.AMOUNT,POSN> NE "" THEN     ;* CI_10004505 S/E
+        AMT = R.TRANSACTION.CHARGE<IC.TCH.CHARGE.AMOUNT,POSN>
+        IF AMT = 0 THEN
+            AMT = ""          ;* check for zero   ; * CI_10004505 S/E
+        END
+    END ELSE
+        AMT = STMT.AMT * R.TRANSACTION.CHARGE<IC.TCH.PERCENTAGE> / 100
+        AMT = AMT - R.TRANSACTION.CHARGE<IC.TCH.FREE.AMOUNT,POSN>
+*
+        IF AMT LT R.TRANSACTION.CHARGE<IC.TCH.MINIMUM.AMOUNT,POSN> THEN
+            AMT = R.TRANSACTION.CHARGE<IC.TCH.MINIMUM.AMOUNT,POSN>
+        END
+*
+        IF R.TRANSACTION.CHARGE<IC.TCH.MAXIMUM.AMOUNT,POSN> THEN
+            IF AMT GT R.TRANSACTION.CHARGE<IC.TCH.MAXIMUM.AMOUNT,POSN> THEN
+                AMT = R.TRANSACTION.CHARGE<IC.TCH.MAXIMUM.AMOUNT,POSN>
+            END
+        END
+    END
+
+    RETURN
+
+*------------------------------------------------------------------------------------------
+CALC.LCCY.CHARGE:
+****************
+
+    IF R.TRANSACTION.CHARGE<IC.TCH.DEFAULT.CHARGE.AMT> NE "" THEN     ;* CI_10004505 S/E
+        AMT = R.TRANSACTION.CHARGE<IC.TCH.DEFAULT.CHARGE.AMT>
+        IF AMT = 0 THEN
+            AMT = ""          ;* check for zero   ; * CI_10004505 S/E
+        END
+    END ELSE
+        AMT = ABS(R.STMT.ENTRY<AC.STE.AMOUNT.LCY>)
+        AMT = AMT * R.TRANSACTION.CHARGE<IC.TCH.PERCENTAGE> / 100
+        AMT = AMT - R.TRANSACTION.CHARGE<IC.TCH.DEFAULT.FREE.AMT>
+*
+        IF AMT LT R.TRANSACTION.CHARGE<IC.TCH.DEFAULT.MIN.AMT> THEN
+            AMT = R.TRANSACTION.CHARGE<IC.TCH.DEFAULT.MIN.AMT>
+        END
+*
+        IF R.TRANSACTION.CHARGE<IC.TCH.DEFAULT.MAX.AMT> THEN
+            IF AMT GT R.TRANSACTION.CHARGE<IC.TCH.DEFAULT.MAX.AMT> THEN
+                AMT = R.TRANSACTION.CHARGE<IC.TCH.DEFAULT.MAX.AMT>
+            END
+        END
+    END
+*
+    IF LCCY NE CCY THEN
+        YFAMT = ''
+        CALL MIDDLE.RATE.CONV.CHECK(YFAMT,CCY,'','',AMT,'','')
+        AMT = YFAMT
+    END
+
+    RETURN
+
+
+*---------------------------------------------------------------------------------------
+* IF A COMMISSION KEY IS SPECIFIED USE THAT TO CALCULATE THE CHARGE
+
+CALC.COMMISSION:
+****************
+
+    CUSTOMER = R.ACCOUNT<AC.CUSTOMER>   ;*GB0100287 S
+    DEAL.AMOUNT = ABS(STMT.AMT)
+    IF R.STMT.ENTRY<AC.STE.CURRENCY> THEN
+        DEAL.CURRENCY = R.STMT.ENTRY<AC.STE.CURRENCY>
+    END ELSE
+        DEAL.CURRENCY = LCCY
+    END
+
+    CURRENCY.MARKET = R.STMT.ENTRY<AC.STE.CURRENCY.MARKET>
+    T.DATA = R.TRANSACTION.CHARGE<IC.TCH.COMMISSION.KEY>
+    TOT.CHARGE.LCY = 0
+    TOT.CHARGE.FCY = 0
+    CALL CALCULATE.CHARGE(CUSTOMER, DEAL.AMOUNT, DEAL.CURRENCY,CURRENCY.MARKET, '','','', T.DATA,'',TOT.CHARGE.LCCY, TOT.CHARGE.FCCY)
+    IF CCY = LCCY THEN
+        CHARGE.AMOUNT = T.DATA<4,1>
+    END ELSE
+        CHARGE.AMOUNT = T.DATA<5,1>
+    END
+* DETERMINE IF ANY FREE AMOUNT IS DEFINED AS FREE AMOUNT CANNOT BE
+* DEFINED IN FT.COMMISSION.TYPE
+    FREE.AMOUNT = 0
+    LOCATE DEAL.CURRENCY IN R.TRANSACTION.CHARGE<IC.TCH.CURRENCY,1> SETTING POS THEN
+        IF R.TRANSACTION.CHARGE<IC.TCH.FREE.AMOUNT,POS> THEN
+            FREE.AMOUNT = R.TRANSACTION.CHARGE<IC.TCH.FREE.AMOUNT,POS>
+        END
+    END ELSE
+        IF R.TRANSACTION.CHARGE<IC.TCH.DEFAULT.FREE.AMT> THEN
+            FREE.AMOUNT = R.TRANSACTION.CHARGE<IC.TCH.DEFAULT.FREE.AMT>
+            IF DEAL.CURRENCY <> LCCY THEN
+                FREE.FOREIGN = ''
+                CALL MIDDLE.RATE.CONV.CHECK(FREE.FOREIGN,DEAL.CURRENCY,'','',FREE.AMOUNT,'','')
+                FREE.AMOUNT = FREE.FOREIGN
+            END
+        END
+    END
+    AMT = CHARGE.AMOUNT - FREE.AMOUNT
+    IF AMT < 0 THEN
+        AMT = 0     ;*GB0100287 S/E
+    END
+*
+    RETURN
+
+*------------------------------------------------------------------------------------------------------------
+*
+END

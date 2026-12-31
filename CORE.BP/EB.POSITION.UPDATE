@@ -1,0 +1,393 @@
+*-----------------------------------------------------------------------------
+* <Rating>27</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE EB.POSITION.UPDATE(TXN.ID, POS.DETAILS, CALL.TYPE)
+*
+* New central routine to manage the update of currency position
+* It will record the unuathorised position for a transaction
+* and when called at authorisation will manage the move
+* from NAU to AUT
+*
+* Arguments:
+*   TXN.ID - the transaction id used to update the unathorised info
+*            from accounting this will the entry hold id
+*   POS.DETAILS - Array of movements to be raised for NAU or EOD
+*   <1,x>  - Key of (separated by a ".") details comprised of:
+*            CCY1
+*            Currency Market
+*            Value Date
+*            Action Marker - not supplied by the calling program
+*            System Id
+*            Dealer Desk
+*            Negotiated Deal Ref
+*            CCY2
+*   <2,x>  - Foreign (CCY1) amount
+*   <3,x>  - Local Amount
+*   <4,x>  - Amount (CCY2) amount
+*   <5,x>  - Local Amount 2
+*   <6,x>  - Narrative
+*   <7,x>  - System Date
+*   This information will be written to the EB.UNAUTH.TXN.POSITION
+*   record from this routine under the TXN.ID
+*   CALL.TYPE - One of the following values
+*            INP - unauthorised input update
+*            DEL - deletion of unuathorised
+*            AUT - Authorisation
+*            null - End of day or zero auth
+************************************************************************************
+* Modifications
+*
+* 10/08/03 - BG_100004958
+*            To take the correct parameter from CCY.INDEX for NEG.REF.NUM
+*
+* 13/08/03 - BG_100004972
+*            To set POS.ARRAY if CALL.TYPE is blank
+* 18/03/04 - BG_100006406
+*            Not to call CURRENCY.POSITION at 'AUT' if net position is zero
+*
+* 29/03/04 - CI_CI_10018529
+*             Incorrect arguments used in POS.ARRAY is corrected.
+*
+* 21/05/04 - EN_10002275
+*            Get position type (PTYPE) from CCY.INDEX in CALL.POSITIONS
+*            Pass PTYPE in call to CURRENCY.POSITION
+*            For IAS39 Dual Accounting
+* 22/11/04 - BG_100007659
+*            No need to read and lock EB.UNAUTH.TXN.POSITION when CALL.TYPE is '',
+*            for End of day and zero auth.
+* 06/09/05 - CI_10034342
+*            Do not call CURRENCY.POSITION when net position is zero
+*            when CALL.TYPE is ''. It is passed by EB.ACCOUNTING.
+*            It is blank when RUNNING.UNDER.BATCH or Eb.accounting type
+*            is SAO or VALAUT.
+* 27/10/05 - CI_10035952
+*            Do not call CURRENCY.POSITION when net position is zero and
+*            when CALL.TYPE is DEL.
+*
+* 20/07/06 - CI_10042772
+*          - During a change on a change, if the ccy of the txn is changed to LCCY,
+*          - then the old EB.UNAUTH.TXN.POSITION created for the FCCY does not get
+*          - deleted, hence while AUT, POSITION get re-build for the old FCY, resulting
+*          - in mismatches.
+*
+* 19/08/07 - EN_10003461
+*            The new Flag is set to ACTION.MARKER to indicate this routine called
+*            from EB.ACCOUNTING.
+*            Ref : SAR-2007-03-14-0005
+*
+* 10/12/07 - BG_100016202
+*            SYSTEM.ID moving from the CCY.INDEX to field EB.UTP.SYSTEM.ID.
+*            CCY.INDEX using 11 components.
+*
+* 21/01/11 - Defect: 42594 / Task: 123845
+*            Improvements to CAP for High Water Benchmark.
+*            Performance changes.
+*
+* 16/12/11 - Defect 321712 / Task 324554
+*            While processing a clearing strings, the lock on the file EB.UNAUTH.TXN.POSITION is not
+*            released even after the AC.INWARD.ENTRY is created
+******************************************************************************************
+*
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.EB.UNAUTH.TXN.POSITION
+    $INSERT I_PM.AC.COMMON
+*
+    GOSUB INITIALISE
+    GOSUB DETERMINE.ACTION
+    GOSUB CALL.POSITIONS
+    GOSUB UPDATE.UNAUTH.POS.TXN
+    PM.POSN.ENTRIES = POS.ARRAY         ;* Update pm common
+*
+    RETURN
+*
+*----------------------------------------------------------------------------------
+INITIALISE:
+*==========
+*
+    F.EB.UNAUTH.TXN.POSITION = ''
+*
+** For unuathorised or AUT processing read and lock the record as we
+** will be updating it
+*
+    R.UNAUTH.POS = ''
+
+* No need to read EB.UNAUTH.TXN.POSITION for zero auth
+
+    IF CALL.TYPE NE '' AND TXN.ID THEN
+        CALL F.READU("F.EB.UNAUTH.TXN.POSITION", TXN.ID, R.UNAUTH.POS, F.EB.UNAUTH.TXN.POSITION, "", "")
+    END
+
+*
+    POS.ARRAY = ''  ;* Contains array to be passed to positions
+    NEW.UNAUTH.POS = ''       ;* This is the new unauthorised position udpates
+*
+    RETURN
+*
+*----------------------------------------------------------------------------------
+DETERMINE.ACTION:
+*================
+*
+    BEGIN CASE
+        CASE CALL.TYPE = "VAL"
+            *
+            ** In val mode we are validating the postion for negotiated deals only
+            *
+            POS.ARRAY = POS.DETAILS
+            *
+        CASE CALL.TYPE = "DEL"
+            *
+            ** When deleting we are simply removing the details already raised so
+            ** get the details from the unuath position
+            *
+            POS.ARRAY = R.UNAUTH.POS
+            *
+        CASE CALL.TYPE = "INP"
+            *
+            ** If there are previous unuathorised movements we should remove them and replace
+            ** with the new movements supplied
+            ** Now we hold the unauthorised movements we can merge the old nau
+            ** and new movements together to post an adjusted movement. This
+            ** will remove the old problem of a change to a narrative on an
+            ** unauth FT that results in back out and new position entreis
+            *
+            NEW.UNAUTH.POS = POS.DETAILS
+            BEGIN CASE
+                CASE R.UNAUTH.POS
+                    GOSUB MERGE.UPDATES
+                CASE 1      ;* Only new details supplied no merge
+                    POS.ARRAY = POS.DETAILS
+            END CASE
+            *
+        CASE CALL.TYPE = "AUT"
+            *
+            ** Move the unauth positions to auth. Do this by 2 calls to CURRENCY.
+            ** POSITION to first delete the unauth and then add the auth
+            ** positions
+            *
+            POS.ARRAY = R.UNAUTH.POS
+            *
+            * If CALL.TYPE is blank  then set POS.ARRAY as POS.DETAILS
+
+        CASE CALL.TYPE = ""
+            POS.ARRAY = POS.DETAILS
+    END CASE
+*
+    RETURN
+*
+*----------------------------------------------------------------------------------
+MERGE.UPDATES:
+*=============
+** Take the unauthorised record and the supplied updates and compare them
+** If the previous unauthorised record is not found then add it to the final array
+** The supplied array will not include an action marker, we will set the "D" action
+** marker if the result is removal of the position
+*
+    POS.ARRAY = POS.DETAILS   ;* Start off with the new entries supplied
+*
+
+    I = 0
+    LOOP I+=1
+        OLD.CCY.INDEX = R.UNAUTH.POS<EB.UTP.CCY.INDEX,I>
+
+    WHILE OLD.CCY.INDEX
+        SYS.ID = OLD.CCY.INDEX[".",5,1]
+        PTYPE  = OLD.CCY.INDEX[".",9,1]
+
+        * If PTYPE is null, default to TR.
+        IF PTYPE = "" THEN
+            OLD.CCY.INDEX  = OLD.CCY.INDEX[".",1,8]:".TR."
+            OLD.CCY.INDEX := OLD.CCY.INDEX[".",10,2]
+        END
+
+        * SYSTEM.ID has moved from CCY.INDEX(5th field) to EB.UTP.SYSTEM.ID,
+        * if this exists in the CCY.INDEX then move it to the new field.
+        IF SYS.ID # "" THEN
+
+            R.UNAUTH.POS<EB.UTP.SYSTEM.ID,I> = SYS.ID
+
+            * Ensure SYSTEM.ID in CCY.INDEX is null.
+            OLD.CCY.INDEX  = OLD.CCY.INDEX[".",1,4]:"..":
+            OLD.CCY.INDEX := OLD.CCY.INDEX[".",6,6]
+        END
+
+        LOCATE OLD.CCY.INDEX IN POS.ARRAY<EB.UTP.CCY.INDEX,1> SETTING CHK.POS THEN
+            *
+            ** Subtract the totals from the new update
+            ** So that only the adjustment gets posted
+            *
+            FOR IND = EB.UTP.FGN.AMOUNT1 TO EB.UTP.LCL.AMOUNT2
+                POS.ARRAY<IND, CHK.POS> -= R.UNAUTH.POS<IND, I>
+            NEXT IND
+            *
+        END ELSE    ;* Not found so insert with delete marker
+            *
+            ** The amount is passed with the original sign as CCY.POS
+            ** These do not need to be included in the unauth rec to be written away
+            ** as they are being removed
+            ** will handle the deletion
+            *
+            POS.ARRAY<EB.UTP.CCY.INDEX,CHK.POS> = OLD.CCY.INDEX[".",1,3]:".D.":OLD.CCY.INDEX[".",5,7]
+
+            FOR J = EB.UTP.FGN.AMOUNT1 TO EB.UTP.SYSTEM.ID
+                POS.ARRAY<J, CHK.POS> = R.UNAUTH.POS<J, I>
+            NEXT J
+        END
+    REPEAT
+*
+    RETURN
+*
+*------------------------------------------------------------------------------------
+CALL.POSITIONS:
+*=============
+** Loop around array and call the currency position update program
+* Load position now contains array of:
+*     <1> ccy.mkt.value
+*     <2> foreign
+*     <3> local
+* Call currency positions for each entry (always against local).
+*
+    I = 0
+    LOOP I+=1
+        CCY.INDEX = POS.ARRAY<1,I>
+    WHILE CCY.INDEX
+        *
+        GOSUB CALL.POSITION
+        *
+    REPEAT
+*
+    RETURN
+
+*-------------------------------------------------------------------------------------
+CALL.POSITION:
+**************
+
+    CCY = CCY.INDEX[".",1,1]  ;* Currency
+    MKT = CCY.INDEX[".",2,1]  ;* Market
+    VAL = CCY.INDEX[".",3,1]  ;* Value date
+    ACT = CCY.INDEX[".",4,1]  ;* Action Marker
+    IF CALL.TYPE = "DEL" THEN
+        ACT = "D"
+    END
+    DD = CCY.INDEX[".",6,1]   ;* Dealer desk
+    NEG.REF = CCY.INDEX[".",8,1]
+    CCY2 = CCY.INDEX[".",8,1]
+    PTYPE = CCY.INDEX[".",9,1]
+    IF PTYPE = '' THEN
+        PTYPE = "TR"
+    END
+    IF CCY2 = '' THEN
+        CCY2 = LCCY ;* Assume position vs local
+    END
+*
+    ACT<2> = CALL.TYPE        ;* Add the action marker supplied
+    ACT<4> = CCY.INDEX[".",12,1]        ;* Set to 1 , if its called from EB.ACCOUNTING and used in CCY.POS
+*
+    FGN  = POS.ARRAY<EB.UTP.FGN.AMOUNT1,I>        ;* Foreign amount
+    LCL  = POS.ARRAY<EB.UTP.LCL.AMOUNT1,I>        ;* Local equivalent
+    FGN2 = POS.ARRAY<EB.UTP.FGN.AMOUNT2,I>
+    LCL2 = POS.ARRAY<EB.UTP.LCL.AMOUNT2,I>        ;* CI_10018529  S/E
+    SID  = POS.ARRAY<EB.UTP.SYSTEM.ID,I>          ;* System.id
+    IF FGN2 = '' AND CCY2 = LCCY THEN   ;* If currency 2 details are not supplied assume vs local
+        FGN2 = -LCL
+        LCL2 = - LCL2
+    END
+*
+    NARRATIVE = RAISE(POS.ARRAY<EB.UTP.NARRATIVE, I>)
+*
+    IF FGN OR LCL THEN        ;* Foreign or Local amount so
+
+        NARRATIVE<1,2> = SID
+
+    END
+*
+** Suppress calls to positions with needless zero amounts
+** this should only arise when the unauth and new positions
+** are the same e.g. where a non financial nau change takes
+** place in a transaction
+*
+    CALL.POSITION = 1
+    BEGIN CASE
+
+            * Do not call CURRENCY.POSITION if net POSITION is zero for input and authorisation
+
+        CASE (CALL.TYPE = "INP" OR CALL.TYPE = "AUT" OR CALL.TYPE = '' OR CALL.TYPE = "DEL") AND NOT(FGN) AND NOT(LCL) AND NOT(FGN2) AND NOT(LCL2)        ;* CI_10034342 & CI_10035952
+            CALL.POSITION = ''
+    END CASE
+*
+    IF CALL.POSITION THEN
+        GOSUB CALL.CURRENCY.POSITION
+    END
+
+    RETURN
+
+*----------------------------------------------------------------------------------
+CALL.CURRENCY.POSITION:
+*=====================
+** Pass details to CURRENCY.POSITION itself
+*
+    CALL CURRENCY.POSITION("",ACT,NEG.REF,"",ID.COMPANY,PTYPE,PTYPE,DD,MKT,CCY,CCY2,FGN,FGN2,VAL,VAL,ID.NEW,"",LCL,LCL2,NARRATIVE,"",ER)    ;* EN_10000488 EN_10002275S/E
+
+    IF ER THEN
+        GOTO FATAL.ERROR
+    END
+*
+    RETURN
+*
+*----------------------------------------------------------------------------------
+UPDATE.UNAUTH.POS.TXN:
+*=====================
+** Keep the details of the unauthorised movevements in the EB.UNAUTH.POS.TXN
+** file.
+*
+    BEGIN CASE
+        CASE CALL.TYPE = "VAL"
+            CALL F.RELEASE("F.EB.UNAUTH.TXN.POSITION", TXN.ID, F.EB.UNAUTH.TXN.POSITION)
+        CASE CALL.TYPE = "INP"
+            IF NEW.UNAUTH.POS <> '' THEN
+                * To ensure we do not create blank record
+                NEW.UNAUTH.POS<EB.UTP.SYSTEM.DATE> = TODAY      ;* Record date of update
+                CALL F.WRITE("F.EB.UNAUTH.TXN.POSITION", TXN.ID, NEW.UNAUTH.POS)
+            END ELSE
+                IF R.UNAUTH.POS THEN
+                    CALL F.DELETE("F.EB.UNAUTH.TXN.POSITION",TXN.ID)
+                END ELSE
+                    CALL F.RELEASE("F.EB.UNAUTH.TXN.POSITION", TXN.ID, F.EB.UNAUTH.TXN.POSITION)
+                END
+            END
+        CASE CALL.TYPE = "DEL"
+            CALL F.DELETE("F.EB.UNAUTH.TXN.POSITION", TXN.ID)
+
+        CASE CALL.TYPE = "AUT"
+            IF R.UNAUTH.POS THEN
+                CALL F.DELETE("F.EB.UNAUTH.TXN.POSITION", TXN.ID)
+            END ELSE
+                CALL F.RELEASE("F.EB.UNAUTH.TXN.POSITION", TXN.ID, F.EB.UNAUTH.TXN.POSITION)
+            END
+
+        CASE 1
+    END CASE
+*
+    RETURN
+*
+*--------------------------------------------------------------------------------
+FATAL.ERROR:
+*===========
+*
+    IF RUNNING.UNDER.BATCH THEN
+        TEXT = ETEXT
+        CALL FATAL.ERROR("EB.POSITION.UPDATE")
+    END ELSE
+        TEXT = 'NO'
+        GOTO PROGRAM.ABORT
+    END
+*
+    RETURN
+*
+*---------------------------------------------------------------------
+PROGRAM.ABORT:
+*
+    RETURN TO PROGRAM.ABORT
+*
+    END
+

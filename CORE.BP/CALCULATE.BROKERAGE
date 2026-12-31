@@ -1,0 +1,485 @@
+*-----------------------------------------------------------------------------
+* <Rating>1205</Rating>
+*-----------------------------------------------------------------------------
+* Version 15 15/05/01  GLOBUS Release No. G12.0.00 29/06/01
+*
+*****************************************************************************
+*
+      SUBROUTINE CALCULATE.BROKERAGE(SYSTEM.ID,BROKER,CATEGORY,CCY,TRAN.AMT,
+         VALUE.DATE,MATURITY.DATE,CUST.NO,BROKER.INFO,ENTRY.INFO,BRK.AMT,ER)
+*
+*****************************************************************************
+*
+* This subroutine will calculate the brokerage amount to be levied on
+* the transaction and pass back the amount calculated.
+* It will attempt to read the BROKER file for the BROKER
+* passed as an argument and will calculate the brokerage amount based
+* on the percentages entered there.
+*
+* PARAMETERS
+* ==========
+*
+*   INCOMING
+*   --------
+*
+*     SYSTEM.ID  - System Id of calling application, ie. MM, LD, FR, ...
+*
+*     BROKER     - The Id of the broker used, key to the BROKER file.
+*
+*     CATEGORY   - The category number of the transaction being entered.
+*
+*     CCY        - The curency of the transaction
+*
+*     TRAN.AMT   - The transaction amount of the deal.
+*
+*     DAYS       - The term of the deal.
+*
+*     CUST.NO    - The counterparty of the deal.
+*
+*     BROKER.INFO  <1> = interest rate
+*                  <2> = frequency, e.g. 'M0115'
+*                  <3> = interest period end date
+*
+*   OUTGOING
+*   --------
+*
+*     ENTRY.INFO - Contains accounting information for booking. This is a record in the same layout as STMT.ENTRY.
+*
+*     BRK.AMT    - Brokerage amount calculated.
+*
+*     ER         - Error messages
+*
+*****************************************************************************
+*
+* 14/10/96 - GB9601406
+*            Allow the use of FT.CHARGE.TYPE and FT.COMMISSION.TYPE to be used
+*            as defined on the broker records. Also allow the calculation to be
+*            made using the current period processing, but additionally allow
+*            for a fixed term calculation.
+*
+* 29/09/98 - GB9801142
+*            Change to call EB.CALC.REPAYMENT to do PV brokerage calculation if
+*            CALC.TYPE is set to 'PRESENT.VALUE'.
+*
+* 13/10/98 - GB9801246
+*            Allow no. of month to be GT 11.
+*
+*****************************************************************************
+*
+$INSERT I_COMMON
+$INSERT I_EQUATE
+$INSERT I_F.BROKER
+$INSERT I_F.CURRENCY
+$INSERT I_F.CUSTOMER
+$INSERT I_F.ACCOUNT
+$INSERT I_F.FT.CHARGE.TYPE
+$INSERT I_F.STMT.ENTRY
+*
+*****************************************************************************
+*
+MAIN:
+*
+      GOSUB INITIALISE
+
+      IF NOT(ER) THEN
+         GOSUB PROCESS
+      END
+
+      RETURN
+*
+*****************************************************************************
+*
+INITIALISE:
+*
+*
+* Open files
+*
+      F.BROKER = '' ; F.BROKER.NAME = 'F.BROKER'
+      CALL OPF(F.BROKER.NAME,F.BROKER)
+*
+* Initialise parameters
+*
+      ER = '' ; BRK.AMT = '' ; BRK.REC = '' ; TMP.REC = '' ; BASIS = ''
+*
+* Determine day basis from currency record
+*
+      CALL DBR('CURRENCY':FM:EB.CUR.INTEREST.DAY.BASIS,CCY,BASIS)
+      INT.BASIS = BASIS
+      BASIS = FIELD(BASIS,'/',2)
+      IF NOT(BASIS) THEN
+         ER = 'INVALID BASIS FOUND ON CURRENCY RECORD ':CCY
+         GOTO PROGRAM.ABORT
+      END
+*
+* Read in the broker record
+*
+      CALL F.READ(F.BROKER.NAME,BROKER,TMP.REC,F.BROKER,ER)
+      IF ER THEN
+         ER = 'BROKER FILE: ':BROKER:' ':ER
+         GOTO PROGRAM.ABORT
+      END
+
+      SYS.ID = TMP.REC<FX.BKR.SYSTEM.ID> ; CONVERT VM TO FM IN SYS.ID
+      CAT.FRM = TMP.REC<FX.BKR.CATEGORY.FROM> ; CONVERT VM TO FM IN CAT.FRM
+      CAT.TO = TMP.REC<FX.BKR.CATEGORY.TO> ; CONVERT VM TO FM IN CAT.TO
+      V$TIME = TMP.REC<FX.BKR.TIME> ; CONVERT VM TO FM IN V$TIME
+      CCYS = TMP.REC<FX.BKR.CURRENCY> ; CONVERT VM TO FM IN CCYS
+      B.RATE = TMP.REC<FX.BKR.BANK.RATE> ; CONVERT VM TO FM IN B.RATE
+      B.COMM = TMP.REC<FX.BKR.BANK.COMM> ; CONVERT VM TO FM IN B.COMM
+      NB.RATE = TMP.REC<FX.BKR.NON.BNK.RATE> ; CONVERT VM TO FM IN NB.RATE
+      NB.COMM = TMP.REC<FX.BKR.NON.BNK.COMM> ; CONVERT VM TO FM IN NB.COMM
+      CALC.TYPE = TMP.REC<FX.BKR.CALC.TYPE> ; CONVERT VM TO FM IN CALC.TYPE
+      TXN.CODES = TMP.REC<FX.BKR.TXN.CODE> ; CONVERT VM TO FM IN TXN.CODES
+      PAY.CCYS = TMP.REC<FX.BKR.CCY.FOR.PAYMENT> ; CONVERT VM TO FM IN PAY.CCYS
+      PAY.ACCS = TMP.REC<FX.BKR.PAYMENT.ACCOUNT> ; CONVERT VM TO FM IN PAY.ACCS
+
+      CONVERT SM TO VM IN CCYS
+      CONVERT SM TO VM IN B.RATE
+      CONVERT SM TO VM IN B.COMM
+      CONVERT SM TO VM IN NB.RATE
+      CONVERT SM TO VM IN NB.COMM
+      CONVERT SM TO VM IN CALC.TYPE
+*
+* Convert the time fields to a relatvie day number (UniVerse internal) starting
+* from the value date of the deal.
+*
+      MAT.DT = MATURITY.DATE
+      VAL.DT = VALUE.DATE
+      IF MAT.DT AND VAL.DT THEN
+         IF LEN(MAT.DT) NE 8 THEN
+            DAYS = MAT.DT
+            MAT.DT = VAL.DT
+            CALL CDT('',MAT.DT,'+':DAYS:'C')
+         END
+      END
+
+      REL.VAL.DT = ICONV(VAL.DT,'D')
+      REL.MAT.DT = ICONV(MAT.DT,'D')
+      DAYS = REL.MAT.DT - REL.VAL.DT
+      IF DAYS = 0 THEN DAYS = 1
+
+      NO.OF.TIMES = DCOUNT(V$TIME,FM)
+      FOR I = 1 TO NO.OF.TIMES
+         IF V$TIME<I> THEN
+            NUM.PART = V$TIME<I>[1,LEN(V$TIME<I>)-1]
+            CAL.PART = V$TIME<I>[LEN(V$TIME<I>),1]
+            BEGIN CASE
+               CASE CAL.PART EQ 'D'      ; * nD Format
+                  V$TIME<I> = REL.VAL.DT + NUM.PART
+               CASE CAL.PART EQ 'Y'      ; * nY Format
+                  YY = VAL.DT[1,4]
+                  MM = VAL.DT[5,2]
+                  DD = VAL.DT[7,2]
+                  YY = YY + NUM.PART
+                  TMP.DATE = YY:MM:DD
+                  NEW.DATE = ICONV(TMP.DATE,'D')
+                  V$TIME<I> = NEW.DATE
+               CASE CAL.PART = 'M'       ; * nM Format
+                  YY = VAL.DT[1,4]
+                  MM = VAL.DT[5,2]
+                  DD = VAL.DT[7,2]
+                  MM = MM + NUM.PART
+* GB9801246
+* Allow no. of months to be GT 11
+*
+**!                  IF MM > 12 THEN
+**!                     MM = MM - 12
+**!                     YY += 1
+**!                  END
+                  NYEARS = INT((MM-1)/12)
+                  MM = MM - NYEARS*12
+                  YY += NYEARS
+                  IF DD > 28 AND MM EQ 2 THEN
+                     DD = 28
+                  END ELSE
+                     IF DD > 30 AND INDEX('04_06_09_11',MM,1) > 0 THEN
+                        DD = 30
+                     END
+                  END
+                  IF MM < 10 THEN MM = '0':MM
+                  TMP.DATE = YY:MM:DD
+                  NEW.DATE = ICONV(TMP.DATE,'D')
+                  V$TIME<I> = NEW.DATE
+            END CASE
+         END
+      NEXT I
+*
+* Determine if the customer is a bank/non bank customer.
+*
+      BANK = ''
+      CALL CHECK.ACCOUNT.CLASS('BANK','',CUST.NO,'',BANK)
+      IF BANK NE 'YES' THEN
+         BANK = ''
+      END
+
+      ETEXT = ''
+      T.DATA = ''                        ; * Used in call to CALCULATE.CHARGE
+      DEFAULT.TXN.CODE = TMP.REC<FX.BKR.DEFAULT.TXN.CODE>
+*
+* Default the transaction code straight away in case no match can be made
+* but the transaction code is required.
+*
+      ENTRY.INFO = ''
+      ENTRY.INFO<AC.STE.TRANSACTION.CODE> = DEFAULT.TXN.CODE
+
+      RETURN
+*
+*****************************************************************************
+*
+PROCESS:
+*
+* Scan through the System Id, Category, and Time fields of the
+* broker record to determine a match, setting the position
+* to start searching the currency fields.
+*
+      FOUND = ''
+      I = 1 ; I2 = 1
+      LOOP
+         LOCATE SYSTEM.ID IN SYS.ID<I> SETTING POS THEN
+            I = POS + 1
+         END ELSE
+*
+*   PIF GB9400430, Replaced following line by line after that.
+*
+*            LOCATE '' IN SYS.ID<I2> SETTING POS2 THEN
+            IF SYS.ID<I2> = '' THEN
+               POS2 = I2
+               POS = POS2
+               I2 = POS2 + 1
+            END ELSE
+               ER = 'SYSTEM IND NOT FOUND IN BROKER'
+               GOTO PROGRAM.ABORT
+            END
+         END
+
+         IF CAT.TO<POS> EQ '' THEN
+            IF V$TIME<POS> EQ '' THEN
+               FOUND = 1
+            END
+            IF REL.MAT.DT LE V$TIME<POS> THEN
+               FOUND = 1
+            END
+         END
+
+         IF CATEGORY GE CAT.FRM<POS> AND CATEGORY LE CAT.TO<POS> THEN
+            IF V$TIME<POS> EQ '' THEN
+               FOUND = 1
+            END
+            IF REL.MAT.DT LE V$TIME<POS> THEN
+               FOUND = 1
+            END
+         END
+      UNTIL FOUND
+      REPEAT
+
+      IF NOT(FOUND) THEN
+         ER = 'NO DEFAULT BROKERAGE RATE FOUND'
+         GOTO PROGRAM.ABORT
+      END
+*
+* Determine the currency sub group
+*
+      CCY.GRP = CCYS<POS>
+      LOCATE CCY IN CCY.GRP<1,1> SETTING POS2 ELSE
+         LOCATE '' IN CCY.GRP<1,1> SETTING POS2 ELSE
+            ER = 'CURRENCY ':CCY:' NOT FOUND IN BROKER RECORD'
+            GOTO PROGRAM.ABORT
+         END
+      END
+*
+* Set the transaction code from the type of deal. If not defined
+* then use the default as defined on the BROKER record.
+*
+      TXN.CODE = TXN.CODES<POS>
+      IF NOT(TXN.CODE) THEN TXN.CODE = DEFAULT.TXN.CODE
+*
+* Determine whether customer is a bank or non-bank type.
+*
+      IF BANK THEN
+         COMM = B.COMM<POS,POS2>
+         RATE = B.RATE<POS,POS2>
+      END ELSE
+         COMM = NB.COMM<POS, POS2>
+         RATE = NB.RATE<POS,POS2>
+      END
+*
+* Determine whether to use period or fixed processing.
+*
+      BR.CALC.TYPE = CALC.TYPE<POS, POS2>          ; * First decide at the deal type level
+*
+* If the  value date or maturity is null then the calculation MUST be fixed.
+*
+      IF VALUE.DATE = '' OR MATURITY.DATE = '' THEN
+         IF BR.CALC.TYPE NE 'PRESENT.VALUE' THEN
+            BR.CALC.TYPE = 'FIXED'
+         END
+      END
+*
+      FIXED = (BR.CALC.TYPE EQ 'FIXED')
+*
+      BEGIN CASE
+         CASE BR.CALC.TYPE EQ 'PRESENT.VALUE'
+**
+* Call EB.CALC.REPAYMENT to calculate the PV brokerage
+*
+            BRK.AMT = ''
+            GOSUB CALL.EB.CALC.REPAYMENT
+
+         CASE COMM
+**
+* If COMM has been set go via CALCULATE.CHARGE.
+*
+            BRK.AMT = ''
+            GOSUB CALL.CALCULATE.CHARGE
+
+         CASE 1
+**
+* Otherwise Calculate brokerage using formulae :-
+*
+*                          Transaction Amount * Rate   Number of Days
+*      Brokerage Amount =  ------------------------- * --------------
+*                                    100                 Day Basis
+*
+            IF FIXED THEN
+               DAYS = 1
+               BASIS = 1
+            END
+*
+            BRK.AMT = ((TRAN.AMT * RATE) / 100) * (DAYS / BASIS)
+      END CASE
+*
+      CALL EB.ROUND.AMOUNT(CCY,BRK.AMT,'1','')
+*
+* Now build the return entry array
+*
+      GOSUB BUILD.ENTRY.INFO
+
+      RETURN
+*
+CALL.EB.CALC.REPAYMENT:
+*
+      FREQ = BROKER.INFO<2>
+      END.INT.DATE = BROKER.INFO<3>
+*
+      IF FREQ EQ '' THEN
+         RETURN
+      END
+*
+**!      INT.DAYS = ''
+**!      CALL BD.CALC.DAYS(VALUE.DATE,END.INT.DATE,INT.BASIS,INT.DAYS)
+**!      BROKERAGE.PER.PERIOD = ((TRAN.AMT * RATE) / 100) * (INT.DAYS / BASIS)
+*
+* make the brokerage per period constant throughout the contract period
+      PAYMENTS.PER.YEAR = FREQ[2,2] / 12
+      BROKERAGE.PER.PERIOD = ((TRAN.AMT * RATE) / 100) * PAYMENTS.PER.YEAR
+*
+      NYEARS = MATURITY.DATE[1,4] - VALUE.DATE[1,4]
+      NMONTHS = MATURITY.DATE[5,2] - VALUE.DATE[5,2]
+      NO.OF.MONTHS = NYEARS * 12 + NMONTHS
+      LIFE = NO.OF.MONTHS / FREQ[2,2]
+**!      IF LIFE EQ 0 THEN LIFE = 1
+*
+      DAY.BASIS = ""
+      ROUNDING = ""
+      CALL EB.CALC.REPAYMENT(BRK.AMT,
+         CCY,
+         BROKER.INFO<1>,
+         LIFE,
+         FREQ,
+         'ANNUITY',
+         '',                             ; * don't need interest for first period
+         '',                             ; * no residual value
+         '',                             ; * END type
+         DAY.BASIS,                      ; * Interest Day basis
+         ROUNDING,                       ; * Min Round Amount
+         BROKERAGE.PER.PERIOD)           ; * payment per period
+*
+      RETURN
+*
+CALL.CALCULATE.CHARGE:
+
+      CHARGE.LOCAL = ''
+      CHARGE.FOREIGN = ''
+      DEAL.CCY = CCY                     ; * Deal currency
+      DRAW.CCY = DEAL.CCY                ; * Currency of charge same as deal currency
+*
+      T.DATA<1> = COMM                   ; * Code
+*
+* Determine if it is a charge or commision
+*
+      CALL DBR('FT.CHARGE.TYPE':FM:FT5.SHORT.DESCR,COMM,COMM.NAME)
+*
+      IF COMM.NAME THEN T.DATA<2> = 'CHG'
+         ELSE T.DATA<2> = 'COM'
+*
+* Set the period if required.
+*
+      IF FIXED THEN
+         T.DATA<3> = ''                  ; * Start date for periods.
+         T.DATA<4> = ''                  ; * End date for periods
+      END ELSE
+         T.DATA<3> = VALUE.DATE
+         T.DATA<4> = MATURITY.DATE
+      END
+*
+      CUST.COND = ''
+      XRATE = ''
+      XCCY = ''
+
+      CALL CALCULATE.CHARGE(CUST.NO, TRAN.AMT, DEAL.CCY, "1", XRATE, XCCY, DRAW.CCY, T.DATA, CUST.COND, CHARGE.LOCAL, CHARGE.FOREIGN)
+      IF DRAW.CCY = LCCY THEN
+         BRK.AMT = CHARGE.LOCAL
+      END ELSE
+         BRK.AMT = CHARGE.FOREIGN
+      END
+*
+* The return information is now held in T.DATA
+*
+
+      RETURN
+*
+BUILD.ENTRY.INFO:
+
+      ENTRY.INFO<AC.STE.TRANSACTION.CODE> = TXN.CODE
+      ENTRY.INFO<AC.STE.CURRENCY.MARKET> = "1"
+      ENTRY.INFO<AC.STE.COMPANY.CODE> = ID.COMPANY
+      ENTRY.INFO<AC.STE.CURRENCY> = CCY
+      ENTRY.INFO<AC.STE.CUSTOMER.ID> = CUST.NO
+*
+* If a payement account is specified for the currency then
+* add this to the array of information returned.
+*
+      LOCATE CCY IN PAY.CCYS<1> SETTING AC.POS THEN
+         ENTRY.INFO<AC.STE.ACCOUNT.NUMBER> = PAY.ACCS<AC.POS>
+      END
+*
+      IF T.DATA THEN                     ; * Information from CALCULATE.CHARGE
+         ENTRY.INFO<AC.STE.AMOUNT.LCY> = CHARGE.LOCAL
+         IF CCY <> LCCY THEN ENTRY.INFO<AC.STE.AMOUNT.FCY> = CHARGE.FOREIGN
+
+      END ELSE
+         IF CCY = LCCY THEN
+            ENTRY.INFO<AC.STE.AMOUNT.LCY> = BRK.AMT
+         END ELSE
+            ENTRY.INFO<AC.STE.AMOUNT.FCY> = BRK.AMT
+         END
+      END
+
+*
+* Work out the exchange rate and lcy equivalent.
+*
+      IF ENTRY.INFO<AC.STE.AMOUNT.FCY> THEN
+         CALL MIDDLE.RATE.CONV.CHECK(ENTRY.INFO<AC.STE.AMOUNT.FCY>, CCY, '', '', ENTRY.INFO<AC.STE.AMOUNT.LCY>, '','')
+      END
+
+      RETURN
+*
+*****************************************************************************
+*
+PROGRAM.ABORT:
+*
+      RETURN TO PROGRAM.ABORT
+*
+*****************************************************************************
+*
+   END

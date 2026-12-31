@@ -1,0 +1,256 @@
+* Version 10 08/06/01  GLOBUS Release No. G12.0.00 19/06/01
+*-----------------------------------------------------------------------------
+* <Rating>-101</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE LIMIT.EOD.SUB.ALLOC(LIMIT.SUB.ALLOC.ID)
+*____________________________________________________________________________________
+*
+* This program will read through the F.LIMIT.SUB.ALLOC file and reverse
+* all sub allocations made with an expiry date less than
+* the next working day.
+*
+* Modifications:
+*---------------
+* 23/08/00 - GB0002068
+*            jBASE changes.
+*            Uses VOC to resolve field names in a SELECT statement
+*            This must be changed to use the actual field names themselves.
+* 01/12/00 - GB0003125
+*            jBASE changes. Since we are not executing the VOC paragraph.
+*            "OPEN VOC" and call to the local subroutine "FATAL.ERROR" if
+*            "OPEN VOC "  stmt fails are no more required.
+*
+* 06/06/01 - GB0101673
+*            This job LIMIT.EOD.SUB.ALLOC is attached to two processes
+*            SYSTEM.LIMIT.EOD1 and SYSTEM.LIMIT.EOD. Changes made to
+*            decide - job in any one process to be run, based on values
+*            in the fields PROCS.LIMIT.SWEEP and BATCH.STAGE in
+*            LIMIT.PARAMETER.
+*
+* 14/08/01 - GLOBUS_EN_10000054
+*            MULTI-THREADING
+*            ===============
+*            During EOD, this main routine will be processed in many threads
+*            simultaneously. From the LIST file, each ID is passed to this routine
+*            for processing. This routine is invoked from another routine
+*            BATCH.JOB.CONTROL which controls the multi-threading process.
+*            Note: When a routine is multi-threaded, the main routine will
+*            not contain any initialsation, open files. These operations will
+*            be done in '.SELECT' and '.LOAD' routines respectively.
+*
+* 20/01/06 - EN_10002785
+*            Based on the new field AUTO.RESTORE.ALLOC, restoration will take place.
+*            If the new field is set Y then, on the expiry date or on the last
+*            working day before the expiry date, the sub-allocation will be reversed.
+*            If N is set, due to the reversal of the sub-allocation, the system will
+*            ensure that TO.LIMIT will not be in excess. If it is so, the system
+*            will partially restore the online limit amount and the expiry date
+*            will be increased by one day and write back the record.
+*
+*            See SAR : SAR-2005-08-17-0001 for details.
+*
+* 13/04/07 - CI_10048420
+*            Problem in restoring the LIMIT.SUB.ALLOC, if the AUTO.RESTORE.ALLOC is N
+*            and if there is excess amount in TO.LIMIT When a LIMIT.SUB.ALLOC gets
+*            expired and if AUTO.RESTORE.ALLOC is N,
+*            Case 1:  If the available amount of the TO.LIMIT is less than or equal
+*            to zero, just extend the LIMIT.SUB.ALLOC expiry date the next working day.
+*            Case 2:  If the available amount in TO.LIMIT is GT 0 and Excess amount
+*            (ie available amt in TO.LIMIT - Original allocated amount ) also GE 0
+*            then no need for the LIMIT.SUB.ALLOC  so it has to be deleted and original
+*            amount has to be reallocated to the FROM limit
+*            Case 3:  If the available amount in TO.LIMIT is GT 0 and Excess amount
+*            (ie available amt in TO.LIMIT - Original allocated amount ) also LT 0 then
+*            LIMIT.SUB.ALLOC record has to be adjusted for the excess amount and the Part
+*            amount (Original allocated amount + Excess amount) has to be reallocated to
+*            the FROM limit
+*____________________________________________________________________________________
+*
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.CUSTOMER
+    $INSERT I_F.LIMIT.SUB.ALLOC
+    $INSERT I_F.LIMIT
+    $INSERT I_LIMIT.EOD.SUB.ALLOC.COMMON
+*____________________________________________________________________________________
+*
+    GOSUB INITIALISE
+    GOSUB PROCESS.SUB.ALLOC
+
+    RETURN
+*____________________________________________________________________________________
+*
+INITIALISE:
+*----------
+*--- Init all variables.
+
+    DIM MLSA.REC(LI.SA.AUDIT.DATE.TIME) ; V = LI.SA.AUDIT.DATE.TIME
+
+*---Read the next record using readnext:
+    MATREAD MLSA.REC FROM F.LIMIT.SUB.ALLOC, LIMIT.SUB.ALLOC.ID ELSE
+        MAT MLSA.REC = ''
+        TEXT = "MISSING FILE = F.LIMIT.SUB.ALLOC ID : ":LIMIT.SUB.ALLOC.ID
+    END
+
+    RETURN
+*____________________________________________________________________________________
+*
+PROCESS.SUB.ALLOC:
+*-----------------
+*--- Process the LIMIT.SUB.ALLOC record here.
+
+    PTXN.REF = LIMIT.SUB.ALLOC.ID ; PTXN.DATE = MLSA.REC(LI.SA.EXPIRY.DATE)
+    PTXN.CCY = MLSA.REC(LI.SA.CURRENCY)
+    PTXN.AMT = MLSA.REC(LI.SA.ONLINE.LIMIT.AMT)
+    DELETE.SLA.REC = 1
+
+    IF MLSA.REC(LI.SA.AUTO.RESTORE.ALLOC) NE 'Y' THEN
+
+*---    If AUTO.RESTORE.ALLOC is N, get next woking date of EXPIRY.DATE of LIMIT.SUB.ALLOC.
+        NXT.EXPIRY.DATE = PTXN.DATE
+        CALL CDT("", NXT.EXPIRY.DATE, "+01W")
+
+        TO.LIMIT.ID =  MLSA.REC(LI.SA.SUB.ALLOCATE.TO)
+        IF INDEX(TO.LIMIT.ID, ".", 1) THEN
+*---        Read the TO LIMIT record
+            R.LIMIT = '' ; ER = ''
+            CALL F.READ(FN.LIMIT, TO.LIMIT.ID, R.LIMIT, F.LIMIT, ER)
+            LIMIT.CCY = R.LIMIT<LI.LIMIT.CURRENCY>
+
+*---        Read the FROM LIMIT record
+            FROM.LIMIT.ID = MLSA.REC(LI.SA.SUB.ALLOCATE.FROM)
+            R.FROM.LIMIT = '' ; ER = ''
+            CALL F.READ(FN.LIMIT, FROM.LIMIT.ID, R.FROM.LIMIT, F.LIMIT, ER)
+
+*---        Get amount to reserve it from LIMIT.SUB.ALLOC record.
+            GOSUB GET.RESTORE.AMT
+        END
+    END
+
+    IF PTXN.AMT THEN
+        YAF = LI.SA.SUB.ALLOCATE.FROM ; GOSUB REVERSE.SUB.ALLOCATION
+        YAF = LI.SA.SUB.ALLOCATE.TO ; GOSUB REVERSE.SUB.ALLOCATION
+    END
+
+*---Write each record as required:
+    IF DELETE.SLA.REC THEN
+        GOSUB WRITE.LSA.HIST.REC
+        DELETE F.LIMIT.SUB.ALLOC, LIMIT.SUB.ALLOC.ID
+    END ELSE
+        ACTUAL.LSA.ONLINE.AMT = MLSA.REC(LI.SA.ONLINE.LIMIT.AMT)
+        GOSUB WRITE.LSA.HIST.REC
+        IF PTXN.AMT THEN
+            ACTUAL.LSA.ONLINE.AMT = ACTUAL.LSA.ONLINE.AMT - PTXN.AMT
+        END
+        IF NOT(ACTUAL.LSA.ONLINE.AMT) THEN
+            DELETE F.LIMIT.SUB.ALLOC, LIMIT.SUB.ALLOC.ID
+        END ELSE
+            MLSA.REC(LI.SA.ONLINE.LIMIT.AMT) = ACTUAL.LSA.ONLINE.AMT
+            MLSA.REC(LI.SA.EXPIRY.DATE) = NXT.EXPIRY.DATE
+            MLSA.REC(LI.SA.CURR.NO) = MLSA.REC(LI.SA.CURR.NO) + 1
+            MLSA.REC(LI.SA.INPUTTER) = TNO:'_':OPERATOR
+            X = OCONV(DATE(),"D-")
+            YDATE.TIME = X[9,2]:X[1,2]:X[4,2]:TIME.STAMP[1,2]:TIME.STAMP[4,2]
+            MLSA.REC(LI.SA.DATE.TIME) = YDATE.TIME
+            MLSA.REC(LI.SA.AUTHORISER) = TNO:'_SYS.LIMIT.EOD.SUB.ALLOC'
+            MLSA.REC(LI.SA.CO.CODE) = ID.COMPANY
+            MLSA.REC(LI.SA.DEPT.CODE) = '1'
+            MATWRITE MLSA.REC TO F.LIMIT.SUB.ALLOC, LIMIT.SUB.ALLOC.ID
+        END
+    END
+
+    BATCH.DETAILS<1> = 2
+
+    RETURN          ;* end of pgm
+*____________________________________________________________________________________
+*
+GET.RESTORE.AMT:
+*---------------
+*--- Check LIMIT's expiry date is greater than or equal to the new expiry date of
+* LIMIT.SUB.ALLOC, unless do proceed to restore the whole sub allocated amount to
+* FROM.LIMIT inspite of Y is set in the field AUTO.RESTORE.ALLOC.
+
+    IF R.LIMIT<LI.EXPIRY.DATE> GE NXT.EXPIRY.DATE  AND R.FROM.LIMIT<LI.EXPIRY.DATE> GE NXT.EXPIRY.DATE THEN
+        Y.X.AMT = PTXN.AMT
+
+*---    If the TO.LIMIT records's currency is not equal to LIMIT.SUB.ALLOC record's currency
+        IF PTXN.CCY NE LIMIT.CCY THEN   ;* Convert the amount if LSA ccy not match the LIMIT ccy
+            X = Y.X.AMT ; Y.X.AMT = 0
+            CALL LIMIT.CURR.CONV (PTXN.CCY, X, LIMIT.CCY, Y.X.AMT, "")
+        END
+
+*---    LIMIT record available amount has some amount, then do the restoration with AVAIL.AMT only.
+        IF R.LIMIT<LI.AVAIL.AMT> GT 0 THEN
+            GOSUB GET.PART.AMT          ;* Get the restore amount for the partial restoration.
+        END ELSE
+
+*---        If there is no avaliable amount or in negative balance, then increase only LSA's
+*---        EXPIRY DATE to one working day.
+            PTXN.AMT = 0
+            DELETE.SLA.REC = ''
+        END
+    END
+
+    RETURN
+*____________________________________________________________________________________
+*
+REVERSE.SUB.ALLOCATION:
+*----------------------
+
+    YSUB.ALLOCATE.LINE = MLSA.REC(YAF)
+    IF INDEX(YSUB.ALLOCATE.LINE,".",1) THEN
+        PLIAB.NO = FIELD(YSUB.ALLOCATE.LINE,".",1)
+        PREF.NO = FIELD(YSUB.ALLOCATE.LINE,".",2)
+        PSER.NO = FIELD(YSUB.ALLOCATE.LINE,".",3)
+        PCUST.NO = FIELD(YSUB.ALLOCATE.LINE,".",4)
+        IF NOT(PCUST.NO) THEN
+            PCUST.NO = PLIAB.NO ; PLIAB.NO = ""
+        END
+
+        IF YAF = LI.SA.SUB.ALLOCATE.FROM THEN
+            Y.PTXN.AMT = -PTXN.AMT
+        END ELSE
+            Y.PTXN.AMT = PTXN.AMT
+        END
+
+        CALL LIMIT.CHECK (PLIAB.NO, PCUST.NO, PREF.NO, PSER.NO,
+        PTXN.REF, PTXN.DATE, PTXN.CCY, Y.PTXN.AMT, "", "", "", "", "",
+        "", 0, "Y", "U", "DEL", 0)
+    END
+
+    RETURN
+*____________________________________________________________________________________
+*
+WRITE.LSA.HIST.REC:
+*------------------
+*--- Write a history record for LIMIT.SUB.ALLOC
+
+    YREC.ID.HIS = LIMIT.SUB.ALLOC.ID:";":MLSA.REC(LI.SA.CURR.NO)
+    MATWRITE MLSA.REC TO F.LIMIT.SUB.ALLOC$HIS, YREC.ID.HIS
+
+    RETURN
+*____________________________________________________________________________________
+*
+GET.PART.AMT:
+*--------------
+*--- Extract the partial restore amount from limit record.
+
+    Y.EXCESS.AMT = R.LIMIT<LI.AVAIL.AMT> - Y.X.AMT
+    IF Y.EXCESS.AMT < 0 THEN
+        DELETE.SLA.REC = ''
+        PTXN.AMT = Y.X.AMT + Y.EXCESS.AMT
+        IF PTXN.CCY NE LIMIT.CCY THEN   ;* Convert the amount if LSA ccy not match the LIMIT ccy
+            X = PTXN.AMT ; PTXN.AMT = 0
+            CALL LIMIT.CURR.CONV(LIMIT.CCY, X, PTXN.CCY, PTXN.AMT, "")
+        END
+    END
+
+    RETURN
+*____________________________________________________________________________________
+*
+FATAL.ERROR:
+
+    CALL FATAL.ERROR ("LIMIT.EOD.SUB.ALLOC")
+*____________________________________________________________________________________
+*
+END

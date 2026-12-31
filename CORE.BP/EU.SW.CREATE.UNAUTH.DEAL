@@ -1,0 +1,834 @@
+* Version 11 29/09/00  GLOBUS Release No. G11.0.00 29/06/00
+*-----------------------------------------------------------------------------
+* <Rating>2054</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE EU.SW.CREATE.UNAUTH.DEAL
+
+**************************************************************************
+*                                                                        *
+*  This program will automatically create a new contract from the old    *
+*  one and put it on IHLD status. This will then be picked up by another *
+*  process and authorised (via EBS.AUTO.FUNCTION)                        *
+*                                                                        *
+*  GB9800414 - 23 April 1998                                             *
+*                                                                        *
+*------------------------------------------------------------------------*
+*                    M O D I F I C A T I O N S                           *
+*------------------------------------------------------------------------*
+*                                                                        *
+*  GB9800755 - 19 June 1998                                              *
+*              General enhancements and bug fixes                        *
+*                                                                        *
+*  GB9800813 - 01 July 1998                                              *
+*              General enhancements and bug fixes                        *
+*                                                                        *
+*  GB9801488 - 30 November 1998                                          *
+*              Unassigned variable in assignment for creation of FT      *
+*              Ensure debit account and credit amount are in correct     *
+*              format                                                    *
+* GB9900622 - 26/04/99
+*             When creating the new unauthorised record clear out any
+*             old schedules up to, and including the Conversion Date
+*
+* GB9900803 - 08/06/99
+*             The setting of the Suspense Account in unauth record was
+*             wrong, causing a crash in Universe
+*
+* GB9900850 - 18/06/99
+*             When creating the new unauthorised record any new
+*             schedules inserted need to do the full set, otherwise we're
+*             out of step
+*                                                                        *
+* 19/09/02 - GLOBUS_EN_10001167
+*          Conversion Of all Error Messages to Error Codes
+*
+* 26/03/06 - EN_10002797
+*            Changed EUCC field name to REPAYMENT.AMT
+*
+* 04/04/06 - BG_100010858
+*            Swap Field FWD.REVAL.AMOUNT should get cleared for the converted contract.
+*
+**************************************************************************
+
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.ACCOUNT
+    $INSERT I_F.CURRENCY
+    $INSERT I_F.EU.CONTRACT.CONVERSION
+    $INSERT I_F.DATES
+    $INSERT I_F.SWAP
+    $INSERT I_F.SWAP.BALANCES
+    $INSERT I_F.USER
+
+
+    IF V$FUNCTION = 'I' THEN
+        GOSUB INITIALISE
+        GOSUB CREATE.NEW.CONTRACT
+
+        IF ETEXT THEN
+            CALL EU.CONT.CONV.ERRORS
+        END
+    END
+
+    RETURN
+
+
+* create the new contract from the old one
+
+*-------------------
+CREATE.NEW.CONTRACT:
+*-------------------
+
+    IF ETEXT THEN RETURN
+
+    GOSUB ALLOCATE.NEW.ID
+
+    R.NEW(SW.LINK.REFERENCE) = SW.UNAUTH.ID
+
+* define new record from old one (then clear relevant fields - these
+* will either be defaulted or should be blank)
+
+    R.SW.UNAUTH = ''
+
+    FOR V$CONVERT = SW.SWAP.TYPE TO SW.OVERDUE.STATUS
+        R.SW.UNAUTH<V$CONVERT> = R.OLD(V$CONVERT)
+    NEXT V$CONVERT
+
+    SUSPENSE.ACCOUNT = R.EU.CONVERSION<EU.CONT.CONV.NEW.CCY>
+    SUSPENSE.ACCOUNT := R.EU.CONVERSION<EU.CONT.CONV.BAL.SUSP.CAT>:'0001'
+    CONVERSION.DATE = R.EU.CONVERSION<EU.CONT.CONV.CONVERSION.DATE>
+
+    ASSET.CCY = R.OLD(SW.AS.CURRENCY)   ;* asset currency
+    LIAB.CCY = R.OLD(SW.LB.CURRENCY)    ;* liability currency
+    CONV.CCY = R.EU.CONVERSION<EU.CONT.CONV.NEW.CCY>        ;* EURO
+    PRIN.CCY = ASSET.CCY      ;* principal currency
+    LOAN = ''
+    IRS = ''
+
+    BEGIN CASE
+    CASE ASSET.CCY AND LIAB.CCY         ;* vanilla and/or
+        IF ASSET.CCY NE LIAB.CCY THEN   ;* currency swap
+            ETEXT ='EU.RTN.CANT.CONVERT.CCY.IRS'
+            RETURN
+        END ELSE
+            R.SW.UNAUTH<SW.LB.CURRENCY> = CONV.CCY
+            R.SW.UNAUTH<SW.AS.CURRENCY> = CONV.CCY
+            IRS = 1
+        END
+
+    CASE LIAB.CCY   ;* deposit
+        R.SW.UNAUTH<SW.LB.CURRENCY> = CONV.CCY
+        PRIN.CCY = LIAB.CCY   ;* principal currency
+
+    CASE 1          ;* loan
+        R.SW.UNAUTH<SW.AS.CURRENCY> = CONV.CCY
+        LOAN = 1
+    END CASE
+
+    R.SW.UNAUTH<SW.BASE.CURRENCY> = CONV.CCY      ;* GB9800755
+
+    R.SW.UNAUTH<SW.VALUE.DATE> = CONVERSION.DATE
+    R.SW.UNAUTH<SW.MATURITY.DATE> = R.OLD(SW.MATURITY.DATE)
+    R.SW.UNAUTH<SW.LIMIT.REFERENCE> = R.EU.CONVERSION<EU.CONT.CONV.OLD.LIMIT.REF>
+    R.SW.UNAUTH<SW.TRADE.DATE> = TODAY
+
+* GB9800813 +
+
+    R.SW.UNAUTH<SW.AS.INT.EFFECTIVE> = CONVERSION.DATE
+    R.SW.UNAUTH<SW.LB.INT.EFFECTIVE> = CONVERSION.DATE
+    R.SW.UNAUTH<SW.LIMIT.AMOUNT> = ''
+
+* GB9800813 -
+
+* change the settlement currency
+
+    SET.CURRENCIES = DCOUNT(R.SW.UNAUTH<SW.SET.CURRENCY>,VM)
+
+    FOR V$CONVERT = 1 TO SET.CURRENCIES
+        R.SW.UNAUTH<SW.SET.CURRENCY,V$CONVERT> = CONV.CCY   ;* GB9901758
+        R.SW.UNAUTH<SW.ACCT.WITH.BANK,V$CONVERT> = ''
+        R.SW.UNAUTH<SW.BEN.ACCOUNT,V$CONVERT> = ''
+    NEXT V$CONVERT
+
+* now convert asset and/or liability principal by using the outstanding
+* principal amount on the SWAP.BALANCES record (value 1)
+
+    OLD.PRINCIPAL = ''
+    NEW.PRINCIPAL = ''
+
+* GB9901758 S
+* R.CONV.DATE.SCHEDS<1> = AS.TYPE
+*                    2  = AS.AMOUNT
+*                    3  = LB.TYPE
+*                    4  = LB.AMOUNT
+    R.CONV.DATE.SCHEDS = ''
+* GB9901758 E
+*
+* GB9900622 - Delete any old schedules from the new unauthorised deal
+    IF R.SW.UNAUTH<SW.AS.CURRENCY> THEN
+        SWAP.BALANCES.ID = ID.NEW:'.A'  ;* asset leg
+        GOSUB READ.SWAP.BALANCES
+
+        IF ETEXT THEN
+            RETURN
+        END ELSE
+            ASSET.DATES = DCOUNT(R.SW.UNAUTH<SW.AS.DATE.FREQ>,VM)
+            FOR V$CONVERT = ASSET.DATES TO 1 STEP -1
+                IF R.SW.UNAUTH<SW.AS.DATE.FREQ,V$CONVERT>[1,8] LE CONVERSION.DATE THEN
+*
+* GB9901758 S
+                    IF R.SW.UNAUTH<SW.AS.DATE.FREQ,V$CONVERT>[1,8] EQ CONVERSION.DATE THEN
+                        R.CONV.DATE.SCHEDS<1,-1> = R.SW.UNAUTH<SW.AS.TYPE,V$CONVERT>
+                        R.CONV.DATE.SCHEDS<2,-1> = R.SW.UNAUTH<SW.AS.AMOUNT,V$CONVERT>+0
+                    END
+
+                    IF R.SW.UNAUTH<SW.AS.DATE.FREQ,V$CONVERT>[9,5] THEN
+                        SW.DATE.FIELD = SW.AS.DATE.FREQ
+                        SW.FINAL.SCHED.FIELD = SW.AS.FINAL.SCHED
+                        GOSUB CYCLE.SCHEDULE
+                    END
+
+                    IF R.SW.UNAUTH<SW.AS.DATE.FREQ,V$CONVERT>[1,8] LE CONVERSION.DATE THEN
+                        FOR YI = SW.AS.TYPE TO SW.AS.PROCESSED
+                            DEL R.SW.UNAUTH<YI, V$CONVERT>
+                        NEXT YI
+                    END
+                END
+* GB9901758 E
+*
+            NEXT V$CONVERT
+            CCY.MKT = R.OLD(SW.CURRENCY.MARKET)
+            BUY.CCY = R.SW.UNAUTH<SW.AS.CURRENCY>
+            SELL.CCY = R.OLD(SW.AS.CURRENCY)
+            SELL.AMT = R.SWAP.BALANCES<SW.BAL.PRINCIPAL,1>
+*
+* GB9901758 S
+* include the PD/PI on conversion date when calculating the O/S principal
+            NO.OF.SCHEDS = DCOUNT(R.CONV.DATE.SCHEDS<1>,VM)
+            FOR YI = 1 TO NO.OF.SCHEDS
+                BEGIN CASE
+                CASE R.CONV.DATE.SCHEDS<1,YI>[1,2] EQ 'PD'
+                    SELL.AMT -= R.CONV.DATE.SCHEDS<2,YI>
+                CASE R.CONV.DATE.SCHEDS<1,YI>[1,2] EQ 'PI'
+                    SELL.AMT += R.CONV.DATE.SCHEDS<2,YI>
+                END CASE
+            NEXT YI
+* GB9901758 E
+
+            GOSUB CONVERT.AMOUNT
+
+            R.SW.UNAUTH<SW.AS.PRINCIPAL> = BUY.AMT
+            OLD.PRINCIPAL = SELL.AMT
+            NEW.PRINCIPAL = BUY.AMT
+
+* if not notional then add a principal exchange which will take place
+* on-line when the new SWAP record is authorised
+* GB9900850 - Inserting a new schedule, do the lot else they're out of line
+
+            IF R.SWAP.BALANCES<SW.BAL.NOTIONAL> NE 'Y' THEN
+                INS 'PX' BEFORE R.SW.UNAUTH<SW.AS.TYPE,1>
+                INS CONVERSION.DATE BEFORE R.SW.UNAUTH<SW.AS.DATE.FREQ,1>
+*
+* GB9901758 S
+* INS '' on '' will give null, i.e. still out of sync
+**!               INS "" BEFORE R.SW.UNAUTH<SW.AS.FINAL.SCHED,1>
+**!               INS "" BEFORE R.SW.UNAUTH<SW.AS.AMOUNT,1>
+**!               INS "" BEFORE R.SW.UNAUTH<SW.AS.RATE,1>
+**!               INS "" BEFORE R.SW.UNAUTH<SW.AS.AMORT.DATE,1>
+**!               INS "" BEFORE R.SW.UNAUTH<SW.AS.NARR,1>
+**!               INS "" BEFORE R.SW.UNAUTH<SW.AS.ADVICE.SENT,1>
+**!               INS "" BEFORE R.SW.UNAUTH<SW.AS.PROCESSED,1>
+                R.SW.UNAUTH<SW.AS.FINAL.SCHED> = VM:R.SW.UNAUTH<SW.AS.FINAL.SCHED>
+                R.SW.UNAUTH<SW.AS.AMOUNT> = VM:R.SW.UNAUTH<SW.AS.AMOUNT>
+                R.SW.UNAUTH<SW.AS.RATE> = VM:R.SW.UNAUTH<SW.AS.RATE>
+                R.SW.UNAUTH<SW.AS.AMORT.DATE> = VM:R.SW.UNAUTH<SW.AS.AMORT.DATE>
+                R.SW.UNAUTH<SW.AS.NARR> = VM:R.SW.UNAUTH<SW.AS.NARR>
+                R.SW.UNAUTH<SW.AS.ADVICE.SENT> = VM:R.SW.UNAUTH<SW.AS.ADVICE.SENT>
+                R.SW.UNAUTH<SW.AS.PROCESSED> = VM:R.SW.UNAUTH<SW.AS.PROCESSED>
+* GB9901758 E
+            END
+        END
+    END
+
+    R.SW.UNAUTH<SW.FWD.REVAL.AMOUNT> = ""
+    R.SW.UNAUTH<SW.FWD.REVAL.PL.LCY> = ""
+* GB9900622 - Delete any old schedules from the new unauthorised deal
+    IF R.SW.UNAUTH<SW.LB.CURRENCY> THEN
+        SWAP.BALANCES.ID = ID.NEW:'.L'  ;* liability leg
+        GOSUB READ.SWAP.BALANCES
+
+        IF ETEXT THEN
+            RETURN
+        END ELSE
+            LIAB.DATES = DCOUNT(R.SW.UNAUTH<SW.LB.DATE.FREQ>,VM)
+            FOR V$CONVERT = LIAB.DATES TO 1 STEP -1
+                IF R.SW.UNAUTH<SW.LB.DATE.FREQ,V$CONVERT>[1,8] LE CONVERSION.DATE THEN
+*
+* GB9901758 S
+                    IF R.SW.UNAUTH<SW.LB.DATE.FREQ,V$CONVERT>[1,8] EQ CONVERSION.DATE THEN
+                        R.CONV.DATE.SCHEDS<3,-1> = R.SW.UNAUTH<SW.LB.TYPE,V$CONVERT>
+                        R.CONV.DATE.SCHEDS<4,-1> = R.SW.UNAUTH<SW.LB.AMOUNT,V$CONVERT>+0
+                    END
+
+                    IF R.SW.UNAUTH<SW.LB.DATE.FREQ,V$CONVERT>[9,5] THEN
+                        SW.DATE.FIELD = SW.LB.DATE.FREQ
+                        SW.FINAL.SCHED.FIELD = SW.LB.FINAL.SCHED
+                        GOSUB CYCLE.SCHEDULE
+                    END
+
+                    IF R.SW.UNAUTH<SW.LB.DATE.FREQ,V$CONVERT>[1,8] LE CONVERSION.DATE THEN
+                        FOR YI = SW.LB.TYPE TO SW.LB.PROCESSED
+                            DEL R.SW.UNAUTH<YI,V$CONVERT>
+                        NEXT YI
+                    END
+                END
+* GB9901758 E
+*
+            NEXT V$CONVERT
+            CCY.MKT = R.OLD(SW.CURRENCY.MARKET)
+            BUY.CCY = R.SW.UNAUTH<SW.LB.CURRENCY>
+            SELL.CCY = R.OLD(SW.LB.CURRENCY)
+            SELL.AMT = R.SWAP.BALANCES<SW.BAL.PRINCIPAL,1>
+*
+* GB9901758 S
+* include the PD/PI on conversion date when calculating the O/S principal
+            NO.OF.SCHEDS = DCOUNT(R.CONV.DATE.SCHEDS<3>,VM)
+            FOR YI = 1 TO NO.OF.SCHEDS
+                BEGIN CASE
+                CASE R.CONV.DATE.SCHEDS<3,YI>[1,2] EQ 'PD'
+                    SELL.AMT -= R.CONV.DATE.SCHEDS<4,YI>
+                CASE R.CONV.DATE.SCHEDS<3,YI>[1,2] EQ 'PI'
+                    SELL.AMT += R.CONV.DATE.SCHEDS<4,YI>
+                END CASE
+            NEXT YI
+* GB9901758 E
+
+            GOSUB CONVERT.AMOUNT
+
+            R.SW.UNAUTH<SW.LB.PRINCIPAL> = BUY.AMT          ;* GB9800813
+
+            IF OLD.PRINCIPAL THEN
+                OLD.PRINCIPAL := VM:SELL.AMT
+                NEW.PRINCIPAL := VM:SELL.AMT
+            END ELSE
+                OLD.PRINCIPAL = SELL.AMT
+                NEW.PRINCIPAL = SELL.AMT
+            END
+
+* if not notional then add a principal exchange which will take place
+* on-line when the new SWAP record is authorised
+* GB9900850 - Inserting a new schedule, do the lot else they're out of line
+
+            IF R.SWAP.BALANCES<SW.BAL.NOTIONAL> NE 'Y' THEN
+                INS 'PX' BEFORE R.SW.UNAUTH<SW.LB.TYPE,1>
+                INS CONVERSION.DATE BEFORE R.SW.UNAUTH<SW.LB.DATE.FREQ,1>
+*
+* GB9901758 S
+* INS '' on '' will give null, i.e. still out of sync
+**!               INS "" BEFORE R.SW.UNAUTH<SW.LB.FINAL.SCHED,1>
+**!               INS "" BEFORE R.SW.UNAUTH<SW.LB.AMOUNT,1>
+**!               INS "" BEFORE R.SW.UNAUTH<SW.LB.RATE,1>
+**!               INS "" BEFORE R.SW.UNAUTH<SW.LB.AMORT.DATE,1>
+**!               INS "" BEFORE R.SW.UNAUTH<SW.LB.NARR,1>
+**!               INS "" BEFORE R.SW.UNAUTH<SW.LB.ADVICE.SENT,1>
+**!               INS "" BEFORE R.SW.UNAUTH<SW.LB.PROCESSED,1>
+                R.SW.UNAUTH<SW.LB.FINAL.SCHED> = VM:R.SW.UNAUTH<SW.LB.FINAL.SCHED>
+                R.SW.UNAUTH<SW.LB.AMOUNT> = VM:R.SW.UNAUTH<SW.LB.AMOUNT>
+                R.SW.UNAUTH<SW.LB.RATE> = VM:R.SW.UNAUTH<SW.LB.RATE>
+                R.SW.UNAUTH<SW.LB.AMORT.DATE> = VM:R.SW.UNAUTH<SW.LB.AMORT.DATE>
+                R.SW.UNAUTH<SW.LB.NARR> = VM:R.SW.UNAUTH<SW.LB.NARR>
+                R.SW.UNAUTH<SW.LB.ADVICE.SENT> = VM:R.SW.UNAUTH<SW.LB.ADVICE.SENT>
+                R.SW.UNAUTH<SW.LB.PROCESSED> = VM:R.SW.UNAUTH<SW.LB.PROCESSED>
+* GB9901758 E
+            END
+        END
+    END
+
+* now get the principal account and set it to the suspense account
+* (NB. this IS the drawdown account)
+
+    SETTLEMENT.INFO = ''
+    CALL SW.DETERMINE.SETTLEMENT.INFO(PRIN.CCY,'','',SETTLEMENT.INFO) ;* GB9901758
+    DRAWDOWN.ACCOUNT = SETTLEMENT.INFO<1>
+
+*****************************************************************************
+*                                                                           *
+* now check accounts :-                                                     *
+*                                                                           *
+* (a) if nostro, replace account with EUR nostro                            *
+* (b) if internal account replace with internal account of same category    *
+* (c) if if original account is AUTO.PAY.ACCT, replace with AUTO.PAY.ACCT   *
+* (d) default using standard rules                                          *
+*                                                                           *
+*****************************************************************************
+
+    ACCOUNTS = R.OLD(SW.ACCOUNT.NUMBER)
+    NO.OF.ACCOUNTS = DCOUNT(ACCOUNTS<1>,VM)
+
+    FOR V$CONVERT = 1 TO NO.OF.ACCOUNTS
+        ACCOUNT.ID = ACCOUNTS<1,V$CONVERT>
+        ACCOUNT.TYPE = ''
+
+        IF ACCOUNT.ID THEN
+            GOSUB READ.ACCOUNT.DETAILS
+            IF ETEXT THEN RETURN
+
+* determine if account is internal
+
+            IF NUM(ACCOUNT.ID[4,99]) AND ACCOUNT.ID THEN
+                CHECK.ID = ACCOUNT.ID[4,99]
+                COUNTER = 0
+
+                FOR V$CHAR = 1 TO 3
+                    BEGIN CASE
+                    CASE CHECK.ID[V$CHAR,1] GE 'A' AND CHECK.ID[V$CHAR,1] LE 'Z'
+                        COUNTER += 1
+                    CASE CHECK.ID[V$CHAR,1] GE 'a' AND CHECK.ID[V$CHAR,1] LE 'z'
+                        COUNTER += 1
+                    END CASE
+                NEXT V$CHAR
+
+                IF COUNTER = 3 THEN ACCOUNT.TYPE = 'INTERNAL'
+            END
+
+            BEGIN CASE
+
+* drawdown account
+
+**!               CASE ACCOUNT.ID = DRAWDOWN.ACCOUNT
+**!                  R.SW.UNAUTH<SW.ACCOUNT.NUMBER,CONVERT> = SUSPENSE.ACCOUNT
+
+* auto pay account
+
+            CASE R.ACCOUNT<AC.AUTO.PAY.ACCT>
+                R.SW.UNAUTH<SW.ACCOUNT.NUMBER,V$CONVERT> = R.ACCOUNT<AC.AUTO.PAY.ACCT>
+
+* nostro account
+
+            CASE R.ACCOUNT<AC.LIMIT.REF> = 'NOSTRO'
+                IN.CCY = CONV.CCY
+                IN.APP = 'SW'
+                IN.ACCT = ACCOUNT.ID
+                IN.TXN = ''
+                OUT.CCY = ''
+                OUT.COMP = ''
+                OUT.ACCT = ''
+                OUT.REGION = ''
+                OUT.TXN = ''
+                RETURN.CODE = ''
+                ABBREV = ''
+
+                CALL GET.NOSTRO(IN.CCY , IN.APP , IN.ACCT , IN.TXN,
+                OUT.CCY, OUT.COMP, OUT.ACCT, OUT.REGION, OUT.TXN,
+                RETURN.CODE, ABBREV)
+
+                IF RETURN.CODE = '-1' OR RETURN.CODE = '-2' ELSE
+                    R.SW.UNAUTH<SW.ACCOUNT.NUMBER,V$CONVERT> = OUT.ACCT
+                END
+
+* internal account
+
+            CASE ACCOUNT.TYPE = 'INTERNAL'
+                INTERNAL.SUSPENSE = R.EU.CONVERSION<EU.CONT.CONV.NEW.CCY>
+* GB9901758 S
+**!                  INTERNAL.SUSPENSE := R.OLD(SW.PRODUCT.CATEGORY):'0001'
+                INTERNAL.SUSPENSE := ACCOUNT.ID[4,5]:'0001'
+                R.SW.UNAUTH<SW.ACCOUNT.NUMBER,V$CONVERT> = INTERNAL.SUSPENSE
+* GB9901758 E
+
+* none of the above, get settlement defaults
+
+            CASE 1
+                YCUST = R.SW.UNAUTH<SW.CUSTOMER>
+                YCCY = CONV.CCY
+                YCCY.MKT = R.SW.UNAUTH<SW.CURRENCY.MARKET>
+                YAPPLN = 'SW'
+                YORDER = 'N'
+                YACCT = ''
+                YCB.CUST = ''
+                YCB.ACCT = ''
+                YIB.CUST = ''
+
+                CALL GET.SETTLEMENT.DEFAULTS(YCUST , YCCY , YCCY.MKT,
+                YAPPLN, '' , YORDER ,
+                YACCT , YCB.CUST, YCB.ACCT, YIB.CUST)
+
+                R.SW.UNAUTH<SW.ACCOUNT.NUMBER,V$CONVERT> = YACCT
+            END CASE
+
+* GB9900803 - The following Suspense Account setting was incorrect
+            IF R.SW.UNAUTH<SW.ACCOUNT.NUMBER,V$CONVERT> = "" THEN
+                R.SW.UNAUTH<SW.ACCOUNT.NUMBER,V$CONVERT> = SUSPENSE.ACCOUNT
+            END
+        END
+    NEXT V$CONVERT
+*
+* GB9901758 S
+* Insert a Conversion Account if suspense.account is not defined
+    LOCATE SUSPENSE.ACCOUNT IN R.SW.UNAUTH<SW.ACCOUNT.NUMBER,1> SETTING V$CONVERT ELSE
+        IF NOT(IRS) THEN
+            FOR YI = SW.SET.CURRENCY TO SW.BANK.NARR
+                R.SW.UNAUTH<YI> = VM:R.SW.UNAUTH<YI>
+            NEXT YI
+
+            R.SW.UNAUTH<SW.SET.CURRENCY,1> = SUSPENSE.ACCOUNT[1,3]
+            R.SW.UNAUTH<SW.ACCOUNT.NUMBER,1> = SUSPENSE.ACCOUNT
+            R.SW.UNAUTH<SW.SET.TYPE,1> = 'PRINCIPAL'
+        END
+    END
+* GB9901758 E
+*
+
+* determine if a principal repayment is due on the conversion date
+
+    OUTSTANDING.AMOUNT = ''
+    FT.ID = ''
+
+* GB9901758 S
+    IF IRS ELSE
+        IF LOAN THEN
+            SWAP.TYPE.FIELD = 1
+            SWAP.AMOUNT.FIELD = 2
+        END ELSE
+            SWAP.TYPE.FIELD = 3
+            SWAP.AMOUNT.FIELD = 4
+        END
+
+        SWAP.TYPES = DCOUNT(R.CONV.DATE.SCHEDS<SWAP.TYPE.FIELD>,VM)
+
+        FOR TYPE = 1 TO SWAP.TYPES
+            THIS.SCHED.TYPE = R.CONV.DATE.SCHEDS<SWAP.TYPE.FIELD,TYPE>[1,2]
+            IF INDEX(' PD PI ',THIS.SCHED.TYPE,1) THEN
+                OUTSTANDING.AMOUNT = R.CONV.DATE.SCHEDS<SWAP.AMOUNT.FIELD,TYPE>
+*
+* In case of LOAN + 'PD' or DEPOSIT + 'PI'
+*     DR drawdown a/c    CR suspense a/c
+* For LOAN + 'PI' or DEPOSIT + 'PD'
+*     DR suspense a/c    CR drawdown a/c
+*
+                IF THIS.SCHED.TYPE EQ 'PD' THEN
+                    REALLY.LOAN = LOAN
+                END ELSE
+                    REALLY.LOAN = NOT(LOAN)
+                END
+* GB9901758 E
+*
+                GOSUB CREATE.NEW.FT
+                IF ETEXT THEN RETURN
+            END
+        NEXT TYPE
+    END
+
+* also convert schedule amounts
+
+    ASSET.AMOUNTS = DCOUNT(R.SW.UNAUTH<SW.AS.AMOUNT>,VM)
+
+    FOR V$CONVERT = 1 TO ASSET.AMOUNTS
+        CCY.MKT = R.OLD(SW.CURRENCY.MARKET)
+        BUY.CCY = R.SW.UNAUTH<SW.AS.CURRENCY>
+        SELL.CCY = R.OLD(SW.AS.CURRENCY)
+        SELL.AMT = R.SW.UNAUTH<SW.AS.AMOUNT,V$CONVERT>
+
+        GOSUB CONVERT.AMOUNT
+        R.SW.UNAUTH<SW.AS.AMOUNT,V$CONVERT> = BUY.AMT
+    NEXT V$CONVERT
+
+
+    LIAB.AMOUNTS = DCOUNT(R.SW.UNAUTH<SW.LB.AMOUNT>,VM)
+
+    FOR V$CONVERT = 1 TO LIAB.AMOUNTS
+        CCY.MKT = R.OLD(SW.CURRENCY.MARKET)
+        BUY.CCY = R.SW.UNAUTH<SW.LB.CURRENCY>
+        SELL.CCY = R.OLD(SW.LB.CURRENCY)
+        SELL.AMT = R.SW.UNAUTH<SW.LB.AMOUNT,V$CONVERT>
+
+        GOSUB CONVERT.AMOUNT
+        R.SW.UNAUTH<SW.LB.AMOUNT,V$CONVERT> = BUY.AMT
+    NEXT V$CONVERT
+
+    GOSUB UPDATE.SW.FILE
+    GOSUB UPDATE.CONVERSION.RECORD
+
+    RETURN
+
+
+* GB9901785 S
+CYCLE.SCHEDULE:
+*
+    SAVE.COMI = COMI
+    COMI = R.SW.UNAUTH<SW.DATE.FIELD,V$CONVERT>
+    FINAL.SCHED = R.SW.UNAUTH<SW.FINAL.SCHED.FIELD,V$CONVERT>
+
+    LOOP
+        CALL CFQ
+        IF (FINAL.SCHED EQ '') OR (COMI[1,8] LE FINAL.SCHED) THEN
+            R.SW.UNAUTH<SW.DATE.FIELD,V$CONVERT> = COMI
+        END
+    UNTIL (COMI[1,8] GT CONVERSION.DATE) OR (FINAL.SCHED AND COMI[1,8] GT FINAL.SCHED)
+    REPEAT
+
+    COMI = SAVE.COMI
+*
+    RETURN
+* GB9901785 E
+
+
+* get the new amount in the new currency (euro)
+
+*--------------
+CONVERT.AMOUNT:
+*--------------
+
+    BUY.AMT = ''
+    BASE.CCY = ''
+    EXCHANGE.RATE = ''
+    DIFFERENCE = ''
+    LCY.AMT = ''
+    RETURN.CODE = ''
+
+    CALL EXCHRATE(CCY.MKT ,
+    BUY.CCY ,
+    BUY.AMT ,
+    SELL.CCY ,
+    SELL.AMT ,
+    BASE.CCY ,
+    EXCHANGE.RATE ,
+    DIFFERENCE ,
+    LCY.AMT ,
+    RETURN.CODE)
+
+    RETURN
+
+
+* get account details
+
+*--------------------
+READ.ACCOUNT.DETAILS:
+*--------------------
+
+    R.ACCOUNT = ''
+
+    CALL F.READ(FV.ACCOUNT ,
+    ACCOUNT.ID ,
+    R.ACCOUNT ,
+    F.ACCOUNT ,
+    ETEXT)
+
+    IF ETEXT THEN
+        ETEXT := ',( FILE = ':FV.ACCOUNT:',ID = ':ACCOUNT.ID:',APPLICATION = ':THIS.APPLICATION:' )'
+    END
+
+    RETURN
+
+
+*  get SWAP.BALANCES
+
+*------------------
+READ.SWAP.BALANCES:
+*------------------
+
+    ETEXT = ''
+    R.SWAP.BALANCES = ''
+
+    CALL F.READ(FV.SWAP.BALANCES ,
+    SWAP.BALANCES.ID ,
+    R.SWAP.BALANCES ,
+    F.SWAP.BALANCES ,
+    ETEXT)
+
+    IF ETEXT THEN
+        ETEXT := ',( FILE = ':FV.SWAP.BALANCES:',ID = ':SWAP.BALANCES.ID:',APPLICATION = ':THIS.APPLICATION:' )'
+    END
+
+    RETURN
+
+
+* create a FT to pay off original principal
+
+*-------------
+CREATE.NEW.FT:
+*-------------
+
+* GB9801488 +
+
+    FT.SUSPENSE.ACCOUNT = PRIN.CCY:R.EU.CONVERSION<EU.CONT.CONV.BAL.SUSP.CAT>:'0001'
+
+    ACCOUNT.DATA = REALLY.LOAN          ;* GB9901758
+    ACCOUNT.DATA<2> = R.OLD(SW.CURRENCY.MARKET)
+    ACCOUNT.DATA<3> = CONVERSION.DATE
+    ACCOUNT.DATA<4> = DRAWDOWN.ACCOUNT
+    ACCOUNT.DATA<5> = PRIN.CCY
+    ACCOUNT.DATA<6> = OUTSTANDING.AMOUNT
+    ACCOUNT.DATA<7> = FT.SUSPENSE.ACCOUNT
+    ACCOUNT.DATA<8> = ''
+    ACCOUNT.DATA<9> = ''
+    ACCOUNT.DATA<10> = R.OLD(SW.CUSTOMER)
+    ACCOUNT.DATA<11> = ''
+    ACCOUNT.DATA<12> = ID.NEW
+    ACCOUNT.DATA<13,1> = R.EU.CONVERSION<EU.CONT.CONV.AC.TRANSFER.TYPE>
+    ACCOUNT.DATA<13,2> = R.EU.CONVERSION<EU.CONT.CONV.OT.TRANSFER.TYPE>
+
+* GB9801488 -
+
+    CALL EU.CREATE.FT(ACCOUNT.DATA, FT.ID)
+
+    RETURN
+
+
+* update SW file with record on hold (IHLD)
+
+*--------------
+UPDATE.SW.FILE:
+*--------------
+
+* write the new record to the unauthorised file with a status of
+* hold (IHLD)
+
+    CALL F.READU(FV.SWAP$NAU ,
+    SW.UNAUTH.ID ,
+    DUMMY ,
+    F.SWAP$NAU ,
+    ETEXT ,
+    'E')
+
+    DATE.NOW = OCONV(DATE(),'D2/')
+    DATE.NOW = DATE.NOW[7,2]:DATE.NOW[1,2]:DATE.NOW[4,2]
+    TIME.NOW = TIMEDATE()
+    DATE.NOW := TIME.NOW[1,2]:TIME.NOW[4,2]
+
+    R.SW.UNAUTH<SW.RECORD.STATUS> = 'IHLD'
+    R.SW.UNAUTH<SW.INPUTTER> = 'SY_EU.CONTRACT.CONV'
+    R.SW.UNAUTH<SW.DATE.TIME> = DATE.NOW
+    R.SW.UNAUTH<SW.CO.CODE> = ID.COMPANY
+    R.SW.UNAUTH<SW.DEPT.CODE> = R.USER<EB.USE.DEPARTMENT.CODE>
+
+    CALL F.WRITE(FV.SWAP$NAU ,
+    SW.UNAUTH.ID ,
+    R.SW.UNAUTH)
+
+    ETEXT = ''
+
+    RETURN
+
+
+* update the conversion record with the converted information
+
+*------------------------
+UPDATE.CONVERSION.RECORD:
+*------------------------
+
+    R.EU.CONVERSION = ''
+
+    CALL F.READU(FV.EU.CONTRACT.CONVERSION ,
+    EU.CONVERSION.ID ,
+    R.EU.CONVERSION ,
+    F.EU.CONTRACT.CONVERSION ,
+    ETEXT ,
+    'E')
+
+    R.EU.CONVERSION<EU.CONT.CONV.NEW.CONTRACT> = SW.UNAUTH.ID
+    R.EU.CONVERSION<EU.CONT.CONV.ACTUAL.CONV.DATE> = TODAY
+    R.EU.CONVERSION<EU.CONT.CONV.ORIGINAL.AMOUNT> = OLD.PRINCIPAL
+    R.EU.CONVERSION<EU.CONT.CONV.CONVERTED.AMT> = NEW.PRINCIPAL
+    R.EU.CONVERSION<EU.CONT.CONV.REPAYMENT.FT> = FT.ID
+    R.EU.CONVERSION<EU.CONT.CONV.REPAYMENT.AMT> = OUTSTANDING.AMOUNT
+
+    CALL F.WRITE(FV.EU.CONTRACT.CONVERSION ,
+    EU.CONVERSION.ID ,
+    R.EU.CONVERSION)
+
+    ETEXT = ''
+
+    RETURN
+
+
+*---------------
+ALLOCATE.NEW.ID:
+*---------------
+
+* get the next id. for the new contract and hold it on the old record
+
+    FULL.FNAME = FV.SWAP
+    COMI = ''
+    ALREADY.USED = ''         ;* Set if key generated for existiing deal
+
+    READ LOCK.REC FROM F.LOCKING, FULL.FNAME ELSE LOCK.REC = ''
+    IF LOCK.REC MATCHES "'SW'10N" THEN
+        CALL GET.NEXT.ID('','F')
+    END ELSE
+        COMI = 'SW':R.DATES(EB.DAT.JULIAN.DATE)[3,5]:EU.CONVERSION.ID[5]
+        READV DUM FROM F.SWAP, COMI, 0 THEN
+            ALREADY.USED = 1
+        END ELSE
+            READV DUM FROM F.SWAP$NAU, COMI, 0 THEN
+                ALREADY.USED = 1
+            END
+        END
+        IF ALREADY.USED THEN
+            COMI = ''
+            CALL GET.NEXT.ID('','F')
+        END
+    END
+
+
+    ID.NEW.SAVE = ID.NEW
+    ID.NEW = COMI
+    CALL EB.FORMAT.ID('SW')
+    SW.UNAUTH.ID = ID.NEW
+    ID.NEW = ID.NEW.SAVE
+
+    RETURN
+
+
+* initialise variables and open files
+
+*----------
+INITIALISE:
+*----------
+
+    THIS.APPLICATION = 'EU.SW.CREATE.UNAUTH.DEAL'
+
+    FV.ACCOUNT = 'F.ACCOUNT'
+    FV.CURRENCY = 'F.CURRENCY'
+    FV.EU.CONTRACT.CONVERSION = 'F.EU.CONTRACT.CONVERSION'
+    FV.SWAP = 'F.SWAP'
+    FV.SWAP$NAU = 'F.SWAP$NAU'
+    FV.SWAP.BALANCES = 'F.SWAP.BALANCES'
+
+    F.ACCOUNT = ''
+    F.CURRENCY = ''
+    F.EU.CONTRACT.CONVERSION = ''
+    F.SWAP = ''
+    F.SWAP$NAU = ''
+    F.SWAP.BALANCES = ''
+
+    CALL OPF(FV.ACCOUNT , F.ACCOUNT)
+    CALL OPF(FV.CURRENCY , F.CURRENCY)
+    CALL OPF(FV.EU.CONTRACT.CONVERSION, F.EU.CONTRACT.CONVERSION)
+    CALL OPF(FV.SWAP , F.SWAP)
+    CALL OPF(FV.SWAP$NAU , F.SWAP$NAU)
+    CALL OPF(FV.SWAP.BALANCES , F.SWAP.BALANCES)
+
+* read the conversion details for this contract
+
+    R.EU.CONVERSION = ''
+    EU.CONVERSION.ID = ID.NEW
+
+    CALL F.READ(FV.EU.CONTRACT.CONVERSION,
+    EU.CONVERSION.ID ,
+    R.EU.CONVERSION ,
+    F.EU.CONTRACT.CONVERSION ,
+    ETEXT)
+
+    IF ETEXT THEN
+        ETEXT := ',( FILE = ':FV.EU.CONTRACT.CONVERSION:',ID = ':EU.CONVERSION.ID:',APPLICATION = ':THIS.APPLICATION:' )'
+    END ELSE
+        IF R.EU.CONVERSION<EU.CONT.CONV.ERROR.MSG> NE '' THEN
+            ETEXT ='EU.RTN.ERROR.IN.EARLY.MATURITY.SW'
+        END
+    END
+
+    RETURN
+
+END
+

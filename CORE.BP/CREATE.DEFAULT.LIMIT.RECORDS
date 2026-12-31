@@ -1,0 +1,1648 @@
+* Version n dd/mm/yy  GLOBUS Release No. 200512 09/12/05
+*-----------------------------------------------------------------------------
+* <Rating>10557</Rating>
+*-----------------------------------------------------------------------------
+      SUBROUTINE CREATE.DEFAULT.LIMIT.RECORDS(LIMIT.KEY, MAT MLIM.REC,PASS.STATUS, RET.CODE)
+
+
+*********************************************************************
+* Modification Log :
+*------------------
+* 30/05/03 - EN_10001756
+*               Cross limits in Multi company.
+*
+* 23/06/03 - BG_100004604
+*               The routine is re-written to take care of change on change
+*               in Limit.
+* 04/07/03 - BG_100004658
+*               Cross limit process corrected and some more bug fixes
+*               added.
+*               Further changes in Cross limits.changes made to correct
+*               reset of record parent and reversal deletion.
+*               Changes made for independent limit processing.
+*
+* 14/07/03 - CI_10010793
+*               System crash in Jbase when a cross limit is input.
+*
+* 15/07/03 - CI_10010800
+*               Changes made to correct incorrect updation of
+*               LIMIT.CROSS.USAGE.
+*
+* 03/09/03 - CI_10011952
+*               Suppression of genration of sub product limits with next
+*               seq.no.
+*
+*
+* 28/10/03 - CI_10014298
+*               Override " NO LINE ALLOCATED " should be suppressed
+*               for independent limits with its  parent limit having
+*               no ONLINE.LIMIT amt.
+*
+* 06/10/03 - CI_10014236
+*               Sub product limits(manully amended)were not updated with
+*               RECORD.PARENT when a Cross limit is input with this
+*               Sub product in its ALLOWED.PRODUCT.
+*               Also CURR.NO of the sub limits were always set to 2 even
+*               when are modified by top/cross limits more than twice.
+*
+* 06/11/03 - CI_10015252
+*               Unable to reverse Cross limits even when no sub products
+*               limits  are linked to it / when not utilised.
+*               Updations of LIMIT.CROSS.USAGE for reversal of limits.
+*
+* 02/12/03 - CI_10015450
+*               CHECK.LIMIT should be same for system generated sub limits
+*               as defined in TOP limit.
+*
+* 18/12/03 - EN_10002131
+*               999 limits in a single facility.
+*               Changed the logic of finding the next seq no for
+*               creating default limits.
+*
+* 25/01/04 - GLOBUS_BG_100006070
+*            To avoid Locking Problems some of the Concat files that cause
+*            the problem are refrained from updation. Here Removed updation of
+*            LIMIT.REVIEW.FQU and LIMIT.EXPIRY
+*
+* 03/02/04 - BG_100006142
+*            Bug fix for 999 limits.
+*
+* 17/03/04 - CI_10018171
+*            LIMIT on a MD contract throws error "CUSTOMER RESTRICTION"
+*            Clear the restriction as the parent is a default one (CREATE.LIMIT.REC(LI.ALLOWED.CUST)).
+************************************************************************
+* This is a new routine for creating Default limits. This routine will
+* be invoked from LIMIT template when committed for product references
+* with values('PROD','CROSS','TOP') in field CROSS.LIMIT.
+*
+* Routine uses OFS.REQUEST.MANAGER for authorising,deleting,reversing
+* for default limit records
+*
+* Routine updates new concat file LIMIT.CROSS.USAGE.
+*
+* Input parameters :
+* LIMIT.KEY - limit id (product/cross/sub product limit id)
+* MLIM.REC  - limit reccord.
+* PASS.STATUS - record status ( VAL /AUT /DEL/REV )
+*
+*********************************************************************
+$INSERT I_COMMON
+$INSERT I_EQUATE
+$INSERT I_F.LIMIT
+$INSERT I_F.LIMIT.REFERENCE
+$INSERT I_F.LIMIT.CROSS.USAGE
+$INSERT I_GTS.COMMON
+$INSERT I_F.VERSION
+$INSERT I_F.LIMIT.CROSS.PARAM       ;* EN_10002131 S/E
+
+*---- Main process.
+      GOSUB INITIALISE
+
+*---- Set the operator so that the processing in not called recursively.
+      SAVE.GTSUSER = GTSUSER ; GTSUSER = 'LIM.AUTO'
+* Save the OFS source to restore bace after processing.
+      SAVE.OFS.SOURCE = OFS$SOURCE.ID    ; * BG_100004658 S/E
+      BEGIN CASE
+         CASE PASS.STATUS = 'VAL'        ; * New Input.
+            GOSUB PROCESS.INPUT
+         CASE PASS.STATUS = 'AUT'        ; * Authorisation.
+            GOSUB PROCESS.AUT
+         CASE PASS.STATUS = 'DEL'        ; * Delete.
+            GOSUB PROCESS.DEL
+         CASE PASS.STATUS = 'REV'        ; * Reversal.
+            SQ.NO = PROD.SEQ.NO ; LIMIT.ID = LIMIT.KEY       ; * BG_100004658 S/E
+            GOSUB DEL.CONCAT.FILE
+      END CASE
+
+*---- Restore the operator & source id.
+      GTSUSER = SAVE.GTSUSER
+      OFS$SOURCE.ID = SAVE.OFS.SOURCE    ; * BG_100004658 S/E
+
+      RETURN
+
+*----
+PROCESS.INPUT:
+*----
+      BEGIN CASE
+
+         CASE LIMIT.TYPE = "TOP"         ; * Product limit
+            PARENT.EXISTS = 1
+            GOSUB PROCESS.DEF.SUB.PRODUCTS
+
+         CASE LIMIT.TYPE = "CROSS"       ; * Cross limit
+            IF NOT(ID.OLD) THEN          ; * New cross limit.
+               GOSUB PROCESS.CROSS.LIMITS
+            END ELSE
+               GOSUB PROCESS.CROSS.CHANGE
+            END
+
+         CASE LIMIT.TYPE = "PROD"
+* BG_100004658 S
+            YRETURN = ''
+* Check whether the product limit exists.
+            CALL F.READV(FN.LIMIT,PARENT.LIMIT.KEY,YRETURN,LI.LIMIT.CURRENCY,F.LIMIT,ERR)
+            IF NOT(YRETURN) THEN
+* Process the product again if the sub limit is not authorised.
+               IF NOT(ID.OLD) AND MLIM.REC(LI.CURR.NO) = 1 THEN PARENT.EXISTS = ''         ; * BG_100004658 S/E
+               IF NOT(PARENT.EXISTS) THEN
+                  GOSUB CREATE.PRODUCT.LIMIT
+                  CREATE.LIMIT.REC(LI.CHECK.LIMIT) = "N"     ; * CI_10014298 S/E  ; * for supressing the NOLINE ALLOCATED override.
+                  CALL F.MATWRITE(FN.LIMIT.NAU,CREATE.LIMIT.KEY, MAT CREATE.LIMIT.REC,LI.AUDIT.DATE.TIME)
+                  CREATE.LIMIT.KEY = ''
+               END
+            END ELSE
+* For an Independent sub product which has a parent already, update
+* LIMIT.CROSS.USAGE file.
+               SUB.LIMIT.ADDED = 1
+               PROD.CHANGED = 1 ; NEW.SEQ.CREATED = 1
+               SUB.LIMITS.ARR = ID.NEW
+
+* For the updation of NXT.PROD.LINK
+
+               IF SEQ.NO = 99 THEN       ; * BG_10004162 S
+                  IF PROD.REFERENCE[2] <> "00" THEN
+                     PROD.TO.FIND = PROD.REFERENCE[1,2]:"00"
+                  END ELSE
+                     PROD.TO.FIND = PROD.REFERENCE
+                  END
+                  MAIN.REF = LCP.ID
+                  GOSUB GET.NEXT.LINK.REF
+               END
+               IF NEXT.SEQ.NO = 100 THEN LIMIT.CROSS.REC(LI.CRS.USG.NEXT.SEQ.NO) = "02"    ; * BG_10004162 E
+
+               GOSUB UPDATE.CONCAT.FILE
+            END
+* BG_100004658 E
+
+      END CASE
+
+*---- Write the ID limit changes.
+      IF UPDATE.LIMIT THEN GOSUB WRITE.LIMIT
+
+      RETURN
+
+*----
+PROCESS.AUT:
+*----
+* Loop through the field LIMITS.MODIFIED of the limit being input
+* (it can be a product limit or cross limit or sub prodcut limit)
+* and call GENERIC.OFS.PROCESSING for authorising/deleting all the limits
+* that are linked to this limit key(unaltered limits only)while authorisi
+* ng/deleting the limit input respectively
+
+      MODIFIED.LIMITS = RAISE(MLIM.REC(LI.LIMITS.MODIFIED))
+      LOOP
+         REMOVE CREATE.LIMIT.KEY FROM MODIFIED.LIMITS SETTING STILL.MORE
+      WHILE CREATE.LIMIT.KEY:STILL.MORE
+
+         CALL GENERIC.OFS.PROCESSING('LIMIT',CREATE.LIMIT.KEY,'A')
+
+*---- Update the Limit concat files.
+         GOSUB UPDATE.LIMIT.CONCATS
+
+      REPEAT
+
+*---- Update the limits concats with the main limit in case of cross limit.
+      IF LIMIT.TYPE = 'CROSS' THEN
+         CREATE.LIMIT.KEY = LIMIT.KEY
+         GOSUB UPDATE.LIMIT.CONCATS
+      END
+      RETURN
+
+*----
+UPDATE.LIMIT.CONCATS:
+*----
+* Update the all limit concat fiels.
+      CALL F.MATREAD(FN.LIMIT,CREATE.LIMIT.KEY, MAT CREATE.LIMIT.REC, LI.AUDIT.DATE.TIME,F.LIMIT,ER)
+      CALL COMMON.SAVE
+      R.NEW(LI.RECORD.STATUS) = ''
+      ID.NEW = CREATE.LIMIT.KEY
+
+* BG_100006070 - Removed Code that updates LIMIT.REVIEW.FQU and LIMIT.EXPIRY
+
+      IF CREATE.LIMIT.REC(LI.LIABILITY.NUMBER) THEN
+         CALL TABLE.FILE.UPDATE ("AL":FM:"LIMIT.LIABILITY",
+            "", CREATE.LIMIT.REC(LI.LIABILITY.NUMBER))
+      END
+
+      IF CREATE.LIMIT.REC(LI.CREDIT.LINE) THEN
+         CALL TABLE.FILE.UPDATE ("AL":FM:"LIMIT.LINES",
+            "", CREATE.LIMIT.REC(LI.CREDIT.LINE))
+      END
+      CALL COMMON.RESTORE
+      RETURN
+
+*----
+PROCESS.DEL:
+*----
+* This para deletes the defaulted limit records when products allowed
+* are moified during change on change & corresponding entries are removed
+* d from LIMIT.CROSS.USAGE work file.
+
+      MODIFIED.LIMITS = RAISE(MLIM.REC(LI.LIMITS.MODIFIED))
+      SAVE.LIMIT.TYPE = LIMIT.TYPE
+      LOOP
+         REMOVE CREATE.LIMIT.KEY FROM MODIFIED.LIMITS SETTING STILL.MORE
+      WHILE CREATE.LIMIT.KEY:STILL.MORE
+
+*---- Check whether unauth record exists.
+         CALL F.MATREAD(FN.LIMIT.NAU,CREATE.LIMIT.KEY, MAT CREATE.LIMIT.REC,LI.AUDIT.DATE.TIME,F.LIMIT.NAU,ER)
+         IF NOT(ER) THEN
+
+*---- Delete the Limit id.
+            CALL GENERIC.OFS.PROCESSING('LIMIT',CREATE.LIMIT.KEY,'D')
+
+            SUB.PROD.REF = FIELD(CREATE.LIMIT.KEY,'.',2)
+
+*---- Update the concat file.
+            LIMIT.TYPE = 'PROD'
+            LIMIT.ID = CREATE.LIMIT.KEY
+            SQ.NO = FIELD(CREATE.LIMIT.REC(LI.CREDIT.LINE),'.',3)
+            GOSUB DEL.CONCAT.FILE
+         END
+
+      REPEAT
+      LIMIT.TYPE = SAVE.LIMIT.TYPE
+
+*---- If it is a delete of change on an authorised record, create the
+* old products.
+      IF ID.OLD THEN
+         MAT MLIM.REC = MAT R.OLD
+         PRODUCTS.ALLOWED = R.OLD(LI.PRODUCT.ALLOWED)
+         GOSUB CREATE.SUB.PRODUCTS
+* If the delete is on the changes of independent limit which is
+* attached to the cross limit by changing the Record parent.
+* Create the parent limit again which has got deleted because of
+* the change.
+         IF LIMIT.TYPE = 'PROD' THEN     ; * BG_100004604 S
+            GOSUB RESTORE.PRODUCT.LIMIT
+* In case of deletion of Reversal update the concat file back.
+            IF MLIM.REC(LI.RECORD.STATUS)[1,1] = 'R' THEN
+               PROD.SEQ.NO = FIELD(MLIM.REC(LI.CREDIT.LINE),'.',3)
+               GOSUB UPDATE.CONCAT.FILE
+            END
+         END                             ; * BG_100004601 E
+      END
+
+*---- Update the Concat file.
+      IF NOT(ID.OLD) THEN
+         LIMIT.ID = LIMIT.KEY
+         SQ.NO = FIELD(LIMIT.ID,'.',3)
+* For product limit, get the product line.
+         IF LIMIT.TYPE = 'PROD' THEN     ; * BG_100004658 S
+            SQ.NO = FIELD(MLIM.REC(LI.CREDIT.LINE),'.',3)
+         END                             ; * BG_100004658 E
+         GOSUB DEL.CONCAT.FILE
+      END
+      RETURN
+
+* BG_100004604 S
+*----
+RESTORE.PRODUCT.LIMIT:
+*----
+*
+      PARENT.LIMIT.KEY = R.OLD(LI.LIMITS.MODIFIED)
+* Return if not a independent limit.
+      IF NOT(PARENT.LIMIT.KEY) THEN RETURN         ; * BG_100004604 S/E
+      YRETURN = ''
+* Check whether the product limit exists.
+      CALL F.READV(FN.LIMIT,PARENT.LIMIT.KEY,YRETURN,LI.LIMIT.CURRENCY,F.LIMIT,ERR)
+      IF NOT(YRETURN) THEN               ; * No parent record.
+* Delete the old updates from the concat file.
+         LIMIT.ID = ID.NEW
+         SUB.LIMITS = RAISE(LIMIT.CROSS.REC(LI.CRS.USG.SUB.LIMITS))
+         LOCATE LIMIT.ID IN SUB.LIMITS<1,1> SETTING FOUND THEN
+            LIMIT.CROSS.REC(LI.CRS.USG.SUB.LIMITS) = DELETE(LIMIT.CROSS.REC(LI.CRS.USG.SUB.LIMITS),1,POS,FOUND)
+         END
+         GOSUB GET.SEQ.USED
+         SEQ.EXIST = INDEX(LIMIT.SEQ.ARR,CURR.SEQ.NO,1)
+         IF NOT(SEQ.EXIST) THEN
+            LOCATE CURR.SEQ.NO IN LIMIT.CROSS.REC(LI.CRS.USG.SEQ.NOS.USED)<1,1,1> SETTING SE.POS THEN
+               LIMIT.CROSS.REC(LI.CRS.USG.SEQ.NOS.USED) = DELETE(LIMIT.CROSS.REC(LI.CRS.USG.SEQ.NOS.USED),1,POS,SE.POS)
+            END
+         END
+* Update the new details.
+         PROD.SEQ.NO = FIELD(LIMIT.KEY,'.',3)
+         PRODUCT = FIELD(PARENT.LIMIT.KEY,'.',2)[4,4] ; SUB.LIMITS.ARR = ''
+         PARENT.EXISTS = 0
+         GOSUB CREATE.PRODUCT.LIMIT
+         CALL F.MATWRITE(FN.LIMIT,CREATE.LIMIT.KEY, MAT CREATE.LIMIT.REC,LI.AUDIT.DATE.TIME)
+         CREATE.LIMIT.KEY = ''
+      END
+      RETURN
+
+* BG_100004658  E
+INITIALISE:
+*----
+* Initialise all file variables & do a call OPF
+
+      FN.LIMIT = 'F.LIMIT'
+      F.LIMIT = ''
+      CALL OPF(FN.LIMIT, F.LIMIT)
+
+      FN.LIMIT.NAU = 'F.LIMIT$NAU'
+      F.LIMIT.NAU = ''
+      CALL OPF(FN.LIMIT.NAU, F.LIMIT.NAU)
+
+      FN.LIMIT.HIS = 'F.LIMIT$HIS'       ; * CI_10015252 S
+      F.LIMIT.HIS = ''
+      CALL OPF(FN.LIMIT.HIS, F.LIMIT.HIS)          ; * CI_10015252 E
+
+      FN.LIMIT.LINES = 'F.LIMIT.LINES'
+      F.LIMIT.LINES = ''
+      CALL OPF(FN.LIMIT.LINES,F.LIMIT.LINES)
+
+      FN.LIMIT.LINES = 'F.LIMIT.LINES'
+      F.LIMIT.LINES = ''
+      CALL OPF(FN.LIMIT.LINES,F.LIMIT.LINES)
+      FN.LIMIT.REFERENCE = 'F.LIMIT.REFERENCE'     ; * BG_100004658 S
+      F.LIMIT.REFERENCE = ''
+      CALL OPF(FN.LIMIT.REFERENCE,F.LIMIT.REFERENCE)         ; * BG_100004658 E
+
+      FN.LIMIT.CROSS.PARAM = 'F.LIMIT.CROSS.PARAM'           ; * EN_10002131 S
+      F.LIMIT.CROSS.PARAM = ''
+      CALL OPF(FN.LIMIT.CROSS.PARAM,F.LIMIT.CROSS.PARAM)     ; * EN_10002131 E
+
+*---- Check whether it is a change on change.
+      F.FILE = ''
+      IF R.NEW.LAST(1) THEN
+         FN.FILE = 'F.LIMIT$NAU' ; F.FILE = F.LIMIT.NAU
+      END ELSE
+         FN.FILE = 'F.LIMIT' ; F.FILE = F.LIMIT
+      END
+
+*---- new concat file
+
+      FN.LIMIT.CROSS.USAGE = 'F.LIMIT.CROSS.USAGE'
+      F.LIMIT.CROSS.USAGE = ''
+      CALL OPF(FN.LIMIT.CROSS.USAGE,F.LIMIT.CROSS.USAGE)
+
+      DIM CREATE.LIMIT.REC(LI.AUDIT.DATE.TIME)
+      MAT CREATE.LIMIT.REC = ''
+
+      DIM LIMIT.CROSS.REC(LI.CRS.USG.SUB.LIMITS)
+      MAT LIMIT.CROSS.REC = ''
+
+      DIM PARENT.LIMIT.REC(LI.AUDIT.DATE.TIME)
+      MAT PARENT.LIMIT.REC = ''
+
+      LIABILITY.NUMBER = FIELD(LIMIT.KEY, '.',1)
+      PRODUCT = FIELD(LIMIT.KEY, '.',2)
+      SEQ.NO = FIELD(LIMIT.KEY,'.',3)
+      CUSTOMER.NO = FIELD(LIMIT.KEY,'.',4)
+      PROD.REFERENCE = PRODUCT[4,4]
+
+*---- Read the LIMIT.REFERENCE record , check the LIMIT.TYPE field .
+* If may contain values : PROD , CROSS , TOP or NULL.
+
+      LIMIT.TYPE = '' ; SAVE.LIMIT.TYPE = '' ; CHILD.LIMT.TYPE = ''
+
+* EN_10002131 S
+* Obtain the limit type(TOP/PROD/CROSS) for the linked type of references
+
+      LR.REC = '' ; ER = '' ; LINK.SET = 0
+      CALL F.READ(FN.LIMIT.REFERENCE,PROD.REFERENCE,LR.REC,F.LIMIT.REFERENCE,ER)
+      LIMIT.TYPE = LR.REC<LI.REF.CROSS.LIMIT>
+      ORIG.LIMIT.TYPE = LIMIT.TYPE
+      PARENT.REF = LR.REC<LI.REF.PARENT.REFERENCE>
+
+      IF NOT(PARENT.REF) THEN PARENT.REF = PROD.REFERENCE
+
+* if type is linked check with parent ref if it is a PROD or CROSS ref.
+
+      LOOP UNTIL LIMIT.TYPE <> "LINKED"
+         LINK.SET = 1
+         LR.REC = '' ; ER = ''
+         CALL F.READ(FN.LIMIT.REFERENCE,PARENT.REF,LR.REC,F.LIMIT.REFERENCE,ER)
+         LIMIT.TYPE = LR.REC<LI.REF.CROSS.LIMIT>
+         IF LR.REC<LI.REF.PARENT.REFERENCE> THEN PARENT.REF = LR.REC<LI.REF.PARENT.REFERENCE>
+
+      REPEAT                             ; * EN_10002131 E
+      LCP.ID = PARENT.REF[1,2]:"00"      ; * BG_10006142 S/E
+
+      CUST.CHANGED = '' ; ER = ''
+      SUB.LIMITS.ARR = '' ; PROD.CHANGED = 0
+      CROSS.LIMITS.ARR = ''
+      NEW.ALLOWED.PRODUCTS = ''
+      PARENT.PRODUCT.ALLOWED = ''
+      PARENT.CUSTOMER.ALLOWED = ''
+      NEXT.CROSS.LIMIT = '' ; PRODUCT.NOT.TO.PROCESS = ''
+
+      PARENT.EXISTS = '' ; RP.CHANGED.LIMITS = ''
+      PARENT.PRODUCT = PRODUCT[1,5]:"00"
+
+* while reversing a defaulted limit rec with next seq.no (ex 50013.1040.02)
+* whose parent rec (ex 50013.1001.01 or 50013.1000.01) is still existing,
+* it forms a new parent rec (ex 50013.1000.02) which is not correct.
+* Inorder to avoid this , check if field RECORD.PARENT is there , if not proceed.
+      PROD.SEQ.NO = ''
+      RECORD.PARENT = MLIM.REC(LI.RECORD.PARENT)
+
+      IF RECORD.PARENT THEN
+         PARENT.LIMIT.KEY = RECORD.PARENT
+         PROD.SEQ.NO = FIELD(PARENT.LIMIT.KEY,'.',3)
+      END ELSE
+         PARENT.LIMIT.KEY = LIABILITY.NUMBER:'.':PARENT.PRODUCT:'.':SEQ.NO
+      END
+
+      PROD.SEQ.NO = FIELD(RECORD.PARENT,'.',3)     ; * BG_100004658 S/E
+      AUT.ERR = ''
+      CALL F.MATREAD(FN.LIMIT, PARENT.LIMIT.KEY, MAT PARENT.LIMIT.REC,LI.AUDIT.DATE.TIME, F.LIMIT,AUT.ERR)
+      IF AUT.ERR THEN
+         CALL F.MATREAD(FN.LIMIT.NAU,PARENT.LIMIT.KEY, MAT PARENT.LIMIT.REC,LI.AUDIT.DATE.TIME, F.LIMIT.NAU,ER)
+         IF NOT(ER) THEN
+            PARENT.EXISTS = 1
+            PARENT.PRODUCT.ALLOWED = PARENT.LIMIT.REC(LI.PRODUCT.ALLOWED)
+            PARENT.CUSTOMER.ALLOWED = PARENT.LIMIT.REC(LI.ALLOWED.CUST)
+         END
+      END ELSE
+         PARENT.EXISTS = 1
+         PARENT.PRODUCT.ALLOWED = PARENT.LIMIT.REC(LI.PRODUCT.ALLOWED)
+         PARENT.CUSTOMER.ALLOWED = PARENT.LIMIT.REC(LI.ALLOWED.CUST)
+      END
+
+*---- Read the concat file LIMIT.CROSS.USAGE , obtain the next seq no
+* for forming the limit id .
+
+      PRODT = PRODUCT
+      IF PRODUCT[6,2] NE '00' THEN
+         PRODT = PRODUCT[1,5]:"00"
+      END
+      CRS.LI.ID = LIABILITY.NUMBER:".":PRODT
+      IF LINK.SET THEN                   ; * EN_10002131 S  ; * if linked , reform the LIMIT.CROSS.PARAM id.
+         IF PARENT.REF[2] <> "00" THEN PARENT.REF = PARENT.REF[1,2]:"00"
+         CRS.LI.ID = LIABILITY.NUMBER:".":FMT(PARENT.REF,"7'0'R")
+         SAVE.CRS.LI.ID = CRS.LI.ID
+      END                                ; * EN_10002131 E
+
+      READ.CONCAT = ''
+      CALL F.MATREAD(FN.LIMIT.CROSS.USAGE, CRS.LI.ID, MAT LIMIT.CROSS.REC, LI.CRS.USG.SUB.LIMITS, F.LIMIT.CROSS.USAGE,READ.CONCAT)
+      IF READ.CONCAT THEN
+         NEXT.SEQ.NO = SEQ.NO +1
+         NEXT.SEQ.NO = FMT(NEXT.SEQ.NO,"2'0'R")
+         IF PARENT.EXISTS THEN
+            NXT.PROD = PRODUCT +1
+         END ELSE
+            NXT.PROD = PRODT +1
+         END
+         NEXT.CROSS.SEQ = FMT(NXT.PROD,"7'0'R")
+         NEXT.CROSS.LIMIT = LIABILITY.NUMBER:'.':NEXT.CROSS.SEQ:'.':SEQ.NO
+      END ELSE
+         NEXT.SEQ.NO = LIMIT.CROSS.REC(LI.CRS.USG.NEXT.SEQ.NO)<1,1>
+         IF NEXT.SEQ.NO = 100 THEN       ; * EN_10002131 S
+            NEXT.SEQ.NO = FMT(NEXT.SEQ.NO,"3'0'R")
+         END ELSE
+            NEXT.SEQ.NO = NEXT.SEQ.NO +0           ; * EN_10002131 E
+            NEXT.SEQ.NO = FMT(NEXT.SEQ.NO,"2'0'R")
+         END                             ; * EN_10002131 S/E
+         IF NOT(PROD.SEQ.NO) THEN PROD.SEQ.NO = SEQ.NO       ; * BG_100004658 S
+         LOCATE PROD.SEQ.NO IN LIMIT.CROSS.REC(LI.CRS.USG.PRODUCT.SEQ.NO)<1,1> SETTING PROD.POS THEN
+            NEXT.CROSS.LIMIT = LIMIT.CROSS.REC(LI.CRS.USG.NXT.CROSS.LIMIT)<1,PROD.POS>
+         END ELSE
+            NEXT.CROSS.LIMIT = LIABILITY.NUMBER:'.':FMT(PRODT +1,"7'0'R"):'.':SEQ.NO
+         END                             ; * BG_100004658 E
+      END
+      UPDATE.LIMIT = '' ; NEW.ALLOWED.CUST = ''
+      PROD.CHANGED = ''
+      SQ.NO = '' ; PROD.CHANGED = ''
+      NEW.SEQ.CREATED = 0
+      CUR.NO = ''                        ; * CI_10014236 S/E - var to hold the latest CURR.NO of the sub limits
+      MAX.SEQ.NOS = '' ; MIN.SEQ.NO = '' ; FOUND.PROD.SEQ = ''         ; * 2131 S/E
+      RETURN
+
+*----
+UPDATE.CONCAT.FILE:
+*----
+* If it is new update.
+      IF NOT(LIMIT.CROSS.REC(1)) THEN
+         LIMIT.CROSS.REC(LI.CRS.USG.NEXT.SEQ.NO) = FMT(NEXT.SEQ.NO,"2'0'R")
+         LIMIT.CROSS.REC(LI.CRS.USG.PRODUCT.SEQ.NO) = SEQ.NO
+         LIMIT.CROSS.REC(LI.CRS.USG.NXT.CROSS.LIMIT) = NEXT.CROSS.LIMIT
+         LIMIT.CROSS.REC(LI.CRS.USG.SEQ.NOS.USED) = FMT(SEQ.NO,"2'0'R")          ; * BG_100004658 S/E
+         SUB.ARR = LOWER(SUB.LIMITS.ARR)
+         LIMIT.CROSS.REC(LI.CRS.USG.SUB.LIMITS)<1,1,-1> = LOWER(SUB.ARR)
+
+      END ELSE                           ; * Modify in the existing.
+         IF NOT(PROD.SEQ.NO) THEN PROD.SEQ.NO = SEQ.NO
+         LOCATE PROD.SEQ.NO IN LIMIT.CROSS.REC(LI.CRS.USG.PRODUCT.SEQ.NO)<1,1> SETTING POS THEN      ; * Existing product line.
+            IF PROD.CHANGED THEN
+
+* BG_100004604 S
+* Update next sequence number only when a new sequence number is created.
+               IF NEW.SEQ.CREATED THEN
+* Do not update Next seq number if the current seq no is less than
+* the next seq number when a new limit line is input.
+                  IF (PASS.STATUS = 'VAL' AND SEQ.NO < NEXT.SEQ.NO) ELSE         ; * CI_10010800 S/E
+                     NEXT.SEQ.NO = SEQ.NO + 1
+                     IF NEXT.SEQ.NO = "100" THEN   ; * EN_10002131 S
+                        NEXT.SEQ.NO = FMT(NEXT.SEQ.NO,"3'0'R")
+                        IF NEXT.PROD.LINK THEN
+                           LIMIT.CROSS.REC(LI.CRS.USG.NXT.PROD.LINK)<1,POS> = NEXT.PROD.LINK         ; * BG_100006142 S
+                           IF NOT(LIMIT.CROSS.REC(LI.CRS.USG.NEXT.PROD.REF)) THEN LIMIT.CROSS.REC(LI.CRS.USG.NEXT.PROD.REF) = NEXT.PROD.LINK           ; * BG_100006142 E
+                        END
+                     END ELSE            ; * EN_10002131 E
+                        NEXT.SEQ.NO = FMT(NEXT.SEQ.NO,"2'0'R")
+                     END                 ; *EN_10002131 S/E
+                     LIMIT.CROSS.REC(LI.CRS.USG.NEXT.SEQ.NO) = NEXT.SEQ.NO
+                  END
+                  SEQ.NO = FMT(SEQ.NO,"2'0'R")     ; * BG_100004658 S/E
+               END                       ; * CI_10010800 S/E
+               LOCATE SEQ.NO IN LIMIT.CROSS.REC(LI.CRS.USG.SEQ.NOS.USED)<1,POS,1> SETTING SEQ.USE ELSE         ; * CI_10015252 S/E - same seq no shoule not be updated.
+                  LIMIT.CROSS.REC(LI.CRS.USG.SEQ.NOS.USED)<1,POS,-1> = FMT(SEQ.NO,"2'0'R")           ; * BG_100004658 S/E
+               END
+
+* BG_100004604 E
+* BG_100004658 S
+* Updated only for Cross or Top limits.
+               IF LIMIT.TYPE = 'TOP' OR LIMIT.TYPE EQ 'CROSS' THEN     ; * CI_10010793 S/E
+                  NXT.PROD = PRODUCT +1
+                  NEXT.CROSS.SEQ = FMT(NXT.PROD,"7'0'R")
+
+                  NEXT.CROSS.LIMIT = LIABILITY.NUMBER:'.':NEXT.CROSS.SEQ:'.':PROD.SEQ.NO
+               END
+            END
+* Do not process for sub limit.
+            IF LIMIT.TYPE NE 'PROD' THEN
+               LIMIT.CROSS.REC(LI.CRS.USG.NXT.CROSS.LIMIT)<1,POS> = NEXT.CROSS.LIMIT
+            END
+* BG_100004658 E
+* Update Sub limits.
+            IF SUB.LIMITS.ARR THEN
+               NO.OF.SUB.LIMITS = DCOUNT(SUB.LIMITS.ARR,FM)
+               FOR I = 1 TO NO.OF.SUB.LIMITS
+                  ADD.SUB.LIMIT.KEY = SUB.LIMITS.ARR<I>
+                  LOCATE ADD.SUB.LIMIT.KEY IN LIMIT.CROSS.REC(LI.CRS.USG.SUB.LIMITS)<1,POS,1> SETTING FOUND ELSE
+                     LIMIT.CROSS.REC(LI.CRS.USG.SUB.LIMITS)<1,POS,-1> = ADD.SUB.LIMIT.KEY
+                  END
+               NEXT I
+            END
+
+* Update Cross limits.
+            IF CROSS.LIMITS.ARR THEN
+               NO.OF.CROSS.LIMITS = DCOUNT(CROSS.LIMITS.ARR,FM)
+               FOR I = 1 TO NO.OF.CROSS.LIMITS
+                  ADD.CROSS.LIMIT.KEY = CROSS.LIMITS.ARR<I>
+                  LOCATE ADD.CROSS.LIMIT.KEY IN LIMIT.CROSS.REC(LI.CRS.USG.CROSS.LIMITS)<1,POS,1> SETTING FOUND ELSE
+                     LIMIT.CROSS.REC(LI.CRS.USG.CROSS.LIMITS)<1,POS,-1> = ADD.CROSS.LIMIT.KEY
+                     IF NOT(PARENT.EXISTS) THEN
+                        CALL F.MATREAD(FN.LIMIT.NAU,PARENT.LIMIT.KEY, MAT PARENT.LIMIT.REC,LI.AUDIT.DATE.TIME, F.LIMIT.NAU,ER)
+                     END
+                  END
+               NEXT I
+            END
+
+         END ELSE                        ; * for a new seq no
+
+*---- Count the number of product lines.
+            NO.PROD.LINES = DCOUNT(LIMIT.CROSS.REC(LI.CRS.USG.PRODUCT.SEQ.NO),VM)
+            LIMIT.CROSS.REC(LI.CRS.USG.PRODUCT.SEQ.NO)<1,-1> = SEQ.NO
+            LIMIT.CROSS.REC(LI.CRS.USG.SEQ.NOS.USED)<1,NO.PROD.LINES+1,-1 >= FMT(SEQ.NO,"2'0'R")     ; * BG_100004658 S/E
+
+*---- Populate next sequence number.
+            NEXT.SEQ.NO = SEQ.NO +1
+            IF NEXT.SEQ.NO = '100' THEN
+               NEXT.SEQ.NO = FMT(NEXT.SEQ.NO,"3'0'R")
+            END ELSE
+               NEXT.SEQ.NO = FMT(NEXT.SEQ.NO,"2'0'R")
+            END
+
+            LIMIT.CROSS.REC(LI.CRS.USG.NEXT.SEQ.NO) = NEXT.SEQ.NO
+
+*---- Populate Next cross limit.
+            IF LIMIT.TYPE = 'CROSS' THEN           ; * BG_100004658 S/E
+               NXT.PROD = PRODUCT +1
+               NEXT.PRODUCT.SEQ = FMT(NXT.PROD,"7'0'R")
+               NEXT.CROSS.LIMIT = LIABILITY.NUMBER:'.':NEXT.PRODUCT.SEQ:'.':SEQ.NO
+
+            END                          ; * BG_100004658 S/E
+            LIMIT.CROSS.REC(LI.CRS.USG.NXT.CROSS.LIMIT)<1,NO.PROD.LINES+1> = NEXT.CROSS.LIMIT
+
+*---- Update created sub limits.
+            IF SUB.LIMITS.ARR THEN
+               NO.OF.SUB.LIMITS = DCOUNT(SUB.LIMITS.ARR,FM)
+               FOR I = 1 TO NO.OF.SUB.LIMITS
+                  ADD.SUB.LIMIT.KEY = SUB.LIMITS.ARR<I>
+                  LOCATE ADD.SUB.LIMIT.KEY IN LIMIT.CROSS.REC(LI.CRS.USG.SUB.LIMITS)<1,1,1> SETTING FOUND ELSE
+                     LIMIT.CROSS.REC(LI.CRS.USG.SUB.LIMITS)<1,NO.PROD.LINES+1,-1> = ADD.SUB.LIMIT.KEY
+                  END
+               NEXT I
+            END
+            LIMIT.CROSS.REC(LI.CRS.USG.CROSS.LIMITS)<1,NO.PROD.LINES+1,-1> = CROSS.LIMITS.ARR
+         END
+
+      END
+      CALL F.MATWRITE("F.LIMIT.CROSS.USAGE",CRS.LI.ID, MAT LIMIT.CROSS.REC,LI.CRS.USG.SUB.LIMITS)
+      RETURN
+
+*----
+PROCESS.DEF.SUB.PRODUCTS:
+*----
+* If a limit is input , depending upon the number of allowed product
+* default limits should get generated in INAU status.
+* if input limit is a product limit , loop through the allowed products
+* form the limit id & call LIMIT.CREATE.DEFAULT for creating default sub
+* product limits.
+* if the allwed products is altered , read the last amended limit record
+* loop through the limits.modified field & delete those records.Then call
+* para CREATE.DEFAULT.RECORDS for creating new default sub products based
+* on the new allowed products.
+
+
+*---- Delete the old product details in case of change.
+      GOSUB PROCESS.OLD.PRODUCT
+* Process all products if there is a changes in allowed products or
+* the record is not authorised yet.
+      IF (OLD.CUSTOMER NE NEW.CUSTOMER) OR NOT(ID.OLD) THEN PRODUCT.NOT.TO.PROCESS = ''    ; * BG_100004604 S/E
+*---- Create the new limits for the current PRODUCT.ALLOWED.
+      PRODUCTS.ALLOWED = MLIM.REC(LI.PRODUCT.ALLOWED)
+      GOSUB CREATE.SUB.PRODUCTS
+      RETURN
+
+
+*----
+PROCESS.OLD.PRODUCT:
+*----
+
+* BG_100004604 S
+* Change on unauth change.
+      IF R.NEW.LAST(1) AND NOT(ID.OLD) THEN
+         GOSUB DELETE.UNAUTH.CROSS
+      END
+*---- Populate old and new details.
+      OLD.PRODUCT = R.OLD(LI.PRODUCT.ALLOWED)
+      OLD.CUSTOMER = R.OLD(LI.ALLOWED.CUST)
+      NEW.PRODUCT = R.NEW(LI.PRODUCT.ALLOWED)
+      NEW.CUSTOMER = R.NEW(LI.ALLOWED.CUST)
+      IF R.NEW.LAST(1) THEN
+         OLD.PRODUCT = R.NEW.LAST(LI.PRODUCT.ALLOWED)
+         OLD.CUSTOMER = R.NEW.LAST(LI.ALLOWED.CUST)
+      END
+* Do not process products which remain unchanged.
+      PRODUCT.NOT.TO.PROCESS = RAISE(OLD.PRODUCT)
+*---- Process change on Product.
+      IF OLD.PRODUCT THEN
+         LOOP
+            REMOVE PRODUCT.ALLOWED FROM OLD.PRODUCT SETTING EXIST
+         WHILE PRODUCT.ALLOWED:EXIST
+            PROD.EXIST = 0
+            CREATE.LIMIT.KEY = LIABILITY.NUMBER:".":PRODUCT[1,3]:FMT(PRODUCT.ALLOWED, "4'0'R"):".":SEQ.NO
+            LOCATE PRODUCT.ALLOWED IN NEW.PRODUCT<1,1> SETTING PROD.EXIST ELSE PROD.EXIST = 0
+            IF NOT(PROD.EXIST) THEN
+               SQ.NO = SEQ.NO ; LIMIT.ID = CREATE.LIMIT.KEY
+               PROD.SEQ.NO = SEQ.NO
+               LIMIT.KEY.PROD = FIELD(CREATE.LIMIT.KEY,'.',2)
+               LIMIT.KEY.PROD = LIMIT.KEY.PROD[4,4]
+               CHILD.LIMIT.TYPE = ''
+               CALL DBR('LIMIT.REFERENCE':FM:LI.REF.CROSS.LIMIT,LIMIT.KEY.PROD,CHILD.LIMIT.TYPE)
+               CALL F.MATREAD(FN.FILE,CREATE.LIMIT.KEY, MAT CREATE.LIMIT.REC, LI.AUDIT.DATE.TIME,F.FILE,ER)
+               CALL F.DELETE(FN.LIMIT,CREATE.LIMIT.KEY)      ; * Delete old limit.
+* Delete from unauth file also if it is a change on a change.
+               IF R.NEW.LAST(1) THEN
+                  CALL F.DELETE(FN.LIMIT.NAU,CREATE.LIMIT.KEY)
+               END
+*---- Update the CREATED.FROM link.
+               PARENT.LIMIT.KEY = CREATE.LIMIT.REC(LI.CREATED.FROM)
+               LOCATE CREATE.LIMIT.KEY IN MLIM.REC(LI.LIMITS.MODIFIED)<1,1> SETTING POS THEN
+                  MLIM.REC(LI.LIMITS.MODIFIED) = DELETE(MLIM.REC(LI.LIMITS.MODIFIED),1,POS)
+                  UPDATE.LIMIT = 1
+               END
+*---- Delete from concat file.
+               SAVE.LIMIT.TYPE = LIMIT.TYPE
+               LIMIT.TYPE = CHILD.LIMIT.TYPE ; SQ.NO = SEQ.NO
+               GOSUB DEL.CONCAT.FILE
+               LIMIT.TYPE = SAVE.LIMIT.TYPE
+            END
+         REPEAT
+      END
+      RETURN
+* BG_100004604 E
+
+*----
+CREATE.SUB.PRODUCTS:
+*----
+*---- for creating new sub product limits.
+
+      LOOP
+         REMOVE PRODUCT.ALLOWED FROM PRODUCTS.ALLOWED SETTING STILL.MORE
+      WHILE PRODUCT.ALLOWED:STILL.MORE
+         LOCATE PRODUCT.ALLOWED IN PRODUCT.NOT.TO.PROCESS<1> SETTING POS ELSE
+            CREATE.LIMIT.KEY = ''
+            IF LINK.SET THEN             ; * BG_100006142 S
+               PROD.TO.MODIFY = PRODUCT[1,5]:PRODUCT.ALLOWED[2]
+               IF NEXT.SEQ.NO = 100 THEN NXT.SQ.NO = "01"
+               CREATE.LIMIT.KEY = LIABILITY.NUMBER:".":PRODUCT[1,5]:PRODUCT.ALLOWED[2]:".":NXT.SQ.NO
+            END ELSE                     ; * BG_10006142 E
+               CREATE.LIMIT.KEY = LIABILITY.NUMBER:".":PRODUCT[1,3]:FMT(PRODUCT.ALLOWED, "4'0'R"):".":SEQ.NO
+            END                          ; * BG_10006142 S/E
+
+
+* BG_100004658 S
+* Check whether live record exists.
+            ERR = '' ; UPDATE.PROD = 1
+            CALL F.MATREAD(FN.LIMIT,CREATE.LIMIT.KEY, MAT CREATE.LIMIT.REC, LI.AUDIT.DATE.TIME,F.LIMIT,ERR)
+*
+* CI_10015252 S
+* if deleting the RNAU record of a cross limit whose sub limit in 'REVE' , do not proceed further(because the
+* below process is restoring the reversed sub limits to live which should not happen.
+*
+            IF PASS.STATUS = 'DEL' THEN
+               IF ERR THEN
+                  ERR = ''
+                  CALL EB.READ.HISTORY.REC(F.LIMIT.HIS,CREATE.LIMIT.KEY,LIMIT.REC,ERR)     ; * check if sub limit is reversed
+                  IF LIMIT.REC<LI.RECORD.STATUS> = "REVE" THEN
+                     ERR = ""
+                     CROSS.LIMITS.ARR<-1> = LIMIT.KEY
+                     GOTO EXIT.LOOP:
+                  END
+               END
+            END
+* CI_10015252 E
+*
+            IF NOT(ERR) THEN
+               UPDATE.PROD = 0
+            END
+         END
+         NEW.SEQ.CREATED = ''
+* Create new record only when the product is newly added.
+         IF UPDATE.PROD THEN
+            GOSUB CREATE.DEFAULT.RECORDS
+            NEW.SEQ.CREATED =1           ; * BG_100006142 S/E
+         END
+
+*---- Do not create new limit for Delete process.
+         IF PASS.STATUS NE 'DEL' THEN
+* Check whether thre is a customer change.
+            IF R.OLD(LI.ALLOWED.CUST) NE MLIM.REC(LI.ALLOWED.CUST) THEN
+               UPDATE.PROD = 1
+            END
+            IF UPDATE.PROD THEN
+* Increment CURR.NO if a live record exists.
+               YRETURN = '' ; YCURR.NO = 1
+               CALL F.READV('F.LIMIT',CREATE.LIMIT.KEY,YRETURN,LI.LIMIT.CURRENCY,F.LIMIT,ERR)
+               IF YRETURN THEN YCURR.NO += 1
+               CREATE.LIMIT.REC(LI.CURR.NO) = YCURR.NO
+               CREATE.LIMIT.REC(LI.RECORD.STATUS) = MLIM.REC(LI.RECORD.STATUS)
+               CREATE.LIMIT.REC(LI.ALLOWED.CUST) = MLIM.REC(LI.ALLOWED.CUST)
+* Update the Limits modified field.
+               GOSUB UPDATE.LIMITS.MODIFIED        ; * BG_100004658 S/E
+               CALL F.MATWRITE(FN.LIMIT.NAU,CREATE.LIMIT.KEY, MAT CREATE.LIMIT.REC,LI.AUDIT.DATE.TIME)
+            END
+* BG_100004658 E
+         END ELSE
+            CREATE.LIMIT.REC(LI.ALLOWED.CUST) = R.OLD(LI.ALLOWED.CUST)
+            CALL F.MATWRITE(FN.LIMIT,CREATE.LIMIT.KEY, MAT CREATE.LIMIT.REC,LI.AUDIT.DATE.TIME)
+         END
+*   END
+* CI_10015252 S
+EXIT.LOOP:
+* CI_10015252 E
+      REPEAT
+      IF SEQ.NO = "99" THEN              ; * BG_10006142 S
+         GOSUB GET.NEXT.LINK.REF
+         IF NEXT.PROD.LINK THEN LIMIT.CROSS.REC(LI.CRS.USG.NEXT.PROD.REF) = NEXT.PROD.LINK
+      END                                ; * BG_100006142 E
+      GOSUB UPDATE.CONCAT.FILE
+      RETURN
+
+*----
+PROCESS.CROSS.LIMITS:
+*----
+* This para is invoked when a cross limit is input/modified.It checks for
+* allowed products , tries to find in its parent limit (product limit),if
+* found ,calls para MODIFY.RECORD.PARENT where the sub product limit's of
+* this cross limits are modified by the new record parent.
+*---- Process for the old products/cust if ther is a change.
+
+      IF R.NEW.LAST(1) THEN
+         GOSUB DELETE.UNAUTH.CROSS
+      END
+      PARENT.EXISTS = 1
+      CROSS.LIMIT.PRODUCTS = MLIM.REC(LI.PRODUCT.ALLOWED)
+      CUSTOMERS.ALLOWED = MLIM.REC(LI.ALLOWED.CUST)
+      PROD.SEQ.NO = SEQ.NO
+      LOOP
+         REMOVE PRODUCT.ALLOWED FROM CROSS.LIMIT.PRODUCTS SETTING STILL.MORE
+      WHILE PRODUCT.ALLOWED:STILL.MORE
+         GOSUB ADD.CROSS.PRODUCT
+      REPEAT
+
+      CROSS.LIMITS.ARR<-1> = LIMIT.KEY
+      IF NEW.SEQ.CREATED THEN SEQ.NO = SEQ.NO.TO.USE         ; * EN_10002131 S/E
+      SEQ.NO = FMT(SEQ.NO,"2'0'R")
+      GOSUB UPDATE.CONCAT.FILE
+      RETURN
+
+
+*----
+ADD.CROSS.PRODUCT:
+*----
+* BG_100004604 S
+
+      PROD.CHANGED = 1 ; SEQ.NO.USE = '' ; SEQ.NO.TO.USE = ''          ; * EN_10002131 S/E
+      DEF.CUST = '' ; CR.NEW.LIM = ''
+      PROD.TO.MODIFY = PRODUCT[1,3]:FMT(PRODUCT.ALLOWED, "4'0'R")
+
+      MAX.SUB.PROD.SEQ = ''
+
+* Trying to find the max seq number for this sub.product.
+
+      FOUND.SEQ.NO = 0
+      LOCATE SEQ.NO IN LIMIT.CROSS.REC(LI.CRS.USG.PRODUCT.SEQ.NO)<1,1> SETTING PROD.POSN THEN        ; * BG_100004658 S /E
+
+         PARENT.LIMIT = MLIM.REC(LI.RECORD.PARENT)
+         SUB.PROD.LIMITS = LIMIT.CROSS.REC(LI.CRS.USG.SUB.LIMITS)<1,PROD.POSN>   ; * BG_100004658 S/E
+         SEQ.NOS.EXIST = LIMIT.CROSS.REC(LI.CRS.USG.SEQ.NOS.USED)<1,PROD.POSN>
+         CONVERT SM TO FM IN SEQ.NOS.EXIST
+         IF NOT(MAX.SEQ.NOS) THEN        ; * EN_10002131 S/E  - do this only for the first time.
+            MAX.SEQ.NOS = MAXIMUM(SEQ.NOS.EXIST)
+            MIN.SEQ.NO = MINIMUM(SEQ.NOS.EXIST)
+         END                             ; * EN_10002131 S/E
+         SUB.PROD.EXISTS = ''
+         IF SUB.PROD.LIMITS THEN
+            CONVERT SM TO FM IN SUB.PROD.LIMITS
+            FOUND.SEQ.NO = 'NO'
+            GOSUB FIND.MAX.SUB.PROD.SEQ
+            SUB.PROD.RECORD = ''
+            IF SUB.PROD.EXISTS THEN
+               CALL F.READ(FN.LIMIT,SUB.PROD.LIMIT,SUB.PROD.RECORD,F.LIMIT,ER)
+               LIM.TYPE = ''             ; * BG_100006142 S
+               SUB.REF = FIELD(SUB.PROD.LIMIT,'.',2)+0
+               CALL DBR("LIMIT.REFERENCE":FM:LI.REF.CROSS.LIMIT,SUB.REF,LIM.TYPE)
+               SUB.REF = FMT(SUB.REF, "7'0'R")
+
+               IF LIM.TYPE = "LINKED" THEN SUB.PARENT.LIMIT = FIELD(SUB.PROD.LIMIT,'.',1):'.':SUB.REF[1,5]:"00":'.':FIELD(PARENT.LIMIT,'.',3)          ; * BG_100006142 E
+
+               IF RECORD.PARENT.CHANGED AND NOT(ER) THEN SUB.PROD.RECORD<LI.RECORD.PARENT> = NEW.RECORD.PARENT           ; * CI_10011952  S/E
+
+               IF SUB.PROD.RECORD<LI.RECORD.PARENT> = PARENT.LIMIT OR SUB.PROD.RECORD<LI.RECORD.PARENT> = SUB.PARENT.LIMIT THEN    ; * BG_100006142 S/E
+                  FOUND.SEQ.NO =FIELD(SUB.PROD.LIMIT,'.',3)
+                  SEQ.NO.USE = MAX.SEQ.NO.USED     ; * EN_10002131 S/E
+               END
+            END
+         END ELSE                        ; * EN_10002131 S - if all the sub limits are deleted/reversed.
+REVERSAL.PROCESS:
+* check in History file , obtain the maximum seq used & create a new limit with next seq no.
+            LIMIT.KEY.HIS = LIABILITY.NUMBER:".":FMT(PROD.TO.MODIFY, "7'0'R"):".":MAX.SEQ.NOS
+            GOSUB CHECK.LIMIT.MAX.PROD
+            IF NOT.FOUND THEN
+               LOCATE MAX.SEQ.NOS IN SEQ.NOS.EXIST<1> BY "AL" SETTING POSN THEN
+                  MAX.SEQ.NOS = SEQ.NOS.EXIST<POSN+1>
+               END
+               GOTO REVERSAL.PROCESS
+            END
+            SEQ.NO.TO.USE = MAX.SEQ.NOS +1
+            SUB.PROD.LIMIT = LIMIT.KEY.HIS
+         END                             ; * EN_10002131 E
+      END
+
+* Now that finally modify the record.parent if the seq number exists.
+      IF SEQ.NO.USE THEN
+         CREATE.LIMIT.KEY = LIABILITY.NUMBER:".":FMT(PROD.TO.MODIFY,"7'0'R"):".":FMT(SEQ.NO.USE,"2'0'R")       ; * EN_10002131 S/E - format
+         MODIFY.LIMIT.KEY = LIMIT.KEY
+         GOSUB MODIFY.RECORD.PARENT
+         RETURN
+      END
+
+      IF SEQ.NO.TO.USE = 'ERROR' THEN
+         ETEXT = "CANNOT CREATE LIMIT RECORDS"
+         RET.CODE = ETEXT                ; * BG_100006142 S/E
+         RETURN
+      END
+
+      IF SEQ.NO.TO.USE >= MAX.SEQ.NOS AND FOUND.PROD.SEQ = '' THEN
+         FOUND.PROD.SEQ = 1
+         LIMIT.CROSS.REC(LI.CRS.USG.NEXT.SEQ.NO) += 1        ; * BG_100004658 S
+         IF LIMIT.CROSS.REC(LI.CRS.USG.NEXT.SEQ.NO) = 100 THEN
+            LIMIT.CROSS.REC(LI.CRS.USG.NEXT.SEQ.NO) = FMT(LIMIT.CROSS.REC(LI.CRS.USG.NEXT.SEQ.NO),"3'0'R")     ; *indicates that it linked processing would need to happen
+         END ELSE
+            IF LIMIT.CROSS.REC(LI.CRS.USG.NEXT.SEQ.NO) > 100 THEN
+               NXT.SEQ.NO = LIMIT.CROSS.REC(LI.CRS.USG.NEXT.SEQ.NO)[2]
+               LIMIT.CROSS.REC(LI.CRS.USG.NEXT.SEQ.NO) = FMT(NXT.SEQ.NO,"2'0'R")
+            END ELSE
+               LIMIT.CROSS.REC(LI.CRS.USG.NEXT.SEQ.NO) = FMT(LIMIT.CROSS.REC(LI.CRS.USG.NEXT.SEQ.NO),"2'0'R")
+            END
+         END
+         LIMIT.CROSS.REC(LI.CRS.USG.SEQ.NOS.USED)<1,PROD.POSN,-1> = FMT(SEQ.NO.TO.USE,"2'0'R")       ; * BG_100006142 S/E
+      END
+
+* Check whether new sequence number is created.
+      IF SEQ.NO.TO.USE >= NEXT.SEQ.NO THEN
+         NEW.SEQ.CREATED = 1
+      END
+
+      CREATE.LIMIT.KEY = FIELD(SUB.PROD.LIMIT,'.',1,2):".":FMT(SEQ.NO.TO.USE,"2'0'R")      ; * EN_10002131 S/E
+
+      GOSUB CREATE.DEFAULT.RECORDS
+
+*
+*---- Update the Record parent and Credit line.
+*
+
+      IF DEF.CUST THEN                   ; * ie a new product record at the parent level
+         CREATE.LIMIT.REC(LI.RECORD.PARENT) = MLIM.REC(LI.RECORD.PARENT)
+         CREATE.LIMIT.REC(LI.CREDIT.LINE) = MLIM.REC(LI.CREDIT.LINE)
+         CREATE.LIMIT.REC(LI.ALLOWED.CUST) = LOWER(DEF.CUST)
+         CREATE.LIMIT.REC(LI.AVAILABLE.MARKER) = PARENT.LIMIT.REC(LI.AVAILABLE.MARKER)
+      END ELSE                           ; * a new sub product record at cross  level
+         CREATE.LIMIT.REC(LI.RECORD.PARENT) = LIMIT.KEY
+         CREATE.LIMIT.REC(LI.CREDIT.LINE) = MLIM.REC(LI.CREDIT.LINE)
+         CREATE.LIMIT.REC(LI.ALLOWED.CUST) = MLIM.REC(LI.ALLOWED.CUST)
+         CREATE.LIMIT.REC(LI.AVAILABLE.MARKER) = PARENT.LIMIT.REC(LI.AVAILABLE.MARKER)
+      END
+
+      MATBUILD R.LIMIT FROM CREATE.LIMIT.REC       ; * BG_100004658 S
+      GOSUB WRITE.LIMIT.CHANGE           ; * BG_100004658 E
+
+* BG_100004604 E
+      RETURN
+
+*----
+PROCESS.CROSS.CHANGE:
+*----
+
+* Change on unauth change.
+      IF R.NEW.LAST(1) THEN
+         GOSUB DELETE.UNAUTH.CROSS
+      END
+
+*---- Populate old and new details.
+      NEW.RECORD.PARENT = R.NEW(LI.RECORD.PARENT)  ; * CI_10011952 S
+      OLD.RECORD.PARENT = R.OLD(LI.RECORD.PARENT)
+      RECORD.PARENT.CHANGED = 0
+
+* set flag if record.parent changes
+
+      IF NEW.RECORD.PARENT <> OLD.RECORD.PARENT THEN RECORD.PARENT.CHANGED = 1   ; * CI_10011952 E
+      OLD.CUSTOMER = R.OLD(LI.ALLOWED.CUST)
+      OLD.PRODUCT = R.OLD(LI.PRODUCT.ALLOWED)
+      NEW.CUSTOMER = R.NEW(LI.ALLOWED.CUST)
+      NEW.PRODUCT = R.NEW(LI.PRODUCT.ALLOWED)
+      LIMIT.LINE.ID = MLIM.REC(LI.CREDIT.LINE)
+
+*---- Process change on Product.
+      IF OLD.PRODUCT THEN
+         LOOP
+            REMOVE PRODUCT.ALLOWED FROM OLD.PRODUCT SETTING EXIST
+         WHILE PRODUCT.ALLOWED:EXIST
+            PROD.EXIST = 0
+            LOCATE PRODUCT.ALLOWED IN NEW.PRODUCT<1,1> SETTING PROD.EXIST ELSE PROD.EXIST = 0
+            IF NOT(PROD.EXIST) THEN
+               GOSUB DELETE.CROSS.PRODUCT          ; * Delete old limit.
+            END
+         REPEAT
+      END
+
+*---- Process creation of new product.
+      IF NEW.PRODUCT THEN
+         PROD.SEQ.NO = SEQ.NO
+         LOOP
+            REMOVE PRODUCT.ALLOWED FROM NEW.PRODUCT SETTING EXIST
+         WHILE PRODUCT.ALLOWED:EXIST
+            PROD.EXIST = 0
+            LOCATE PRODUCT.ALLOWED IN OLD.PRODUCT<1,1> SETTING PROD.EXIST ELSE PROD.EXIST = 0
+            IF NOT(PROD.EXIST) THEN
+               CREATE.LIMIT.KEY = LIABILITY.NUMBER:".":PRODUCT[1,3]:FMT(PRODUCT.ALLOWED, "4'0'R"):".":SEQ.NO
+
+*---- Create a new line.
+               NEXT.SEQ.NO = SEQ.NO + 1  ; * Second product line.
+               NEXT.SEQ.NO = FMT(NEXT.SEQ.NO,"2'0'R")
+               MAT PARENT.LIMIT.REC = MAT R.OLD
+               GOSUB ADD.CROSS.PRODUCT   ; * Create new limit
+               MATBUILD R.LIMIT FROM CREATE.LIMIT.REC
+               GOSUB WRITE.LIMIT.CHANGE
+               IF NEW.SEQ.CREATED THEN SEQ.NO = FMT(NEXT.SEQ.NO,"2'0'R")         ; * BG_100006142 S/E
+               GOSUB UPDATE.CONCAT.FILE
+            END
+
+*---- Process customer change.
+            SEQ.NO = PROD.SEQ.NO
+            IF PROD.EXIST THEN
+               IF OLD.CUSTOMER NE NEW.CUSTOMER THEN
+                  GOSUB CHANGE.CROSS.CUST
+               END
+            END
+         REPEAT
+      END
+
+* CI_10011952 S - if record parent changes :
+* Need to create a new line when RECORD.PARENT changes from CROSS to PROD.
+
+      IF RECORD.PARENT.CHANGED THEN
+         PARENT.REFERENCE = ''
+         PARENT.REFERENCE = FIELD(NEW.RECORD.PARENT,'.',2) +0
+         RECORD.PARENT.TYPE = ''
+         CALL DBR("LIMIT.REFERENCE":FM:LI.REF.CROSS.LIMIT,PARENT.REFERENCE,RECORD.PARENT.TYPE)
+
+         IF RECORD.PARENT.TYPE = "TOP" THEN
+
+            NEW.PRODUCT = R.NEW(LI.PRODUCT.ALLOWED)
+            PROD.SEQ.NO = SEQ.NO
+            LOOP
+               REMOVE PRODUCT.ALLOWED FROM NEW.PRODUCT SETTING EXIST
+            WHILE PRODUCT.ALLOWED:EXIST
+
+               CREATE.LIMIT.KEY = LIABILITY.NUMBER:".":PRODUCT[1,3]:FMT(PRODUCT.ALLOWED, "4'0'R"):".":SEQ.NO
+
+*---- Create a new line.
+               NEXT.SEQ.NO = SEQ.NO + 1  ; * Second product line.
+               NEXT.SEQ.NO = FMT(NEXT.SEQ.NO,"2'0'R")
+               MAT PARENT.LIMIT.REC = MAT R.OLD
+               GOSUB ADD.CROSS.PRODUCT   ; * Create new limit
+               MATBUILD R.LIMIT FROM CREATE.LIMIT.REC
+               GOSUB WRITE.LIMIT.CHANGE
+               IF NEW.SEQ.CREATED THEN SEQ.NO = NEXT.SEQ.NO
+               GOSUB UPDATE.CONCAT.FILE
+            REPEAT
+         END
+      END
+* CI_10011952 E
+      RETURN
+
+*----
+DELETE.UNAUTH.CROSS:
+*----
+
+      CROSS.LIMITS = RAISE(LIMIT.CROSS.REC(LI.CRS.USG.SUB.LIMITS))
+      LOOP
+         REMOVE LIMIT FROM CROSS.LIMITS SETTING MORE
+      WHILE LIMIT:MORE
+         LINE.PRODUCT = FIELD(LIMIT,'.',2)
+
+*---- Delete the unauthorised change.
+         CALL F.MATREAD(FN.FILE,LIMIT, MAT CREATE.LIMIT.REC, LI.AUDIT.DATE.TIME,F.FILE,ER)
+         IF CREATE.LIMIT.REC(LI.RECORD.PARENT) EQ LIMIT.KEY OR CREATE.LIMIT.REC(LI.CREATED.FROM) = LIMIT.KEY THEN
+            CALL F.DELETE(FN.FILE,LIMIT)
+
+*---- Update the CREATED.FROM link.
+            PARENT.LIMIT.KEY = CREATE.LIMIT.REC(LI.CREATED.FROM)
+            LOCATE LIMIT IN MLIM.REC(LI.LIMITS.MODIFIED)<1,1> SETTING POS THEN
+               MLIM.REC(LI.LIMITS.MODIFIED) = DELETE(MLIM.REC(LI.LIMITS.MODIFIED),1,POS)
+               UPDATE.LIMIT = 1
+            END
+
+*---- Delete from concat file.
+            SAVE.LIMIT.TYPE = LIMIT.TYPE
+            LIMIT.TYPE = 'PROD' ; SQ.NO = SEQ.NO
+            LIMIT.ID = LIMIT
+            GOSUB DEL.CONCAT.FILE
+            LIMIT.TYPE = SAVE.LIMIT.TYPE
+         END
+      REPEAT
+      RETURN
+
+*----
+DELETE.CROSS.PRODUCT:
+*----
+
+*---- Get the list of limits to process.
+      R.LIMIT.LINES = '' ; R.LIMIT = ''
+      CALL F.READ(FN.LIMIT.LINES,LIMIT.LINE.ID,R.LIMIT.LINES,F.LIMIT.LINES,ER)
+      LOOP
+         REMOVE LIMIT.LINE FROM R.LIMIT.LINES SETTING MORE
+      WHILE LIMIT.LINE:MORE
+
+*---- check if the line is for the product.
+         LINE.PRODUCT = FIELD(LIMIT.LINE,'.',2)
+         IF LINE.PRODUCT[4,4] EQ PRODUCT.ALLOWED THEN
+
+*---- Read from unauth for latest changes.
+            CALL F.READ(FN.LIMIT.NAU,LIMIT.LINE,R.LIMIT,F.LIMIT.NAU,ER)
+            IF NOT(R.LIMIT) THEN
+               CALL F.READ(FN.LIMIT,LIMIT.LINE,R.LIMIT,F.LIMIT,ER)
+            END
+            LINE.PARENT = R.LIMIT<LI.RECORD.PARENT>
+
+*---- Restore the record parent.
+            IF LINE.PARENT = LIMIT.KEY THEN
+               R.LIMIT<LI.RECORD.PARENT> = MLIM.REC(LI.RECORD.PARENT)
+               CREATE.LIMIT.KEY = LIMIT.LINE
+               CUR.NO = R.LIMIT<LI.CURR.NO>        ; * CI_10014236 S/E , obtain the CURR.NO of the sub limit which is removed from the cross limit.
+               GOSUB WRITE.LIMIT.CHANGE
+            END
+         END
+      REPEAT
+
+*---- Process if there is a change in customer.
+      IF OLD.CUSTOMER NE NEW.CUSTOMER OR NOT(PROD.EXIST) THEN
+         GOSUB CHANGE.CROSS.CUST
+      END
+      RETURN
+
+*----
+CHANGE.CROSS.CUST:
+*----
+
+*---- Populate the new allowed customer.
+      GOSUB CHECK.CUST.CHANGED
+      R.LIMIT.LINES = '' ; R.LIMIT = ''
+      CALL F.READ(FN.LIMIT.LINES,LIMIT.LINE.ID,R.LIMIT.LINES,F.LIMIT.LINES,ER)
+      LOOP
+         REMOVE LIMIT.LINE FROM R.LIMIT.LINES SETTING MORE
+      WHILE LIMIT.LINE:MORE
+
+*---- Check if the line is for the product.
+         LINE.PRODUCT = FIELD(LIMIT.LINE,'.',2)
+         IF LINE.PRODUCT[4,4] EQ PRODUCT.ALLOWED THEN
+
+*---- Read from unauth for latest changes.
+            CALL F.READ(FN.LIMIT.NAU,LIMIT.LINE,R.LIMIT,F.LIMIT.NAU,ER)
+            IF NOT(R.LIMIT) THEN
+               CALL F.READ(FN.LIMIT,LIMIT.LINE,R.LIMIT,F.LIMIT,ER)
+            END
+
+*---- Modify the allowed customer.
+            LINE.PARENT = R.LIMIT<LI.RECORD.PARENT>
+            LINE.SEQ = FIELD(LIMIT.LINE,'.',3)
+            MAIN.SEQ.NO = FIELD(LIMIT.KEY,'.',3)
+            IF LINE.PARENT = LIMIT.KEY OR R.LIMIT<LI.CREATED.FROM> = LIMIT.KEY THEN
+               BEGIN CASE
+                  CASE LINE.SEQ = MAIN.SEQ.NO      ; * Main product line
+                     IF PROD.EXIST THEN
+                        R.LIMIT<LI.ALLOWED.CUST> = MLIM.REC(LI.ALLOWED.CUST)
+                     END ELSE            ; * Restore the parent deatils.
+                        R.LIMIT<LI.ALLOWED.CUST> = PARENT.LIMIT.REC(LI.ALLOWED.CUST)
+                     END
+                     CREATE.LIMIT.KEY = LIMIT.LINE
+                     GOSUB WRITE.LIMIT.CHANGE
+                  CASE LINE.SEQ NE MAIN.SEQ.NO     ; * Line for rest of the cust.
+                     IF PROD.EXIST THEN
+                        R.LIMIT<LI.ALLOWED.CUST> = LOWER(NEW.ALLOWED.CUST)
+                        CREATE.LIMIT.KEY = LIMIT.LINE
+                        GOSUB WRITE.LIMIT.CHANGE
+                     END
+               END CASE
+            END
+         END
+      REPEAT
+      RETURN
+
+*----
+WRITE.LIMIT.CHANGE:
+*----
+* BG_100004604 S
+
+* Increment CURR.NO if a live record exists.
+      YRETURN = '' ; CURR.NO = 1
+      CALL F.READV('F.LIMIT',CREATE.LIMIT.KEY,YRETURN,LI.LIMIT.CURRENCY,F.LIMIT,ERR)
+      IF YRETURN THEN CURR.NO += 1
+* BG_100004604 E
+
+      IF CUR.NO THEN CURR.NO = CUR.NO + 1          ; * CI_10014236 S/E - increment the CURR.NO of the sub limits when the records are modified by the Cross/Top limits
+
+      R.LIMIT<LI.CURR.NO> = CURR.NO
+      R.LIMIT<LI.RECORD.STATUS> = MLIM.REC(LI.RECORD.STATUS)
+* Update the Currency as that of the parent limit.
+      YRETURN = ''                       ; * BG_100004658 S
+      CALL F.READV('F.LIMIT',CREATE.LIMIT.REC(LI.RECORD.PARENT),YRETURN,LI.LIMIT.CURRENCY,F.LIMIT,ERR)
+      IF YRETURN THEN
+         R.LIMIT<LI.LIMIT.CURRENCY> = YRETURN
+      END                                ; * BG_100004658 E
+      CALL F.WRITE(FN.LIMIT.NAU,CREATE.LIMIT.KEY,R.LIMIT)
+*---- Update the Limits Modified.
+      GOSUB UPDATE.LIMITS.MODIFIED       ; * BG_100004658 S/E
+      RETURN
+
+*----
+WRITE.LIMIT:
+*----
+
+      IF PASS.STATUS = 'VAL' THEN
+         CALL F.MATWRITE(FN.LIMIT.NAU,LIMIT.KEY, MAT MLIM.REC,LI.AUDIT.DATE.TIME)
+      END ELSE
+         CALL F.MATWRITE(FN.LIMIT,LIMIT.KEY, MAT MLIM.REC,LI.AUDIT.DATE.TIME)
+      END
+      RETURN
+
+*----
+MODIFY.RECORD.PARENT:
+*----
+* This para will modify the record parent for the sub limits when
+* a cross limit is input affecting the sub limits.
+
+      CALL F.MATREAD(FN.LIMIT,CREATE.LIMIT.KEY, MAT CREATE.LIMIT.REC, LI.AUDIT.DATE.TIME,F.LIMIT,ER)
+      MAT R.OLD = MAT CREATE.LIMIT.REC
+      IF ER THEN
+         ER = ''
+         CALL F.MATREAD(FN.LIMIT.NAU,CREATE.LIMIT.KEY, MAT CREATE.LIMIT.REC,LI.AUDIT.DATE.TIME,F.LIMIT.NAU,ER)
+         IF ER THEN RETURN
+      END
+
+      OLD.PARENT.KEY = CREATE.LIMIT.REC(LI.CREATED.FROM)
+
+      IF RECORD.PARENT.CHANGED THEN OLD.PARENT.KEY = OLD.RECORD.PARENT           ; * CI_10011952 S/E - assign old
+* BG_100004658 S
+* Restore the details of the cross limit in the modified sub limit.
+*    GOSUB CREATE.DEFAULT.RECORDS ; * CI_10014236 S/E  - no need for creating new limits , only modification of RP ,
+* b'cos of calling CREATE.DEFAULT.LIMITS inside this para , all the contents of the sub limti records modified are last.
+* Clear off allowed product & customer.
+      CREATE.LIMIT.REC(LI.RECORD.PARENT) = MODIFY.LIMIT.KEY  ; * assign new record parent
+      CREATE.LIMIT.REC(LI.CREATED.FROM) = MODIFY.LIMIT.KEY
+      CREATE.LIMIT.REC(LI.ALLOWED.CUST) = MLIM.REC(LI.ALLOWED.CUST)
+
+      CREATE.LIMIT.REC(LI.RECORD.STATUS) = MLIM.REC(LI.RECORD.STATUS)
+* BG_100004658 E
+
+*---- If it is change on customer then restore the customer back.
+      LOCATE CREATE.LIMIT.KEY IN MLIM.REC(LI.LIMITS.MODIFIED)<1,1> SETTING POS ELSE
+         MLIM.REC(LI.LIMITS.MODIFIED)<1,-1> = CREATE.LIMIT.KEY
+      END
+
+*---- read the old parent limit & unlink this id from it.
+      CALL F.MATREAD(FN.LIMIT, OLD.PARENT.KEY, MAT PARENT.LIMIT.REC,LI.AUDIT.DATE.TIME, F.LIMIT,ER)
+      IF NOT(ER) THEN
+         MODIFY = ''
+         LOCATE CREATE.LIMIT.KEY IN PARENT.LIMIT.REC(LI.LIMITS.MODIFIED)<1,1> SETTING MODIFY THEN
+            PARENT.LIMIT.REC(LI.LIMITS.MODIFIED) = DELETE(PARENT.LIMIT.REC(LI.LIMITS.MODIFIED),1,MODIFY)
+            CALL F.MATWRITE(FN.LIMIT,OLD.PARENT.KEY, MAT PARENT.LIMIT.REC,LI.AUDIT.DATE.TIME)
+         END
+* CI_10011952  S
+         IF RECORD.PARENT.CHANGED THEN
+            CREATE.LIMIT.REC(LI.RECORD.PARENT) = OLD.PARENT.KEY        ; * assign OLD record parent
+            IF CREATE.LIMIT.REC(LI.CREATED.FROM) THEN
+               CREATE.LIMIT.REC(LI.CREATED.FROM) = OLD.PARENT.KEY
+            END
+            CREATE.LIMIT.REC(LI.ALLOWED.CUST) = PARENT.LIMIT.REC(LI.ALLOWED.CUST)
+         END
+* CI_10011952 E
+
+      END                                ; * CI_10014236 S
+
+      CUR.NO = CREATE.LIMIT.REC(LI.CURR.NO)        ; * CI_10014236 E - CURR.NO of the sub limit which is included in the Cross limit.
+      MATBUILD R.LIMIT FROM CREATE.LIMIT.REC
+
+      GOSUB WRITE.LIMIT.CHANGE
+
+      UPDATE.LIMIT = 1
+*
+* CI_10014236
+* shifted the END stmt before the MATBUILD as RECORD.PARENT was not updated for
+* sub product limit(manully modified)when a cross limit is input.
+*
+      RETURN
+
+*----
+CREATE.PRODUCT.LIMIT:
+*----
+* This para is invoked when product reference is sub product & it is a
+* Independent limit (  no product line available).
+* This para is also called when a cross limit is input which does not
+* have a procduct limit.
+
+      CREATE.LIMIT.KEY = PARENT.LIMIT.KEY
+      YRETURN = ''
+      GOSUB CREATE.DEFAULT.RECORDS
+
+      * Clear the restriction as the parent is a default one.
+      CREATE.LIMIT.REC(LI.ALLOWED.CUST) = ''       ; * CI_10018171 - S/E
+
+* Changes made to assign PRODUCT.ALLOWED field removed since the
+* product limit is transparent to the user.   BG_100004658 S/E
+* product limit.
+*---- assign record parent.
+      MLIM.REC(LI.RECORD.PARENT) = CREATE.LIMIT.KEY
+      CREATE.LIMIT.REC(LI.RECORD.PARENT) = ''      ; * EN_10002131 S/E
+      SUB.LIMITS.ARR<-1> = LIMIT.KEY     ; * only for sub limits with out product limit.
+      CRS.LI.ID = LIABILITY.NUMBER:".":PRODT
+      IF LINK.SET THEN CRS.LI.ID = SAVE.CRS.LI.ID  ; * EN_10002131 S/E - if link ref , reform the LIMIT.CROSS.USAGE id.
+      GOSUB UPDATE.CONCAT.FILE
+      RETURN
+
+*----
+DEL.CONCAT.FILE:
+*----
+
+*---- Check whether authorised record exists.If so return.
+      YRETURN = ''
+      IF PASS.STATUS = 'REV' ELSE
+         CALL DBR('LIMIT':FM:LI.LIMIT.CURRENCY,LIMIT.ID,YRETURN)
+         IF YRETURN THEN RETURN
+      END
+      BEGIN CASE
+
+         CASE LIMIT.TYPE = "TOP"
+            LOCATE SQ.NO IN LIMIT.CROSS.REC(LI.CRS.USG.PRODUCT.SEQ.NO)<1,1> SETTING POS THEN
+               FOR I = LI.CRS.USG.PRODUCT.SEQ.NO TO LI.CRS.USG.SUB.LIMITS
+                  DEL LIMIT.CROSS.REC(I)<1,POS>
+               NEXT I
+            END
+
+         CASE LIMIT.TYPE = "PROD"
+
+*---- Get the main line.
+            LOCATE SQ.NO IN LIMIT.CROSS.REC(LI.CRS.USG.PRODUCT.SEQ.NO)<1,1> SETTING POS THEN
+               SUB.LIMITS = RAISE(LIMIT.CROSS.REC(LI.CRS.USG.SUB.LIMITS)<1,POS>)
+               LOCATE LIMIT.ID IN SUB.LIMITS<1,1> SETTING FOUND THEN
+                  LIMIT.CROSS.REC(LI.CRS.USG.SUB.LIMITS) = DELETE(LIMIT.CROSS.REC(LI.CRS.USG.SUB.LIMITS),1,POS,FOUND)
+               END
+
+*---- Restore sequence number.
+               GOSUB GET.SEQ.USED
+               SEQ.EXIST = INDEX(LIMIT.SEQ.ARR,CURR.SEQ.NO,1)
+* CI_10015252 - removed the code for deleting LIMIT.CROSS.USAGE when lase sub limit is deleted.
+            END
+
+         CASE LIMIT.TYPE = "CROSS"
+
+            LOCATE SQ.NO IN LIMIT.CROSS.REC(LI.CRS.USG.PRODUCT.SEQ.NO)<1,1> SETTING POS THEN
+               LOCATE LIMIT.ID IN LIMIT.CROSS.REC(LI.CRS.USG.CROSS.LIMITS)<1,POS,1> SETTING FOUND THEN
+                  LIMIT.CROSS.REC(LI.CRS.USG.CROSS.LIMITS) = DELETE(LIMIT.CROSS.REC(LI.CRS.USG.CROSS.LIMITS),1,POS,FOUND)
+                  NEXT.PROD.NO = FIELD(LIMIT.KEY,'.',2) +1
+                  NEXT.PROD.NO = FMT(NEXT.PROD.NO,"7'0'R")
+                  NEXT.CROSS.LIMIT.KEY = FIELD(LIMIT.KEY,'.',1):'.':NEXT.PROD.NO:'.':SEQ.NO
+* CI_10015252 S - removed codes for updating next cross limit when a cross limit is deleted.
+               END
+            END
+      END CASE
+
+      IF LIMIT.CROSS.REC(LI.CRS.USG.PRODUCT.SEQ.NO) = '' THEN
+         CALL F.DELETE(FN.LIMIT.CROSS.USAGE,CRS.LI.ID)
+         MAT LIMIT.CROSS.REC = ''
+      END ELSE
+         CALL F.MATWRITE("F.LIMIT.CROSS.USAGE",CRS.LI.ID, MAT LIMIT.CROSS.REC,LI.CRS.USG.SUB.LIMITS)
+      END
+
+      RETURN
+*----
+GET.SEQ.USED:
+*----
+
+      LIMIT.LIST = RAISE(LIMIT.CROSS.REC(LI.CRS.USG.SUB.LIMITS))
+      CURR.SEQ.NO = FIELD(LIMIT.ID,'.',3)
+      LIMIT.SEQ.ARR = ''
+      LOOP
+         REMOVE SUB.LIMIT FROM LIMIT.LIST SETTING MORE
+      WHILE SUB.LIMIT:MORE
+         LIMIT.SEQ.ARR<-1> = FIELD(SUB.LIMIT,'.',3)
+      REPEAT
+      RETURN
+
+*----
+CREATE.DEFAULT.RECORDS:
+*----
+      IF CUSTOMER.NO = '' THEN
+         CUST.REF = LIABILITY.NUMBER
+      END ELSE
+         CUST.REF = CUSTOMER.NO
+         CREATE.LIMIT.KEY := ".":CUSTOMER.NO
+      END
+
+      MAT CREATE.LIMIT.REC = ''
+      CALL F.MATREAD(FN.LIMIT.NAU,CREATE.LIMIT.KEY, MAT CREATE.LIMIT.REC, LI.AUDIT.DATE.TIME,F.LIMIT.NAU,ER)
+
+      CALL LIMIT.CREATE.DEFAULT(LIABILITY.NUMBER, CUST.REF,PRODUCT,SEQ.NO,MLIM.REC(LI.LIMIT.CURRENCY),MAT CREATE.LIMIT.REC,CREATE.LIMIT.KEY, '')
+      CREATE.LIMIT.REC(LI.LIMIT.CURRENCY) = MLIM.REC(LI.LIMIT.CURRENCY)          ; * BG_100004658 S/E
+
+*---- Clear the authoriser since it is a new input.
+      CREATE.LIMIT.REC(LI.AUTHORISER) = ''
+
+      CREATE.LIMIT.REC(LI.NOTES) = "CREATED AUTOMATICALLY AT LIMIT INPUT"
+      IF PARENT.EXISTS THEN
+         CREATE.LIMIT.REC(LI.RECORD.PARENT) = LIMIT.KEY
+      END
+      CREATE.LIMIT.REC(LI.AVAILABLE.MARKER) = MLIM.REC(LI.AVAILABLE.MARKER)
+      CREATE.LIMIT.REC(LI.CHECK.LIMIT) = MLIM.REC(LI.CHECK.LIMIT)      ; *CI_10015450 S/E ; * default CHECK.LIMIT
+      CREATE.LIMIT.REC(LI.CREATED.FROM) = LIMIT.KEY
+      CREATE.LIMIT.REC(LI.RECORD.STATUS) = MLIM.REC(LI.RECORD.STATUS)
+      CREATE.LIMIT.REC(LI.ALLOWED.CUST) = MLIM.REC(LI.ALLOWED.CUST)
+
+      CREATE.LIMIT.REC(LI.CREDIT.LINE) = MLIM.REC(LI.CREDIT.LINE)
+      IF CUST.CHANGED THEN
+         CREATE.LIMIT.REC(LI.ALLOWED.CUST) = LOWER(NEW.ALLOWED.CUST)
+      END
+      CREATE.LIMIT.REC(LI.FIXED.VARIABLE) = MLIM.REC(LI.FIXED.VARIABLE)          ; * BG_100004658 S/E
+
+      IF CUST.CHANGED THEN
+         CREATE.LIMIT.REC(LI.ALLOWED.CUST) = LOWER(NEW.ALLOWED.CUST)
+      END
+      GOSUB UPDATE.LIMITS.MODIFIED       ; * BG_100004658 S/E
+      IF PARENT.EXISTS THEN
+         SUB.LIMITS.ARR<-1> = CREATE.LIMIT.KEY
+      END
+      UPDATE.LIMIT = 1
+      IF NEXT.SEQ.NO = 100 THEN LIMIT.CROSS.REC(LI.CRS.USG.NEXT.SEQ.NO) = "02"   ; * EN_10002131 S/E
+      RETURN
+
+*----
+CHECK.CUST.CHANGED:
+*----
+      NEW.ALLOWED.CUST = ''
+      PARENT.ALLOWED.CUSTS = PARENT.LIMIT.REC(LI.ALLOWED.CUST)
+
+      IF PARENT.ALLOWED.CUSTS AND MLIM.REC(LI.ALLOWED.CUST) THEN
+         LOOP
+            REMOVE PARENT.ALLOWED.CUST FROM PARENT.ALLOWED.CUSTS SETTING STILL.MORE
+         WHILE PARENT.ALLOWED.CUST:STILL.MORE
+
+            LOCATE PARENT.ALLOWED.CUST IN MLIM.REC(LI.ALLOWED.CUST)<1,1> SETTING FOUND.PARENT ELSE
+               CUST.CHANGED = 1
+               NEW.ALLOWED.CUST<-1> = PARENT.ALLOWED.CUST
+            END
+         REPEAT
+      END
+      RETURN
+
+*----
+POPULATE.PRODUCTS:
+*----
+*---- This is to populate the products which does not need any processing
+* since they remain unchanged in both new and old records.
+
+      PRODUCT.NOT.TO.PROCESS = ''
+      IF CUST.CHANGED THEN RETURN
+      IF NOT(ID.OLD) THEN RETURN
+      LOOP
+         REMOVE CREATE.LIMIT.KEY FROM MODIFIED.LIMITS SETTING STILL.MORE
+      WHILE CREATE.LIMIT.KEY:STILL.MORE
+         LIMIT.KEY.PROD = FIELD(CREATE.LIMIT.KEY,'.',2)
+         LIMIT.KEY.PROD = LIMIT.KEY.PROD[4,4]
+         LOCATE LIMIT.KEY.PROD IN MLIM.REC(LI.PRODUCT.ALLOWED)<1,1> SETTING POS THEN
+            PRODUCT.NOT.TO.PROCESS<-1> = LIMIT.KEY.PROD
+         END
+      REPEAT
+      MODIFIED.LIMITS = MODIFIED.LIMITS
+      RETURN
+*----
+CHECK.CUST.PROD.CHANGE:
+*----
+
+*---- For amendment of allowed products [3~after authorising.
+
+      CUST.CHANGED = 0 ; PROD.CHANGED = 0
+      MODIFIED.LIMITS = R.OLD(LI.LIMITS.MODIFIED)
+      MODIFIED.CUST = R.OLD(LI.ALLOWED.CUST)
+      MODIFIED.PRODUCT = R.OLD(LI.PRODUCT.ALLOWED)
+      IF R.NEW.LAST(1) THEN
+         MODIFIED.LIMITS = R.NEW.LAST(LI.LIMITS.MODIFIED)
+         MODIFIED.CUST = R.NEW.LAST(LI.ALLOWED.CUST)
+         MODIFIED.PRODUCT = R.NEW.LAST(LI.PRODUCT.ALLOWED)
+      END
+
+*---- Check if there is any customer change
+      IF MODIFIED.CUST NE MLIM.REC(LI.ALLOWED.CUST) THEN
+         CUST.CHANGED = 1 ; NEW.ALLOWED.CUST = RAISE(MLIM.REC(LI.ALLOWED.CUST))
+      END
+
+*---- Check if there is a product change.
+      IF MODIFIED.PRODUCT NE MLIM.REC(LI.PRODUCT.ALLOWED) THEN PROD.CHANGED = 1
+      RETURN
+**********************
+UPDATE.LIMITS.MODIFIED:
+***********************
+*
+* Insert in Limits modified.
+      LOCATE CREATE.LIMIT.KEY IN MLIM.REC(LI.LIMITS.MODIFIED)<1,1> SETTING POS ELSE
+         MLIM.REC(LI.LIMITS.MODIFIED)<1,-1> = CREATE.LIMIT.KEY
+         UPDATE.LIMIT = 1
+      END
+      RETURN
+*
+**************************
+* EN_10001231 S
+FIND.MAX.SUB.PROD.SEQ:
+**********************
+      SUB.PROD.EXISTS = 0
+      LIMIT.MAX.PROD = LIABILITY.NUMBER:".":FMT(PROD.TO.MODIFY, "7'0'R"):".":MAX.SEQ.NOS
+      MAX.SEQ.NO.USED = ''
+      GOSUB SORT.BY.PROD.AND.SEQ
+      GOSUB CHECK.LIMIT.MAX.PROD
+
+      IF MAX.SEQ.NO.USED = MAX.SEQ.NOS THEN
+         IF MAX.SEQ.NOS = 99 THEN
+            ORIG.LIMIT = SUB.PROD.LIMIT
+            GOSUB PROCESS.LINKED.REF
+         END ELSE
+            SEQ.NO.TO.USE = NEXT.SEQ.NO
+         END
+      END
+
+      RETURN
+*********************************************
+CHECK.LIMIT.MAX.PROD:
+********************
+      IF SORTED.LIMITS THEN
+         LOCATE LIMIT.MAX.PROD IN SORTED.LIMITS<1> BY "AR" SETTING POSN THEN
+            SUB.PROD.EXISTS = 1
+            SUB.PROD.LIMIT = SORTED.LIMITS<POSN>
+            MAX.SEQ.NO.USED = MAX.SEQ.NOS
+
+         END ELSE
+            IF POSN < 1 THEN
+               SUB.PROD.EXISTS = 0
+               SEQ.NO.TO.USE = SEQ.NO
+               RETURN
+            END
+
+            PREV.LIMIT = SORTED.LIMITS<POSN-1>
+            PROD.OF.PREV.LIMIT = FIELD(PREV.LIMIT,'.',2)
+            IF PROD.OF.PREV.LIMIT[4,4] = PROD.TO.MODIFY THEN
+               SUB.PROD.EXISTS = 1
+               SUB.PROD.LIMIT = PREV.LIMIT
+               MAX.SEQ.NO.USED = FIELD(PREV.LIMIT,'.',3)
+               IF MAX.SEQ.NO.USED = "99" THEN
+                  MAX.SEQ.NO.USED = ''
+                  LIMIT.MAX.PROD = FIELD(LIMIT.MAX.PROD,'.',1,2):".":MIN.SEQ.NO
+                  RETURN
+               END
+               LOCATE MAX.SEQ.NO.USED IN SEQ.NOS.EXIST<1> BY "AL" SETTING POSN THEN
+                  SEQ.NO.TO.USE = SEQ.NOS.EXIST<POSN+1>
+* check if it exists in history.
+                  LIMIT.KEY.HIS = FIELD(PREV.LIMIT,'.',1,2):'.':SEQ.NO.TO.USE
+                  CALL EB.READ.HISTORY.REC(F.LIMIT.HIS,LIMIT.KEY.HIS,LIMIT.REC,ERR)
+                  IF ERR THEN RETURN
+                  IF NOT(ERR) THEN
+                     LIMIT.KEY.HIS = LIMIT.KEY.HIS[';',1,1]
+                     MAX.SEQ.NO.USED = FIELD(LIMIT.KEY.HIS,'.',3)
+                     SUB.PROD.LIMIT = FIELD(LIMIT.KEY.HIS,'.',1,2):'.':FMT(SEQ.NO.TO.USE,"2'0'R")
+                  END
+               END
+            END ELSE
+               LIMIT.KEY.HIS = LIMIT.MAX.PROD
+               CALL EB.READ.HISTORY.REC(F.LIMIT.HIS,LIMIT.KEY.HIS,LIMIT.REC,ERR)
+               IF NOT(ERR) THEN
+                  LIMIT.KEY.HIS = LIMIT.KEY.HIS[';',1,1]
+                  MAX.SEQ.NO.USED = FIELD(LIMIT.KEY.HIS,'.',3)
+                  LOCATE MAX.SEQ.NO.USED IN SEQ.NOS.EXIST<1> BY "AL" SETTING POSN THEN
+                     SEQ.NO.TO.USE = SEQ.NOS.EXIST<POSN+1>
+                     IF NOT(SEQ.NO.TO.USE) THEN SEQ.NO.TO.USE = SEQ.NOS.EXIST<POSN>
+                  END
+                  SUB.PROD.EXISTS = 1
+                  SUB.PROD.LIMIT = FIELD(LIMIT.KEY.HIS,'.',1,2):'.':FMT(SEQ.NO.TO.USE,"2'0'R")
+               END ELSE
+                  SUB.PROD.EXISTS = 0
+                  SUB.PROD.LIMIT = ''
+                  MAX.SEQ.NO.USED = ''
+                  SEQ.NO.TO.USE = ''
+               END
+            END
+         END
+      END ELSE                           ; * if no sub limits exists
+         NOT.FOUND = ''
+         CALL EB.READ.HISTORY.REC(F.LIMIT.HIS,LIMIT.KEY.HIS,LIMIT.REC,ERR)
+         IF ERR THEN NOT.FOUND = 1
+      END
+
+      RETURN
+***************************************************
+PROCESS.LINKED.REF:
+*******************
+      MAIN.REF = PROD.TO.MODIFY[4,2]:"00"
+      CALL DBR("LIMIT.CROSS.PARAM":FM:LI.CRS.PAR.LINKED.REF, MAIN.REF, LINKED.REF)
+      LOOP
+         REMOVE LINK.ID FROM LINKED.REF SETTING POS
+      WHILE (LINK.ID:POS)
+         NEXT.PROD.LINK = LINK.ID        ; * BG_10006142 S/E
+         PRODUCT.TO.CHECK = LINK.ID[1,2]:PROD.TO.MODIFY[2]
+         LIMIT.MAX.PROD = LIABILITY.NUMBER:".":FMT(PRODUCT.TO.CHECK,"7'0'R"):".":MAX.SEQ.NOS
+         IF NEXT.SEQ.NO <> 100 THEN
+            PROD.TO.MODIFY = PRODUCT.TO.CHECK + 0
+         END
+
+         GOSUB CHECK.LIMIT.MAX.PROD
+         IF MAX.SEQ.NO.USED = '' THEN
+            MAX.SEQ.NO.USED = MAX.SEQ.NOS
+            SUB.PROD.LIMIT = LIMIT.MAX.PROD
+            SUB.PROD.EXISTS = 1
+            SEQ.NO.TO.USE = MIN.SEQ.NO
+            RETURN
+         END
+         IF MAX.SEQ.NO.USED <> MAX.SEQ.NOS THEN
+            SUB.PROD.EXISTS = 1
+            SUB.PROD.LIMIT = LIABILITY.NUMBER:".":FMT(PRODUCT.TO.CHECK,"7'0'R"):".":MAX.SEQ.NO.USED
+            LOCATE MAX.SEQ.NO.USED IN SEQ.NOS.EXIST<1> BY "AL" SETTING POSN THEN
+               SEQ.NO.TO.USE = SEQ.NOS.EXIST<POSN+1>
+            END
+            RETURN
+         END
+         ORIG.LIMIT = SUB.PROD.LIMIT
+      REPEAT
+      SEQ.NO.TO.USE = 'ERROR'
+      RETURN
+*******************************************************
+SORT.BY.PROD.AND.SEQ:
+********************
+      SORTED.LIMITS = ''                 ; * array to store limits sorted by prod & seq.nos
+      TOT.LIMITS = DCOUNT(SUB.PROD.LIMITS,FM)
+      FOR I = 1 TO TOT.LIMITS
+         ID1 = SUB.PROD.LIMITS<I>
+         LOCATE ID1 IN SORTED.LIMITS<1> BY "AR" SETTING POS ELSE
+            INS ID1 BEFORE SORTED.LIMITS<POS>
+         END
+      NEXT I
+      RETURN
+* EN_10002131 E
+********************************************************
+* BG_100006142 S
+GET.NEXT.LINK.REF:
+******************
+      CALL DBR("LIMIT.CROSS.PARAM":FM:LI.CRS.PAR.LINKED.REF, MAIN.REF, LINKED.REF)
+      CONVERT VM TO FM IN LINKED.REF
+      NEXT.PROD.LINK = ''
+      LOCATE PROD.TO.FIND IN LINKED.REF<1,1> SETTING FOUND THEN
+         NEXT.PROD.LINK = LINKED.REF<FOUND+1>
+      END ELSE
+         NEXT.PROD.LINK = LINKED.REF<1,1>
+      END
+      RETURN
+* BG_100006142 E
+*********************************************************
+   END

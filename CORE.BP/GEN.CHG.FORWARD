@@ -1,0 +1,494 @@
+*-----------------------------------------------------------------------------
+* <Rating>-191</Rating>
+*-----------------------------------------------------------------------------
+* Version 2 25/05/01  GLOBUS Release No. 200508 04/07/05
+* Subroutine to Do Account Capitalisation for a given period.
+
+    SUBROUTINE GEN.CHG.FORWARD(TYPE, Y.ACCT.ID, R.ACCOUNT, Y.PERIOD.START )
+
+********************************************************************
+
+* Input Parameter:
+
+* TYPE = The type to be passed to EB.ACCOUNTING. Should be ADD, AUT or ADD.AUT.
+
+* Y.ACCT.ID = The account number for which charge is set.
+
+* R.ACCOUNT = account record read if not passed
+
+* Y.PERIOD.START = The start of period for accruals defaults to today
+
+*
+
+*********************************************************************
+* Modification history:
+*
+* 16/10/07 - BG_100015446
+*            AC commission fees DBSA.
+*
+* 31/10/07 - BG_100015653
+*            Bug fixes in GEN.CHG.FORWARD.
+*
+* 21/11/07 - BG_100015957
+*            RECALCULATE.PREIOD.START typo fixed.
+*
+* 08/02/10 - Defect 15521 /TAsk 18804
+*            Call EB.ACCOUNTING with REV.AUT to delete forward stmt entry raised
+*            for charge accrual set up when WAIVE.CHARGE field is changed from "NO"
+*            or null value to "YES".
+*
+* 24/02/10 - Defect 23356 / Task 24634
+*            When a IC.CHG.PRODUCT is removed, corresponding forward stmt entry
+*            should be deleted
+* 28/08/10 - Task - 71627
+*            Introducing the new field WAIVE.CHARGE in multivalue set to waive
+*            specific product and WAIVE.CHARGE field in 6th pos changed to WAIVE.ALL.
+* 13/10/10	- Task - 97314
+*             Re-initialising the ID.NEW when return if WAIVE.ALL set to 'yes'.
+* 25/10/10 - Task - 101271
+*            After waive the IC.CHG.PRODUCT then STMT.ENTRY(F-entry) got dropped
+*            when the IC.CHARGE record in INAU status. But this has to be done at
+*            authorisation stage hence changes done to update at auth stage.
+*
+* 18/03/11 - TASK 174119 // DEFECT 173157
+*            When we amend an account specific IC.CHARGE record after marking that account
+*            for cob closure, system creates a blank IC.CHARGE record with id as account number
+*            and the modifications done to IC.CHARGE record with id A-AccountNumber is lost.
+*            This is because ID.NEW assigned to account number in INITIALISE para is not restored back
+*            with the original id.
+*            Inorder to avoid this problem restore the value of common variable ID.NEW and V before returning
+*            to the calling routine in the above scenario.
+*
+********************************************************************
+
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.STMT.GEN.CHG
+    $INSERT I_F.ACCOUNT
+    $INSERT I_F.IC.CHARGE
+    $INSERT I_F.FT.COMMISSION.TYPE
+    $INSERT I_F.ACCOUNT.GEN.CHG
+    $INSERT I_F.INFO.GEN.CHG
+    $INSERT I_F.GEN.CHG.ACCOUNT.ENTRIES
+    $INSERT I_F.ACCT.GROUP.CONDITION
+    $INSERT I_F.AC.PENDING
+    $INSERT I_F.IC.CHARGE.PRODUCT
+    $INSERT I_F.TAX
+    $INSERT I_F.COMPANY
+    $INSERT I_F.DATES
+    $INSERT I_F.ACCOUNT.PARAMETER
+    $INSERT I_GEN.CHG.CAPTL.COMMON
+
+    IF R.ACCOUNT.PARAMETER<AC.PAR.GENERIC.CHARGES> = "" THEN
+        RETURN
+    END
+
+    GOSUB INITIALISE
+
+    IF POST.RESTRICT GE 90 THEN         ;* set for closure
+        ID.NEW = SAVE.ID.NEW
+        V = SAVE.V
+        RETURN
+    END
+
+    BEGIN CASE
+        CASE APPLICATION = "IC.CHARGE"
+            IC.CHARGE.ID = SAVE.ID.NEW
+            MATBUILD R.IC.CHARGE FROM R.NEW
+        CASE ACCT.IC.CHG.DATE
+            IC.CHARGE.ID = R.ACCOUNT<AC.IC.CHARGE.ID>
+            CALL F.READ(FN.IC.CHARGE,IC.CHARGE.ID,R.IC.CHARGE,F.IC.CHARGE,ER)
+        CASE OTHERWISE
+            IC.CHARGE.ID = "G-":ACCT.GROUP:"-":ACCT.CCY
+            CALL CACHE.READ("F.IC.CHARGE",IC.CHARGE.ID,R.IC.CHARGE,ER)
+            IF ER THEN
+                IC.CHARGE.ID = "G-":ACCT.GROUP
+                CALL CACHE.READ("F.IC.CHARGE",IC.CHARGE.ID,R.IC.CHARGE,ER)
+            END
+    END CASE
+
+*When a IC.CHG.PRODUCT is removed or replaced, correponding Forward entry should be deleted
+    IF R.NEW(IC.CHG.IC.CHG.PRODUCT) NE R.OLD(IC.CHG.IC.CHG.PRODUCT) AND TYPE = "AUT" THEN
+        GOSUB CHECK.FOR.PRODUCT.REMOVAL
+    END
+
+* When WAIVE.ALL set to yes all the fields are got deleted in crossval it self
+*hence no need of going through loop
+    IF R.NEW(IC.CHG.WAIVE.ALL) EQ 'YES' THEN
+        ID.NEW = SAVE.ID.NEW         ;* reinitialise the ID.NEW
+        V = SAVE.V
+        RETURN
+    END
+
+*-WAIVE.ALL not set to yes it has to check the following cases.
+*-Introduce a new product,replace a product and remove the product at the same time
+* WAIVE another product OR at the same time change the value of already waived
+* product from ‘YES’ to ‘NO’
+
+    GOSUB CHECK.FOR.NEW.OR.WAIVED.PRODUCT
+
+    ID.NEW = SAVE.ID.NEW
+    V = SAVE.V
+
+    RETURN
+********************************
+CHECK.FOR.NEW.OR.WAIVED.PRODUCT:
+********************************
+    NO.OF.CHG = DCOUNT(R.IC.CHARGE<IC.CHG.IC.CHG.PRODUCT>,VM)
+    FOR CHG.CNT = 1 TO NO.OF.CHG
+        IC.CHARGE.PROD = R.NEW(IC.CHG.IC.CHG.PRODUCT)<1,CHG.CNT>
+        * Locate each product in R.NEW to R.OLD to check the product waived or
+        * replaced or new product added.
+
+        LOCATE IC.CHARGE.PROD IN R.OLD(IC.CHG.IC.CHG.PRODUCT)<1,1> SETTING PROD.POS THEN
+            GOSUB CHECK.WAIVED.PRODUCT
+        END ELSE
+            * New product added or replaced a product and it checks whether it waived or not.
+            IF R.NEW(IC.CHG.WAIVE.CHARGE)<1,CHG.CNT> NE 'YES' THEN
+                GOSUB DO.GEN.CHG.FORWARD
+            END
+        END
+    NEXT CHG.CNT
+
+    RETURN
+*********************
+CHECK.WAIVED.PRODUCT:
+*********************
+
+* Any of the product waived then TYPE changed to 'REV.AUT' and drop the forward entries
+* to call the EB.ACCOUNTING with type eq 'REV.AUT'
+    BEGIN CASE
+        CASE R.NEW(IC.CHG.WAIVE.CHARGE)<1,CHG.CNT> EQ 'YES' AND (R.OLD(IC.CHG.WAIVE.CHARGE)<1,PROD.POS> EQ 'NO' OR R.OLD(IC.CHG.WAIVE.CHARGE)<1,PROD.POS> EQ '')
+ * If the type is 'AUT' then only it will drop the F-entries by calling the
+ * EB.ACCOUNTING routine with type as 'REV.AUT'
+            IF TYPE EQ 'AUT' THEN
+                SAVE.TYPE = TYPE
+                TYPE = 'REV.AUT'
+                GOSUB DO.GEN.CHG.FORWARD
+                TYPE = SAVE.TYPE
+            END
+        CASE OTHERWISE
+* waived product changed to 'NO' OR ''. Here type is 'AUT'
+            GOSUB DO.GEN.CHG.FORWARD
+    END CASE
+
+    RETURN
+*******************
+DO.GEN.CHG.FORWARD:
+*******************
+    IF R.IC.CHARGE<IC.CHG.ACCRUE.AMORT,CHG.CNT>[1,1] = "A" THEN ;* generate forward entries
+        Y.CHARGE.PRODUCT = R.IC.CHARGE<IC.CHG.IC.CHG.PRODUCT,CHG.CNT>
+        Y.PERIOD.END = R.IC.CHARGE<IC.CHG.CHRG.FREQUENCY,CHG.CNT>[1,8] ;* next cap date
+        IC.CHARGE.EFF.DATE = R.IC.CHARGE<IC.CHG.CHRG.EFF.DATE,CHG.CNT>
+        IF RECALCULATE.PERIOD.START THEN
+            * Calculate period start
+            GOSUB CALCULATE.PERIOD.START
+        END
+        GOSUB CALL.ACCOUNTING
+    END
+    RETURN
+*********************************************************************************
+CHECK.FOR.PRODUCT.REMOVAL:
+*************************
+
+    SAVE.TYPE = TYPE   ;*TYPE passed from IC.CHARGE.AUTHORISATION should be retained
+    TYPE = "REV.AUT"
+    NO.OF.PRODUCTS = DCOUNT(R.OLD(IC.CHG.IC.CHG.PRODUCT),VM)
+
+*Each and every IC.CHG.PRODUCT in R.OLD is located in R.NEW to check whether the product
+*has been removed / replaced
+
+    FOR IC.CHG.PROD = 1 TO NO.OF.PRODUCTS
+        Y.CHARGE.PRODUCT = R.OLD(IC.CHG.IC.CHG.PRODUCT)<1,IC.CHG.PROD>
+        LOCATE Y.CHARGE.PRODUCT IN R.NEW(IC.CHG.IC.CHG.PRODUCT)<1,1> SETTING Y.POS ELSE
+            *IC.CHG.PRODUCT is removed from IC.CHARGE, so Forward stmt entry is deleted
+            GOSUB DELETE.FORWARD.ENTRY
+        END
+    NEXT IC.CHG.PROD
+
+    TYPE = SAVE.TYPE
+    RETURN
+*********************************************************************************
+DELETE.FORWARD.ENTRY:
+********************
+
+    IF R.OLD(IC.CHG.ACCRUE.AMORT)<1,IC.CHG.PROD>[1,1] EQ 'A' THEN
+        *Only for Accrual, forward stmt would have been raised.
+        IF RECALCULATE.PERIOD.START THEN
+            * Calculate period start
+            GOSUB CALCULATE.PERIOD.START
+        END
+        GOSUB CALL.ACCOUNTING
+    END
+
+    RETURN
+*********************************************************************************
+CALL.ACCOUNTING:
+***************
+    BEGIN CASE
+        CASE TYPE = "AUT"
+            ID.NEW = Y.ACCT.ID:"*":IC.CHARGE.ID:"&":Y.CHARGE.PRODUCT:"*":Y.PERIOD.START
+            CALL EB.ACCOUNTING("AC", TYPE:FM:FM:"UPDATE.ACTIVITY","","1" )
+        CASE TYPE EQ "REV.AUT"
+            ID.NEW = Y.ACCT.ID:"*":IC.CHARGE.ID:"&":Y.CHARGE.PRODUCT:"*":Y.PERIOD.START
+            CALL EB.ACCOUNTING("AC", TYPE:FM:FM:"UPDATE.ACTIVITY","","1" )
+        CASE OTHERWISE
+            GOSUB PROCESS.FORWARD
+    END CASE
+
+    RETURN
+*********************************************************************************
+*------------------
+INITIALISE:
+*------------------
+
+    FN.EB.ACCRUAL.CONCAT = "F.EB.ACCRUAL.CONCAT"
+    F.EB.ACCRUAL.CONCAT = ""
+    CALL OPF(FN.EB.ACCRUAL.CONCAT, F.EB.ACCRUAL.CONCAT)
+
+    SAVE.ID.NEW = ID.NEW
+    SAVE.V = V
+    FN.ACCOUNT = "F.ACCOUNT"
+    FN.IC.CHARGE = "F.IC.CHARGE"
+    IF R.ACCOUNT = "" THEN
+        R.ACCOUNT = ''
+        ACC.ERR = ''
+        CALL F.READ(FN.ACCOUNT , Y.ACCT.ID, R.ACCOUNT, F.ACCOUNT, ACC.ERR)
+        IF ACC.ERR THEN
+            ERROR.MESSAGE = "ERROR IN READING THE ACCOUNT : " : Y.ACCT.ID
+            GOSUB PROGRAM.ABORT
+            RETURN
+        END
+    END
+*
+    R.INFO.GEN.CHG<INFO.GEN.TAX.AMOUNT> = ''
+    R.INFO.GEN.CHG<INFO.GEN.TAX.ACCOUNT> = ''
+    R.INFO.GEN.CHG<INFO.GEN.TAX.CODE> = ''
+    R.INFO.GEN.CHG<INFO.GEN.TAX.TXN.CR> = ''
+    R.INFO.GEN.CHG<INFO.GEN.TAX.TXN.DR> = ''
+
+    ACCRUAL.DATA = ""   ; FWD.ACCRUAL.DATA = ""
+    ACCT.IC.CHG.DATE = R.ACCOUNT<AC.IC.NEXT.CAP.DATE>
+    AGC.ID = R.ACCOUNT<AC.CONDITION.GROUP>:R.ACCOUNT<AC.CURRENCY>
+    ACCT.GROUP = R.ACCOUNT<AC.CONDITION.GROUP>
+    ACCT.CCY = R.ACCOUNT<AC.CURRENCY>
+    POST.RESTRICT = R.ACCOUNT<AC.POSTING.RESTRICT>
+
+
+    V = AC.AUDIT.DATE.TIME ; ID.NEW = Y.ACCT.ID
+
+    IF Y.PERIOD.START = "" THEN
+        RECALCULATE.PERIOD.START = @TRUE
+    END ELSE
+        RECALCULATE.PERIOD.START = @FALSE
+    END
+
+    RETURN
+
+*---------------------------
+PROCESS.FORWARD:
+*---------------------------
+
+    IF Y.PERIOD.END LE R.DATES(EB.DAT.PERIOD.END) THEN      ;* dont bother charge booked today
+        RETURN
+    END
+
+    ID.COMPANY.SAVE = ID.COMPANY
+    AC.COMP = R.ACCOUNT<AC.CO.CODE>
+    IF AC.COMP NE ID.COMPANY THEN
+        CALL LOAD.COMPANY(AC.COMP)
+    END
+
+*--- Get the INT.NO.BOOKING for the Account.
+
+    INT.NO.BOOKING = R.ACCOUNT<AC.INT.NO.BOOKING>
+
+
+    ERR1 = ''
+    R.CHARGE.PRODUCT = ''
+* Need to pass without appending company id , eb.read.parameter will take care.
+    F.IC.CHARGE.PRODUCT = ""
+    CALL EB.READ.PARAMETER("F.IC.CHARGE.PRODUCT",'N','',R.CHARGE.PRODUCT,Y.CHARGE.PRODUCT,F.IC.CHARGE.PRODUCT,ERR1)
+    IF ERR1 THEN
+        ERROR.MESSAGE = "NO IC.CHARGE.PRODUCT DEFINED"
+        GOSUB PROGRAM.ABORT
+        RETURN
+    END
+
+*--- Read the charge record FT.COMMISSION.TYPE in R.CHARGE.PRODUCT
+    Y.CHARGE.CODE = R.CHARGE.PRODUCT<IC.CHG.PRD.GEN.CHARGE.KEY>
+    CALL CACHE.READ("F.FT.COMMISSION.TYPE", Y.CHARGE.CODE, R.CHARGE, ERR1)
+    IF ERR1 THEN
+        ERROR.MESSAGE = "RECORD MISSIN IN FT.COMMISSION.TYPE : ":Y.CHARGE.CODE
+        GOSUB PROGRAM.ABORT
+        RETURN
+    END
+
+    CHARGE.ACCOUNT = ''
+    CHARGE.CCY = ''
+
+    VAL.DT = Y.PERIOD.END
+
+*--- Calculate the IC.CHARGE - Call CALC.IC.CHARGE.
+
+    CALL CALC.IC.CHARGE( Y.ACCT.ID, Y.PERIOD.START, Y.PERIOD.END, R.IC.CHARGE, Y.CHARGE.PRODUCT)
+
+*--- Read INFO.GEN.CHG which is populated by CALC.IC.CHARGE
+    IF R.INFO.GEN.CHG = "" THEN         ;* Nothing to do
+        RETURN
+    END
+
+    CHARGE.AMOUNT = R.INFO.GEN.CHG<INFO.GEN.CHARGE.AMOUNT>
+    TAX.AMOUNT = R.INFO.GEN.CHG<INFO.GEN.TAX.AMOUNT>
+    NARRATIVE = R.INFO.GEN.CHG<INFO.GEN.NARRATIVE>
+*
+    IF CHARGE.AMOUNT = 0 THEN
+        R.INFO.GEN.CHG = ""
+        RETURN
+    END
+
+*--- If charge is calculated, then raise accounting.
+*--- Check for ACCT.GRP.DEFER.CHARGE.DAYS in ACCT.GROUP.CONDITION.
+
+    ERR1 = ''
+    DEFER.CHG.ACCOUNT = ''
+    DEFER.TAX.ACCOUNT = ''
+    R.ACCT.GROUP.CONDITION = ''
+    CALL CACHE.READ("F.ACCT.GROUP.CONDITION", AGC.ID , R.ACCT.GROUP.CONDITION, ERR1)
+    IF R.ACCT.GROUP.CONDITION AND R.ACCT.GROUP.CONDITION<ACCT.GRP.DEFER.CHARGE.DAYS> AND POST.RESTRICT LT 90 THEN
+        DEFER.CHG.ACCOUNT = R.ACCT.GROUP.CONDITION<ACCT.GRP.CHARGE.PENDING.CAT>
+        DEFER.TAX.ACCOUNT = R.ACCT.GROUP.CONDITION<ACCT.GRP.TAX.PENDING.CAT>
+        DEFER.CHG.ACCOUNT = ACCT.CCY:DEFER.CHG.ACCOUNT:'0001'
+    END
+
+    CATEGORY.ACCOUNT = R.CHARGE<FT4.CATEGORY.ACCOUNT>
+    IF R.IC.CHARGE<IC.CHG.ACCRUE.AMORT> AND DEFER.CHG.ACCOUNT = "" THEN
+        GOSUB BUILD.ACCRUAL.DATA        ;* block for deferred charges
+    END  ELSE
+        RETURN
+    END
+
+    ACCOUNT.ENTRIES = ''
+    CHARGE.ACCOUNT = R.ACCOUNT<AC.CHARGE.ACCOUNT>
+
+*--- Check for the Charge. Cap. Account.
+    IF NOT(CHARGE.ACCOUNT) THEN
+        CHARGE.ACCOUNT = Y.ACCT.ID
+    END
+
+    CHARGE.CCY = R.ACCOUNT<AC.CHARGE.CCY>
+*--- Call the Accounting Entries only if INT.NO.BOOKING = 'N' OR SUSPENSE
+    IF INT.NO.BOOKING NE 'Y' THEN
+
+
+        IF FWD.ACCRUAL.DATA THEN
+            GOSUB DEBIT.ENTRIES
+            GOSUB FWD.ENTRY
+            ACCOUNT.ENTRIES<-1> = LOWER(GEN.CHG.ACCOUNT.ENTRIES)
+        END
+
+
+        CALL GEN.CHG.ACCOUNTING(TYPE, Y.ACCT.ID, ACCOUNT.ENTRIES)
+    END
+
+    RETURN
+
+
+****************************************************************
+BUILD.ACCRUAL.DATA:
+*******************
+
+
+* generate a forward entry for the next cap date for accrual and amortisation
+
+    FWD.ACCRUAL.DATA = ""
+    FWD.ACCRUAL.DATA<1,1> = Y.CHARGE.CODE
+    FWD.ACCRUAL.DATA<1,2> = IC.CHARGE.ID:"&":Y.CHARGE.PRODUCT
+    FWD.ACCRUAL.DATA<1,3> = Y.PERIOD.START        ;* when charge hits account start date of period
+    FWD.ACCRUAL.DATA<1,4> = Y.PERIOD.END          ;* Set end date to next cap date
+    FWD.ACCRUAL.DATA<1,5> = R.CHARGE<FT4.ACCRUAL.FQU>
+    FWD.ACCRUAL.DATA<1,6> = R.IC.CHARGE<IC.CHG.ACCRUE.AMORT>
+    FWD.ACCRUAL.DATA<1,9> = R.IC.CHARGE<IC.CHG.EB.ACCRUAL.PARAM>
+
+
+    RETURN
+
+*-----------------------------------------------------------------------
+DEBIT.ENTRIES:
+*-----------------
+*--- Debit the Account - STMT.ENTRY.
+
+    IF DEFER.CHG.ACCOUNT THEN
+        CHARGE.ACCOUNT = DEFER.CHG.ACCOUNT        ;* Debit Suspense A/c for Defer Charge.
+    END
+    GEN.CHG.ACCOUNT.ENTRIES = ''
+    GEN.CHG.ACCOUNT.ENTRIES<GEN.ACC.ENT.REF.NO> = CHARGE.ACCOUNT
+    GEN.CHG.ACCOUNT.ENTRIES<GEN.ACC.ENT.CURRENCY> = CHARGE.CCY
+    GEN.CHG.ACCOUNT.ENTRIES<GEN.ACC.ENT.AMOUNT> = -1 * CHARGE.AMOUNT
+    GEN.CHG.ACCOUNT.ENTRIES<GEN.ACC.ENT.TXN.CODE> = R.CHARGE<FT4.TXN.CODE.DR>
+    GEN.CHG.ACCOUNT.ENTRIES<GEN.ACC.ENT.CRF.TYPE> = ''
+    GEN.CHG.ACCOUNT.ENTRIES<GEN.ACC.ENT.TRANS.REF> = Y.ACCT.ID:'.':Y.CHARGE.PRODUCT:'.':TODAY
+    GEN.CHG.ACCOUNT.ENTRIES<GEN.ACC.ENT.NARRATIVE> = NARRATIVE
+
+
+    RETURN
+
+*------------
+FWD.ENTRY:
+*------------
+
+    GEN.CHG.ACCOUNT.ENTRIES<GEN.ACC.ENT.VALUE.DATE> = FWD.ACCRUAL.DATA<1,4>     ;* next cap date
+    GEN.CHG.ACCOUNT.ENTRIES<GEN.ACC.ENT.FWD.ACCRUAL.DATA> = FWD.ACCRUAL.DATA
+
+    RETURN
+
+
+*----------------------
+PROGRAM.ABORT:
+*===============
+    TEXT = ERROR.MESSAGE
+    CALL FATAL.ERROR("GEN.CHG.FORWARD")
+    RETURN
+*========================
+
+*-----------------------------------------------------------------------------
+
+*** <region name= CALCULATE.PERIOD.START>
+CALCULATE.PERIOD.START:
+*** <desc>Calculate period start </desc>
+
+* The period start should be the day after the charge was previously
+* capitalised. If the charge has never been capitalised, the period start
+* should be the same as when it was previously entered. If the charge has
+* never even been previously entered, the period start should be today.
+    Y.PERIOD.START = ""
+    LOCATE Y.CHARGE.PRODUCT IN R.ACCOUNT<AC.IC.PRODUCT,1> SETTING IPOS THEN
+        Y.PERIOD.START = R.ACCOUNT<AC.IC.LST.PROD.CAP,IPOS>
+        CALL CDT('',Y.PERIOD.START,'+1C')
+    END ELSE
+        ID.EB.ACCRUAL.CONCAT = Y.ACCT.ID
+        R.EB.ACCRUAL.CONCAT = ""
+        ERR = ""
+        CALL F.READ(FN.EB.ACCRUAL.CONCAT, ID.EB.ACCRUAL.CONCAT, R.EB.ACCRUAL.CONCAT, F.EB.ACCRUAL.CONCAT, ERR)
+
+        START.ID.EB.ACCRUAL = Y.ACCT.ID:"*":IC.CHARGE.ID:"&":Y.CHARGE.PRODUCT
+        EB.ACCRUAL.LIST = R.EB.ACCRUAL.CONCAT
+        LOOP
+            REMOVE ID.TEST.EB.ACCRUAL FROM EB.ACCRUAL.LIST SETTING EB.ACCRUAL.MARK
+        WHILE NOT(Y.PERIOD.START) AND ID.TEST.EB.ACCRUAL : EB.ACCRUAL.MARK DO
+            IF FIELD(ID.TEST.EB.ACCRUAL, "*", 1, 2) EQ START.ID.EB.ACCRUAL THEN
+                Y.PERIOD.START = FIELD(ID.TEST.EB.ACCRUAL, "*", 3)
+            END
+        REPEAT
+
+        IF Y.PERIOD.START EQ "" THEN
+            Y.PERIOD.START = TODAY
+        END
+    END
+
+    RETURN
+
+*** </region>
+
+    END
+

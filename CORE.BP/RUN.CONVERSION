@@ -1,0 +1,541 @@
+*-----------------------------------------------------------------------------
+* <Rating>1704</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE RUN.CONVERSION(YID)
+
+*********************************************************************
+* This is the actual record routine that is going to do the conversion.
+* This can accept the following ids and appropriate processing should
+* be done as mentioned belowa.
+*    a- PRE.ROUTINE - Invoke the pre routine.
+*    b- ID of the record in the LIVE file - Do the addition and
+*       deletion and invoke RECORD.ROUTINE
+*    c. ID of the record in the HISTORY file - Do the addition and
+*       deletion and invoke the RECORD.ROUTINE
+*    d. ID of the record in the NAU file - Do the addition and deletion
+*       and invoke the RECORD.ROUTINEe.
+*    e. FILE.ROUTINE - Invoke the file routine.
+*    f. UPDATE - Update the CONVERSION.DETAILS and CONVERSION.PGMS record.
+*    g. CLEAR.WORK.FILE - Clear the work file used at the end of the process
+*********************************************************************
+* Modifications:
+* -------------
+*
+* 26/05/04 - EN_10002283
+*            Creation.
+*
+* 05/03/07 - EN_10003192
+*            DAS Implementation
+*
+* 25/09/07 - CI_10051532
+*            After running the conversion service the audit trial
+*            on the converted record is not populated with the conversion routine name
+*
+* 11/10/07 - BG_100015396
+*            Call the routine EB.CONVERSION.LOG.WRITE to write the log incase of any
+*            errors in converted the record to F.EB.CONVERSION.EXCEPTION
+*
+* 23/11/07 - CI_10052594
+*            Unable to reverse the repo contract in R07 that was inputted in R05.
+*            Changes done to Retain CMM prefix in Inputter during conversion process
+*            ref:HD0721201
+*
+* 27/12/07 - CI_10053127
+*            Load company to be performed for conversion routine when
+*            trying to run conversion for another company other than
+*            logged in company.
+*
+* 02/01/08 - BG_100016495
+*            Introducing a new m/v set of fields in CONVERSION.DETAILS(RMV.FILE.NAME, RMV.REC.ID...)
+*            for removing the recordS from files which are made OB.
+*            So adding a new CONTROL.LIST called MAKE.OB, the purpose of this
+*            is to remove a particular record from a File during conversion.
+*
+* 26/02/09 - CI_10060999
+*            While upgrading from the G14007 release, the XX.GEN.CONDITION records
+*            are not converted properly.This is because ,the conversion CONV.CONDITION.PRIORITY.G15
+*            updates the company code values of the CONV.XX.GEN.CONDITION.G15 converion records
+*            and the updated values are loaded into the cache variable CONVERSION.DETAILS.
+*
+* 22/01/11 - Defect:81479 / Task:132994
+*            Updating huge no.of 'Already converted' & 'could not converted' error message in the log file 
+*			 EB.CONVERSION.EXCEPTION is suppressed now.
+*			 
+*************************************************************************************************************************************
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_BATCH.FILES
+    $INSERT I_F.CONVERSION.DETAILS
+    $INSERT I_F.CONVERSION.PGMS
+    $INSERT I_F.SPF
+    $INSERT I_F.USER
+    $INSERT I_RUN.CONVERSION.COMMON
+    $INSERT I_DAS.RUN.CONVERSION.WRK.FILE         ;*EN_10003192 S
+    $INSERT I_DAS.COMMON      ;*EN_10003192 E
+    $INSERT I_F.COMPANY
+
+    IF CONTROL.LIST THEN
+        GOSUB INITIALISE
+        BEGIN CASE
+
+        CASE CONDITION = "PRE.ROUTINE" AND YID = "PRE.ROUTINE"        ;* pre-routine to be run
+            GOSUB EXECUTE.PRE.ROUTINE
+        CASE CONDITION = "FIELD.ADJUSTMENT"       ;* field adjustments to be made
+            GOSUB FIELD.ADJUSTMENT
+        CASE CONDITION = "FILE.ROUTINE" AND YID = 'FILE.ROUTINE'      ;* file routine to be run
+            GOSUB EXECUTE.FILE.ROUTINE
+        CASE CONDITION = "UPDATE" AND YID = 'UPDATE'        ;* updation of the conversion.details record  abt conversion
+            ROUTINE.ERROR = ''
+            GOSUB UPDATE
+        CASE CONDITION = "CLEAR.WORK.FILE" AND YID = "CLEAR.WORK.FILE"          ;* the work file is cleared here
+            GOSUB CLEAR.THE.WRK.FILE
+        CASE CONDITION = "MAKE.OB"
+            GOSUB MAKE.THE.REC.OB
+        END CASE
+
+        IF LOG.ERROR.DESC THEN          ;* if any error in the conversion
+            CALL EB.CONVERSION.LOG.WRITE(FNAME.ID,LOG.ERROR.DESC,LOG.RTN.NAME,"")         ;* book it in F.EB.CONVERSION.EXCEPTION
+        END
+    END
+    RETURN
+*--------------------------------------------------------------------------------
+INITIALISE:
+*---------
+
+    CONDITION = FIELD(CONTROL.LIST<1,1>,'-',3)    ;* control.list control variable
+    CONV.DETAILS.NUMBER.CO.CODE = FIELD(CONTROL.LIST<1,1>,'-',1)      ;* company for which we are running the conversion
+    CONV.DETAILS.NUMBER = FIELD(CONV.DETAILS.NUMBER.CO.CODE,'*',3)    ;* position of conversion details in CONVERSION.PGMS
+    R.CONVERSION = CONVERSION.DETAILS(CONV.DETAILS.NUMBER)  ;* the conversion dets record from common
+    CONV.DETAILS.ID = R.CONVERSION<1>   ;* the conversion dets id from common
+    DEL R.CONVERSION<1>       ;* chop of the conv dets id from the record
+    CONV.PGMS.ID = FIELD(CONVERSION.PGM.DETAILS.INFO<CONV.DETAILS.NUMBER>,'*',1)
+    FNAME.ID = ""   ;* will contain FILE.NAME*ID (incase of conv error during field adjustments)
+    LOG.ERROR.DESC = ""       ;* will contain conversion error message
+    LOG.RTN.NAME = ""         ;* routine raising the conversion error
+    SAVE.MNEMONIC = R.COMPANY(EB.COM.MNEMONIC)    ;*Save the company mnemonic
+
+* There are few conversion details record(CONV.CONDITION.PRIORITY.G15) which update other conversion
+* details record,(all CONV.XX.GEN.CONDITION.G15 e.g. CONV.SCSK.GEN.CONDITION) so cannot rely on conv
+* details in the cache
+
+    IF THIS.CONV.DETAILS.ID NE CONV.DETAILS.ID THEN         ;*  better we do a read and have a fresh copy of it in the cache
+        READ R.CONVERSION FROM F.CONVERSION.DETAILS,CONV.DETAILS.ID THEN        ;* read it from disk
+            CONVERSION.DETAILS(CONV.DETAILS.NUMBER)= CONV.DETAILS.ID:FM:R.CONVERSION      ;* populate the cache back with the latest record
+        END
+        THIS.CONV.DETAILS.ID = CONV.DETAILS.ID    ;* store it in the common so that next time we don't read it again
+    END
+
+    RETURN
+
+*-------------------------------------------------------------------
+EXECUTE.PRE.ROUTINE:
+*------------------
+
+** Execute the pre routine
+
+    PRE.ROUTINE = R.CONVERSION<EB.CONV.PRE.ROUTINE>         ;* the pre routine name
+    PRE.ROUTINE.NAME = PRE.ROUTINE[2, LEN(PRE.ROUTINE)]     ;* chop the @ and the actual routine name
+    PRE.ROUTINE.EXISTS = (PRE.ROUTINE.NAME <> '') ;* check if the lib file for the routine exists
+    IF PRE.ROUTINE.EXISTS THEN          ;* if the pre routine lib exists
+        CALL OCOMO(CONV.DETAILS.ID :" Calling Pre.Routine  :":PRE.ROUTINE.NAME) ;* say we are going to run the pre routine for como purpose
+        CALL @PRE.ROUTINE.NAME          ;* run the pre routine
+    END
+
+    RETURN
+*------------------------------------------------------------------
+EXECUTE.FILE.ROUTINE:
+*------------------
+
+** Execute the file routine
+    FILE.ROUTINE = R.CONVERSION<EB.CONV.FILE.ROUTINE>       ;* ; * the file routine name
+    FILE.ROUTINE.NAME = FILE.ROUTINE[2, LEN(FILE.ROUTINE)]  ;* Lose the @
+    FILE.ROUTINE.EXISTS = (FILE.ROUTINE.NAME <> '')         ;* check if the lib file for the routine exists
+    IF FILE.ROUTINE.EXISTS THEN         ;* if the file routine lib exists
+        CALL OCOMO(CONV.DETAILS.ID :" Calling File.Routine  :":FILE.ROUTINE.NAME)         ;* say we are going to run the file routine for como purpose
+        CALL @FILE.ROUTINE.NAME         ;* run the file routine
+    END
+
+    RETURN
+
+*--------------------------------------------------------------------
+MAKE.THE.REC.OB:
+*--------------
+* Loop through all the file names and try to delete the record from the file.
+
+    RM.FILE.NAMES = R.CONVERSION<EB.CONV.RMV.FILE.NAME>     ;* list of file names
+    RM.REC.IDS = R.CONVERSION<EB.CONV.RMV.REC.ID> ;* list of record ids
+    NO.OF.VMS =  DCOUNT(RM.FILE.NAMES,VM)
+    FOR VM.CNT = 1 TO NO.OF.VMS
+        RM.FL.NAME = RM.FILE.NAMES<1,VM.CNT>      ;* file name to be used
+        RM.RC.ID = RM.REC.IDS<1,VM.CNT> ;* record id to be deleted
+        RETURN.MSG = ''       ;* return msg incase of any error
+        CALL EB.RECORD.REMOVE(RM.FL.NAME,RM.RC.ID,RETURN.MSG)         ;* call this API to delete the record
+        IF RETURN.MSG THEN    ;* incase of any error
+            LOG.ERROR.DESC = RETURN.MSG
+        END
+    NEXT VM.CNT
+
+    RETURN
+*-----------------------------------------------------------------------
+FIELD.ADJUSTMENT:
+*---------------
+
+    YFILE = FIELD(CONTROL.LIST<1,1>,'-',2)        ;* the actual field being converted
+
+    IF INDEX(YFILE,'$',1) THEN          ;* if the file name contains any suffix
+        SUFFIX = FIELD(YFILE,'$',2)     ;* use it to populate the SUFFIX var
+        SUFFIX = '$':SUFFIX
+    END ELSE
+        SUFFIX =''  ;* else SUFFIX is null
+    END
+
+    BEGIN CASE
+    CASE SUFFIX = ''          ;*File with no suffix
+        FILE.TYPE = 1         ;* set the flag to 1
+    CASE SUFFIX = '$NAU'      ;*Unauthorised file
+        FILE.TYPE = 2         ;*Type is 2 for the unauthorized in case you want to skip it in record routine
+    CASE SUFFIX = '$HIS'      ;*Set the flag to 3 for history
+        FILE.TYPE = 3         ;*Type is 3 for history
+    CASE SUFFIX = '$ARC'      ;*Archiva??
+        FILE.TYPE = 4         ;*Type is 4
+    END CASE
+
+    V$COUNT = 0     ;* Initialise.
+    ALREADY.CONV = 0          ;* Already converted counter
+    NOT.CONVERTED = 0         ;* Record was in incorrect format to begin.
+
+    COMPANY.CODE.POS = R.CONVERSION<EB.CONV.NEW.CO.CODE.POS>          ;* Position of new XX.CO.CODE in the file
+    OLD.CO.CODE.POS = R.CONVERSION<EB.CONV.OLD.CO.CODE.POS>
+    IF COMPANY.CODE.POS THEN
+        INPUTTER.POS = COMPANY.CODE.POS - 3       ;* Position of INPUTTER to store conversion id
+    END ELSE
+        INPUTTER.POS = ""
+    END
+
+    IF R.CONVERSION<EB.CONV.FILE.NAME> NE '' THEN ;* if file name specified in conv dets
+        ORIGINAL.FILE = 'F.' : R.CONVERSION<EB.CONV.FILE.NAME>        ;* then populate the file name
+    END ELSE
+        ORIGINAL.FILE = ''    ;* else no set to NULL
+    END
+
+    CANCEL.FIELD = ""
+    CANCEL.FIELD<1> = R.CONVERSION<EB.CONV.DEL.FIELD.START> ;* Position to cancel from.
+    CANCEL.FIELD<2> = R.CONVERSION<EB.CONV.DEL.FIELD.NO>    ;* Number of fields to cancel.
+*
+
+    ADD.FIELD = ''
+    ADD.FIELD<1> = R.CONVERSION<EB.CONV.ADD.FIELD.START>    ;* Position to add from. (New field number)
+    ADD.FIELD<2> = R.CONVERSION<EB.CONV.ADD.FIELD.NO>       ;* Number of fields to add.
+
+
+    WRITE.ERROR = ""          ;* will be populated incase we cannot write the record back to the file after converting
+
+    IF YFILE NE "F.RELEASE.DATA" OR YID[">",1,1] = ORIGINAL.FILE THEN
+*
+        IF YFILE NE YPREV.FILE.NAME THEN          ;* if the file not previously opened
+            F.FILE = ""       ;* initialise the file pointer
+            OPEN '',YFILE TO F.FILE ELSE          ;* try to open the file
+                TEXT = 'UNABLE TO OPEN THEN FILE ':YFILE
+                GOTO FATAL.ERR
+            END
+            YPREV.FILE.NAME = YFILE     ;* set the common var YPREV.FILE.NAME so that next time we will not open the file again
+        END
+
+        READ YREC FROM F.FILE, YID ELSE
+            TEXT = 'UNABLE TO READ RECORD ':YID:' FROM ':YFILE
+            GOTO FATAL.ERR
+        END
+
+
+        FILE.MNEMONIC = FIELD(YFILE,'.',1)        ;*get the file mnemonic
+        IF FILE.MNEMONIC = 'F' THEN     ;*if its INT type file
+            FILE.MNEMONIC = ''          ;*do nothing
+        END ELSE
+            FILE.MNEMONIC = FILE.MNEMONIC[3]      ;*get company mnemonic
+        END
+
+        IF FILE.MNEMONIC AND FILE.MNEMONIC NE SAVE.MNEMONIC THEN      ;*if its not int type file and if its a  different company
+            FL.MNE = FILE.MNEMONIC
+            CALL LOAD.COMPANY(FL.MNE)   ;*load the respective company
+        END
+
+
+        CONVERT.RECORD = ""   ;* Set if okay
+        BEGIN CASE
+        CASE COMPANY.CODE.POS = ""
+            CONVERT.RECORD = 1
+        CASE COMPANY.CODE.POS = OLD.CO.CODE.POS   ;* The same
+
+* Check the record has a company code in correct position.
+
+            IF NOT(YREC<OLD.CO.CODE.POS> MATCHES "2A7N" AND OLD.CO.CODE.POS) THEN
+                IF SUFFIX = '$NAU' AND YREC<OLD.CO.CODE.POS -5>[2,3] = 'HLD' THEN
+                    CONVERT.RECORD = 1
+                END ELSE
+                    NOT.CONVERTED += 1
+                END
+            END ELSE
+                CONVERT.RECORD = 1
+            END
+        CASE YREC<COMPANY.CODE.POS> MATCHES "2A7N"
+            ALREADY.CONV += 1
+        CASE NOT(YREC<OLD.CO.CODE.POS> MATCHES "2A7N" AND OLD.CO.CODE.POS)
+
+* First input is put on HLD
+            IF SUFFIX = '$NAU' AND YREC<OLD.CO.CODE.POS -5>[2,3] = 'HLD' THEN
+                CONVERT.RECORD = 1
+            END  ELSE
+                NOT.CONVERTED += 1
+            END
+        CASE 1
+            CONVERT.RECORD = 1
+        END CASE
+        IF CONVERT.RECORD THEN
+            V$COUNT += 1      ;* Count sucessful conversions.
+*
+** Delete the fields specified here
+*
+            X = 0
+            LOOP X += 1 UNTIL CANCEL.FIELD<1,X> = ""
+                POS = CANCEL.FIELD<1,X>
+                NOF = CANCEL.FIELD<2,X>
+                FOR Y = 1 TO NOF
+                    DEL YREC<POS>
+                NEXT Y
+            REPEAT
+*
+** Add the fields specified here
+*
+            X = 0
+            LOOP X += 1 UNTIL ADD.FIELD<1,X> = ''
+                POS = ADD.FIELD<1,X>
+                NOF = ADD.FIELD<2,X>
+                FOR Y = 1 TO NOF
+                    INS "" BEFORE YREC<POS>
+                NEXT Y
+            REPEAT
+*
+** Add the conversion name for reference
+*
+            IF INPUTTER.POS THEN        ;* Retain the CMM prefix if existing in Inputter
+                CMM.PREF = ''
+                IF YREC<INPUTTER.POS,1>[1,4] EQ 'CMM*'  THEN          ;* If inputter contain "CMM* " in prefix
+* 1,7 retains the cmm prefix and module details
+                    CMM.PREF = YREC<INPUTTER.POS,1>[1,7]    ;* get CMM prefix in a variable
+                END
+                YREC<INPUTTER.POS,-1> = CMM.PREF:TNO:"_":CONV.DETAILS.ID        ;* Append CMM.PREF with CONV.DETAILS.ID in Inputter
+            END
+*
+* Call the record routine if any
+*
+            RECORD.ROUTINE = R.CONVERSION<EB.CONV.RECORD.ROUTINE>     ;* Extra routine, if any.
+            RECORD.ROUTINE.NAME = RECORD.ROUTINE[2, LEN(RECORD.ROUTINE)]        ;* Lose the @
+            RECORD.ROUTINE.EXISTS = ( RECORD.ROUTINE.NAME <> '')      ;* if the routine exists flag
+
+            IF RECORD.ROUTINE.EXISTS THEN         ;* if the flag is true then
+                CALL @RECORD.ROUTINE.NAME(YID, YREC, YFILE) ;* call the record routine
+            END
+
+            WRITE YREC TO F.FILE, YID ON ERROR    ;* write back the converted record
+                WRITE.ERROR = "Error Writing ":YID:" to File ": YFILE ;* if unable to write populate error rec
+            END
+*
+        END         ;* Valid Record.
+*
+* The no.of records which are already converted and could not converted by the current conversion process will be updated in 
+* the respective CONVERSION.DETAILS record as usual.
+
+        IF NOT(CONVERT.RECORD) THEN     ;* if not converted record the reason
+            BEGIN CASE
+            CASE NOT.CONVERTED          ;* could not convert
+*Updating 'Could not convert' error message in the log file EB.CONVERSION.EXCEPTION is suppressed
+            CASE ALREADY.CONV ;* already converted
+*No need to update the 'already converted' error message in log file EB.CONVERSION.EXCEPTION for the records which are in the correct form. 
+            CASE WRITE.ERROR  ;* incase of record write error
+                LOG.ERROR.DESC = WRITE.ERROR
+            END CASE
+            FNAME.ID = YFILE:"*":YID    ;* the file name * id which could not be converted
+        END
+
+        SR.ID = 'SUMMARY.REPORT-':SESSION.NO      ;* summary report id
+
+        READ  R.SUMMARY.REPORT FROM F.RUN.CONVERSION.WRK.FILE,SR.ID  ELSE       ;* if unable to record the record
+            R.SUMMARY.REPORT = ''       ;* set it to null
+        END
+
+        LOCATE YFILE IN R.SUMMARY.REPORT<1,1> SETTING POS THEN        ;* if file located in the log
+            R.SUMMARY.REPORT<2,POS> += V$COUNT    ;* add the count
+            R.SUMMARY.REPORT<3,POS> += ALREADY.CONV
+            R.SUMMARY.REPORT<4,POS> += NOT.CONVERTED
+        END ELSE    ;* else
+            R.SUMMARY.REPORT<1,POS> = YFILE       ;* first time to set the values
+            R.SUMMARY.REPORT<2,POS> = V$COUNT
+            R.SUMMARY.REPORT<3,POS> = ALREADY.CONV
+            R.SUMMARY.REPORT<4,POS> = NOT.CONVERTED
+        END
+
+        WRITE R.SUMMARY.REPORT TO F.RUN.CONVERSION.WRK.FILE, SR.ID    ;* write back the summary log
+
+        IF FILE.MNEMONIC AND FILE.MNEMONIC NE SAVE.MNEMONIC THEN      ;*if company switched
+            CALL LOAD.COMPANY(SAVE.MNEMONIC)      ;*restore to current company
+        END
+
+        RETURN
+
+*--------------------------------------------------------------------
+UPDATE:
+*----
+
+        CALL OCOMO(CONV.DETAILS.ID :" Updating the Conversion.Details Record")
+
+        CO.CODE.ID = FIELD(CONV.DETAILS.NUMBER.CO.CODE,'*',4)
+
+        CONV.PGMS.ID = FIELD(CONVERSION.PGM.DETAILS.INFO<CONV.DETAILS.NUMBER>,'*',1)
+
+        READ R.CONVERSION.PGMS FROM F.CONVERSION.PGMS,CONV.PGMS.ID ELSE
+            TEXT = 'UNABLE TO READ THE CONVERSION.PGMS RECORD - ':CONV.PGMS.ID
+            GOTO FATAL.ERR
+        END
+
+        RTN.ERROR = FIELD(CONTROL.LIST<1,1>,'-',2)
+
+        IF RTN.ERROR = '' THEN
+
+            NO.SEL = 0 ; SEL.ERR = '' ; IDS.SEL = ''        ;*EN_10003192 S
+            THE.LIST = dasRunConversionWrkFile$ID
+            THE.ARGS = "SUMMARY.REPORT..."
+            TABLE.SUFFIX = ""
+            CALL !HUSHIT(1)
+            CALL DAS("RUN.CONVERSION.WRK.FILE",THE.LIST,THE.ARGS,TABLE.SUFFIX)
+            IDS.SEL = THE.LIST
+            NO.SEL = DCOUNT(IDS.SEL,FM) ;*EN_10003192 E
+            CALL !HUSHIT(0)
+
+
+            V$COUNT = ''   ;  ALREADY.CONV = '' ; NOT.CONVERTED = ''  ; YFILES = ''
+
+            IF IDS.SEL THEN
+                FOR SEL = 1 TO NO.SEL
+
+                    SR.ID = IDS.SEL<SEL>
+                    R.SUMMARY.REPORT = ''
+                    READ R.SUMMARY.REPORT FROM F.RUN.CONVERSION.WRK.FILE,SR.ID THEN
+
+                        YFILE.COUNT = DCOUNT(R.SUMMARY.REPORT<1>,VM)
+
+                        IF YFILE.COUNT = 0 THEN
+                            YFILE.COUNT =1
+                        END
+
+                        FOR YFILE.COUNTER = 1 TO YFILE.COUNT
+
+                            YFILE = R.SUMMARY.REPORT<1,YFILE.COUNTER>
+                            LOCATE YFILE IN YFILES SETTING Y.POS THEN
+                                V$COUNT<1,Y.POS>+ = R.SUMMARY.REPORT<2,YFILE.COUNTER>
+                                ALREADY.CONV<1,Y.POS> += R.SUMMARY.REPORT<3,YFILE.COUNTER>
+                                NOT.CONVERTED<1,Y.POS> += R.SUMMARY.REPORT<4,YFILE.COUNTER>
+                            END ELSE
+                                YFILES<Y.POS> = YFILE
+                                V$COUNT<1,Y.POS> = R.SUMMARY.REPORT<2,YFILE.COUNTER>
+                                ALREADY.CONV<1,Y.POS> = R.SUMMARY.REPORT<3,YFILE.COUNTER>
+                                NOT.CONVERTED<1,Y.POS> = R.SUMMARY.REPORT<4,YFILE.COUNTER>
+                            END
+                        NEXT YFILE.COUNTER
+                        DELETE F.RUN.CONVERSION.WRK.FILE,SR.ID
+                    END
+
+                NEXT SEL
+            END
+            SUMMARY.REPORT = R.USER<EB.USE.USER.NAME>:' ':TIMEDATE()  ;* Summary of files & number of records converted.
+            IF YFILES THEN
+                YFILES.COUNT = DCOUNT(YFILES,FM)
+                IF YFILES.COUNT = 0 THEN
+                    YFILES.COUNT =1
+                END
+                FOR YFILE.COUNTER  = 1 TO YFILES.COUNT
+
+                    SUMMARY.REPORT<-1> = FMT( YFILES<YFILE.COUNTER>,'30L'):" CONVERTED         ":FMT(V$COUNT<1,YFILE.COUNTER>,'6R0,')
+                    SUMMARY.REPORT<-1> = FMT( YFILES<YFILE.COUNTER>,'30L'):" ALREADY CONVERTED ":FMT(ALREADY.CONV<1,YFILE.COUNTER>,'6R0,')
+                    SUMMARY.REPORT<-1> = FMT( YFILES<YFILE.COUNTER>,'30L'):" NOT CONVERTED ":FMT(NOT.CONVERTED<1,YFILE.COUNTER>,'6R0,')
+                NEXT YFILE.COUNTER
+            END
+        END
+
+* If the company code CO.CODE.ID is not found in the conversion details record,store the value of ID.COMPANY
+* and insert conversion run information multivalue set.
+
+        LOCATE CO.CODE.ID IN R.CONVERSION<EB.CONV.CO.SELECTED,1> SETTING CO.CODE.POS ELSE ;* company code not found in CONVERSION.DETIALS
+            INS ID.COMPANY BEFORE R.CONVERSION<EB.CONV.CO.SELECTED,1> ;* store the value of ID.COMPANY
+            INS '1' BEFORE R.CONVERSION<EB.CONV.RUN.PGM, 1>
+            INS '' BEFORE R.CONVERSION<EB.CONV.ERROR.MSG, 1>
+            INS '' BEFORE R.CONVERSION<EB.CONV.RUN.INFO, 1>
+            INS '' BEFORE R.CONVERSION<EB.CONV.RUN.FROM, 1>
+            INS '' BEFORE R.CONVERSION<EB.CONV.RUN.AT.REL, 1>
+            CO.CODE.POS = 1
+        END
+
+        IF RTN.ERROR = '' THEN
+            R.CONVERSION<EB.CONV.RUN.INFO, CO.CODE.POS,-1> = TRIM(LOWER(LOWER(SUMMARY.REPORT)))
+            R.CONVERSION<EB.CONV.RUN.PGM, CO.CODE.POS> = 2
+            R.CONVERSION<EB.CONV.ERROR.MSG, CO.CODE.POS> = ''
+            R.CONVERSION<EB.CONV.RUN.FROM, CO.CODE.POS, -1> = CONV.PGMS.ID
+            R.CONVERSION<EB.CONV.RUN.AT.REL, CO.CODE.POS, -1> = R.SPF.SYSTEM<SPF.CURRENT.RELEASE>
+        END ELSE
+
+            BEGIN CASE
+
+            CASE RTN.ERROR = 1
+                LOG.RTN.NAME = R.CONVERSION<EB.CONV.RECORD.ROUTINE>
+                ROUTINE.ERROR = 'RECORD ROUTINE ' : LOG.RTN.NAME : 'IS NOT CATALOGUED'
+            CASE RTN.ERROR = 2
+                LOG.RTN.NAME = R.CONVERSION<EB.CONV.FILE.ROUTINE>
+                ROUTINE.ERROR = 'FILE ROUTINE ' : LOG.RTN.NAME : ' IS NOT CATALOGUED'
+            CASE RTN.ERROR = 3
+                LOG.RTN.NAME = R.CONVERSION<EB.CONV.PRE.ROUTINE>
+                ROUTINE.ERROR = 'PRE ROUTINE ' : LOG.RTN.NAME : ' IS NOT CATALOGUED'
+            CASE 1
+                ROUTINE.ERROR = 'ROUTINE IS NOT CATALOGUED' ;* Odd  case
+            END CASE
+
+            R.CONVERSION<EB.CONV.ERROR.MSG, CO.CODE.POS> = ROUTINE.ERROR
+            LOG.ERROR.DESC = ROUTINE.ERROR
+        END
+
+        PGM.NAME  = CONV.DETAILS.ID
+*
+* Update the conversion record, checking whether an error has been passed
+* back from the program
+*
+*
+* If the release number is prior to release 14.2, then ignore ETEXT by
+* setting it to null
+*
+        LOCATE PGM.NAME IN R.CONVERSION.PGMS<EB.CON.PROGRAM.NAME,1> SETTING PGM.COUNT ELSE NULL
+        LOCATE CO.CODE.ID IN R.CONVERSION.PGMS<EB.CON.COMPANIES.SELECTED,PGM.COUNT,1> SETTING CMPX ELSE NULL
+
+        R.CONVERSION.PGMS<EB.CON.RUN.PGM,PGM.COUNT,CMPX> = 2
+        R.CONVERSION.PGMS<EB.CON.RUN.STATUS,PGM.COUNT,CMPX> = 0
+        R.CONVERSION.PGMS<EB.CON.ERROR.MSG,PGM.COUNT,CMPX> = ''
+        R.CONVERSION.PGMS<EB.CON.RUN.INFORMATION,PGM.COUNT,CMPX> = R.USER<EB.USE.USER.NAME>:' ':TIMEDATE()
+*
+* Write conversion record out now in case next program aborts abnormally
+*
+
+        WRITE R.CONVERSION.PGMS TO F.CONVERSION.PGMS, CONV.PGMS.ID
+        WRITE R.CONVERSION ON F.CONVERSION.DETAILS, CONV.DETAILS.ID
+
+        RETURN
+*-------------------------------------------------------------------
+CLEAR.THE.WRK.FILE:
+*
+
+        CALL OCOMO("Clearing the Wrk file")
+
+        CLEARFILE F.RUN.CONVERSION.WRK.FILE
+
+        RETURN
+*------------------------------------------------------------------
+FATAL.ERR:
+        CALL FATAL.ERROR(CONV.DETAILS.ID)
+    END
+

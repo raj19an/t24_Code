@@ -1,0 +1,236 @@
+* Version n dd/mm/yy  GLOBUS Release No. G15.0.01 31/08/04
+*-----------------------------------------------------------------------------
+* <Rating>-33</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE PRINT.STATEMENTRUN.SELECT
+*-----------------------------------------------------------------
+* MODIFICATON LOG:
+*-----------------
+* 30/04/05 - EN_10002481
+*            PRINT.STATEMENT - Multi threaded
+*                            - Made a Service
+*
+* 09/05/06 - CI_10041008
+*            After clearing the R.ENQ variable to call CONCAT.LIST.PROCESSOR,
+*            set COMPANY.SELECT to ALL, to select all the accounts from all
+*            the companies.
+*
+* 25/04/07 - BG_100013707
+*            COB crashes out, during the time of executing
+*            BNK/PRINT.STATEMENT. since PRINT.STATEMENT.ID is not
+*            updated correctly by CONTROL.LIST.
+*
+* 20/07/07 - CI_10050439 (Ref:HD0711531)
+*            On running PRINT.STATEMENT service ,account statements are
+*            not physically printed.Instead the statements are always
+*            sent to HOLD.
+*
+* 23/09/08 - CI_10057903
+*            For bulk processing, the keys are not selected properly from file.
+*
+* 25/3/09 -  CI_10061606
+*           Multiple values are specified in the data field of the batch
+*           record BNK/PRINT.STATEMENT only the first specified value is
+*           taken and processed. Fix is before assign batch.details into
+*           CONTROL.LIST  RAISE the VM into FM.
+*
+* 20/11/09 - CI_10067721
+*            LIST.PARAMETERS should not be passed as null during second
+*            time call to BBL.
+*
+*-----------------------------------------------------------------
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_ENQUIRY.COMMON
+    $INSERT I_RC.COMMON
+    $INSERT I_SCREEN.VARIABLES
+    $INSERT I_F.PRINT.STATEMENT
+    $INSERT I_F.AC.STMT.HANDOFF
+    $INSERT I_F.DE.ADDRESS
+    $INSERT I_F.DE.SENT.PRINT
+    $INSERT I_PRINT.STATEMENTRUN.COMMON
+    $INSERT I_BATCH.FILES
+    $INSERT I_F.ENQUIRY       ;* CI_10041008
+
+
+*----------------------------------------------------------------
+* Main Selection para
+*---------------------
+*--- Select PRINT.STATEMENTS to proceess
+
+    GOSUB SELECT.PRINT.STATEMENT
+
+*--- If control.list then build list file
+
+    IF CONTROL.LIST THEN
+
+        GOSUB READ.PRINT.STATEMENT      ;* read print.statement & get number of stmts to bulk.
+
+        BEGIN CASE
+
+        CASE R.NEW(ACPS.PRINT.ROUTINE)  ;* If PRINT.ROUTINE is attached
+
+            PRINT.ROUTINE = R.NEW(ACPS.PRINT.ROUTINE)
+
+            HANDOFF.LIST = PRINT.ROUTINE
+
+            GOSUB CALL.BATCH.BUILD.LIST ;* call BATCH.BUILD.LIST passing this print.routine as a single id
+
+        CASE 1      ;* else select from AC.STMT.HANDOFF($HIS)
+
+            GOSUB SELECT.HANDOFF
+
+            GOSUB BULK.PROCESSING
+
+        END CASE
+
+*
+    END
+*
+    RETURN
+
+*-----------------------------------------------------------------
+SELECT.PRINT.STATEMENT:
+*------------------------
+
+    IF NOT(CONTROL.LIST) THEN
+        CONTROL.LIST = RAISE(RAISE(BATCH.DETAILS<3,1>))     ;* FM list of Ids
+    END
+
+* List of valid operands for CONCAT.LIST.PROCESSOR
+    OPERAND.LIST = 'EQ RG LT GT NE LK UL LE GE NR'
+    CONVERT ' ' TO FM IN OPERAND.LIST
+*
+    UPDATE.COUNT = 0          ;* Used as a txn ref for JOURNAL.UPDATE
+*
+    NO.ACCTS.PROCESSED = 0    ;* Used for display of accounts processed
+*
+    SPOOLING = "SPOOLING"
+    CALL TXT(SPOOLING)
+    PROCESSING = "PROCESSING"
+    CALL TXT(PROCESSING)
+    FORMATTING = "FORMATTING"
+    CALL TXT(FORMATTING)
+*
+    SPOOL.FLAG = ''
+*
+    LIST.PAR = ''
+*
+    RETURN
+
+*---------------------------------------------------------------
+READ.PRINT.STATEMENT:
+*-------------------
+* Read in the PRINT.STATEMENT record - if running under batch
+*
+    POS = ''
+    POS = LEN(FIELD(CONTROL.LIST<1,1>,' ',1))
+    PRINT.STMT.ID = CONTROL.LIST<1,1>[1,POS]
+    CALL F.MATREAD(FN.PRINT.STATEMENT,PRINT.STMT.ID,MAT R.NEW, ACPS.AUDIT.DATE.TIME,F.PRINT.STATEMENT,"")
+*
+* Default the number of statements to bulk into one spool job
+*
+    NUMBER.TO.BULK = ''
+
+    IF R.NEW(ACPS.NUMBER.TO.BULK) THEN
+        NUMBER.TO.BULK = R.NEW(ACPS.NUMBER.TO.BULK)
+    END
+*
+    RETURN
+*-----------------------------------------------------------------
+SELECT.HANDOFF:
+*--------------
+* Create selection argument for CONCAT.LIST.PROCESSOR to select handoff
+* file.
+
+    CRT PROCESSING:" ":PRINT.STMT.ID
+
+    IF R.NEW(ACPS.REPRINT) = "Y" THEN   ;* Select from history or live
+        DATA.FILE.NAME = "AC.STMT.HANDOFF$HIS"
+    END ELSE
+        DATA.FILE.NAME = "AC.STMT.HANDOFF"
+    END
+
+    ENQ.SELECTION = ""        ;* Passed in common to ENQ.VALIDATE.SELECTION
+    ENQ.SELECTION<2> = R.NEW(ACPS.SELECTION.FIELD)
+    ENQ.SELECTION<3> = R.NEW(ACPS.OPERAND)
+    ENQ.SELECTION<4> = R.NEW(ACPS.SELECTION)
+    ENQ.SELECTION<9> = R.NEW(ACPS.SORT.FIELD)
+
+    CALL ENQ.VALIDATE.SELECTION         ;* Convert mnemonics etc
+
+    R.ENQ = ""      ;* No enquiry - just selection
+    R.ENQ<ENQ.COMPANY.SELECT> = 'ALL'   ;* CI_10041008 S/E
+
+    CALL CONCAT.LIST.PROCESSOR          ;* Performs selection
+
+    IF ENQ.ERROR OR ENQ.KEYS = "" THEN
+        GOSUB PROCESS.ERROR   ;* Inform user or batch
+    END
+
+    HANDOFF.KEYS = ENQ.KEYS   ;* List of handoff records to process
+
+    RETURN
+
+*---------------------------------------------------------------------
+BULK.PROCESSING:
+*--------------
+
+* If None to bulk , call batch build list with all the handoff ids.
+
+    IF NOT(NUMBER.TO.BULK) OR NUMBER.TO.BULK = 1 THEN
+
+        HANDOFF.LIST = HANDOFF.KEYS
+
+    END ELSE
+
+* Need to bulk
+
+        HANDOFF.LIST = ''
+        HANDOFF.COUNT = 1
+        ITEM.COUNT = 0
+
+        LOOP
+            REMOVE HANDOFF.ID FROM HANDOFF.KEYS SETTING MORE
+        WHILE HANDOFF.ID:MORE
+            ITEM.COUNT += 1
+            IF ITEM.COUNT <= NUMBER.TO.BULK  THEN
+                HANDOFF.LIST<HANDOFF.COUNT> := "!":HANDOFF.ID
+            END ELSE
+                HANDOFF.COUNT +=1
+                IF HANDOFF.COUNT > 500 THEN
+                    GOSUB CALL.BATCH.BUILD.LIST
+                    HANDOFF.COUNT = 1
+                    HANDOFF.LIST = ''
+                END
+                ITEM.COUNT = 1
+                HANDOFF.LIST<HANDOFF.COUNT> := "!":HANDOFF.ID
+            END
+        REPEAT
+    END
+
+    IF HANDOFF.LIST THEN
+        GOSUB CALL.BATCH.BUILD.LIST
+    END
+
+    RETURN
+
+*-----------------------------------------------------------------------
+PROCESS.ERROR:
+
+    IF NOT(ENQ.ERROR) THEN    ;* Default
+        ENQ.ERROR = "No records selected"
+    END
+
+    CRT ENQ.ERROR
+
+    RETURN
+*-------------------------------------------------------------------------
+CALL.BATCH.BUILD.LIST:
+*--------------------
+
+    CALL BATCH.BUILD.LIST(LIST.PAR,HANDOFF.LIST)
+
+    RETURN
+*-------------------------------------------------------------------------
+END

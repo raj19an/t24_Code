@@ -1,0 +1,292 @@
+*-----------------------------------------------------------------------------
+* <Rating>-100</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE BALANCE.REGISTER(ACC.ENTRY.LIST)
+
+* This routines tries to compare account balances with the statement entries
+* that have been raised for the account.
+* For real entries, the total is compared with online.cleared balance
+* For forward entries only the entries less than the last available date
+* in the account are taken. This total is compared with the last available balance
+* and any errors are reported
+*---------------------------------------------------------------------------------------------
+*                         M O D I F I C A T I O N   H I S T O R Y
+*---------------------------------------------------------------------------------------------
+* 29/02/2008 - BG_100017394
+*              Changes made to set the forward entry flag only when the entry's value date is
+*              less than last available date and also the online cleared balance is assigned
+*              a value zero when it holds null.
+*
+* 02/09/2008 - BG_100019763
+*              Changes made to consider the NAU movements while getting the value of
+*              AVAILABLE.BALANCE. Depending upon the condition (CREDIT.CHECK and
+*              AVAILABLE.BAL.UPD) set for the particular account NAU movement is
+*              either consider or not while getting ACCOUNT'S available balance.
+* 11/11/2008 - BG_100020788
+*              Use the same logic as Core to pick up amount.  Take AMOUNT.FCY and if blank then
+*              take AMOUNT.LCY
+* 25/02/09 -   BG_100022060
+*              To always check the Online-Cleared balance. The job has also been moved at the SOD
+*              stage after Online-Cleared balance is updated with AC.FWD.EXPOSURE job.
+*              Pick up LCY.AMOUNT only if FCY.AMOUNT is blank
+*
+* 09/09/09 - BG_100025165
+*            Error in BALANCE.REGISTER with forward entries within period.
+*
+* 06/06/11 - ENHANCEMENT 182577
+*    Moving Balances from ACCOUNT to ECB
+*    Moving Cashflow Management Fields to ECB
+*
+* 04/01/11 - Defect 328118 / Task 332684
+*            Cob stops at BALANCE.REGISTER job in R12
+*
+*---------------------------------------------------------------------------------------------
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_BALANCE.REGISTER.COMMON
+    $INSERT I_F.STMT.ENTRY
+    $INSERT I_F.ACCOUNT
+    $INSERT I_F.DATES
+    $INSERT I_F.ACCOUNT.PARAMETER
+    $INSERT I_F.ACCT.GROUP.CONDITION
+    $INSERT I_AccountService_AvailableBalanceDetails
+
+    GOSUB INITIALISE
+    YFLAG = 0
+    LOOP
+        REMOVE ENTRY.ID FROM ENTRIES.LIST SETTING MORE.ENTRIES
+    WHILE ENTRY.ID:MORE.ENTRIES
+        GOSUB PROCESS.ENTRY
+    REPEAT
+    GOSUB COMPARE.BALANCES
+    CALL SEAT.SYS.CHECKS.RESULT.UPDATE(ACC.ENTRY.LIST)      ;* routine to update errors
+    RETURN
+*--------------------------------------------------------------------------------
+***********
+INITIALISE: 
+***********
+*
+    TEXT = ''
+    ACCOUNT.NUMBER = FIELD(ACC.ENTRY.LIST,'-',1)
+    ENTRIES.LIST = FIELD(ACC.ENTRY.LIST,'-',2)
+    CONVERT '*' TO FM IN ENTRIES.LIST
+    R.ACCOUNT = ''
+    CLOSED.ACCOUNT = ''
+    CALL F.READ(FN.ACCOUNT, ACCOUNT.NUMBER,R.ACCOUNT, F.ACCOUNT,'')
+    IF NOT(R.ACCOUNT) THEN    ;* check for closed ac in $HIS
+        CALL EB.READ.HISTORY.REC(F.ACCOUNT$HIS,ACCOUNT.NUMBER,R.ACCOUNT,YERROR)
+        IF R.ACCOUNT<AC.CLOSURE.DATE> THEN
+            CLOSED.ACCOUNT = 1
+        END
+    END
+* ACCOUNT SERVICE FOR CASH POOL
+    AC.AVAIL.BAL.DET=''
+    CALL AccountService.getAvailableBalanceDetails(ACCOUNT.NUMBER,AC.AVAIL.BAL.DET,RESPONSE)
+    FWD.ENTRY.TOTAL = 0
+    CURRENT.ENTRY.TOTAL = 0
+    LAST.AVAIL.COUNT = DCOUNT(AC.AVAIL.BAL.DET<AvailableBalanceDetails.availableDate>,VM)
+    LAST.AVAIL.DATE = AC.AVAIL.BAL.DET<AvailableBalanceDetails.availableDate,LAST.AVAIL.COUNT>
+    TEXT = '' ; E = ''
+    RETURN
+*---------------------------------------------------------------------------------------------
+**************
+PROCESS.ENTRY:
+**************
+    R.STMT.ENTRY = ''
+    ENTRY.AMT = ''
+    CALL F.READ(FN.STMT.ENTRY,ENTRY.ID,R.STMT.ENTRY,F.STMT.ENTRY, ER)
+    ENTRY.AMT = R.STMT.ENTRY<AC.STE.AMOUNT.FCY>
+    IF ENTRY.AMT EQ '' THEN
+        ENTRY.AMT = R.STMT.ENTRY<AC.STE.AMOUNT.LCY>
+    END
+    BEGIN CASE
+        CASE ENTRY.ID[1,1] = 'F'  ;* Fwd entry by default
+            GOSUB CHECK.FWD.ENTRY
+        CASE R.STMT.ENTRY<AC.STE.EXPOSURE.DATE> AND R.STMT.ENTRY<AC.STE.EXPOSURE.DATE> GT TODAY         ;* Exposure entry
+            GOSUB CHECK.FWD.ENTRY
+        CASE R.STMT.ENTRY<AC.STE.VALUE.DATE> LE R.DATES(EB.DAT.PERIOD.END) ;* Real entry by default
+            CURRENT.ENTRY.TOTAL += ENTRY.AMT
+        CASE 1          ;* fwd value dated entry, need to check if system is value dated
+            SYS.ID.IN = R.STMT.ENTRY<AC.STE.SYSTEM.ID>
+            CALL AC.VALUE.DATED.ACCTNG(SYS.ID.IN, R.STMT.ENTRY, '', '', ANY.VD, VD.SYS)
+            IF VD.SYS THEN
+                GOSUB CHECK.FWD.ENTRY
+            END ELSE
+                CURRENT.ENTRY.TOTAL += ENTRY.AMT
+            END
+    END CASE
+    RETURN
+*--------------------------------------------------------------------------------------------------
+**********************
+CHECK.FWD.ENTRY:
+**********************
+    IF R.STMT.ENTRY<AC.STE.VALUE.DATE> LE  LAST.AVAIL.DATE THEN       ;* Entries beyond last available date are ignored
+        YFLAG = 1
+        FWD.ENTRY.TOTAL +=  ENTRY.AMT
+    END
+    RETURN
+*---------------------------------------------------------------------------------------------------
+*****************
+COMPARE.BALANCES:
+*****************
+
+
+* Always check the Online.Cleared.Bal
+
+    accountKey = ACCOUNT.NUMBER
+    onlineClearedBal = ''
+    onlineActualBal = ''
+    response = ''
+    CALL AccountService.getOnlineClearedBalance(accountKey, onlineClearedBal, response)
+    CALL AccountService.getOnlineActualBalance(accountKey,onlineActualBal, response)
+
+    CURRENT.ENTRY.TOTAL = CURRENT.ENTRY.TOTAL
+
+    IF onlineClearedBal <> CURRENT.ENTRY.TOTAL THEN
+        E = ''
+        TEXT<1,-1> = 'BALANCES DONT MATCH IN ACCOUNT: ':ACCOUNT.NUMBER
+
+        E<1,1>= ' ENTRIES TOTAL ':CURRENT.ENTRY.TOTAL
+        E<2,1>= ' BALANCE :': R.ACCOUNT<AC.ONLINE.CLEARED.BAL>
+    END
+
+    IF YFLAG  = 1 THEN        ;* for forward value dated & exposure dated entries
+
+        LAST.AVAIL.BAL = AC.AVAIL.BAL.DET<AvailableBalanceDetails.availableBal,LAST.AVAIL.COUNT>
+        GOSUB CALC.AVAI.BAL
+
+        IF AC.AVAIL.BAL.DET<AvailableBalanceDetails.availableBal,LAST.AVAIL.COUNT> EQ '' THEN
+            LAST.AVAIL.BAL = 0
+        END
+
+        TOTAL.ENTRY.BAL = CURRENT.ENTRY.TOTAL + FWD.ENTRY.TOTAL
+        IF LAST.AVAIL.BAL <> TOTAL.ENTRY.BAL THEN
+            TEXT<1,-1> = 'BALANCES DONT.MATCH IN ACCOUNT :' : ACCOUNT.NUMBER
+            TEXT<1,-1> = 'BALANCES DONT.MATCH IN ACCOUNT :' : ACCOUNT.NUMBER
+
+            E<1,-1>=' CURRENT ENTRIES TOTAL ':CURRENT.ENTRY.TOTAL
+            E<1,-1>= ' FWD ENTRIES TOTAL ':FWD.ENTRY.TOTAL
+            E<2,-1>= ' BALANCE :':onlineActualBal
+            E<2,-1>= ' AVAIL BAL :': LAST.AVAIL.BAL
+        END
+    END
+
+    IF CLOSED.ACCOUNT THEN    ;* check for closed accounts
+
+        IF CURRENT.ENTRY.TOTAL <> 0 OR FWD.ENTRY.TOTAL <> 0 THEN
+            TEXT<1,-1> = 'BAL DONT.MATCH FOR CLOS ACC :' : ACCOUNT.NUMBER
+            TEXT<1,-1> = 'BAL DONT.MATCH FOR CLOS ACC :' : ACCOUNT.NUMBER
+
+            E<1,-1>= ' CURRENT ENTRIES TOTAL ':CURRENT.ENTRY.TOTAL
+            E<1,-1>= ' FWD ENTRIES TOTAL ':FWD.ENTRY.TOTAL
+            E<2,-1>= ' BALANCE :': onlineActualBal
+            E<2,-1>= ' AVAIL BAL :': LAST.AVAIL.BAL
+        END
+    END
+    RETURN
+
+*---------------------------------------------------------------------------------------------
+CALC.AVAI.BAL:
+*-------------
+
+    GOSUB GET.CREDIT.CHECK
+
+    IF CRDT.CHECK[1,5] # "AVAIL" THEN
+        NAU.DBMT.MVMT = "YES"
+        NAU.CRDT.MVMT = "NO"
+    END
+
+    AVAI.BAL.UPD = R.ACCOUNT<AC.AVAILABLE.BAL.UPD>          ;*First check account record...
+    IF NOT(AVAI.BAL.UPD) THEN
+        AVAI.BAL.UPD=R.ACCT.GRP.COND<ACCT.GRP.AVAILABLE.BAL.UPD>      ;*Acct.Group.Condition next...
+    END
+    IF NOT(AVAI.BAL.UPD) THEN
+        AVAI.BAL.UPD=R.ACCOUNT.PARAMETER<AC.PAR.AVAILABLE.BAL.UPD>    ;*Lastly check the Account.Parameter...
+    END
+
+    IF AVAI.BAL.UPD AND CRDT.CHECK[1,5] = "AVAIL" THEN
+        BEGIN CASE
+            CASE AVAI.BAL.UPD="BOTH"        ;* Both NAU debit movement and credit movement is added to AVAILABLE.BALANCE amount.
+                UNAUTH.AVAI.DB="YES"
+                UNAUTH.AVAI.CR="YES"
+
+            CASE AVAI.BAL.UPD="NONE"        ;* None of the NAU movement is added to AVAILABLE.BALANCE amount.
+                UNAUTH.AVAI.DB="NO"
+                UNAUTH.AVAI.CR="NO"
+
+            CASE AVAI.BAL.UPD="DEBITS"      ;* Only Unauthorised Debit movement is added to AVAILABLE.BALANCE.
+                UNAUTH.AVAI.DB="YES"
+                UNAUTH.AVAI.CR="NO"
+
+            CASE AVAI.BAL.UPD="CREDITS"     ;* Only Unauthorised Credit movement is added to AVAILABLE.BALANCE.
+                UNAUTH.AVAI.DB="NO"
+                UNAUTH.AVAI.CR="YES"
+        END CASE
+    END ELSE
+        UNAUTH.AVAI.DB="YES"  ;* If AVAILABLE.BAL.UPD is not set, Unauthorised Debit movement is added to AVAILABLE.BALANCE.
+        UNAUTH.AVAI.CR="NO"
+    END
+
+    IF NAU.DBMT.MVMT EQ "YES" AND UNAUTH.AVAI.DB EQ "YES" THEN
+        GOSUB GET.NAU.DB.MVMTS
+        LAST.AVAIL.BAL = LAST.AVAIL.BAL - NAU.DB.AMT
+    END
+
+    IF NAU.CRDT.MVMT EQ "YES" AND UNAUTH.AVAI.CR EQ "YES" THEN
+        GOSUB GET.NAU.CR.MVMTS
+        LAST.AVAIL.BAL = LAST.AVAIL.BAL - NAU.CR.AMT
+    END
+    RETURN
+*---------------------------------------------------------------------------------------------
+GET.CREDIT.CHECK:
+*----------------
+
+    ACCT.KEY = R.ACCOUNT<AC.CONDITION.GROUP>:R.ACCOUNT<AC.CURRENCY>
+    ACCT.ER=""
+    CALL CACHE.READ('F.ACCT.GROUP.CONDITION',ACCT.KEY,R.ACCT.GRP.COND,ACCT.ER)
+
+    CRDT.CHECK = ''
+    BEGIN CASE
+        CASE R.ACCOUNT<AC.CREDIT.CHECK> NE ""
+            CRDT.CHECK = R.ACCOUNT<AC.CREDIT.CHECK>
+        CASE R.ACCT.GRP.COND<ACCT.GRP.CREDIT.CHECK> NE ""
+            CRDT.CHECK = R.ACCT.GRP.COND<ACCT.GRP.CREDIT.CHECK>
+        CASE R.ACCOUNT.PARAMETER<AC.PAR.CREDIT.CHECK> NE ""
+            CRDT.CHECK = R.ACCOUNT.PARAMETER<AC.PAR.CREDIT.CHECK>
+    END CASE
+
+    IF CRDT.CHECK = "" THEN
+        CRDT.CHECK = "WORKING"
+    END
+    RETURN
+*-----------------------------------------------------------------------------------------------
+GET.NAU.DB.MVMTS:
+*----------------
+
+    NAU.DB.AMT = 0
+    NAU.DB.MVMTS = AC.AVAIL.BAL.DET<AvailableBalanceDetails.avNauDbMvmt>
+    LOOP
+        REMOVE NAU.DB.MVMT FROM NAU.DB.MVMTS SETTING NDM.POS
+    WHILE NAU.DB.MVMT:NDM.POS
+        IF NAU.DB.MVMT NE '' THEN
+            NAU.DB.AMT+= NAU.DB.MVMT
+        END
+    REPEAT
+    RETURN
+*------------------------------------------------------------------------------------------------
+GET.NAU.CR.MVMTS:
+*----------------
+
+    NAU.CR.AMT = 0
+    NAU.CR.MVMTS = AC.AVAIL.BAL.DET<AvailableBalanceDetails.avNauCrMvmt>
+    LOOP
+        REMOVE NAU.CR.MVMT FROM NAU.CR.MVMTS SETTING NCM.POS
+    WHILE NAU.CR.MVMT:NCM.POS
+        IF NAU.CR.MVMT NE '' THEN
+            NAU.CR.AMT += NAU.CR.MVMT
+        END
+    REPEAT
+    RETURN
+*------------------------------------------------------------------------------------------------
+    END
+

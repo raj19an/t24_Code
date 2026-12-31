@@ -1,0 +1,274 @@
+*-----------------------------------------------------------------------------
+* <Rating>-85</Rating>
+*-----------------------------------------------------------------------------
+* Version 5 12/06/01  GLOBUS Release No. G12.0.00 29/06/01
+*************************************************************************************
+   SUBROUTINE SC.PRORATA.COMM(PRORATA, PRORATA.CHARGES)
+*************************************************************************************
+* Modification History:
+*
+* 07/05/98 - GB9800461
+*            The PRORATA Comm check is wrong
+*
+* 09/11/04 - CI_10024637
+*            The CU.BROK.COMM is not defaulted when populated
+*            through OFS string. Ref. HD0413155.
+*            Fix : The SUM of BR.NO.NOM has to be taken instead
+*                  of BR.TOT.NOM as this would not have been
+*                  calculated, since it is done only during
+*                  check fields of BR.PRICE. Also change for
+*                  CU.TOT.NOM, for consideration of any Multi
+*                  values.
+*
+* 29/11/04 - CI_10025071
+*            The variable Q needs to be initialised.
+*            Ref. HD0412520.
+*
+* 21/12/06 - CI_10046297
+*            When BR.BROKER.COMM is changed from a certain value
+*            to zero,it doesn't get prorated to CU.BRKR.COMM.
+*
+* 25/01/07 - CI_10046852
+*            Continuation of CI_10046297.When BR.BROKER.COMM is changed to zero after
+*            authorisation,it doesn't get prorated to CU.BRKR.COMM.The same problem
+*            also exists during change on change even before committing the record.
+*
+* 20/06/07 - GLOBUS_EN_10003311 dgearing@temenos.com
+*            Allow for pro-rating over service based runs, charges prorated to each
+*            sc.sec.trade.cust.detail record. Change for cache.read and to simplify
+*            and document the code.
+*************************************************************************************
+$INSERT I_COMMON
+$INSERT I_EQUATE
+$INSERT I_F.SEC.TRADE
+$INSERT I_F.SECURITY.MASTER
+$INSERT I_F.COUPON.TAX.CODE
+$INSERT I_F.SEC.ACC.MASTER
+
+   Q = 0 ;*CI_10025071 S/E
+
+   CALLED.FROM = PRORATA<2> ; * EN_10003311
+   PRORATA = PRORATA<1> ; * EN_10003311
+
+   IF PRORATA AND R.NEW(SC.SBS.BROKER.NO) NE '' THEN
+      GOSUB PRORATA.CHARGES
+   END
+
+   RETURN
+
+*-------------------------------------------------------------------------------------
+PRORATA.CHARGES:
+* prorata the charges
+
+   IF SUM(R.NEW(SC.SBS.BR.BROKER.COMM)) GT 0 OR SUM(R.NEW.LAST(SC.SBS.BR.BROKER.COMM)) GT 0 OR SUM(R.NEW(SC.SBS.BR.FOREIGN.FEE)) GT 0 OR SUM(R.NEW.LAST(SC.SBS.BR.FOREIGN.FEE)) GT 0 OR (SUM(R.OLD(SC.SBS.BR.BROKER.COMM)) NE SUM(R.NEW(SC.SBS.BR.BROKER.COMM))) OR (SUM(R.OLD(SC.SBS.BR.FOREIGN.FEE)) NE SUM(R.NEW(SC.SBS.BR.FOREIGN.FEE))) OR PRORATA.CHARGES THEN
+      GOSUB COMPUTE.TOTAL
+      GOSUB DEFAULT.BROKER.CHARGES
+      GOSUB DEFAULT.CUSTOMER.CHARGES
+      IF CALLED.FROM = '' THEN ; * EN_10003311
+         GOSUB HANDLE.ADJUSTMENTS
+      END ; * EN_10003311
+   END
+
+   F.SECURITY.MASTER = '' ; R.SM = '' ; SM.ERR = ''
+   CALL F.READ('F.SECURITY.MASTER',R.NEW(SC.SBS.SECURITY.CODE),R.SM,F.SECURITY.MASTER,SM.ERR)
+   CPN.TAX.CODE = R.SM<SC.SCM.COUPON.TAX.CODE>
+
+   F.COUPON.TAX.CODE = '' ; R.COUPON.TAX.CODE = '' ; ERR = ''
+   CALL CACHE.READ('F.COUPON.TAX.CODE',CPN.TAX.CODE,R.COUPON.TAX.CODE,ERR) ; * EN_10003311
+   WITH.TAX = R.COUPON.TAX.CODE<SC.CPN.TAX.TO.BE.PAID>
+   RECOVERS =  R.COUPON.TAX.CODE<SC.CPN.TAX.RECOVERABLE>
+
+   FN.SAM = 'F.SEC.ACC.MASTER'
+   F.SAM = ''
+   CALL OPF(FN.SAM,F.SAM)
+
+   IF RECOVERS = 'Y' AND WITH.TAX = 'Y' THEN
+      TOT.CUST = DCOUNT(R.NEW(SC.SBS.CUSTOMER.NO),VM) ; * EN_10003311
+      NO.INTR.CALC = 'N'
+      FOR CC = 1 TO TOT.CUST
+         PORTFOLIO.NO = R.NEW(SC.SBS.CUST.SEC.ACC)<1,CC>
+         R.SAM = '' ; SAM.ERR = ''
+         CALL F.READ(FN.SAM,PORTFOLIO.NO,R.SAM,F.SAM,SAM.ERR)
+         DEAL.BK = R.SAM<SC.SAM.DEALER.BOOK>
+         IF DEAL.BK THEN
+            NO.INTR.CALC = 'Y'
+            CC = TOT.CUST
+         END
+      NEXT CC
+      IF NO.INTR.CALC = 'Y' THEN
+         RETURN
+      END
+   END
+
+   GOSUB DEFAULT.CUST.INTR.AMT
+
+   RETURN          ;* Exit Program
+
+*------------------------------------------------------------------------------------
+COMPUTE.TOTAL:
+* work out the charges that need to be prorated, do this based on transaction codes,
+* get the first broker code say SEL and sum all the broker charges for that code,
+* if that amount is zero then sum up all the broker charges for the opposite transaction
+* code say BUY.
+* then we've got a total to prorata against the customers with the opposite (again!) code
+
+   TOT.BROK = DCOUNT(R.NEW(SC.SBS.BROKER.NO),VM) ; * EN_10003311
+   TOT.CUST = DCOUNT(R.NEW(SC.SBS.CUSTOMER.NO),VM) ; * EN_10003311
+   TOT.NOM = 0 ; TOT.COM = 0 ; TOT.FRG = 0
+   TOT.NOM1 = 0 ; TOT.COM1 = 0 ; TOT.FRG1 = 0 ; * EN_10003311
+   TRANS.CODE1 = '' ; * EN_10003311
+   PRO.COM = 0 ; PRO.FRG = 0 ; COMSN = 0 ; F.FEE = 0
+* work out what are the 'broker' fees based on the transaction code for the
+* first broker,
+* if the total broker comm & foreign fees are zero then this cannot
+* be a broker so perform the same but looking for the opposite
+* transaction code.
+* only do the loop once, waste of time doing it twice really
+   TRANS.CODE = R.NEW(SC.SBS.BR.TRANS.CODE)<1,1>
+   FOR Q = 1 TO TOT.BROK
+      IF R.NEW(SC.SBS.BR.TRANS.CODE)<1,Q> = TRANS.CODE THEN
+         TOT.NOM += SUM(R.NEW(SC.SBS.BR.NO.NOM)<1,Q>)    ;*CI_10024637 S/E
+         TOT.COM += R.NEW(SC.SBS.BR.BROKER.COMM)<1,Q>
+         TOT.FRG += R.NEW(SC.SBS.BR.FOREIGN.FEE)<1,Q>
+      END ELSE
+         TRANS.CODE1 = R.NEW(SC.SBS.BR.TRANS.CODE)<1,Q>
+         TOT.NOM1 += SUM(R.NEW(SC.SBS.BR.NO.NOM)<1,Q>)    ;*CI_10024637 S/E
+         TOT.COM1 += R.NEW(SC.SBS.BR.BROKER.COMM)<1,Q>
+         TOT.FRG1 += R.NEW(SC.SBS.BR.FOREIGN.FEE)<1,Q>
+      END
+   NEXT Q
+
+   IF TOT.COM = 0 AND TOT.FRG = 0 THEN
+      * looks like the first code wasn't really a broker so use the 'other'
+      * totals we've calculated
+      TOT.NOM = TOT.NOM1 ; * EN_10003311
+      TOT.COM = TOT.COM1 ; * EN_10003311
+      TOT.FRG = TOT.FRG1 ; * EN_10003311
+      TRANS.CODE = TRANS.CODE1 ; * EN_10003311
+   END ; * EN_10003311
+
+   RETURN
+
+*------------------------------------------------------------------------------------
+DEFAULT.BROKER.CHARGES:
+* prorata charges to brokers
+
+* now for those 'brokers' with the opposite transaction code to those with
+* comm & foreign fees apportion charges to them.
+   FOR Q = 1 TO TOT.BROK
+      IF R.NEW(SC.SBS.BR.TRANS.CODE)<1,Q> <> TRANS.CODE THEN
+         IF TOT.COM THEN
+            COMSN = TOT.COM * SUM(R.NEW(SC.SBS.BR.NO.NOM)<1,Q>)/TOT.NOM     ;*CI_10024637 S/E
+         END ELSE
+            COMSN = 0
+         END
+         IF R.NEW(SC.SBS.TRADE.CCY) = 'CHF' THEN
+            CALL SC.CHF.ROUNDING(COMSN)
+         END ELSE
+            CALL SC.FORMAT.CCY.AMT(R.NEW(SC.SBS.TRADE.CCY),COMSN)
+         END
+         LOCATE R.NEW(SC.SBS.CUST.SEC.ACC)<1,Q> IN LINK.DATA<1> SETTING GIBBON ELSE
+            R.NEW(SC.SBS.BR.BROKER.COMM)<1,Q> = COMSN
+         END
+         PRO.COM += COMSN
+         
+         IF TOT.FRG THEN
+            F.FEE = TOT.FRG * SUM(R.NEW(SC.SBS.BR.NO.NOM)<1,Q>)/TOT.NOM     ;*CI_10024637 S/E
+         END ELSE
+            F.FEE = 0
+         END
+         IF R.NEW(SC.SBS.TRADE.CCY) = 'CHF' THEN
+            CALL SC.CHF.ROUNDING(F.FEE)
+         END ELSE
+            CALL SC.FORMAT.CCY.AMT(R.NEW(SC.SBS.TRADE.CCY),F.FEE)
+         END
+         R.NEW(SC.SBS.BR.FOREIGN.FEE)<1,Q> = F.FEE
+         PRO.FRG += F.FEE
+      END
+   NEXT Q
+
+   RETURN
+
+*------------------------------------------------------------------------------------
+DEFAULT.CUSTOMER.CHARGES:
+* prorata charges to customers
+
+* now for those 'customers' with the opposite transaction code to those brokers with
+* comm & foreign fees apportion charges to them.
+   FOR Q = 1 TO TOT.CUST
+      IF R.NEW(SC.SBS.CUST.TRANS.CODE)<1,Q> <> TRANS.CODE THEN
+         IF TOT.COM THEN
+            COMSN = TOT.COM * SUM(R.NEW(SC.SBS.CUST.NO.NOM)<1,Q>)/TOT.NOM   ;*CI_10024637 S/E
+         END ELSE
+            COMSN = 0
+         END
+         IF R.NEW(SC.SBS.TRADE.CCY) = 'CHF' THEN
+            CALL SC.CHF.ROUNDING(COMSN)
+         END ELSE
+            CALL SC.FORMAT.CCY.AMT(R.NEW(SC.SBS.TRADE.CCY),COMSN)
+         END
+         LOCATE R.NEW(SC.SBS.CUST.SEC.ACC)<1,Q> IN LINK.DATA<1> SETTING GIBBON ELSE
+            R.NEW(SC.SBS.CU.BRKR.COMM)<1,Q> = COMSN
+         END
+         PRO.COM += COMSN
+         
+         IF TOT.FRG THEN
+            F.FEE = TOT.FRG * SUM(R.NEW(SC.SBS.CUST.NO.NOM)<1,Q>)/TOT.NOM   ;*CI_10024637 S/E
+         END ELSE
+            F.FEE = 0
+         END
+         IF R.NEW(SC.SBS.TRADE.CCY) = 'CHF' THEN
+            CALL SC.CHF.ROUNDING(F.FEE)
+         END ELSE
+            CALL SC.FORMAT.CCY.AMT(R.NEW(SC.SBS.TRADE.CCY),F.FEE)
+         END
+         R.NEW(SC.SBS.CU.FOREIGN.FEE)<1,Q> = F.FEE
+         PRO.FRG += F.FEE
+      END
+   NEXT Q
+
+   RETURN
+
+*------------------------------------------------------------------------------------
+HANDLE.ADJUSTMENTS:
+* make sure the prorated total matches the total of the charges we had to apportion
+
+   IF TOT.NOM EQ SUM(SUM(R.NEW(SC.SBS.CUST.NO.NOM))) THEN  ;*CI_10024637  S/E
+      * only do this if it was strictly brokers vs customers
+      * add the difference to the last customer
+      IF TOT.COM <> PRO.COM THEN
+         R.NEW(SC.SBS.CU.BRKR.COMM)<1,Q> = R.NEW(SC.SBS.CU.BRKR.COMM)<1,Q> + (TOT.COM - PRO.COM)
+      END
+      IF TOT.FRG <> PRO.FRG THEN
+         R.NEW(SC.SBS.CU.FOREIGN.FEE)<1,Q> = R.NEW(SC.SBS.CU.FOREIGN.FEE)<1,Q> + (TOT.FRG - PRO.FRG)
+      END
+   END
+
+   RETURN
+
+*------------------------------------------------------------------------------------
+DEFAULT.CUST.INTR.AMT:
+
+   IF SUM(R.NEW(SC.SBS.BR.INTR.AM.TRD)) NE SUM(R.NEW(SC.SBS.CUST.INTR.AMT)) THEN
+      TOT.NOM = SUM(SUM(R.NEW(SC.SBS.BR.NO.NOM)))         ;*CI_10024637 S/E
+      TOT.INTEREST = SUM(R.NEW(SC.SBS.BR.INTR.AM.TRD))
+      TOT.CUST = COUNT(R.NEW(SC.SBS.CUSTOMER.NO),VM)+(R.NEW(SC.SBS.CUSTOMER.NO) # '')
+      FOR Q = 1 TO TOT.CUST
+         INTEREST.AMOUNT = TOT.INTEREST * (SUM(R.NEW(SC.SBS.CUST.NO.NOM)<1,Q>) / TOT.NOM)        ;*CI_10024637 S/E
+         IF R.NEW(SC.SBS.TRADE.CCY) = 'CHF' THEN
+            CALL SC.CHF.ROUNDING(INTEREST.AMOUNT)
+         END ELSE
+            CALL SC.FORMAT.CCY.AMT(R.NEW(SC.SBS.TRADE.CCY),INTEREST.AMOUNT)
+         END
+         R.NEW(SC.SBS.CUST.INTR.AMT)<1,Q> = INTEREST.AMOUNT
+      NEXT Q
+      IF SUM(R.NEW(SC.SBS.BR.INTR.AM.TRD)) NE SUM(R.NEW(SC.SBS.CUST.INTR.AMT)) THEN
+         * Allow for rounding errors
+         DIFF = SUM(R.NEW(SC.SBS.BR.INTR.AM.TRD)) - SUM(R.NEW(SC.SBS.CUST.INTR.AMT))
+         R.NEW(SC.SBS.CUST.INTR.AMT)<1,Q> = R.NEW(SC.SBS.CUST.INTR.AMT)<1,Q> + DIFF
+      END
+   END
+
+   RETURN
+
+   END

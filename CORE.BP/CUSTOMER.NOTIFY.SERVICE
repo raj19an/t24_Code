@@ -1,0 +1,417 @@
+*-----------------------------------------------------------------------------
+* <Rating>377</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE CUSTOMER.NOTIFY.SERVICE(updatePublished)
+*-------------------------------------------------------------------------------------
+*  Called from a batch/TSA service and creates OFS messages for the EB.SECURE.MESSAGE application.
+*  This service will run when an update/or several updates have been published. This service should be run
+*  once a day if any updates have been published.
+*  It's task is to notify all customers that are interested in updates that have been published.
+*  An OFS message is created for EB.SECURE.MESSAGE and will be displayed to the customer when they
+*  log in via ARC.
+*--------------------------------------------------------------------------------------
+* Modifications:
+*
+* 05/06/08 - EN_10003721
+*            Created
+*
+* 05/03/10 - Task:27762(Defect Ref:25606)
+*            Don't use CACHE.READ to read the CUSTOMER record.
+*
+* 14/09/10 - Task 76280
+*            Change the reads to Customer to use the Customer
+*            Service api calls
+*
+*-------------------------------------------------------------------------------------
+*
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_GTS.COMMON
+    $INSERT I_F.TSA.SERVICE
+    $INSERT I_CUSTOMER.NOTIFY.SERVICE.COMMON
+
+    $INSERT I_F.OFS.SOURCE
+    $INSERT I_F.EB.UPDATE
+    $INSERT I_F.EB.UPDATE.SYSTEM
+    $INSERT I_F.EB.SECURE.MESSAGE
+
+    $INSERT I_DAS.COMMON
+    $INSERT I_DAS.EB.UPDATE
+    $INSERT I_DAS.EB.UPDATE.SYSTEM
+    
+    $INSERT I_CustomerService_NameAddress    
+*
+*----------------------------------------------------------------------------------------
+*
+* Main processing section
+    GOSUB initialise
+    GOSUB selectUPDATES
+    GOSUB createNotificaions
+    GOSUB updateNotificationsSent
+
+* Restore the source record
+    OFS$SOURCE.REC = ofsSourceRec.ORI
+    OFS$SOURCE.ID = ofsSourceID.ORI
+    OFS$REQUEST.TYPE = ofsRequestType.ORI
+
+    RETURN
+*
+*---------------------------------------------------------------------------------------
+*
+initialise:
+*
+* Save the OFS$SOURCE.REC
+    ofsSourceRec.ORI = OFS$SOURCE.REC
+    ofsSourceID.ORI = OFS$SOURCE.ID
+    OFS$SOURCE.ID = 'T24.UPDATES'
+    ofsRequestType.ORI = OFS$REQUEST.TYPE
+
+* Read the T24 Updates OFS.SOURCE record
+    ofsSourceRecord = ''
+    CALL CACHE.READ('F.OFS.SOURCE', OFS$SOURCE.ID, ofsSourceRecord, retError)
+    IF NOT(retError) THEN
+        * Ensure that this Source Record is correct by
+        * overwiting values that may have changed
+        ofsSourceRecord<OFS.SRC.FIELD.VAL> = ''
+        ofsSourceRecord<OFS.SRC.SOURCE.TYPE> = 'GLOBUS'    ;* just in case
+        ofsSourceRecord<OFS.SRC.SYNTAX.TYPE> = 'OFS'
+        ofsSourceRecord<OFS.SRC.CHANNEL> = ''
+        OFS$SOURCE.REC = ofsSourceRecord
+    END
+
+    customerList = ''
+    systemIDList = ''
+    updateIDList = ''
+    updateListOri = ''
+
+    RETURN
+*
+*---------------------------------------------------------------------------------------
+*
+selectUPDATES:
+*
+* Select ALL EB.UPDATE Records with PUBLISHED = 'YES' & NOTIFICATION.SENT NE 'YES'
+    tableName   = 'EB.UPDATE'
+    updateList  = dasEbUpdateAllPublishedNotNotified
+    dasArgs     = ''
+    tableSuffix = ''              ; * e.g. '$HIS'
+    CALL DAS(tableName, updateList, dasArgs, tableSuffix)
+
+* Store it for later use
+    updateListOri = updateList
+
+    LOOP
+        REMOVE updateID FROM updateList SETTING updateMark
+    WHILE updateID:updateMark DO
+        * For Each EB.UPDATE record extract the GA.RELEASE
+        ebUpdateRecord = ''
+        CALL CACHE.READ('F.EB.UPDATE', updateID, ebUpdateRecord, retError)
+        IF NOT(retError) THEN
+            * Extract necessary fields from the EB.UPDATE record
+            updateGARelease = ebUpdateRecord<EbUpdate_GaRelease>
+            updateProduct = ebUpdateRecord<EbUpdate_Product>
+            updateComponent = ebUpdateRecord<EbUpdate_Component>
+            * Get a List of ALL Customers that have systems on this GA.RELEASE -> GA.RELEASE on EB.UPDATE.SYSTEM
+            GOSUB selectCustomerSYSTEMS
+        END
+    REPEAT
+
+    RETURN
+*
+*------------------------------------------------------------------------------------------
+*
+selectCustomerSYSTEMS:
+
+* Now we have the GA.RELEASE forthis update get a List of ALL Customers that have systems on this GA.RELEASE
+    tableName   = 'EB.UPDATE.SYSTEM'
+    systemList  = dasEbUpdateSystemAllSystemsOnGARelease
+    dasArgs     = updateGARelease ;* Pass in the GA.RELEASE to the DAS select
+    tableSuffix = ''              ;* e.g. '$HIS'
+    CALL DAS(tableName, systemList, dasArgs, tableSuffix)
+*
+    LOOP
+        REMOVE systemID FROM systemList SETTING systemMark
+    WHILE systemID:systemMark DO
+        * For Each EB.UPDATE.SYSTEM record on this GA.RELEASE check that the
+        * OS Platform mtaches the OS Platfrom the this update applies to
+        ebUpdateSystemRecord = ''
+        CALL CACHE.READ('F.EB.UPDATE.SYSTEM', systemID, ebUpdateSystemRecord, retError)
+        IF NOT(retError) THEN
+            * Extract necessary fields from the EB.UPDATE.SYSTEM record
+            systemOSPlatform = ebUpdateSystemRecord<EbUpdateSystem_OsPlatform>
+            systemInstalledComponent = ebUpdateSystemRecord<EbUpdateSystem_InstalledComponent>
+            systemInterested = ebUpdateSystemRecord<EbUpdateSystem_Interested>
+            systemCustomerNo = ebUpdateSystemRecord<EbUpdateSystem_CustomerNo>
+            * Now determine if this system def. contains the component this Update releats to
+            FINDSTR updateComponent IN systemInstalledComponent SETTING FMPos, VMPos, SMPos THEN
+            * Yes it is! So check if they are INTERESTED?
+            IF systemInterested<FMPos,VMPos,SMPos> EQ 'YES' THEN
+                GOSUB addCustomerUpdateList
+            END
+        END
+    END
+    REPEAT
+
+    RETURN
+*
+*------------------------------------------------------------------------------------------
+*
+addCustomerUpdateList:
+* So the update being published has been matched to a Customers System definition.
+* Add this customer ID, the system ID & the Update ID to each array with the same index position
+
+* Arrays will look like:
+* customerList =  cus1        				         {fm}cus2
+* systemIDList  = sys1   	      {vm}sys2   		   {fm}sys3          {vm}sys4
+* updateIDList  = upd1{sm}upd2   {vm}upd1{sm}upd4 	{fm}upd1{sm}upd4  {vm}upd1
+
+* In this manner we can determine all the systems that releate to a customer and all the
+* updates that relate to each system.
+
+* Before we add this customer to the array look for it incase it has been added already
+    LOCATE systemCustomerNo IN customerList<1> SETTING custPos THEN
+        * Found it so add the system id & update id in the other arrays using
+        * this index
+        * Now determine if the system ID has been added already,
+        * if so then add the update ID to the list
+        * if not add both the system ID & and update ID
+        LOCATE systemID IN systemIDList<custPos, 1> SETTING sysPos THEN
+            * Just add the update ID
+            updateIDList<custPos, sysPos, -1> = updateID
+        END ELSE
+            * Add both IDs
+            systemIDList<custPos, -1> = systemID
+            updateIDList<custPos, sysPos, -1> = updateID
+        END
+
+    END ELSE
+        * New customer ID so create a new index
+        customerList<-1> = systemCustomerNo
+        systemIDList<-1> = systemID
+        updateIDList<-1> = updateID
+    END
+
+    RETURN
+*
+*------------------------------------------------------------------------------------------
+*
+createNotificaions:
+* Now for each Customer in this Array create an EB.SECURE.MESSAGE OFS Message
+* Create one OFS message per customer even though several updates may apply to that customer
+* in each relevant system.
+
+    IF customerList NE '' THEN
+        noOfCust = DCOUNT(customerList, FM)
+        FOR custPos = 1 TO noOfCust
+
+            customerID = customerList<custPos>
+            GOSUB notificationGreeting
+            GOSUB notificationIntro
+
+            bodyText = ''
+            custSysDesc = ''
+            updDesc = ''
+            updImpact = ''
+
+            allCustomerSystems = systemIDList<custPos>
+
+            * For each system this customer has get all updates that relate to it.
+            noOfSys = DCOUNT(allCustomerSystems, VM)
+            FOR sysPos = 1 TO noOfSys
+
+                custSysID = allCustomerSystems<1, sysPos>
+                * Get the description for this system
+                custSystemRecord = ''
+                CALL CACHE.READ('F.EB.UPDATE.SYSTEM', custSysID, custSystemRecord, retError)
+                IF NOT(retError) THEN
+                    * Extract necessary fields from the EB.UPDATE.SYSTEM record
+                    custSysDesc = custSystemRecord<EbUpdateSystem_Description>
+                    custSysGARel = custSystemRecord<EbUpdateSystem_GaRelease>
+                END
+
+                IF custSysDesc EQ '' THEN
+                    custSysDesc = 'T24 System'
+                END
+
+                bodyText := VM : '--------------------------------------------------------' : VM
+                bodyText := custSysID : ' - ' : custSysDesc : ' [': custSysGARel :']' : VM
+
+                * Get the updates that releate to this system
+                allUpdatesForCurrentSystem = updateIDList<custPos, sysPos>
+                noOfUpd = DCOUNT(allUpdatesForCurrentSystem, SM)
+
+                FOR updPos = 1 TO noOfUpd
+                    sysUpdID = allUpdatesForCurrentSystem<1,1,updPos>
+
+                    * Get the description for this update
+                    updateRecord = ''
+                    CALL CACHE.READ('F.EB.UPDATE', sysUpdID, updateRecord, retError)
+                    IF NOT(retError) THEN
+                        * Extract necessary fields from the EB.UPDATE.SYSTEM record
+                        updDesc = updateRecord<EbUpdate_Description>
+                        updImpact = updateRecord<EbUpdate_Impact>
+                    END
+
+                    IF updDesc EQ '' THEN
+                        updDesc = 'General Update'
+                    END
+
+                    IF updImpact EQ '' THEN
+                        updImpact = 'NORMAL'
+                    END
+
+                    bodyText := sysUpdID : ' - [' : updImpact : '] - ' : updDesc : VM
+
+                NEXT updPos
+            NEXT sysPos
+
+            GOSUB buildNotification
+            GOSUB buildOFSNotification
+            GOSUB sendOFSMessage
+        NEXT custPos
+    END
+
+    RETURN
+*
+*------------------------------------------------------------------------------------------
+*
+notificationGreeting:
+* Build the greeting
+    greetingText = ''
+    customerRecord = ''
+    customerName = ''
+
+    customerKey = customerID
+    prefLang = LNGG
+    customerNameAddress = ''
+    CALL CustomerService.getNameAddress(customerKey,prefLang,customerNameAddress)
+ 
+    IF NOT(ETEXT) THEN
+        customerName = customerNameAddress<NameAddress.name1>
+
+    END ELSE
+        customerName = 'T24 Customer'
+        ETEXT = ''
+    END
+
+    greetingText = 'Dear ' : customerName : ' [' : customerID : ']' : VM : VM
+
+    RETURN
+*
+*------------------------------------------------------------------------------------------
+*
+notificationIntro:
+* Introductory Message
+    introText = ''
+    introText = 'Updates are now available for your T24 system(s). ' : VM
+    introText := 'Temenos recommend that you review and install these updates. ' : VM
+    introText := 'Follow Temenos instructions when installing updates to your T24 system(s).' : VM : VM
+    introText := 'The following updates are available for your T24 system(s):' : VM
+
+    RETURN
+*
+*------------------------------------------------------------------------------------------
+*
+buildNotification:
+* Builds the Notification per customer
+
+    notificationText = ''
+    notificationText = greetingText
+    notificationText := introText
+    notificationText := bodyText
+    footerText = VM : VM : '(C) TEMENOS HOLDINGS NV, 2008'
+    notificationText := footerText
+
+    RETURN
+*
+*------------------------------------------------------------------------------------------
+*
+buildOFSNotification:
+
+* Constructs the OFS message to send
+    ofsHeader = 'EB.SECURE.MESSAGE,/I/PROCESS/1/0,/////1,'      ;* Send the OFS Replace Flag
+    ofsID = ','    ;* Don't send ID as it should be generated
+    ofsData = 'TO.CUSTOMER:1:1=' : customerID : ','
+    ofsData := 'FROM.DAO:1:1=9999,' ;* T24 Updates
+    ofsData := 'SUBJECT:1:1=Update Available,'
+
+    intMV = 0
+    LOOP
+        REMOVE msgText FROM notificationText SETTING textMark
+    WHILE msgText:textMark DO
+        * Constructs the TEXT Box message to send
+        IF msgText NE '' THEN
+            intMV += 1
+            msgText = CHANGE(msgText, "_", "-")
+            textLine = 'MESSAGE:' : intMV : ':1="' : msgText : '",'
+            ofsData := textLine
+        END
+    REPEAT
+
+    ofsMessage = ofsHeader : ofsID : ofsData
+
+    RETURN
+*
+*------------------------------------------------------------------------------------------
+*
+sendOFSMessage:
+
+    ofsResponse = ''
+* Save the original message
+    ofsMessage.SAVE = ofsMessage
+
+* Post the OFS Message
+    CALL OFS.PROCESS.MANAGER(ofsMessage, ofsResponse)
+
+* An Error message will be held in ETEXT so clear it as we
+* don't need it (if any)
+    ETEXT = ''
+
+    ofsFAILED = 'FALSE'
+* Check the ofsResponse to determine success or failure
+    ofsResp = ofsResponse
+    CHANGE '/' TO @FM IN ofsResp
+    IF ofsResp<3> EQ '-1' THEN
+        ofsFAILED = 'TRUE'
+        ofsMessage = ofsResponse
+    END
+
+    IF ofsMessage NE ofsMessage.SAVE THEN
+        ofsFAILED = 'TRUE'
+    END
+
+* Examine the reply
+    IF ofsFAILED = 'TRUE' THEN
+        * What do we do????
+    END ELSE
+        * Success
+    END
+
+    RETURN
+*
+*------------------------------------------------------------------------------------------
+*
+updateNotificationsSent:
+* Loop through ALL the updates that wher selected and update the NOTIFICATION.SENT field to YES
+
+    IF updateListOri NE '' THEN
+        LOOP
+            REMOVE updateID FROM updateListOri SETTING updateMark
+        WHILE updateID:updateMark DO
+            * Constructs the OFS message to send
+            ofsHeader = 'EB.UPDATE,/I/PROCESS/1/0,/////,'      ;* Don't send the OFS Replace Flag
+            ofsID = updateID : ','
+            ofsData = 'NOTIFICATION.SENT:1:1=YES,'
+            ofsMessage = ofsHeader : ofsID : ofsData
+
+            GOSUB sendOFSMessage
+
+        REPEAT
+    END
+
+    RETURN
+*
+*------------------------------------------------------------------------------------------
+*
+    END
+

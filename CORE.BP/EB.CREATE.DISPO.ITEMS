@@ -1,0 +1,549 @@
+* Version 13 05/06/01  GLOBUS Release No. G12.0.00 29/06/01
+*-----------------------------------------------------------------------------
+* <Rating>1107</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE EB.CREATE.DISPO.ITEMS(ACTION,YAMOUNT,YCCY,OVERRIDE.ID,YMESSAGE.TEXT,YCUSTOMER.NO,DISPO.OFFICER, DISPO.OVR)
+*-----------------------------------------------------------------------------
+*
+* Where called with ACTION = 'DELETE' this routine will clear the DISPO.ITEMS
+* record for the current contract. Normally done from STORE.OVERRIDE when the
+* CURR.NO is set to 0.
+*
+* Otherwise, at input the DISPO.ITEMS record is created.
+*
+* The DISPO.ITEMS record is further controlled from EB.UPDATE.DISPO.ITEMS
+*-----------------------------------------------------------------------------
+* Modification History :
+*
+* 19/09/00 - GB0002285
+*            Only call F.Read in initialise if ACTION is not 'DELETE'
+* 01/11/00 - GB0002891
+*            For DATA.CAPTURE append the key so that if the DC id is
+*            used on subsequent dates we do lose the history. Centralise
+*            this in new routine EB.SET.DISPO.ID
+*
+* 08/05/01 - GB0101245
+*            Write the OVERIDE.ID on the DISPO.ITEM record
+*            Remove the 'APPROVED' update on DISPO.STATUS field
+* 02/08/01 - GLOBUS_EN_10000035
+*            Added EXEMPT.PROCESS - is transaction exempt from dispo processing,
+*            PRECEDENCE.PROCESS - which Dispo officer to use according to
+*                                 precedence set up on OVERRIDE file,
+*            ROUTE.TO - decides who to route the dispo to if original officer
+*                       is absent.
+* 22/08/01 - GLOBUS_EN_10000035
+*            PENDING.STATUS processing:
+*            Determine which items are to be rerouted back to the Officer that
+*            last had the item.
+*            If a Dispo Record is held overnight RECORD.STATUS = "IHLD"
+*            and has a PENDING.STATUS of YES, do not reset Dispo Item record.
+*            Otherwise reset Dispo Item record to the first Dispo Officer as per
+*            parameters, eg.  Account, etc...
+*
+* 29/03/06 - CI_10040164
+*            When we setup the DISPO fields in the particular override. If the corresponding DISPO.OFFICER
+*            inputs the transaction in such a way that a particular override is raised , then system
+*            does not allow the user to authorize the override and it creates  a record DISPO.ITEM
+*            with the status NEW and the contract goes to INAO state.
+*
+* 11/03/09 - BG_100022601
+*            File F.DISPO.ITEMS is getting updated more number of times during Arrangement input.
+*            REF:TTS0905387
+*
+* 15/05/09 - EN_10004055
+*            Performance improvements for bulk transactions
+*            The reading of DISPO.ITEMS should be prevented if there are no overrides or no overrides linked to dispo
+*            Ref: SAR-2009-04-07-0003
+*
+* 31/10/11 - Task :209217
+*            Override Class Approval handling in Bulk transaction
+*            Dispo process being openend up for child transaction
+*
+* 31/10/11 - Task : 264764 / Ref Enhancement : 264750
+*            DISPO process for "FORCE" type overrides.
+*
+* 05/01/12 - Task : 334829 / Ref Defect : 334724
+*            Varaible "ROUTED.OFFICER" is initialized.
+*
+*-----------------------------------------------------------------------------
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.DISPO.ITEMS
+    $INSERT I_F.DISPO.OFFICER
+    $INSERT I_F.USER
+    $INSERT I_F.OVERRIDE
+    $INSERT I_F.TRANSACTION   ;* GLOBUS_EN_10000035
+    $INSERT I_F.ACCOUNT       ;* GLOBUS_EN_10000035
+    $INSERT I_CustomerService_PostingRestriction
+    $INSERT I_CustomerService_AccountOfficer
+    $INSERT I_EB.TRANS.COMMON
+
+*-----------------------------------------------------------------------------
+
+    GOSUB INITIALISE          ;* And read in any records that we need
+* first request checks are removed
+
+
+* GLOBUS_EN_10000035 /S
+    RECORD.STATUS = R.NEW(V-8)
+    PEND.STATUS = R.DISPO.ITEMS<DISP.ITM.PEND.STATUS>
+    IF PEND.STATUS EQ "YES" AND RECORD.STATUS = "IHLD" THEN RETURN
+* GLOBUS_EN_10000035 /E
+*
+    IF EXIT.PROCESS THEN      ;* if there is no dispo
+        RETURN      ;* exit here itself
+    END
+*
+    IF ACTION = 'DELETE' THEN
+        IF R.DISPO.ITEMS <> "" THEN
+            CALL EB.WRITE.DISPO.ITEMS("")
+            CALL F.DELETE(FN.DISPO.ITEMS,DISPO.ITEMS.ID)
+        END
+    END ELSE
+        *
+        * GLOBUS_EN_10000035 / S
+
+        IF EXIT.PROCESS THEN RETURN
+
+        IF NOT(FORCE.DISPO.OVERRIDE) THEN   ;* No need to check for force type overrides
+            GOSUB EXEMPT.PROCESS  ;* Does Dispo processing apply to this transaction
+            IF EXIT.PROCESS THEN RETURN     ;* Exit if the application producing the override message
+            * is not found in the application field of the OVERRIDE file.
+
+            GOSUB PRECEDENCE.PROCESS        ;* Finds override officer according to order of application
+            IF EXIT.PROCESS THEN RETURN
+
+            GOSUB ROUTE.TO        ;* Who to route to if officer is absent
+
+            IF YAMOUNT # '' THEN
+                GOSUB ROUTE.ITEM  ;* Where the amounts are present!
+            END ELSE
+                COMMENT.OFFICER = ROUTED.OFFICER
+            END
+            * GLOBUS_EN_10000035 / E
+            *If the user has right
+            IF ROUTED.OFFICER EQ DISPO.OFFICER.ID THEN          ;*CI_10040164 S
+                RETURN
+            END         ;*CI_10040164 E
+        END
+        GOSUB DECIDE.LEVEL    ;* Where the override level sits
+        GOSUB BUILD.RECORD    ;* Construct the record
+        GOSUB WRITE.RECORD    ;* And write it out
+        *
+    END
+
+    RETURN
+*
+*-----------------------------------------------------------------------------
+*
+* GLOBUS_EN_10000035 / S
+*
+EXEMPT.PROCESS:
+*
+* Get transaction indicator from Override file
+* use this to determine if dispo processing is to take place
+*
+    TRANSACTION.IND = ""
+    EXIT.PROCESS = 0
+    TRANSACTION.ID = ""
+    DISPO.EXEMPT = ""
+    CUSTOMER.NO = ""
+    ACCOUNT.NO = ""
+    CUS.DISPO.EXEMPT = ""
+    ACCT.DISPO.EXEMPT = ""
+
+    TRANSACTION.IND = R.OVERRIDE<EB.OR.TRANSACTION.IND,APPLICATION.POS>
+
+    TRANSACTION.ID = DISPO.OVR<7>
+
+    IF TRANSACTION.IND = "YES" THEN
+        CALL DBR("TRANSACTION":FM:AC.TRA.DISPO.EXEMPT, TRANSACTION.ID, DISPO.EXEMPT)
+
+        IF DISPO.EXEMPT = "YES" THEN
+            EXIT.PROCESS = 1
+            RETURN
+        END
+    END
+
+    ACCOUNT.NO = DISPO.OVR<5>
+    CUSTOMER.NO = DISPO.OVR<6>
+
+    customerKey = CUSTOMER.NO
+    customerPostingRestriction = ''
+    CALL CustomerService.getPostingRestriction(customerKey, customerPostingRestriction)
+    CUS.DISPO.EXEMPT = customerPostingRestriction<PostingRestriction.dispoExempt>
+    CALL DBR("ACCOUNT":FM:AC.DISPO.EXEMPT, ACCOUNT.NO, ACCT.DISPO.EXEMPT)
+
+    IF CUS.DISPO.EXEMPT = "YES" OR ACCT.DISPO.EXEMPT = "YES" THEN
+        EXIT.PROCESS = 1
+        RETURN
+    END
+*
+    RETURN
+*
+*-----------------------------------------------------------------------------
+*
+PRECEDENCE.PROCESS:
+*
+
+    XX = 0
+    DISP.OFF = ""
+    DISPO.OFF.FLD = ""
+    EXIT.PROCESS = 0
+    NO.PRECEDENCE = 0
+
+    NO.PRECEDENCE = DCOUNT(R.OVERRIDE<EB.OR.PRECEDENCE,APPLICATION.POS>,SM)
+
+    FOR XX = 1 TO NO.PRECEDENCE
+        PRECEDENCE = R.OVERRIDE<EB.OR.PRECEDENCE,APPLICATION.POS,XX>
+
+        IF PRECEDENCE = "" THEN
+            EXIT    ;* Exit loop
+        END ELSE
+            APP.NAME = FIELD(PRECEDENCE,'>',1)
+            DISPO.OFF.FLD = FIELD(PRECEDENCE,'>',2)
+            CALL EB.FIND.FIELD.NO(APP.NAME, DISPO.OFF.FLD)
+
+            IF APP.NAME # R.OVERRIDE<EB.OR.APPLICATION,APPLICATION.POS> THEN
+                K.FILE = ""
+                BEGIN CASE
+                    CASE APP.NAME = "ACCOUNT"
+                        K.FILE = DISPO.OVR<5>
+                    CASE APP.NAME = "CUSTOMER"
+                        K.FILE = DISPO.OVR<6>
+                    CASE APP.NAME = "LIMIT"
+                        K.FILE = DISPO.OVR<8>
+                    CASE APP.NAME = "POSTING.RESTRICT"
+                        K.FILE = DISPO.OVR<9>
+                END CASE
+
+                CALL DBR(APP.NAME:FM:DISPO.OFF.FLD, K.FILE, DISP.OFF)
+
+            END ELSE
+                DISP.OFF = R.NEW(DISPO.OFF.FLD)
+            END
+
+            IF DISP.OFF # "" THEN
+                ROUTED.OFFICER = DISP.OFF
+                EXIT
+            END
+        END
+    NEXT XX
+
+    IF DISP.OFF = "" THEN
+        ROUTED.OFFICER = R.OVERRIDE<EB.OR.DISPO.OFFICER,APPLICATION.POS>
+        IF ROUTED.OFFICER = "" THEN EXIT.PROCESS = 1
+    END
+
+    RETURN
+*
+*-----------------------------------------------------------------------------
+*
+ROUTE.TO:
+*
+    ROUTE.TO = ""
+    DATE.FROM = ""
+    DATE.TO = ""
+    TIME.FROM = ""
+    TIME.TO = ""
+    TEMP.TIME = OCONV(TIME(),"MT")
+    TIME.NOW = FIELD(TEMP.TIME,':',1):FIELD(TEMP.TIME,':',2)
+
+    YERR = ''
+    R.DISPO.OFFICER = ""
+    CALL F.READ(FN.DISPO.OFFICER, ROUTED.OFFICER, R.DISPO.OFFICER, F.DISPO.OFFICER, YERR)
+
+    ROUTE.TO = R.DISPO.OFFICER<DISP.OFF.ROUTE.TO>
+    IF ROUTE.TO # "" THEN
+        DATE.FROM = R.DISPO.OFFICER<DISP.OFF.DATE.FROM>
+        DATE.TO = R.DISPO.OFFICER<DISP.OFF.DATE.TO>
+        TIME.FROM = R.DISPO.OFFICER<DISP.OFF.TIME.FROM>
+        TIME.TO = R.DISPO.OFFICER<DISP.OFF.TIME.TO>
+
+
+        IF TODAY >= DATE.FROM AND TODAY <= DATE.TO THEN
+            IF TIME.NOW >= TIME.FROM AND TIME.NOW <= TIME.TO THEN
+                ROUTED.OFFICER = ROUTE.TO
+            END
+        END
+    END
+*
+    RETURN
+
+* GLOBUS_EN_10000035
+*
+*-----------------------------------------------------------------------------
+*
+DECIDE.LEVEL:
+*
+* Decide where in the multivalue to set insert the override
+*
+    LEVEL = ''
+    YERR = ''
+    CALL F.READV(FN.OVERRIDE,OVERRIDE.ID,LEVEL,EB.OR.LEVEL,F.OVERRIDE,YERR)
+    NO.LEVEL = ''
+    IF LEVEL = '' THEN
+
+
+        LEVEL = 1
+        NO.LEVEL = 1
+    END
+    LEVEL.POS = ''  ;* Where do we put it??
+    IF R.DISPO.ITEMS = '' THEN
+        LEVEL.POS = 1
+    END ELSE
+        LOCATE LEVEL IN R.DISPO.ITEMS<DISP.ITM.LEVEL,1> BY 'AL' SETTING LEVEL.POS ELSE NULL
+        END
+        *
+        RETURN
+        *
+        *-----------------------------------------------------------------------------
+        *
+ROUTE.ITEM:
+        *
+        OFFICER.FOUND = 0
+        LOOP.COUNT = 0
+        COMMENT.OFFICER = ROUTED.OFFICER
+        *
+        * The REAL officer first....
+        *
+        LOOP
+        UNTIL OFFICER.FOUND OR LOOP.COUNT > 20
+            YERR = ''
+            CALL F.READ(FN.DISPO.OFFICER, ROUTED.OFFICER,R.DISPO.OFFICER,F.DISPO.OFFICER,YERR)
+            OVERRIDE.POS = 0
+            LOCATE OVERRIDE.ID IN R.DISPO.OFFICER<DISP.OFF.OVERRIDE.ID,1> SETTING OVERRIDE.POS THEN
+                *
+                IF LOCAL.AMOUNT < R.DISPO.OFFICER<DISP.OFF.OVERDRAFT.AMT,OVERRIDE.POS> THEN
+                    OFFICER.FOUND = 1
+                END ELSE
+                    IF R.DISPO.OFFICER<DISP.OFF.NEXT.DISPO.OFF,OVERRIDE.POS> = '' THEN
+                        OFFICER.FOUND = 1
+                    END ELSE
+                        ROUTED.OFFICER = R.DISPO.OFFICER<DISP.OFF.NEXT.DISPO.OFF,OVERRIDE.POS>
+                    END
+                END
+            END ELSE
+                OFFICER.FOUND = 1
+            END
+            LOOP.COUNT +=1        ;* To prevent a total looping situation
+            *
+        REPEAT
+        *
+        OFFICER.FOUND = 0
+        LOOP.COUNT = 0
+        *
+        * Then the comment officer
+        *
+        LOOP
+        UNTIL OFFICER.FOUND OR LOOP.COUNT > 20
+            YERR = ''
+            CALL F.READ(FN.DISPO.OFFICER, COMMENT.OFFICER,R.DISPO.OFFICER,F.DISPO.OFFICER,YERR)
+            OVERRIDE.POS = 0
+            LOCATE OVERRIDE.ID IN R.DISPO.OFFICER<DISP.OFF.OVERRIDE.ID,1> SETTING OVERRIDE.POS THEN
+                *
+                IF LOCAL.AMOUNT < R.DISPO.OFFICER<DISP.OFF.DISPO.AMOUNT,OVERRIDE.POS> THEN
+                    OFFICER.FOUND = 1
+                END ELSE
+                    IF R.DISPO.OFFICER<DISP.OFF.NEXT.DISPO.OFF,OVERRIDE.POS> = '' THEN
+                        OFFICER.FOUND = 1
+                    END ELSE
+                        COMMENT.OFFICER = R.DISPO.OFFICER<DISP.OFF.NEXT.DISPO.OFF,OVERRIDE.POS>
+                    END
+                END
+            END ELSE
+                OFFICER.FOUND = 1
+            END
+            LOOP.COUNT +=1        ;* To prevent a total looping situation
+            *
+        REPEAT
+        RETURN
+        *
+        *-----------------------------------------------------------------------------
+        *
+BUILD.RECORD:
+        *
+        IF R.DISPO.ITEMS = '' THEN
+            R.DISPO.ITEMS<DISP.ITM.APPLICATION> = ApplicationId ;*Update the application name
+        END
+        *
+        ACCOUNT.NO = DISPO.OVR<5>
+        INS ACCOUNT.NO BEFORE R.DISPO.ITEMS<DISP.ITM.ACCOUNT.NO,LEVEL.POS>          ;* GLOBUS_EN_10000035
+        INS YCUSTOMER.NO BEFORE R.DISPO.ITEMS<DISP.ITM.CUSTOMER.NO,LEVEL.POS>       ;* GLOBUS_EN_10000035
+        INS YMESSAGE.TEXT BEFORE R.DISPO.ITEMS<DISP.ITM.OVERRIDE.TEXT,LEVEL.POS>
+        INS YCCY BEFORE R.DISPO.ITEMS<DISP.ITM.CURRENCY,LEVEL.POS>
+        INS YAMOUNT BEFORE R.DISPO.ITEMS<DISP.ITM.AMOUNT,LEVEL.POS>
+        INS ROUTED.OFFICER BEFORE R.DISPO.ITEMS<DISP.ITM.DISPO.OFFICER,LEVEL.POS>
+        INS ACCOUNT.OFFICER BEFORE R.DISPO.ITEMS<DISP.ITM.ACCOUNT.OFFICER,LEVEL.POS>
+        INS TODAY BEFORE R.DISPO.ITEMS<DISP.ITM.DATE,LEVEL.POS>
+        INS CURRENT.TIME BEFORE R.DISPO.ITEMS<DISP.ITM.TIME,LEVEL.POS>
+        INS "" BEFORE R.DISPO.ITEMS<DISP.ITM.PREV.DISPO,LEVEL.POS>
+        INS "" BEFORE R.DISPO.ITEMS<DISP.ITM.COMMENTS,LEVEL.POS>
+
+        INS "NEW" BEFORE R.DISPO.ITEMS<DISP.ITM.DISPO.STATUS,LEVEL.POS>
+        INS LEVEL BEFORE R.DISPO.ITEMS<DISP.ITM.LEVEL,LEVEL.POS>
+        INS COMMENT.OFFICER BEFORE R.DISPO.ITEMS<DISP.ITM.COMMENT.OFFICER,LEVEL.POS>
+        INS OVERRIDE.ID BEFORE R.DISPO.ITEMS<DISP.ITM.OVERRIDE.ID,LEVEL.POS>        ;* GB0101245
+        INS EVENT.REF BEFORE R.DISPO.ITEMS<DISP.ITM.EVENT.REFERENCE,LEVEL.POS>   ;* insert EVENT.REF to the dispo item
+
+        RETURN
+        *
+        *-----------------------------------------------------------------------------
+        *
+        *
+        *-----------------------------------------------------------------------------
+        *
+WRITE.RECORD:
+        *
+        * Set up the call to AUTH.AND.HIST.WRITE to move the update onto the history file.
+        *
+
+        CALL EB.WRITE.DISPO.ITEMS(R.DISPO.ITEMS)
+        RETURN
+        *
+        *-----------------------------------------------------------------------------
+        *
+FIND.CUS:
+        *
+        * Where the customer name has not been found, try and find the field that we are looking for
+        *
+        IF cTxn_ParentDetails<1> THEN ;*Dispo has been set for Parent Application
+            APP.ID = cTxn_ParentDetails<1> ;*Get the Parent Application name
+        END ELSE
+            APP.ID = APPLICATION
+        END
+        CUS.FIELD.LIST = 'CUSTOMER.NO' : FM : 'CUSTOMER.ID' : FM :'COUNTERPARTY' : FM : 'CUSTOMER'
+        LOOP
+            REMOVE CUS.FIELD.ID FROM CUS.FIELD.LIST SETTING CUS.FIELD.MARK
+        WHILE CUS.FIELD.ID : CUS.FIELD.MARK AND YCUSTOMER.NO = ''
+
+            CALL EB.FIND.FIELD.NO(APP.ID,CUS.FIELD.ID)
+            IF CUS.FIELD.ID THEN
+                YCUSTOMER.NO = R.NEW(CUS.FIELD.ID)<1,1,1>
+            END
+
+        REPEAT
+
+        RETURN
+        *
+        *-----------------------------------------------------------------------------
+        *
+INITIALISE:
+        *
+        ** Check to see if we need to do nay of this at all. We know there is a
+        ** dispo if one of the overrides contains an indicaor in field <10> of the
+        ** override
+        *
+        IF ACTION NE "DELETE" THEN
+            OVERRIDE.LIST = YMESSAGE.TEXT   ;* The latest message may not be added to R.NEW yet
+        END ELSE
+            OVERRIDE.LIST = R.NEW(V-9)      ;* Get the override list
+            IF ID.NEW.LAST THEN   ;* Just in case of c-on-c get the old list oo
+                OVERRIDE.LIST<1,-1> = R.NEW.LAST(V-9) ;* ;* Get the old override list
+            END
+        END
+        DISPO.LIST = "" ;* Update with a list of overrides with a dispo
+        NO.OF.OVERRIDES = DCOUNT(OVERRIDE.LIST,VM)    ;* no of overrides
+        FOR IDX = 1 TO NO.OF.OVERRIDES
+            IF FIELD(OVERRIDE.LIST<1,IDX>,"{",10,1) THEN        ;* check the 10 the position whether the dispo process is required or not
+                DISPO.LIST<-1> = IDX        ;*   add to the dispo list
+            END
+        NEXT IDX
+        *
+        EVENT.REF = DISPO.OVR<11>   ;* get the EVENT.REF id from ext DDA systems
+        EXIT.PROCESS = 0          ;* exit flag
+        *
+        *Identifying the first request code has been removed since we are creating DISPO.ITEMS even for child request.
+        IF DISPO.LIST THEN          ;*  if dispo list then do the dispo proces
+            *
+            FN.DISPO.ITEMS = "F.DISPO.ITEMS"
+            F.DISPO.ITEMS = ""
+            CALL OPF(FN.DISPO.ITEMS,F.DISPO.ITEMS)
+            *
+            FN.DISPO.OFFICER = "F.DISPO.OFFICER"
+            F.DISPO.OFFICER = ""
+            CALL OPF(FN.DISPO.OFFICER,F.DISPO.OFFICER)
+            *
+            FN.TRANSACTION = "F.TRANSACTION"          ;* GLOBUS_EN_10000035
+            F.TRANSACTION = ""    ;* GLOBUS_EN_10000035
+            CALL OPF(FN.TRANSACTION, F.TRANSACTION)   ;* GLOBUS_EN_10000035
+
+            FN.OVERRIDE = 'F.OVERRIDE'
+            F.OVERRIDE = ''
+            CALL OPF(FN.OVERRIDE,F.OVERRIDE)
+            CALL EB.SET.DISPO.ID(DISPO.ITEMS.ID)
+
+            R.DISPO.ITEMS = ""
+            YERR = ''
+            CALL F.READ(FN.DISPO.ITEMS, DISPO.ITEMS.ID,R.DISPO.ITEMS,F.DISPO.ITEMS,YERR)
+            DISPO.OFFICER.ID = R.USER<EB.USE.DISPO.OFFICER>
+
+            IF ACTION <> "DELETE" THEN      ;* GB0002285
+                R.OVERRIDE = ""
+                YERR = ''
+                CALL F.READ(FN.OVERRIDE, OVERRIDE.ID,R.OVERRIDE,F.OVERRIDE,YERR)
+                EXIT.PROCESS = 0
+                APPLICATION.POS = 0
+
+                * GLOBUS_EN_10000035 / S
+                IF R.OVERRIDE<EB.OR.DISPO.ALLOWED> EQ 'FORCE' THEN   ;* check the field for FORCE parameter
+                    FORCE.DISPO.OVERRIDE = 1    ;* set flag when "DISPO.ALLOWED" is set "FORCE"
+                END ELSE
+                    FORCE.DISPO.OVERRIDE = 0
+                END
+
+                IF cTxn_ParentDetails<1> AND cTxn_MultiRequests THEN ;*When processing the child request
+                    ApplicationId = cTxn_ParentDetails<1> ;*Application should be a Parent name
+                END ELSE
+                    ApplicationId = APPLICATION ;*When processing the Non-Bulk transaction
+                END
+
+                IF NOT(FORCE.DISPO.OVERRIDE) THEN   ;* No need to check for force type overrides
+                    LOCATE ApplicationId IN R.OVERRIDE<EB.OR.APPLICATION,1> SETTING APPLICATION.POS ELSE  ;*Look for Application name
+                        LOCATE '*' IN R.OVERRIDE<EB.OR.APPLICATION,1> SETTING APPLICATION.POS ELSE
+                            EXIT.PROCESS = 1
+                            RETURN
+                        END
+                    END
+                END
+
+                * GLOBUS_EN_10000035 / E
+
+            END
+
+            IF YCCY # LCCY THEN
+                LOCAL.AMOUNT = ''
+                IF YCCY AND YAMOUNT THEN    ;* In case there is no currency!!
+                    CALL MIDDLE.RATE.CONV.CHECK(YAMOUNT,YCCY,'','',LOCAL.AMOUNT,'','')
+                END
+            END ELSE
+                LOCAL.AMOUNT = YAMOUNT
+            END
+            *
+            IF YCUSTOMER.NO = '' THEN
+                GOSUB FIND.CUS
+            END
+
+            ACCOUNT.OFFICER = ''
+            IF YCUSTOMER.NO THEN
+                customerKey = YCUSTOMER.NO
+                customerAccountOfficer = ''
+                CALL CustomerService.getAccountOfficer(customerKey,customerAccountOfficer)
+                ACCOUNT.OFFICER = customerAccountOfficer<AccountOfficer.accountOfficer>
+            END
+
+            CURRENT.TIME = OCONV(TIME(),'MT')
+            COMMENT.OFFICER = ''
+            ROUTED.OFFICER = ''    ;* Initialize the variable 
+            *
+        END ELSE        ;* Nothing to do
+            R.DISPO.ITEMS = ''
+            EXIT.PROCESS = 1      ;* exit flag
+        END
+        RETURN
+
+        *
+        *-----------------------------------------------------------------------------
+        *
+    END
+

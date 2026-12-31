@@ -1,0 +1,379 @@
+* Version 25 06/06/01  GLOBUS Release No. G12.0.00 08/06/01
+*-----------------------------------------------------------------------------
+* <Rating>-161</Rating>
+*
+    SUBROUTINE LC.AMEND.DEFAULT.CHARGES
+*************************************************************************
+* Modification History
+*
+* 19/09/01 - EN_10000158
+*            Enhancement on Inclusion of Charges in LC.AMENDMENTS
+*
+* 28/02/02 - BG_100000524
+*            Bug fixes for EN_10000405 Amortisation of charges in LC
+*
+* 04/09/02 - EN_10001035
+*            Converting error messages to error codes.
+*
+* 10/02/06 - BG_100010192
+*            When we amend an LC through LC.AMENDMENTS with charges input
+*            directly or defaulted from LC.TXN.TYPE.CONDITION tax is
+*            not calculated.
+*
+* 22/02/07 - BG_100013043
+*            CODE.REVIEW changes.
+*
+* 22/05/09 - CI_10063223
+*            While doing Change on Change on LC.AMENDMENTS(Changing charge code)
+*            Charge related fields updated wrongly
+*            REF : HD0917316
+*
+* 11/06/09 - CI_10063871
+*            When charges are defaulted using LC.TXN.TYPE.CONDITION then system does incorrect LCCY rounding.
+*            REF : HD0919811
+*
+* 17/08/09 - EN_10004264
+*            Overall Minimum/Maximum commission at Customer Level.New routine is called
+*            to fetch customer/group level definitions which will override the default
+*            conditions defined in FT.COMMISSION.TYPE/FT.CHARGE.TYPE.
+*
+* 24/09/09 - BG_100025239
+*            When commission.type is not defined in LC.GROUP.CONDITION, and charge.type alone is defined
+*            Then PASS.DATA is populated with values at wrong position, leading to charges being swapped
+*            in LC contract(record).
+*-----------------------------------------------------------------------
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.LETTER.OF.CREDIT
+    $INSERT I_F.LC.TXN.TYPE.CONDITION
+    $INSERT I_F.LC.GROUP.CONDITION
+    $INSERT I_F.ACCOUNT
+    $INSERT I_F.FT.CHARGE.TYPE
+    $INSERT I_F.FT.COMMISSION.TYPE
+    $INSERT I_F.CUSTOMER.CHARGE
+    $INSERT I_LC.COMMON
+    $INSERT I_F.LC.PARAMETERS
+    $INSERT I_F.LC.AMENDMENTS
+*
+* INITIALISE VARIABLES
+*
+    PASS.DATA = ''  ;* COMM TYPES FOR CALL
+    COND.DATA = ''  ;* PASSED SPECIAL CONDITIONS
+    CCY.MKT = R$PARAMETER(LC.PARA.CHARGE.CCY.MKT)
+    IF NOT(CCY.MKT) THEN
+        CCY.MKT = 1
+    END
+    CUSTOMER.RATE = ''
+    CHG.CUST = ''
+    TOTAL.LOCAL.COMM.CHG = 0
+    TOTAL.FOR.COMM.CHG = 0
+    NO.OF.TYPES = 0
+    TYPE.IDX = 0
+    CALC.AMT = ''
+    OTHER.CCY = ''
+    START.DATE = ''
+    END.DATE = ''
+    LC.TXN.KEY = ''
+*
+    YF.FT.CHARGE.TYPE = 'F.FT.CHARGE.TYPE'
+    F.FT.CHARGE.TYPE = ''
+
+    CALL OPF (YF.FT.CHARGE.TYPE, F.FT.CHARGE.TYPE)
+
+    LC.TXN.TYPE.CONDITION = ''
+    CALL OPF('F.LC.TXN.TYPE.CONDITION',LC.TXN.TYPE.CONDITION)
+*
+    F.LC.GROUP.CONDITION = ''
+    CALL OPF('F.LC.GROUP.CONDITION',F.LC.GROUP.CONDITION)
+*
+    F.LC.GEN.CONDITION = ''
+    CALL OPF('F.LC.GEN.CONDITION', F.LC.GEN.CONDITION )
+
+    F.CUSTOMER.CHARGE = ''
+    CALL OPF('F.CUSTOMER.CHARGE',F.CUSTOMER.CHARGE)
+*------------------------------*
+* SETUP PRESET VALUES
+*
+    LC.TXN.KEY = LC.REC(TF.LC.LC.TYPE):'-A'
+    COMM.CCY = LC.REC(TF.LC.LC.CURRENCY)
+    DEAL.CCY = LC.REC(TF.LC.LC.CURRENCY)
+    CHRG.ACC = LC.REC(TF.LC.CHARGES.ACCOUNT)
+    IF CHRG.ACC THEN
+        CHRG.CCY = ''
+        CALL DBR('ACCOUNT':FM:AC.CURRENCY,CHRG.ACC,CHRG.CCY)
+        COMM.CCY = CHRG.CCY
+    END
+    CHARGE.ACCT.CCY = COMM.CCY
+    CUSTOMER.ID = LC.REC(TF.LC.CON.CUS.LINK)
+
+    IMPORT.LC = 0 ; EXPORT.LC = 0
+    CALL LC.IMP.EXP(LC.REC(TF.LC.LC.TYPE),IMPORT.LC,EXPORT.LC,'')
+    IF IMPORT.LC THEN
+        CUSTOMER.CHARGE = LC.REC(TF.LC.ADVISING.BK.CUSTNO)
+    END ELSE
+        CUSTOMER.CHARGE = LC.REC(TF.LC.ISSUING.BANK.NO)
+    END
+
+    IF NOT(CUSTOMER.CHARGE) THEN
+        CUSTOMER.CHARGE = CUSTOMER.ID
+    END
+
+*
+* Find out which currency the charge is to be taken by using the
+* charge from field and the customer.ac.ccy field or the third party
+* acc.ccy field.
+*
+    START.DATE = LC.REC(TF.LC.ISSUE.DATE)
+
+* Use new field ADVICE.EXPIRY.DATE for charge calculation
+    END.DATE = R.NEW(LC.AMD.NEW.ADV.EXP.DATE)
+    IF NOT(END.DATE) THEN
+        END.DATE = R.NEW(LC.AMD.NEW.EXPIRY.DATE)
+    END
+*
+    CHARGE.STATUS = ''
+*----------------------------*
+*
+* OBTAIN DETAILS TO PASS TO CALCULATE.CHARGES
+*
+*
+    INPUT.AMT = ''
+    IF R.NEW(LC.AMD.CHARGE.BASE.AMT) THEN
+        INPUT.AMT = R.NEW(LC.AMD.CHARGE.BASE.AMT)
+    END
+
+
+    GOSUB SET.UP.COND.PERCENT
+    IF ETEXT THEN
+        RETURN      ;* BG_100013043 - S
+    END   ;* BG_100013043 - E
+    ER = '' ; R.TXN.TYPE = ''
+    CALL F.READ('F.LC.TXN.TYPE.CONDITION',LC.TXN.KEY,R.TXN.TYPE,LC.TXN.TYPE.CONDITION,ER)
+*
+* GET COMM OR CHARGE TYPES *
+*
+    IF NOT(ER) THEN
+        IF R.TXN.TYPE<LC6.COMM.TYPES> THEN
+            COMM.TYPE.VAR = R.TXN.TYPE<LC6.COMM.TYPES>
+            COM.CHG = 'COM'
+            NO.OF.TYPES = COUNT(R.TXN.TYPE<LC6.COMM.TYPES>,VM) + (R.TXN.TYPE<LC6.COMM.TYPES> NE '')
+            TOTAL.TYPES = NO.OF.TYPES
+            GOSUB CREATE.CHARGE.TYPES
+        END
+        IF R.TXN.TYPE<LC6.CHARGE.TYPES> THEN
+            COMM.TYPE.VAR = R.TXN.TYPE<LC6.CHARGE.TYPES>
+            COM.CHG = 'CHG'
+            NO.OF.TYPES = COUNT(R.TXN.TYPE<LC6.CHARGE.TYPES>,VM) + (R.TXN.TYPE<LC6.CHARGE.TYPES> NE '')
+            TOTAL.TYPES += NO.OF.TYPES
+            GOSUB CREATE.CHARGE.TYPES
+        END
+    END
+    IF PASS.DATA THEN
+        GOSUB CALC.COMM.AMTS
+        GOSUB STORE.COMM.R.NEW
+    END
+*
+* Save the passed back Charges and Commission so that this information
+* can be used when the Charge entries are created.
+*
+    R.COMM.DATA = PASS.DATA
+*
+PGM.EXIT:
+    RETURN
+*
+*--------------------------------------
+SET.UP.COND.PERCENT:
+*===================
+** Check here for any Customer or General condition that may appy to the
+** transaction. They may specify a flat charge, in which case we need
+** process no further, or a %age of the normally calculated charge, in
+** which case we store the %age. If the %age is zero then there is no
+** point continuing with this particular comm type.
+*
+
+
+    DIM R.GEN.CONDITION(LC3.AUDIT.DATE.TIME)
+    DIM R.CUSTOMER.CHARGE(EB.CCH.AUDIT.DATE.TIME)
+
+    ID.GEN.CONDITION = ""
+    GROUP.CONDITION.IND = ""
+    GENERAL.CONDITION.IND = ""
+    ETEXT = ""
+    CONDITION.NO = ""
+    GROUP.ID = ""   ;* Id of Customer Charge
+*
+** Read the customer charge record in any case as this contains details
+** of the booking of the charges
+*
+    IF CUSTOMER.ID THEN       ;* Not for Internal / PL
+        MAT R.CUSTOMER.CHARGE = "" ; YERR = ""
+        CALL F.MATREAD("F.CUSTOMER.CHARGE", CUSTOMER.ID, MAT R.CUSTOMER.CHARGE, EB.CCH.AUDIT.DATE.TIME, F.CUSTOMER.CHARGE, YERR)
+        IF YERR THEN
+            ETEXT ="LC.RTN.MISS.CU.CHARGE.REC.1":FM:CUSTOMER.ID
+        END ELSE
+*
+** Get the group from Customer Charge defined for Funds Transfer
+*
+            GROUP.ID = "C-":CUSTOMER.ID
+            MAT R.GEN.CONDITION = "" ; YERR = ""
+            GOSUB READ.LC.GROUP.CONDITION         ;* BG_100013043 - S / E
+        END
+    END
+    RETURN
+*--------------------------------------------------------------
+
+IDENTIFY.CHARGE.COND:
+
+    IF COM.CHG = 'COM' THEN
+        POS.NO = 0
+    END ELSE
+        POS.NO = LC3.CHARGE.TYPE - LC3.COMM.TYPE
+    END
+*
+    GROUP.COMM.TYPE = R.GEN.CONDITION(LC3.COMM.TYPE+POS.NO)
+    LOCATE COMM.TYPE IN GROUP.COMM.TYPE<1,1> SETTING GROUP.CONDITION.IND ELSE
+        GROUP.CONDITION.IND = 0         ;* BG_100013043 - S
+        TYPE.IDX += 1
+    END   ;* BG_100013043 - E
+*
+*
+    BEGIN CASE
+    CASE COMM.TYPE.VAR = ""   ;* No special condition
+    CASE COMM.TYPE.VAR<1,1> = "ALL"     ;* APPLIES TO ALL TYPES
+        COMM.PERCENT = R.GEN.CONDITION(LC3.COMM.PERCENT+POS.NO)<1,1>
+    CASE 1          ;* Check for this type
+        IF GROUP.CONDITION.IND GT 0 THEN
+            CALL EB.GET.GROUP.CONDITIONS(COM.CHG:FM:COMM.TYPE:FM:CHARGE.ACCT.CCY,TYPE.IDX,CUSTOMER.ID,MAT R.GEN.CONDITION,COND.DATA)
+        END
+    END CASE
+*
+    RETURN
+*
+*-----------------------------------------------------------------------
+CREATE.CHARGE.TYPES:
+
+*
+* PROCESS ALL TYPES AND STORE INTO R.NEW
+*
+    FOR AV = 1 TO NO.OF.TYPES
+        CHARGE.ACCT.CCY = COMM.CCY
+        CHARGECCY = COMM.CCY
+        COMM.PERCENT = ''
+        SPEC.COND.CCY = ''
+        SPEC.COND.FAMT = ''
+        COMM.TYPE = COMM.TYPE.VAR<1,AV>
+        GOSUB IDENTIFY.CHARGE.COND
+        GOSUB BUILD.UP.LIST
+    NEXT AV
+
+    RETURN
+
+*-------------------------------------------------------------
+BUILD.UP.LIST:
+*============
+** Build up a list of commission types to pass to calculate commission.
+** If there is a ZERO percentage then don't include as this charge / comm
+** does not apply in this case
+*
+    IF COMM.PERCENT NE 0 THEN
+        PASS.DATA<1,TYPE.IDX> = COMM.TYPE         ;* Type to calculate on
+        PASS.DATA<2,TYPE.IDX> = COM.CHG ;* Commission / charge indicator
+        PASS.DATA<15,TYPE.IDX> = START.DATE       ;* Start of contract
+        PASS.DATA<16,TYPE.IDX> = END.DATE         ;* End of contract
+        IF CALC.AMT THEN      ;* If input amt pass this
+            COND.DATA<2,TYPE.IDX> = CHARGECCY     ;* CCY input
+            COND.DATA<3,TYPE.IDX> = CALC.AMT      ;* Input amt
+        END
+        COND.DATA<4,TYPE.IDX> = CHG.CUST          ;* Special Cust for CHG
+    END
+*
+    RETURN
+*
+*------------------------------------------------------------------------
+CALC.COMM.AMTS:
+*==============
+** Call CALCULATE.CHARGE the all; purpose, standard EBS charge and
+** commission routine. This handles rates and takes %ages.
+** Build up details of types, amts and so on.
+*
+*
+*Dont call CALCULATE.CHARGE call LC.CALCULATE.CHARGE
+    CALL CALCULATE.CHARGE(CUSTOMER.CHARGE ,      ; * Customer for zonal charges
+    INPUT.AMT ,     ;* Deal amount
+    DEAL.CCY ,      ;* Currency of deal
+    CCY.MKT ,       ;* Comm Chg market
+    CUSTOMER.RATE , ;* Rate at which deal is made
+    OTHER.CCY ,     ;* Other half of deal
+    CHARGE.ACCT.CCY ,         ;* Ccy of charges
+    PASS.DATA ,     ;* Will return calculated comm
+    COND.DATA ,     ;* Any inputs or spec conds
+    TOTAL.LOCAL.COMM.CHG ,
+    TOTAL.FOR.COMM.CHG)
+*
+** Results are returned in PASS.DATA fields 1 - 9
+    RETURN
+*
+*-------------------------------
+STORE.COMM.R.NEW:
+*================
+    YNO.TYPES = COUNT(PASS.DATA<1>,VM) + (PASS.DATA<1> NE '')
+    FOR AV = 1 TO YNO.TYPES
+        IF PASS.DATA<5,AV> OR PASS.DATA<4,AV> THEN
+            R.NEW(LC.AMD.CHARGE.PERIOD)<1,-1> = PASS.DATA<20,AV>
+            GOSUB ASSIGN.CHARGE         ;* BG_100013043 - S / E
+        END
+    NEXT AV
+    RETURN
+*--------------------------------------------------------------------------------------------------------
+* BG_100013043 - S
+*=======================
+READ.LC.GROUP.CONDITION:
+*=======================
+    CALL F.MATREAD("F.LC.GROUP.CONDITION", GROUP.ID, MAT R.GEN.CONDITION, LC3.AUDIT.DATE.TIME, F.LC.GROUP.CONDITION, YERR)
+    IF YERR THEN    ;* Get from CUSTOMER.CHARGE
+        LOCATE "LETTER.OF.CREDIT" IN R.CUSTOMER.CHARGE(EB.CCH.APPLICATION)<1,1> SETTING APP.POS THEN
+            GROUP.ID = R.CUSTOMER.CHARGE(EB.CCH.ACTUAL.GROUP)<1,APP.POS>
+            CALL F.MATREAD("F.LC.GROUP.CONDITION", GROUP.ID, MAT R.GEN.CONDITION, FT3.AUDIT.DATE.TIME, F.LC.GROUP.CONDITION, YERR)
+            IF YERR THEN
+                ETEXT ="LC.RTN.MISS.LC.GROUP.CONDITION.REC.1":FM:GROUP.ID
+                GROUP.ID = ""
+            END
+        END ELSE
+            ETEXT ="LC.RTN.LETTER.OF.CREDIT.MISS.CU.CHARGE.1":FM:CUSTOMER.ID
+            GROUP.ID = ""
+        END
+    END
+    RETURN
+*------------------------------------------------------------------------------------------------------
+*=============
+ASSIGN.CHARGE:
+*=============
+    IF PASS.DATA<2,AV> NE 'TAX' THEN    ;*BG_100000524
+        R.NEW(LC.AMD.CHARGE.CODE)<1,AV> = PASS.DATA<1,AV>   ;* COMM OR CHG TYPE
+        R.NEW(LC.AMD.CHARGE.DATE)<1,AV> = TODAY
+        IF CHARGE.ACCT.CCY NE LCCY THEN
+            R.NEW(LC.AMD.CHARGE.AMOUNT)<1,AV> = PASS.DATA<5,AV>
+            R.NEW(LC.AMD.CHARGE.CURRENCY)<1,AV> = CHARGE.ACCT.CCY
+        END ELSE
+            R.NEW(LC.AMD.CHARGE.AMOUNT)<1,AV> = PASS.DATA<4,AV>
+            R.NEW(LC.AMD.CHARGE.CURRENCY)<1,AV> = LCCY
+        END
+        IF NOT(R.NEW(LC.AMD.PARTY.CHARGED)<1,AV>) THEN
+            R.NEW(LC.AMD.PARTY.CHARGED)<1,AV> = LC.REC(TF.LC.CHARGES.FROM)<1,1>
+        END
+*
+        IF NOT(R.NEW(LC.AMD.AMORT.CHARGES)<1,AV>) THEN      ;*BG_100000524
+            R.NEW(LC.AMD.AMORT.CHARGES)<1,AV> = PASS.DATA<9,AV>
+        END
+        IF NOT(R.NEW(LC.AMD.CHARGE.LCCY.AMT)<1,AV>) THEN
+            R.NEW(LC.AMD.CHARGE.LCCY.AMT)<1,AV> = PASS.DATA<4,AV>
+        END
+*            END ;*BG_100010192 +/-
+*Default 2 only when charge acount is present
+        IF LC.REC(TF.LC.CHARGES.ACCOUNT) THEN
+            R.NEW(LC.AMD.CHARGE.STATUS)<1,AV> = '2'
+        END
+    END   ;*BG_100010192 +/-
+    RETURN          ;* BG_100013043 - E
+*------------------------------------------------------------------------------------------------------
+END

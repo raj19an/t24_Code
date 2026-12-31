@@ -1,0 +1,348 @@
+*-----------------------------------------------------------------------------
+* <Rating>24</Rating>
+*-----------------------------------------------------------------------------
+* Version n dd/mm/yy  GLOBUS Release No. G15.0.04 29/11/04
+*  Version 2 02/06/00  GLOBUS Release No. G11.0.00 29/06/00
+    SUBROUTINE BATCH.BUILD.LIST(LIST.PARAMETERS,ID.LIST)
+*-----------------------------------------------------------------------------
+* Batch multi thread routine to create a multi-thread list
+*
+* LIST.PARAMETERS<1> = List file name or null is we're using a list from the pool
+* LIST.PARAMETERS<2> = Extract file name (F... we open)
+* LIST.PARAMETERS<3> = Extract selection criteria (if any)
+* LIST.PARAMETERS<4> = Last key to the list file - used for multiple calls to  BBL
+* LIST.PARAMETERS<5> = Total number of keys to process
+* LIST.PARAMETERS<6> = Number of contracts to bulk (separated by *) - default 1
+* LIST.PARAMETERS<7> = if set to filter a filter JOB.NAME.FILTER is called
+*
+* ID.LIST = List of keys to be stored in the list file
+*-----------------------------------------------------------------------------
+*
+* 07/09/02 - EN_10001339
+*            Changes to core batch routine for commitment control
+*
+* 18/11/02 - BG_100002722
+*            Changes for TRansaction management
+*
+* 1/12/02 - BG_100002910
+*           BATCH.BUILD.LIST CHANGES
+*           CRT IS CHANGED BY CALLING A NEW ROUTINE OCOMO
+*           PGMFILE NOW HAS NUMBER OF CONTRACT PER LIST ID (DEFAULT ONE)
+*
+* 20/02/03 - BG_100003533
+*            Batch runs in infinite loop due to null record in list file
+*
+* 20/03/03 - BG_100003837
+*            Make use of the list file FXXX.JOB.LIST.Y instead of
+*            JOB.NAME.LIST file where XXX is the company mnemonic and Y
+*            the session number
+*
+* 29/04/04 - BG_100004121
+*            Modifications have been done to allow BATCH.BUILD.LIST to
+*            be called in loop.
+*
+* 11/06/03 - EN_10001864
+*            Change in the parameter passed to OCOMO.
+*
+* 10/05/04 - BG_100006900
+*            Scale number of contracts in a list based on the number of
+*            contracts rather than a PGM.FILE setting. BJC has also been
+*            changed to commit after every contract rather than every list id
+*            Add contract bulk capability
+*            Return the number of job list IDs created in KEYS.PROCESSED<2> - this
+*            allows BJC to build a list without having to select the file.
+*
+* 08/02/05 - CI_10027118
+*            Re-write the logic of BULK.MAXIMUM and LIST.MAXIMUM
+*
+* 09/03/05 - EN_10002540
+*            Allow a filter routine to be called
+*
+* 18/09/06 - CI_10044157
+*            distribution of the list record while reaching the end of processing for a job.
+*
+* 25/03/08 - CI_10054341
+*            COB performance gets reduced when id length is longer.
+*            Hence JOB.LIST size  restricted to 32K.
+*
+* 02/09/08 - EN_10003814 (SAR-2008-07-18-0003)
+*            Store the Select statement,selection type,no. of contracts bulked
+*            in common variables so that it is updated in JOB.TIMES.No.of contracts
+*            to be bulked can be picked from the PGM.FILE if not passed by the .SELECT
+*            routine and selection criteria is bypassed  if BYPASS.SEL is set in the PGM.FILE
+*            of the Job.
+*
+* 10/09/08 - BG_100019898(SAR-2008-07-18-0003)
+*            Ref:TTS0803328
+*            BULK.NUMBER field in JOB.TIMES is not updated correctly when bulking is enabled
+*            for a job by setting BULK.NO field in the PGM.FILE of the job.
+*
+* 08/04/09 - BG_100023141
+*            Bulk no set in the PGM.FILE would take precedence over the bulk value
+*            passed from the select routine.If not set in the PGM.FILE, get the value
+*            passed from the select routine.
+*
+* 22/05/09 - CI_10063077
+*            Record populated in job.list affecting the COB performance when the record
+*            size exceeds the underlying DB Block size.
+*            Record Size of Job.list is limited to 8KB.
+*            REF:HD0916710
+*-----------------------------------------------------------------------------
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_BATCH.FILES
+    $INSERT I_F.PGM.FILE
+
+*-----------------------------------------------------------------------------
+
+    GOSUB INITIALISATION
+
+    BEGIN CASE
+    CASE ID.LIST
+        GOSUB BUILD.FROM.ID.LIST
+    CASE EXTRACT.FILE.NAME AND NOT(EXTRACT.CRITERIA)
+        GOSUB BUILD.BY.COPY
+    CASE EXTRACT.CRITERIA
+        GOSUB BUILD.BY.SELECTION
+    END CASE
+
+    IF LIST.RECORD <> '' THEN ;* Something still to write ; * BG_100005787 s/e
+        GOSUB WRITE.LIST
+    END
+
+    IF NOT(ID.LIST) AND NOT(LIST.PARAMETERS) THEN ;* if the id list passed to BATCH.BUILD.LIST is empty
+        SELECTION.MODE='PREDEFINED'
+        SELECT.STATEMENT=''
+    END
+
+    KEYS.PROCESSED<2> = LIST.KEY        ;* Number of Contracts <fm> Number Of ListIDs
+    RETURN
+*==============================================================================
+INITIALISATION:
+
+    LIST.PARAMETERS<1> = ''   ;* BG_100003837
+    EXTRACT.FILE.NAME = LIST.PARAMETERS<2>
+    EXTRACT.CRITERIA = LIST.PARAMETERS<3>
+    LIST.COUNT = 0  ;* Increment per contract
+
+    LIST.FILE.NAME = BATCH.LIST.FILE    ;* Defined in common
+    CALL OPF(LIST.FILE.NAME,F.LIST)
+
+    IF EXTRACT.FILE.NAME THEN
+        CALL OPF(EXTRACT.FILE.NAME,F.EXTRACT.FILE)
+    END
+
+    JOB.NAME=BATCH.INFO<3>    ;* get the job name from the BATCH.INFO common variable
+
+    R.PGM.FILE = '' ;* Record to hold the PGM.FILE details of the JOB
+    CALL CACHE.READ('F.PGM.FILE',JOB.NAME, R.PGM.FILE,'')
+
+    LIST.RECORD = ""          ;* What we write to the list file
+    IF LIST.PARAMETERS<4> THEN          ;* Called again
+        LIST.KEY = LIST.PARAMETERS<4>   ;* Start from where you left off
+        KEYS.PROCESSED = LIST.PARAMETERS<5>       ;* Otherwise this is reset to zero on each call
+    END ELSE
+        KEYS.PROCESSED = 0    ;* So that BATCH.JOB.CONTROL can determine throughput
+        LIST.KEY = 0          ;* A numeric key to the list file
+    END
+
+    BULK.COUNT = 0  ;* Number of contracts bulked so far
+
+    PGM.BULK.NO=R.PGM.FILE<EB.PGM.BULK.NO>        ;* get the bulk no set in the PGM.FILE
+
+* Bulk no set in the PGM.FILE would take precedence over the bulk value passed from the
+* select routine.If not set in the PGM.FILE, get the value passed from the select routine.
+
+    IF PGM.BULK.NO THEN       ;* bulking set in the PGM.FILE
+        BULK.MAXIMUM = PGM.BULK.NO      ;* set the maximum contracts to be bulked
+    END ELSE        ;* get the bulking set in the select routine
+        BULK.MAXIMUM = LIST.PARAMETERS<6>         ;* set the maximum contracts to be bulked
+    END
+
+    IF BULK.MAXIMUM GT 200 THEN         ;* BULK.MAXIMUM GT 200
+        BULK.MAXIMUM = 200    ;* BULK.MAXIMUM can be a maximum of 200
+    END
+
+    IF BULK.MAXIMUM THEN      ;* bulking used
+        BULK.NUMBER = BULK.MAXIMUM      ;* store the no.of.contracts bulked in the common variable BULK.NUMBER
+    END
+
+    ROW.NO = 0      ;* intialise
+
+    FILTER.ROUTINE = ""
+    IF LIST.PARAMETERS<7> THEN          ;* Routine to filter out selection list records
+        FILTER.ROUTINE = BATCH.INFO<3>:".FILTER"  ;* job.name.filter
+        SELECTION.MODE='FILTER'         ;* set the SELECTION.MODE common varable as FILTER
+    END
+
+    CALL OCOMO('List starting from ':LIST.KEY:' keys processed so far ':KEYS.PROCESSED)
+
+    RETURN
+*==============================================================================
+BUILD.FROM.ID.LIST:
+* Remove from ID list and write to list file
+
+    CALL OCOMO('Building from list passed')       ;* BG_100002910 S/E
+
+    IF NOT(SELECTION.MODE) THEN         ;* if the selection mode has not been set yet
+        SELECTION.MODE='PREDEFINED'     ;* Selection mode set to PREDEFINED since the ID.LIST has been passed.
+    END
+
+    SELECT.STATEMENT = ''     ;* for predefined ids the select statement is null
+
+    LOOP REMOVE ID FROM ID.LIST SETTING IDELIM WHILE ID <> ''         ;*  BG_100005787 s/e
+        GOSUB UPDATE.LIST     ;* Add list to record
+    REPEAT
+
+    RETURN
+*=============================================================================
+BUILD.BY.COPY:
+* Simply copy the IDs from the extract file to the list file
+
+    CALL OCOMO('Building from driving file')      ;* BG_100002910 S/E
+
+    IF NOT(SELECTION.MODE) THEN         ;* if the selection mode has not been set yet
+        SELECTION.MODE='ALL'  ;* Selection mode common varable set to ALL since all the ids are selected from the file
+    END
+
+    SELECT.STATEMENT='SELECT ':EXTRACT.FILE.NAME  ;* store the select statement to be executed in a common variable
+
+    SELECT F.EXTRACT.FILE     ;* Internal select
+    LOOP READNEXT ID ELSE ID = "" WHILE ID <> ''  ;* BG_100005787 s/e
+        GOSUB UPDATE.LIST     ;* Add list to record
+    REPEAT
+
+    RETURN
+*=============================================================================
+BUILD.BY.SELECTION:
+* Select the extract file and store the resulting keys in the list file
+*
+    CALL OCOMO('Building from select')  ;*  BG_100002910 S/E
+
+    IF NOT(SELECTION.MODE) THEN         ;* if the selection mode has not been set yet
+        SELECTION.MODE='CRITERIA'       ;* Selection mode set to CRITERIA since  the selection criteria has been passed
+    END
+
+* If BYPASS.SEL has been set to 'Y' in the PGM.FILE, then do an internal select
+* instead of executing with the selection criteria as the record routine has the verification mechanism
+
+    BYPASS.SEL=R.PGM.FILE<EB.PGM.BYPASS.SEL>      ;* get the BYPASS.SEL field value from the PGM.FILE
+
+    IF BYPASS.SEL EQ 'Y' THEN ;* ByPass Selection
+        CALL OCOMO('ByPassing Selection and doing an internal select')
+        SELECTION.MODE='ALL'  ;* Overwrite the selection mode to 'ALL' since we are going to do an internal select to select  all the ids
+
+        GOSUB BUILD.BY.COPY   ;* do an internal select
+    END ELSE
+
+        EXTRACT.COMMAND = EXTRACT.CRITERIA[" ",1,1]         ;* SELECT or SSELECT
+        IF EXTRACT.COMMAND[6] = 'SELECT' THEN     ;* Last 6 either SSELECT or SELECT
+            EXECUTE.COMMAND = EXTRACT.CRITERIA    ;* The command has been supplied
+        END ELSE
+            EXECUTE.COMMAND = "SELECT ":EXTRACT.FILE.NAME:" WITH ":EXTRACT.CRITERIA       ;* Perform select
+        END
+
+        SELECT.STATEMENT = EXECUTE.COMMAND        ;* store the select statement in the common variable SELECT.STATEMENT
+
+        EXECUTE EXECUTE.COMMAND CAPTURING OUTPUT
+        SELECTED = @SELECTED  ;* Number selected
+
+        LOOP READNEXT ID ELSE ID = "" WHILE ID <> ''        ;* BG_100005787 s/e
+            GOSUB UPDATE.LIST ;* Add list to record
+        REPEAT
+
+        MSG = EXECUTE.COMMAND:' Selected=':SELECTED
+        CALL OCOMO(MSG)       ;*  BG_100002910 S/E
+    END
+
+    RETURN
+*-----------------------------------------------------------------------------
+CHECK.TXN:
+* If we've written out 10000 keys then perform a transaction commit. This is purely
+* for performance reasons. Note: BATCH.JOB.CONTROL has a start & end transaction
+* wrapper around the call to the select routine - hence we need to commit and then
+* start another transaction.
+*
+    IF KEYS.PROCESSED[4] = '0000' THEN  ;* Every 10000
+        CALL EB.TRANS('END',RMSG)
+        CALL EB.TRANS('START',RMSG)
+    END
+
+    RETURN
+*-----------------------------------------------------------------------------
+UPDATE.LIST:
+* Build up the list record and write every N ids (see LIST.MAXIMUM)
+
+    IF ID = '' THEN
+        RETURN      ;* BG_100003533
+    END
+
+    IF FILTER.ROUTINE THEN    ;* routine to check ID - should not perform any i/o
+        CALL @FILTER.ROUTINE(ID)
+        IF ID = '' THEN       ;* Don't bother if rejected by filter
+            RETURN
+        END
+    END
+
+    KEYS.PROCESSED +=1        ;* Store total number of keys in I_BATCH.COMMON
+    LIST.PARAMETERS<5> = KEYS.PROCESSED ;* Store in arguments in case we get called more than once
+    BULK.COUNT +=1  ;* Number of contacts bulked so far
+
+    BEGIN CASE
+    CASE BULK.COUNT = 1 OR NOT(BULK.MAXIMUM)       ;*Either the first id in the bulk or nothing to bulk
+        LIST.RECORD<-1> = ID
+        ROW.NO += 1 ;*The field position which gets incremented only when new field is written
+    CASE OTHERWISE  ;*Something to bulk
+        LIST.RECORD<ROW.NO,-1>=ID       ;* Add to bulk
+    END CASE
+
+    IF BULK.MAXIMUM EQ BULK.COUNT THEN  ;*Current bulk has finished
+        BULK.COUNT = 0
+    END
+
+    LIST.COUNT += 1
+
+    BEGIN CASE
+    CASE KEYS.PROCESSED LE 100          ;* Alter the maximum based on the number of keys processed so far
+        LIST.MAXIMUM = 1
+    CASE KEYS.PROCESSED LE 1000
+        LIST.MAXIMUM = 10
+    CASE KEYS.PROCESSED LE 10000
+        LIST.MAXIMUM = 100
+    CASE OTHERWISE
+        LIST.MAXIMUM = 200    ;* Maximum of 200 contracts in a list
+    END CASE
+
+    IF BATCH.INFO<3> EQ 'EB.EOD.REPORT.PRINT' THEN          ;* CI_10044157 S
+        LIST.MAXIMUM = 1
+    END   ;* CI_10044157 E
+    IF BULK.MAXIMUM GT LIST.MAXIMUM THEN          ;* incase Bulk.Maximum GT List.Maximum
+        LIST.MAXIMUM = BULK.MAXIMUM     ;* then set List.Maximum to Bulk.Maximum
+    END
+
+    IF BYTELEN(LIST.RECORD) GE 8192 THEN         ;* Restrict job list records to around 8192 bytes
+        LIST.COUNT = LIST.MAXIMUM       ;*Force the write.....
+    END
+
+    IF LIST.COUNT GE LIST.MAXIMUM THEN  ;* Write out every N contracts
+        GOSUB WRITE.LIST      ;* write into the .LIST file
+        LIST.COUNT = 0        ;* set it back
+        BULK.COUNT = 0        ;* set it back
+        ROW.NO     = 0        ;* set it back
+    END
+
+    RETURN
+*-----------------------------------------------------------------------------
+WRITE.LIST:
+* Populate the list file
+
+    LIST.KEY +=1    ;* Next key
+    WRITE LIST.RECORD TO F.LIST, LIST.KEY         ;* Update file
+    GOSUB CHECK.TXN ;* See if we need to commit
+    LIST.RECORD = ""          ;* ready for next
+
+    LIST.PARAMETERS<4> = LIST.KEY       ;* return this to the select routine - in case it wants to call me more than once
+
+    RETURN
+*-----------------------------------------------------------------------------
+END

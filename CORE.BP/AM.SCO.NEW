@@ -1,0 +1,255 @@
+*-----------------------------------------------------------------------------
+* <Rating>857</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE AM.SCO.NEW(R.AM.SCENARIO.ORDER, SAM.CODE, SECURITY.CODE, DIRECTION, TRANSACTION.CODE, ACCOUNT.NO, PRICE, NOMINAL, TRADE.DATE, VALUATION, OPTION)
+*========================================================================
+* Method on AM.SCENARIO.ORDER
+* Create a new record
+* out   : R.AM.SCENARIO.ORDER   - AM.SCENARIO record
+* in    : SAM.CODE      - Portfolio Number. Key of SEC.ACC.MASTER file (MANDATORY)
+* in    : SECURITY.CODE - Security Number.  Key of SECURITY.MASTER file (MANDATORY)
+* in    : DIRECTION     - BUY or SELL. If no direction specified TRANSACTION.CODE is mandatory
+* in    : TRANSACTION.CODE      - Transaction code. Key of SC.TRA.CODE file
+* in    : ACCOUNT.NO    - Customer account number. Key of ACCOUNT file (MANDATORY)
+* in    : PRICE
+* in    : NOMINAL
+* in    : TRADE.DATE
+* in    : VALUATION
+* in    : OPTION<1> - INCLUDE_EXCLUDE accrued interest
+*========================================================================
+*
+* 24/07/2002 - GLOBUS_BG_100001594 - New application
+*
+* 14/08/2002 - GLOBUS_BG_100001798 - Parameter accrued interest.
+*              Format amount to according to CCY
+*
+* 30/01/2003 - GLOBUS_EN_10001613 - Performance optimisation.
+*
+* 21/03/2006 - GLOBUS_EN_10002868
+*              Bond Pricing Calculation - Fixed
+*
+* 12/04/2006 - GLOBUS_EN_10002900
+*              SC Parameter records to be read using EB.READ.PARAMETER
+*
+* 06/06/2006 - GLOBUS_CI_10041645
+*              Fatal Error occurs while trying to commit a SEC.TRADE.
+*
+* 14/09/2006 - GLOBUS_CI_10044099
+*              Fatal Error occurs while trying to commit a SEC.OPEN.ORDER
+*              for an own-book portfolio.The account no passed will be null.
+*              in this case.Hence,condition changed accordingly.
+*
+* 06/09/10 - ENHANCEMENT - 34396 - SAR-2009-12-17-0001
+*            Introducing New Price type - 'COL.YIELD’
+*
+* 22/11/11 - DEFECT-311320 TASK-312907
+*            When ACCRUAL.START.DATE does not exactly match with RATE.CHANGE.DATE in SECURITY.MASTER,
+*            the rate is picked from the first multi value set .
+*
+*===========================================================================
+
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.SECURITY.MASTER
+    $INSERT I_F.AM.SCENARIO.ORDER
+    $INSERT I_F.PRICE.TYPE
+    $INSERT I_F.ACCOUNT
+    $INSERT I_F.SC.TRANS.TYPE
+    $INSERT I_F.SC.PARAMETER
+    $INSERT I_F.AM.PARAMETER
+
+*========================================================================
+* Check parameters and default values section
+*========================================================================
+
+    R.AM.SCENARIO.ORDER = ''
+
+    IF SAM.CODE = '' THEN RETURN
+    IF SECURITY.CODE = '' THEN RETURN
+    IF (TRANSACTION.CODE = '') AND (DIRECTION = '') THEN RETURN
+    IF VALUATION = '' THEN
+        IF NOMINAL = '' THEN RETURN
+        IF TRADE.DATE = '' THEN RETURN
+    END
+
+    YACCRUED.INTEREST = OPTION<1>
+    IF YACCRUED.INTEREST = '' THEN
+        CALL DBR('AM.PARAMETER':FM:AM.PAR.ACCRUED.INTEREST,ID.COMPANY,YACCRUED.INTEREST)
+    END
+
+*========================================================================
+* Init. section
+*========================================================================
+
+    FN.SECURITY.MASTER = 'F.SECURITY.MASTER'
+    F.SECURITY.MASTER = ''
+    CALL OPF(FN.SECURITY.MASTER, F.SECURITY.MASTER)
+
+    FN.SC.PARAMETER = 'F.SC.PARAMETER'
+    F.SC.PARAMETER = ''
+    CALL OPF(FN.SC.PARAMETER,F.SC.PARAMETER)
+
+    SC.PARAM.ERR = ''
+    CALL EB.READ.PARAMETER(FN.SC.PARAMETER,'N','',R.SC.PARAMETER,'',F.SC.PARAMETER,SC.PARAM.ERR)
+    CCY.MARKET = R.SC.PARAMETER<SC.PARAM.DEFAULT.CCY.MARKET>
+
+
+*===============================================================================
+* Main controlling section
+*===============================================================================
+
+* get transaction information
+    IF DIRECTION = '' THEN
+        CALL DBR("SC.TRA.CODE":FM:SC.TRN.SECURITY.DR.CODE:FM:".A",TRANSACTION.CODE,TRANS.KEY)
+        CALL DBR("SC.TRANS.TYPE":FM:SC.TRN.SECURITY.DR.CODE:FM:".A",TRANS.KEY,DR.CODE)
+        IF TRANSACTION.CODE = DR.CODE THEN
+            DIRECTION = 'SELL'
+        END ELSE
+            DIRECTION = 'BUY'
+        END
+    END
+
+* Get security information
+    CALL F.READ(FN.SECURITY.MASTER, SECURITY.CODE, R.SECURITY.MASTER, F.SECURITY.MASTER, ER)
+    IF ER THEN
+        E = ER:' FILE ':FN.SECURITY.MASTER:' ID ':SECURITY.CODE
+        GOTO FATAL.ERROR
+    END
+    IF PRICE = '' THEN
+        CALL DBR('PRICE.TYPE':FM:SC.PRT.CALCULATION.METHOD, R.SECURITY.MASTER<SC.SCM.PRICE.TYPE>, CALCULATION.METHOD)
+        IF CALCULATION.METHOD MATCHES 'YIELD':VM:'DISCOUNT':VM:'TYIELD':VM:"COL.YIELD" THEN
+            PRICE = R.SECURITY.MASTER<SC.SCM.DISC.YLD.PERC>
+        END ELSE
+            PRICE = R.SECURITY.MASTER<SC.SCM.LAST.PRICE>
+        END
+    END
+    SECURITY.CURRENCY = R.SECURITY.MASTER<SC.SCM.SECURITY.CURRENCY>
+
+* get account information
+    IF ACCOUNT.NO = '' THEN
+        ACCOUNT.CCY = R.SECURITY.MASTER<SC.SCM.SECURITY.CURRENCY>
+        CALL GET.SETTLEMENT.DEFAULTS(FIELD(SAM.CODE,'-',1), ACCOUNT.CCY, '1', 'SC', FIELD(SAM.CODE,'-',2), 'P', ACCOUNT.NO, '', '', '')
+    END
+*
+* If the account happens to be of a dealer book, then just don't process it.
+*
+    IF ACCOUNT.NO AND NOT(ACCOUNT.NO[1,3] MATCHES "3A") THEN
+        CALL DBR('ACCOUNT':FM:AC.CURRENCY, ACCOUNT.NO, ACCOUNT.CURRENCY)
+    END ELSE
+        ACCOUNT.CURRENCY = R.SECURITY.MASTER<SC.SCM.SECURITY.CURRENCY>
+    END
+
+
+* Calculate transaction information
+    IF VALUATION = '' THEN
+        GOSUB CALC.VALUATION
+    END
+    SCA.VALUATION = VALUATION
+
+* Format amount to according to currency
+    IF SCA.VALUATION THEN
+        CALL SC.FORMAT.CCY.AMT(SECURITY.CURRENCY,SCA.VALUATION)
+        IF ETEXT THEN E = ETEXT ; GOTO FATAL.ERROR
+    END ELSE
+        SCA.VALUATION = 0
+    END
+
+    IF ACCOUNT.CURRENCY <> SECURITY.CURRENCY THEN
+        SELL.AMT = SCA.VALUATION
+        SELL.CCY = SECURITY.CURRENCY
+        BUY.CCY = ACCOUNT.CURRENCY
+        GOSUB EXCHANGE
+        SCP.VALUATION = BUY.AMT
+    END ELSE
+        SCP.VALUATION = SCA.VALUATION
+        EXCHANGE.RATE = 1
+    END
+
+    R.AM.SCENARIO.ORDER<AM.SCO.SAM.CODE> = SAM.CODE
+    R.AM.SCENARIO.ORDER<AM.SCO.SC.SELECTED> = 'YES'
+    R.AM.SCENARIO.ORDER<AM.SCO.SC.OPERATOR> = OPERATOR
+    R.AM.SCENARIO.ORDER<AM.SCO.SC.LOCKED> = 'NO'
+    R.AM.SCENARIO.ORDER<AM.SCO.SC.DIRECTION> = DIRECTION
+    R.AM.SCENARIO.ORDER<AM.SCO.SCA.SECURITY> = SECURITY.CODE
+    R.AM.SCENARIO.ORDER<AM.SCO.SCA.CURRENCY> = SECURITY.CURRENCY
+    R.AM.SCENARIO.ORDER<AM.SCO.SCA.PRICE.TYPE> = R.SECURITY.MASTER<SC.SCM.PRICE.TYPE>
+    R.AM.SCENARIO.ORDER<AM.SCO.SCA.NOM.HELD> = ''
+    R.AM.SCENARIO.ORDER<AM.SCO.SCA.AMT.HELD> = ''
+    R.AM.SCENARIO.ORDER<AM.SCO.SCA.NOMINAL> = NOMINAL
+    R.AM.SCENARIO.ORDER<AM.SCO.SCA.PRICE> = PRICE
+    R.AM.SCENARIO.ORDER<AM.SCO.SC.PROPOSED.VAL> = ''
+    R.AM.SCENARIO.ORDER<AM.SCO.SCA.VALUATION> = SCA.VALUATION
+    R.AM.SCENARIO.ORDER<AM.SCO.SCP.ACCOUNT> = ACCOUNT.NO
+    R.AM.SCENARIO.ORDER<AM.SCO.SCP.CURRENCY> = ACCOUNT.CURRENCY
+    R.AM.SCENARIO.ORDER<AM.SCO.SCP.VALUATION> = SCP.VALUATION
+    R.AM.SCENARIO.ORDER<AM.SCO.SC.EXCH.RATE> = EXCHANGE.RATE
+    R.AM.SCENARIO.ORDER<AM.SCO.SC.VIOLATION> = ''
+    R.AM.SCENARIO.ORDER<AM.SCO.SC.ORDER> = ''
+
+    RETURN
+
+
+
+*========================================================================
+*                         S u b r o u t i n e s                         *
+*========================================================================
+
+*--------------
+CALC.VALUATION:
+*--------------
+* SECURITY.CODE, R.SECURITY.MASTER, NOMINAL, PRICE must be initialiase
+* Return VALUATION
+
+* calculate consideration
+    CONSID = '' ; CAP.RATE = '' ; CAP.AMT = '' ; FACTOR = ''
+    CALL SC.CALC.CONSID(SECURITY.CODE, NOMINAL, PRICE, TODAY, CONSID, CAP.RATE, CAP.AMT, FACTOR)
+
+* calculate accrued interest
+    INTEREST.AMT = 0
+    IF YACCRUED.INTEREST = 'INCLUDE' THEN
+        DATE.FROM = R.SECURITY.MASTER<SC.SCM.ACCRUAL.START.DATE>
+        DATE.TO = TODAY
+        CALL SC.GET.RATE.CH.DATE(DATE.FROM,SECURITY.CODE,INTEREST.RATE)
+
+        INTEREST.DAY.BASIS = R.SECURITY.MASTER<SC.SCM.INTEREST.DAY.BASIS>
+
+        INTEREST.DAYS = '' ; INTEREST.AMT = '' ; YEAR.DAYS = '' ; CUM.EX.DIV = '' ; SAM.ID = '' ; CAP.RATE = '' ; CAP.AMT = '' ; GROSS.INT.AMT = ''
+        CALL SC.CALC.INT.AMT(NOMINAL, DATE.FROM, DATE.TO, TRADE.DATE, INTEREST.RATE, INTEREST.DAY.BASIS, SECURITY.CODE, INTEREST.DAYS, INTEREST.AMT, YEAR.DAYS, CUM.EX.DIV, SAM.ID, CAP.RATE, CAP.AMT, PRICE, GROSS.INT.AMT)
+    END
+
+    VALUATION = CONSID + INTEREST.AMT
+
+
+    RETURN
+
+
+*--------------
+EXCHANGE:
+*--------------
+
+    BUY.AMT = ''
+    BASE.CCY = ''
+    EXCHANGE.RATE = ''
+    DIFFERENCE = ''
+    LCY.AMT = ''
+    RET.CODE = ''
+
+    CALL EXCHRATE(CCY.MARKET, BUY.CCY, BUY.AMT, SELL.CCY, SELL.AMT, BASE.CCY, EXCHANGE.RATE, DIFFERENCE, LCY.AMT, RET.CODE)
+    IF ETEXT THEN
+        E = ETEXT
+        GOTO FATAL.ERROR
+    END
+
+    RETURN
+
+
+*-----------
+FATAL.ERROR:
+*-----------
+
+    TEXT = E
+    CALL FATAL.ERROR('AM.SCO.NEW')
+
+
+    END
+

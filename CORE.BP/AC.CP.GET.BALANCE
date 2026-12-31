@@ -1,0 +1,226 @@
+*-----------------------------------------------------------------------------
+* <Rating>-71</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE AC.CP.GET.BALANCE
+*
+* Purpose: Get Accounts balance as per Balance type
+*************************************************************************
+* MODIFICATION HISTORY
+*
+* 21/07/03 - BG_100004838
+*            All the GOSUB st  in routine (AC.CP.GROUP.SELECT) is
+*            changed to CALL st.  This new routine is similar to para
+*            GET.BALANCE.
+*
+* 13/08/03 - BG_100004969
+*            During Multi-Rule Maintenance Sweep, Entries should be posted
+*            when the earliest shortfall has occured (and not on BV date or
+*            Previous Freq date or Last Maint date).
+*
+* 11/07/07 - EN_10003443
+*            Ability to sweep funds for a specific balance type
+*            if BALANCE.TO.USE is AC.BALANCE.TYPE, then call AC.GET.PERIOD.BALANCE
+*            for the CRF balance type to get the balance amount of the account
+*
+* 17/10/07 - BG_100015471
+*            Add missing argunebt to AA GET BALANCE routine
+*
+* 29/11/07 - BG_100016115
+*            When virtual balance is given in AC.CASH.POOL>ID.BAL.TYPE
+*            system does not pick the balance amount correctly.
+*            Ref: TTS0754628
+*
+* 26/05/11 - Enhancement - 182581 / Task- 191536
+*            Moving Balances to ECB from Account Balance Fields.
+*
+*************************************************************************
+*
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_AC.CP.SELECT.SWEEP.COMMON
+    $INSERT I_AC.CP.BACK.VALUE.COMMON
+*
+    $INSERT I_F.ACCOUNT
+    $INSERT I_F.AC.CP.GROUP.PARAM
+    $INSERT I_F.AC.CASH.POOL.LINK       ;* BG_100004969 - s/e
+    $INSERT I_F.ACCT.ACTIVITY
+    $INSERT I_F.AC.BALANCE.TYPE
+    $INSERT I_AccountService_OnlineClearedBalance
+    $INSERT I_AccountService_OnlineActualBalance
+    $INSERT I_AccountService_WorkingBalance
+*******************************************************************************
+GET.BALANCE:
+************
+    BALANCE.AMT = 0
+
+    BEGIN CASE
+
+            * EN_10000804 -s
+        CASE CPBV$BACK.VALUE.PROCESS
+            * Read the balance from ACCT.ACTIVITY for back value sweeping process and arrive at the new
+            * start balance.
+
+            CALL AC.CP.GET.ACCT.ACTIVITY.BAL(K.ACCOUNT, CPBV$CURR.BV.DATE, K.CAP.DATE, BV.ACT.BAL)
+
+            IF K.ACCOUNT EQ CPBV$MAIN.ACC.ID THEN
+                * This is the main account for which back value trans is done..  Get balance from acct.activity
+                * and calculate the current start balance
+
+                CPBV$MAIN.ACC.ACT.BAL = BV.ACT.BAL    ;* Acct.activity balance of the main account for the date in CPBV$CURR.BV.DATE
+                OLD.END.BALANCE = OLD.START.BAL + OLD.SWEEP.AMT
+                TOTAL.TRANS.AMT = BV.ACT.BAL - OLD.END.BALANCE
+                CURR.START.BALANCE = OLD.START.BAL + TOTAL.TRANS.AMT
+
+                CPBV$MAIN.ACC.START.BAL = CURR.START.BALANCE
+                BALANCE.AMT = CURR.START.BALANCE
+
+            END ELSE
+                * This is the link accout that gets affected due to the back value trans.  Get balance from
+                * acct.activity record and proceed...
+                BALANCE.AMT = BV.ACT.BAL
+            END
+
+
+        CASE S.MULTI.RULE
+            * Process multi-rule differently. Pick all the acct.activity records from the oldest back value date
+            * till today. Hold the balances in a dynamic array. Pass an additional parameter for getting balances from
+            * oldest date till today.
+
+            * BG_100004969 -s
+            * Note:  During multi-rule maintenance, CPBV$SWEEP.BV.DATE will have the starting BV date
+            * and ENTRIES.POST.DATE will have the date on which the actual entries are to be posted
+
+            S.MIN.AMT = R.CASH.POOL.LINK<CP.LINK.MINIMUM.AMT,C.LINK>
+            V.DATE = CPBV$SWEEP.BV.DATE:FM:'MULTI':FM:S.MIN.AMT
+            * BG_100004969 -e
+
+            CALL AC.CP.GET.ACCT.ACTIVITY.BAL(K.ACCOUNT, V.DATE, K.CAP.DATE, BALANCE.AMT)
+            ENTRIES.POST.DATE = V.DATE<3>   ;* BG_100004969 -s/e
+            * EN_10000804 -e
+
+        CASE BALANCE.TYPE = "WORKING"
+            GOSUB GET.WORKING.BAL
+            BALANCE.AMT = workingBal<Balance.workingBal>
+
+
+        CASE BALANCE.TYPE = "ONLINE ACTUAL"
+            GOSUB GET.ONLINE.ACTUAL.BAL
+            BALANCE.AMT = onlineActualBal<Balance.onlineActualBal>
+
+
+        CASE BALANCE.TYPE = "ONLINE CLEARED"
+            GOSUB GET.ONLINE.CLEARED.BAL
+            BALANCE.AMT = onlineClearedBal<Balance.onlineClearedBal>
+
+            * EN_10000804 -s
+        CASE BALANCE.TYPE = "VALUE.DATED"
+            * Read the balance from ACCT.ACTIVITY file for Value Dated Balance type...
+
+            V.ACCT.NO = K.ACCOUNT
+            V.DATE = TODAY
+            CALL AC.CP.GET.ACCT.ACTIVITY.BAL(V.ACCT.NO, V.DATE, K.CAP.DATE, BALANCE.AMT)
+
+            * EN_10000804 -e
+
+            * EN_10001583 -S
+            * Get the balance from the User defined routine
+        CASE BALANCE.TYPE = "USER DEFINED"
+            BAL.ROUTINE = R.GROUP.PARAM<AC.GP.BALANCE.ROUTINE>
+            RESULT = 0
+            CALL @BAL.ROUTINE(K.ACCOUNT, RESULT)
+            BALANCE.AMT = RESULT
+            * EN_10001583 -E
+
+        CASE BALANCE.TYPE EQ 'AC.BALANCE.TYPE'
+            GOSUB CHECK.AC.BALANCE.TYPE
+        CASE OTHERWISE
+            GOSUB GET.ONLINE.ACTUAL.BAL
+            BALANCE.AMT = onlineActualBal<Balance.onlineActualBal>
+
+    END CASE
+
+    ACCT.OFFICER = R.ACCOUNT<AC.ACCOUNT.OFFICER>
+
+
+    RETURN
+*-------------------------------------------------------------------------------------------------------
+GET.WORKING.BAL:
+*==============
+* Get WORKING BALANCE using the service routine
+    accountKey = K.ACCOUNT
+    response.Details = ''
+    workingBal = ''
+    CALL  AccountService.getWorkingBalance(accountKey, workingBal, response.Details)
+
+    RETURN
+*******************************************************************************************************
+GET.ONLINE.CLEARED.BAL:
+*======================
+* Get ONLINE.CLEARED.BAL using the service routine
+    accountKey = K.ACCOUNT
+    response.Details = ''
+    onlineClearedBal = ''
+    CALL  AccountService.getOnlineClearedBalance(accountKey, onlineClearedBal,response.Details)
+
+    RETURN
+*******************************************************************************************************
+GET.ONLINE.ACTUAL.BAL:
+*=====================
+* Get ONLINE.ACTUAL.BAL using the service routine
+    accountKey = K.ACCOUNT
+    response.Details = ''
+    onlineActualBal = ''
+    CALL AccountService.getOnlineActualBalance(accountKey,onlineActualBal,response.Details)
+
+    RETURN
+*******************************************************************************************************
+*
+*** <region name=CHECK.AC.BALANCE.TYPE>
+*** <desc>Read the AC.BALANCE.TYPE definition. If the balance type is a VIRTUAL balance then loop through each linked balances to get the balance amount</desc>
+CHECK.AC.BALANCE.TYPE:
+**********************
+    R.BALANCE.TYPE = ''
+    BALANCE.TYPE.AMT = ''
+    BASE.BALANCE = CRF.BAL.TYPE
+    CALL CACHE.READ("F.AC.BALANCE.TYPE", BASE.BALANCE, R.BALANCE.TYPE, VAL.ERR)
+
+    BEGIN CASE
+        CASE R.BALANCE.TYPE<AC.BT.REPORTING.TYPE> EQ "VIRTUAL"  ;* is this virtual balance, loop thru the actual balance type
+            GOSUB LOOP.GET.BALANCE.AMOUNT
+        CASE 1
+            GOSUB GET.BALANCE.AMOUNT        ;* Actual balance type given, get the balance amount
+    END CASE
+
+    BALANCE.AMT = BALANCE.TYPE.AMT
+
+    RETURN
+*** </region>
+*----------------------------------------------------------------------------------------------------------
+*** <region name=LOOP.GET.BALANCE.AMOUNT>
+*** <desc>Loop through the virtual balances and get amount for each balance type</desc>
+LOOP.GET.BALANCE.AMOUNT:
+************************
+    BASE.BALANCES = R.BALANCE.TYPE<AC.BT.VIRTUAL.BAL>
+    BASE.BAL.COUNT = DCOUNT(BASE.BALANCES, VM)
+    FOR BAL.COUNTER = 1 TO BASE.BAL.COUNT
+        BASE.BALANCE = BASE.BALANCES<1, BAL.COUNTER>
+        GOSUB GET.BALANCE.AMOUNT
+    NEXT BAL.COUNTER
+
+    RETURN
+*** </region>
+*------------------------------------------------------------------------------------------------------------
+*** <region name=GET.BALANCE.AMOUNT>
+*** <desc>Get base balance amount </desc>
+GET.BALANCE.AMOUNT:
+*******************
+    BAL.DATE = TODAY
+    BAL.DETS = ''
+    CALL AC.GET.PERIOD.BALANCES(K.ACCOUNT, BASE.BALANCE, '', BAL.DATE,'', '', BAL.DETS, ERR.PROCESS)
+    BALANCE.TYPE.AMT += BAL.DETS<IC.ACT.BALANCE>
+
+    RETURN
+*** </region>
+*-------------------------------------------------------------------------------------------------------------
+    END
+

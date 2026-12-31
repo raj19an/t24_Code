@@ -1,0 +1,466 @@
+* Version 3 02/06/00  GLOBUS Release No. 200508 30/06/05
+*-----------------------------------------------------------------------------
+* <Rating>-193</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE IFRS.AMENDMENT.PROCESSING(EB.CASHFLOW.ID,YR.EB.CASHFLOW,PREV.YR.EB.CASHFLOW)
+*-----------------------------------------------------------------------------
+*
+* Annotations:
+*-------------
+    !**
+* Whenever an amendment to existing cash flows updated in EB.CASHFLOW record
+* happens for a contract that uses AMORTIZED cost - the amendment needs to
+* either update the EIR or adjust the amortized cost to reflect the change
+* in cash-flows. This is done based on the event that triggers the cash flow
+* change. This event is passed to the cash flow engine during amendment.
+* The amendment processing can be either Modification to EIR or modification
+* to amortised cost calculated previously.
+
+* This routine will populate the CARRY.COST on the amendment date and
+* recalculate EIR based on event type passed. The EB.CASHFLOW record will be
+* updated with recalculated AMC and recalculated EIR.
+*
+* @param        RECORD.ID(incoming)               Key to EB.CASHFLOW record.
+
+* @stereotype   SUBROUTINE
+* @package      IF
+* @link         IFRS.CALC.BALANCE,EB.CALC.EIR
+* @link         EB.ACCOUNTING
+*!
+*-----------------------------------------------------------------------------
+* Modification History :
+*
+* 02/09/09      EN_10004291
+*               Sar Ref: SAR-2008-10-24-0019
+*               Amortized cost adjustments.
+*
+* 30/09/09      BG_100025370
+*               Backdated amendment calculations are done incorrectly.
+*
+* 13/10/09      BG_100025423
+*               Minor Enhancement
+*               Introducing new table IFRS.ACCOUNTING.DETAILS which will hold
+*               day wise IFRS balances.
+*
+* 02/11/09      BG_100025652
+*               DO amendment only if PL is set as TARGET.
+*
+* 09/12/09      BG_100026124
+*               EB.ACCOUNTING called from record routine to avoid multiple calls
+*               in IFRS.PERFORM.REVAL.ACCTNG.
+*
+* 15/12/09      BG_100026210
+*               Initialising variable SIGN.CHANGE.
+*
+* 21/01/10  	14723
+*     			The entries output must only be for one contract and not carried forward.
+*
+* 27/01/10  	15421
+*    			IFRS Amendment process needs to follow First and last day accrual methods.
+*
+* 04/02/10  	19456
+*               EIR not calculated for INTEREST CHANGE event types.
+*               System throws divide by zero error.
+*
+* 05/05/10      DEFECT 27079
+*               IFRS.AMENDMENT.SERVICE is removed. This routine is modified
+*               to recalculate the AMC based on the event type and update it
+*               in EB.CASHFLOW. In COB, IFRS.AMENDMENT.PROCESS job will take
+*               care of raising the entries
+*
+* 14/06/10		58159
+*               Incorrect EIR calculated after amendment to contract.
+*
+* 4/08/10       Task 73652
+*               Layout of all the expected field names are changed
+*
+* 14/09/10 - EN 28085 / Task 28422
+*            Field names in IFRS.ACCT.METHODS and IFRS.POSTING.DETAILS are changed.
+*
+* 12/01/11 - Enhancement 28566
+*            Automatic link of collateral to Expected cashflow
+*            Arguments of routine IFRS.CALC.BALANCE changed.
+*
+* 28/07/11 - Defect 245683 / Task 252993
+*            EIR calculated wrongly when rate change schedules are defined.
+*            Commented code in GET.PREV.POSTED.NPV will be reused during back dated
+*            amendments.
+*
+* 07/12/11 - Defect - 311398/ Task 320172
+*            EIR is calculated with wrong amendment date for future dated amendments.
+*
+* 07/12/11 - Defect 311400 / Task 320327
+*            EIR is calculated wrongly for back dated amendments, when the amendment date
+*            is equal to the contract value date.  
+*
+*-----------------------------------------------------------------------------
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.DATES
+    $INSERT I_F.COMPANY
+    $INSERT I_F.EB.CASHFLOW
+    $INSERT I_F.IFRS.SUB.TYPE
+    $INSERT I_F.IFRS.ACCT.METHODS
+    $INSERT I_F.IFRS.ACCT.BALANCES
+    $INSERT I_IFRS.SCHEDULE.PROCESS.COMMON
+    $INSERT I_F.IFRS.ACCOUNTING.DETAILS
+    $INSERT I_F.IFRS.POSTING.DETAILS
+*-----------------------------------------------------------------------------
+
+    GOSUB INITIALISE
+
+    NO.OF.ASSET = DCOUNT(R.IFRS.ACCT.METHODS<IFRS.AC.METH.ACCT.HEAD.TYPE>,VM)
+    FOR ASSET.CNT = 1 TO NO.OF.ASSET
+        GOSUB FORM.ASSET.INFO
+        GOSUB GET.PREV.POSTED.NPV
+        GOSUB CALC.NEW.EIR
+        GOSUB GET.NPV.ON.START.DATE
+        GOSUB GET.AMT.TO.POST
+    NEXT ASSET.CNT
+
+    YR.EB.CASHFLOW<IA.CSHF.RECALC.COMPLETED> = "YES"
+
+    RETURN
+*-----------------------------------------------------------------------------
+
+*** <region name= INITIALISE>
+INITIALISE:
+
+* Read the required files for procesing.
+    GOSUB OPEN.FILES
+
+    RECALC.LOGIC = YR.EB.CASHFLOW<IA.CSHF.RECALC.LOGIC>
+
+    CALL CACHE.READ('F.IFRS.SUB.TYPE',PREV.YR.EB.CASHFLOW<IA.CSHF.IAS.SUB.TYPE>,R.IFRS.SUB.TYPE,'')
+
+    CALL CACHE.READ('F.IFRS.ACCT.METHODS',PREV.YR.EB.CASHFLOW<IA.CSHF.ACCOUNTING.METHOD>,R.IFRS.ACCT.METHODS,'')
+
+    CALL F.READ(FN.IFRS.ACCT.BALANCES,EB.CASHFLOW.ID,R.IFRS.ACCT.BALANCES,F.IFRS.ACCT.BALANCES,'')
+
+    IFRS.POSTING.ID = YR.EB.CASHFLOW<IA.CSHF.POSTING.DETAILS.ID>
+    CALL CACHE.READ('F.IFRS.POSTING.DETAILS',IFRS.POSTING.ID,R.IFRS.POSTING.DETAILS,'')
+
+    ID.DATE = ID.COMPANY:"-COB"
+    CALL CACHE.READ('F.DATES',ID.DATE,R.COB.DATE,'')
+
+    SIGN.CHANGE = "" ; MULTI.ENTRIES = ""
+
+    LOCAL.COUNTRY = R.COMPANY(EB.COM.LOCAL.COUNTRY)
+    LOCAL.REGION = R.COMPANY(EB.COM.LOCAL.REGION)
+
+    IF LOCAL.REGION = '' THEN
+        LOCAL.REGION = '00'
+    END
+
+    REGION.CODE = LOCAL.COUNTRY:LOCAL.REGION
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+***<region name = OPEN.FILES>
+OPEN.FILES:
+
+    FN.IFRS.ACCT.BALANCES = "F.IFRS.ACCT.BALANCES"
+    F.IFRS.ACCT.BALANCES = ""
+    CALL OPF(FN.IFRS.ACCT.BALANCES,F.IFRS.ACCT.BALANCES)
+
+    FN.IFRS.ACCOUNTING.DETAILS = "F.IFRS.ACCOUNTING.DETAILS"
+    F.IFRS.ACCOUNTING.DETAILS = ""
+    CALL OPF(FN.IFRS.ACCOUNTING.DETAILS,F.IFRS.ACCOUNTING.DETAILS)
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= FORM.ASSET.INFO>
+FORM.ASSET.INFO:
+
+* Form the common variable ASSET.INFO required to do the NPV calculation.
+* Use the cashflows in the history record to calculate the NPV as on the
+* amendment date. This NPV will be stored in the field CARRY.COST
+* of EB.CASHFLOW live record.
+
+    ASST.TYP = R.IFRS.ACCT.METHODS<IFRS.AC.METH.ACCT.HEAD.TYPE,ASSET.CNT>
+
+    ASSET.INFO = ""
+    ASSET.INFO<ASSET.NAME> = ASST.TYP
+    ASSET.INFO<RATE.FOR.NPV> = R.IFRS.ACCT.METHODS<IFRS.AC.METH.NPV.RATE,ASSET.CNT>
+    ASSET.INFO<POSTING.REQD> = R.IFRS.ACCT.METHODS<IFRS.AC.METH.POSTING.REQD,ASSET.CNT>
+
+    START.DATE = YR.EB.CASHFLOW<IA.CSHF.AMENDMENT.DATE>
+
+* In case of future dated amendments the START.DATE will be TODAY
+
+    IF YR.EB.CASHFLOW<IA.CSHF.AMENDMENT.DATE> GE R.COB.DATE<EB.DAT.TODAY> THEN
+        START.DATE = R.COB.DATE<EB.DAT.TODAY>
+    END
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= CALL.IFRS.CALC.BALANCE>
+CALL.IFRS.CALC.BALANCE:
+
+* Calculate the NPV amount.
+
+    ASSET.INFO<NPV.AMT> = ""
+    CALL IFRS.CALC.BALANCE(EB.CASHFLOW.ID,TEMP.EB.CASHFLOW,START.DATE,ASSET.INFO,Y.ERR)
+    ASSET.INFO<NPV.AMT> = (-1)*ASSET.INFO<NPV.AMT>
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= CALC.NEW.EIR>
+CALC.NEW.EIR:
+
+* If the RECALC.LOGIC is EIR, calculate the new EIR using the new cashflows
+* from the live record.
+* Form the net cashflow's along with the CARRY.COST and pass it to
+* EB.CALC.EIR to get the new EIR for the contract.
+
+    IF RECALC.LOGIC NE "EIR" OR ASST.TYP NE 'AMORTISED' THEN
+        RETURN
+    END
+
+* Update the NPV amount calculated using the cashflow's in history record
+* in the EB.CASHFLOW live record.
+
+    LOCATE ASST.TYP IN YR.EB.CASHFLOW<IA.CSHF.ASSET.TYPE,1> SETTING ASST.POS THEN
+        NULL
+    END
+    YR.EB.CASHFLOW<IA.CSHF.ASSET.TYPE,ASST.POS> = ASST.TYP
+    YR.EB.CASHFLOW<IA.CSHF.CARRY.COST,ASST.POS> = PREV.POSTED.NPV
+
+    Y.CASHFLOWS = '' ; Y.DATES = '' ; FOUND.POS = '' ; RESET.POS = ''
+    Y.EB.CASHFLOW = YR.EB.CASHFLOW
+    NO.OF.VM = DCOUNT(Y.EB.CASHFLOW<IA.CSHF.CASH.FLOW.DATE>, VM)
+    LOCATE START.DATE IN Y.EB.CASHFLOW<IA.CSHF.CASH.FLOW.DATE,1> BY "AR" SETTING INS.POS THEN
+        NULL
+    END
+    IF R.IFRS.SUB.TYPE<IFRS.STYPE.TERM> EQ "SHORT" THEN
+        LOCATE Y.EB.CASHFLOW<IA.CSHF.RATE.FIX.DATE> IN Y.EB.CASHFLOW<IA.CSHF.CASH.FLOW.DATE,1> BY "AR" SETTING RESET.POS THEN
+            NO.OF.VM = RESET.POS
+        END
+    END
+    FOR EACH.VM = INS.POS TO NO.OF.VM
+        IF NOT(Y.EB.CASHFLOW<IA.CSHF.EXLD.FROM.EIR, EACH.VM>) THEN
+            LOCATE Y.EB.CASHFLOW<IA.CSHF.CASH.FLOW.DATE, EACH.VM> IN Y.DATES<1> SETTING FOUND.POS THEN
+                Y.CASHFLOWS<FOUND.POS> +=  Y.EB.CASHFLOW<IA.CSHF.CASH.FLOW.AMT, EACH.VM>
+            END ELSE
+                Y.CASHFLOWS<-1> =  Y.EB.CASHFLOW<IA.CSHF.CASH.FLOW.AMT, EACH.VM>
+                Y.DATES<-1> = Y.EB.CASHFLOW<IA.CSHF.CASH.FLOW.DATE, EACH.VM>
+            END
+        END
+    NEXT EACH.VM
+    BEGIN CASE
+    CASE START.DATE EQ R.EB.CASHFLOW<IA.CSHF.VALUE.DATE> AND Y.CASHFLOWS<1> LT 0
+* Don't add PREV.POSTED.NPV to the cashflow when the amendment date equal to the contract value date
+
+    CASE OTHERWISE
+        LOCATE START.DATE IN Y.DATES<1> SETTING FOUND.POS THEN
+            Y.CASHFLOWS<FOUND.POS> += PREV.POSTED.NPV
+        END ELSE
+* Always PREV.POSTED.NPV must be passed as the first cashflow
+            INS START.DATE BEFORE Y.DATES<1>
+            INS PREV.POSTED.NPV BEFORE Y.CASHFLOWS<1>
+        END
+    END CASE
+
+    IF NO.OF.VM EQ RESET.POS THEN
+        LOCATE Y.EB.CASHFLOW<IA.CSHF.RATE.FIX.DATE> IN Y.DATES<1> SETTING FOUND.POS THEN
+            Y.CASHFLOWS<FOUND.POS> +=  Y.EB.CASHFLOW<IA.CSHF.OUTSTANDING.AMT>
+        END ELSE
+            Y.CASHFLOWS<-1> =  Y.EB.CASHFLOW<IA.CSHF.OUTSTANDING.AMT>
+            Y.DATES<-1> = Y.EB.CASHFLOW<IA.CSHF.RATE.FIX.DATE>
+        END
+    END
+
+    Y.EIR = Y.EB.CASHFLOW<IA.CSHF.CONTRACT.RATE>
+    Y.ERROR = "" ; INT.BASIS = ""
+    INT.BASIS = Y.EB.CASHFLOW<IA.CSHF.INTEREST.BASIS>:FM:Y.EB.CASHFLOW<IA.CSHF.CURRENCY>
+    CALL EB.CALC.EIR(Y.CASHFLOWS, Y.DATES, INT.BASIS, Y.EIR, Y.ERROR)
+    YR.EB.CASHFLOW<IA.CSHF.EIR> = Y.EIR
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= GET.AMT.TO.POST>
+GET.AMT.TO.POST:
+
+* Calculate the amount needed for adjustment.
+* Call to IFRS.CALC.BALANCE is done to calculate the NPV for the
+* particular period.
+
+    LOCATE ASSET.INFO<ASSET.NAME> IN R.IFRS.POSTING.DETAILS<IFRS.POST.DET.ACCT.HEAD.TYPE,1> SETTING ASSET.POS THEN
+    END
+    IF R.IFRS.POSTING.DETAILS<IFRS.POST.DET.ENTRY.TARGET,ASSET.POS,1> NE 'PL' THEN
+        RETURN
+    END
+
+    TEMP.PREV.POSTED.NPV = PREV.POSTED.NPV
+    CALL EB.ROUND.AMOUNT(YR.EB.CASHFLOW<IA.CSHF.CURRENCY>,TEMP.PREV.POSTED.NPV,1,'')
+
+    IF NOT(TEMP.PREV.POSTED.NPV) THEN
+        RETURN
+    END
+
+    PREV.YEAR.END.DATE = "" ; PREV.MONTH.END.DATE = "" ; NET.CASHFLOW.AMT = ""
+    PREV.YEAR.END.DATE = R.COMPANY(EB.COM.LAST.YEAR.END)
+
+* To calculate Previous Month end date
+    PREV.MONTH.END.DATE = R.COB.DATE<EB.DAT.TODAY>[1,6]:"01"
+    CALL CDT("", PREV.MONTH.END.DATE, "-1C")
+
+    Y.EB.CASHFLOW = YR.EB.CASHFLOW
+    GOSUB GET.NET.CASHFLOWS
+
+    BEGIN CASE
+        CASE YR.EB.CASHFLOW<IA.CSHF.AMENDMENT.DATE> LE PREV.YEAR.END.DATE
+            GOSUB CALC.FROM.PREV.YEAR
+
+        CASE YR.EB.CASHFLOW<IA.CSHF.AMENDMENT.DATE> LE PREV.MONTH.END.DATE
+            GOSUB CALC.FROM.PREV.MTH
+
+        CASE OTHERWISE
+            *            IF RECALC.LOGIC NE "EIR" THEN
+            *                ASSET.INFO<PL.ADJ.POSTING,3> = NPV.ON.START.DATE - PREV.POSTED.NPV
+            *            END ELSE
+            *                RETURN
+            *            END
+            RETURN
+    END CASE
+    ASSET.INFO<NPV.AMT> = ""
+    GOSUB ROUND.FINAL.AMOUNT
+    GOSUB UPDATE.CASHFLOW
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= GET.NET.CASHFLOWS>
+GET.NET.CASHFLOWS:
+
+* Here we get the net cashflows for the cashflow record passed.
+    Y.CASHFLOWS = '' ; Y.DATES = ''
+    NO.OF.VM = DCOUNT(Y.EB.CASHFLOW<IA.CSHF.CASH.FLOW.DATE>, VM)
+    FOR EACH.VM = 1 TO NO.OF.VM
+        LOCATE Y.EB.CASHFLOW<IA.CSHF.CASH.FLOW.DATE, EACH.VM> IN Y.DATES<1> SETTING FOUND.POS THEN
+            Y.CASHFLOWS<FOUND.POS> +=  Y.EB.CASHFLOW<IA.CSHF.CASH.FLOW.AMT, EACH.VM>
+        END ELSE
+            Y.CASHFLOWS<-1> =  Y.EB.CASHFLOW<IA.CSHF.CASH.FLOW.AMT, EACH.VM>
+            Y.DATES<-1> = Y.EB.CASHFLOW<IA.CSHF.CASH.FLOW.DATE, EACH.VM>
+        END
+    NEXT EACH.VM
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+*** <region name= GET.PREV.POSTED.NPV>
+GET.PREV.POSTED.NPV:
+
+    TEMP.EB.CASHFLOW = PREV.YR.EB.CASHFLOW
+    GOSUB CALL.IFRS.CALC.BALANCE
+    PREV.POSTED.NPV = ASSET.INFO<NPV.AMT>
+
+*    Y.EB.CASHFLOW = TEMP.EB.CASHFLOW
+*    GOSUB GET.NET.CASHFLOWS
+*    LOCATE START.DATE IN Y.DATES SETTING START.POS THEN
+*        PREV.POSTED.NPV -= Y.CASHFLOWS<START.POS>
+*    END
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= GET.NPV.ON.START.DATE>
+GET.NPV.ON.START.DATE:
+*** <desc> </desc>
+
+    NPV.ON.START.DATE = ""
+    TEMP.EB.CASHFLOW = YR.EB.CASHFLOW
+    GOSUB CALL.IFRS.CALC.BALANCE
+    NPV.ON.START.DATE = ASSET.INFO<NPV.AMT>
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= ROUND.FINAL.AMOUNT>
+ROUND.FINAL.AMOUNT:
+*** <desc> </desc>
+
+    FINAL.AMT = ASSET.INFO<PL.ADJ.POSTING,3>
+    CALL EB.ROUND.AMOUNT(YR.EB.CASHFLOW<IA.CSHF.CURRENCY>,FINAL.AMT,1,'')
+    ASSET.INFO<PL.ADJ.POSTING,3> = FINAL.AMT
+
+    FINAL.AMT = ASSET.INFO<PL.ADJ.POSTING,2>
+    CALL EB.ROUND.AMOUNT(YR.EB.CASHFLOW<IA.CSHF.CURRENCY>,FINAL.AMT,1,'')
+    ASSET.INFO<PL.ADJ.POSTING,2> = FINAL.AMT
+
+    FINAL.AMT = ASSET.INFO<PL.ADJ.POSTING,1>
+    CALL EB.ROUND.AMOUNT(YR.EB.CASHFLOW<IA.CSHF.CURRENCY>,FINAL.AMT,1,'')
+    ASSET.INFO<PL.ADJ.POSTING,1> = FINAL.AMT
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+***<region name = UPDATE.CASHFLOW>
+UPDATE.CASHFLOW:
+***<desc></desc>
+
+    YR.EB.CASHFLOW<IA.CSHF.AMEND.ASSET.TYP,ASSET.CNT>  = ASSET.INFO<ASSET.NAME>
+    YR.EB.CASHFLOW<IA.CSHF.AMD.PRV.YR.AMT,ASSET.CNT> = ASSET.INFO<PL.ADJ.POSTING,1>
+    YR.EB.CASHFLOW<IA.CSHF.AMD.PRV.MON.AMT,ASSET.CNT> = ASSET.INFO<PL.ADJ.POSTING,2>
+    YR.EB.CASHFLOW<IA.CSHF.AMD.CUR.MON.AMT,ASSET.CNT> = ASSET.INFO<PL.ADJ.POSTING,3>
+
+
+    RETURN
+*-----------------------------------------------------------------------------
+*** <region name= CALC.FROM.PREV.YEAR>
+CALC.FROM.PREV.YEAR:
+*** <desc> </desc>
+
+    TEMP.START.DATE = START.DATE
+    START.DATE = PREV.YEAR.END.DATE
+    GOSUB CALL.IFRS.CALC.BALANCE
+    ASSET.INFO<PL.ADJ.POSTING,1> = ASSET.INFO<NPV.AMT>
+
+    START.DATE = PREV.MONTH.END.DATE
+    GOSUB CALL.IFRS.CALC.BALANCE
+    ASSET.INFO<PL.ADJ.POSTING,2> = ASSET.INFO<NPV.AMT>
+
+    ASSET.INFO<PL.ADJ.POSTING,3> = NPV.ON.START.DATE - ASSET.INFO<PL.ADJ.POSTING,2>
+    ASSET.INFO<PL.ADJ.POSTING,2> = ASSET.INFO<PL.ADJ.POSTING,2> - ASSET.INFO<PL.ADJ.POSTING,1>
+    ASSET.INFO<PL.ADJ.POSTING,1> = ASSET.INFO<PL.ADJ.POSTING,1> - PREV.POSTED.NPV
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= CALC.FROM.PREV.MTH>
+CALC.FROM.PREV.MTH:
+*** <desc> </desc>
+
+    TEMP.START.DATE = START.DATE
+    START.DATE = PREV.MONTH.END.DATE
+    GOSUB CALL.IFRS.CALC.BALANCE
+    ASSET.INFO<PL.ADJ.POSTING,2> = ASSET.INFO<NPV.AMT>
+
+    ASSET.INFO<PL.ADJ.POSTING,3> = NPV.ON.START.DATE - ASSET.INFO<PL.ADJ.POSTING,2>
+    ASSET.INFO<PL.ADJ.POSTING,2> = ASSET.INFO<PL.ADJ.POSTING,2> - PREV.POSTED.NPV
+
+    RETURN
+*** </region>
+

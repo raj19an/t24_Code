@@ -1,0 +1,956 @@
+*-----------------------------------------------------------------------------
+* <Rating>137</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE OS.EXPAND.HIDDEN.VALUE(THE.MSG)
+*-----------------------------------------------------------------------------
+    !** OS.EXPAND.HIDDEN.VALUE
+* @author vtan@temenos.com
+* @stereotype subroutine
+* @package infra.eb
+*!
+*-----------------------------------------------------------------------------
+* Looks at expansion history and expands/deletes any hidden values before adding them
+* back into the request. NB only for VERSIONS
+*
+*  Since the hidden fields are not expanded in front end this routine was designed
+* to do expansion of hidden fields based on the expansion history.
+*
+*  Takes the xml request identifies the hidden fields both in version and
+* associated version and checks if the hidden field is the part of expansion set
+* based on the expansion history and adds the required multi value and sub value
+* fields for the hidden fields with null value.
+*
+*-----------------------------------------------------------------------------
+* Modification History:
+*
+* 08/07/09 - EN_10004225 (SAR-2009-04-21-0002)
+*
+* 19/09/09 - BG_100025285
+*            Values for the Multi-Value field
+*            are getting erased and automatically creating one more multi value
+*            Ref:TTS0909239
+*
+* 19/10/09 - CI_10066895
+*            Values for the Multi-Value field are getting erased and automatically creating one more multi value
+*            if the version is associated version.
+*
+* 22/12/09 - BG_100026338
+*            System throws "INPUT MISSING" error on commiting an Arrangement
+*            because of hidden field values getting cleared.
+*
+* 21/01/10 - Task.no:14935
+*            Local reference field values are being deleted when fields have 'NODISPLAY'
+*            fields as part of multi-value set.(Defect.no:11660)
+*
+* 15/02/10 - Task:22423(Defect:21674)
+*			 Re-writing of routine OS.EXPAND.HIDDEN.VALUE since many real time scenarios not catered to in old version.
+*
+*-----------------------------------------------------------------------------
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_GTS.COMMON
+    $INSERT I_BROWSER.TAGS
+    $INSERT I_F.VERSION
+    $INSERT I_F.STANDARD.SELECTION
+*------------------------------------------------------------------------------
+
+    GOSUB INITIALISE          ;*Initialise the variables
+
+
+    BEGIN CASE
+        CASE DO.NOT.PROCEED       ;* leave if not a version or if nothing has been expanded
+            THE.MSG = ORIG.MSG
+            RETURN
+        CASE (HIDDEN.FIELDS = '') AND (THE.EXPANSION)
+            * user has expanded fields but there are no hidden fields
+            * just indicate we've been in this routine and leave.
+            * this could be a commit or validate, but the hidden fields have not appeared yet
+            GOSUB PLACE.ASTERISK.IN.EXPANSION         ;*Place asterisk in the expansion so that we dont try to expand the same field  for second validate onwards.
+            THE.MSG = MSG.HEADER:MSG.XML:MSG.FOOTER
+            RETURN
+        CASE OTHERWISE
+            * we've got hidden fields so continue and expand them
+    END CASE
+    GOSUB FIND.EXPANSION.HISTORY        ;*Find the expansion history details from the request
+    RETURN
+*-----------------------------------------------------------------------------
+
+*** <region name= INITIALISE>
+INITIALISE:
+*** <desc>Initialise the variables </desc>
+    C$VALUE.TAG = "<value>"
+    C$VALUE.TAG.C = "</value>"
+
+* store original so we can return it if needed
+    ORIG.MSG = THE.MSG
+    DO.NOT.PROCEED = ''
+    CONTRACT.ALREADY.VALIDATED = ''
+    DELETED.SET = ''
+    HIDDEN.FIELDS = ''
+    HIDDEN.FIELD.NAMES = ''
+    VALID.HIDDEN.FIELDS = ''
+    HIDDEN.MSG.BODY = ''
+
+    ASSOC.FIELD.NAME = ''
+    TMP.FIELD.NAME = ''
+
+    MY.FIELD.ARRAY = ''
+    PROCESS.ARRAY = ''
+    SORT.ARRAY = ''
+    FIELD.STRING = ''
+    ERR.FLG = ''
+    LOC.REF.DETAILS = ''      ;* holds local reference field details of an application
+    LOC.REF.NAME = ''         ;* local reference field name
+    LOC.POS = ''    ;* local reference position
+    CHECK.IF.LOCAL = ''       ;* boolean value of local reference field
+    MSG.BODY = ''
+    HIDDEN.FIELDS.EXPANDED = ''         ;*new
+    CALL OS.GET.TAG.VALUE (THE.MSG, C$APPLICATION.TAG, THE.APPLICATION)         ;*get the Application name
+    CALL OS.GET.TAG.VALUE (THE.MSG, C$VERSION.TAG, THE.VERSION)       ;*get the version name
+    CALL OS.GET.TAG.VALUE(THE.MSG, C$EXPANSION.HISTORY,THE.EXPANSION) ;*get the expnaison history
+    CALL OS.GET.TAG.VALUE( THE.MSG, C$MESSAGE.TAG, MSG.XML )          ;*get the message
+    NUMBER.OF.FIELDS = COUNT(MSG.XML, C$REQUEST.FIELD.TAG)  ;*get the number of fields in request
+
+    MSG.START.POS = INDEX(THE.MSG, C$MESSAGE.TAG,1) + LEN(C$MESSAGE.TAG)        ;*get the msg start position
+    MSG.END.POS = INDEX(THE.MSG, C$MESSAGE.TAG.C,1)         ;*get the msg end position
+    MSG.HEADER = THE.MSG[1,MSG.START.POS]         ;*get the message header
+    MSG.FOOTER = THE.MSG[MSG.END.POS,LEN(THE.MSG)]          ;*get the msg footer
+
+    CALL CACHE.READ('F.VERSION', THE.APPLICATION:THE.VERSION, versionRecord, retError)    ;* read the version record
+    CALL CACHE.READ('F.STANDARD.SELECTION',THE.APPLICATION,R.SS,ERRID)          ;*read ss record
+    ORIG.EXPANSION = THE.EXPANSION      ;*save the original expansion
+
+    CALL EB.LOCREF.SETUP(THE.APPLICATION,LOC.REF.DETAILS)   ;* Get the details of local reference fields for current application
+
+    BEGIN CASE
+
+        CASE COUNT(THE.EXPANSION,"*") GE 1
+            * if the expansion contains a "*" but is not in the last position
+            * then it means the user has expanded another field and also validated the contract.
+            THE.EXPANSION = FIELD(THE.EXPANSION, "*", 2)
+            * only process the expansions after the "*" otherwise we would be duplicating work
+            THE.EXPANSION = THE.EXPANSION[3,LEN(THE.EXPANSION)]
+        CASE OTHERWISE
+            * carry on, it's the first time for commit or validate
+    END CASE
+
+    IF THE.APPLICATION = "VERSION" OR THE.VERSION = "" OR THE.EXPANSION = "" THEN         ;* don't proceed if not version or if the user has not expanded fields
+        DO.NOT.PROCEED = 1
+        RETURN
+    END
+    GOSUB FIND.HIDDEN.FIELDS ; *Look for hidden fields specified in the version these are normally marked NODISPLAY
+* look for hidden fields, this is a value in R.NEW that has not been specified in the version
+* record. Since we do not have R.NEW here we need to look at the value tag in the XML
+    FOR FIELD.CNT = 1 TO NUMBER.OF.FIELDS
+        GOSUB GET.FIELD.INFO
+        IF THIS.FIELD.VALUE NE '' THEN
+            GOSUB STORE.HIDDEN.FIELDS   ;*Store the hidden fields
+        END
+    NEXT FIELD.CNT
+*
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= GET.EXACT.HIDDEN.LOCAL.REF.FIELD.NAME>
+GET.EXACT.LOCAL.REF.FIELD.NAME:
+*** <desc>Get the local Reference exact field name </desc>
+* Check for hidden local reference fields, if it is then extract the exact name of the field and assign
+* Local reference field will have the format like LOCAL.REF-1 or LOCAL.REF-1.1
+
+    IF versionRecord<EB.VER.ASSOC.VERSION> AND assocversionRecord THEN
+        LOC.POS = FIELD(assocversionRecord<EB.VER.FIELD.NO,ASS.CNT>, "-", 2)    ;* for associate version local ref fields
+    END ELSE
+        LOC.POS = FIELD(versionRecord<EB.VER.FIELD.NO,VCNT>, "-", 2)  ;* single version local ref fields
+    END
+    LOC.SUB =  FIELD(LOC.POS,'.',2)
+    LOC.POS = FIELD(LOC.POS,'.',1)
+    LOC.REF.NAME = LOC.REF.DETAILS<LOC.POS,9>     ;* ninth position will have the exact loc ref description
+
+    RETURN
+
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= GET.FIELD.INFO>
+GET.FIELD.INFO:
+*** <desc>Get the field information(Fname,Fmv,Fsv,Fvalue) </desc>
+    SPOS = INDEX(MSG.XML, C$REQUEST.FIELD.TAG, FIELD.CNT) + LEN(C$REQUEST.FIELD.TAG)      ;*Get start and end position for <field> value.
+    EPOS = INDEX(MSG.XML, C$REQUEST.FIELD.TAG.C, FIELD.CNT)
+    UNCONVERTED.STRING = MSG.XML[SPOS, EPOS-SPOS]
+    CALL OS.GET.TAG.VALUE(UNCONVERTED.STRING, C$FIELD.NAME.REQ.TAG, THIS.FIELD.NAME)      ;* easily get the name of the field...
+    CALL OS.GET.TAG.VALUE(UNCONVERTED.STRING, C$MULTI.VALUE.NUMBER.TAG, THIS.FIELD.POS)   ;* get the multivalue position
+    CALL OS.GET.TAG.VALUE(UNCONVERTED.STRING, C$SUB.VALUE.NUMBER.TAG, THIS.FIELD.SV.POS)  ;* get sub value
+    CALL OS.GET.TAG.VALUE(UNCONVERTED.STRING, C$VALUE.TAG, THIS.FIELD.VALUE)    ;* get the field value
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= STORE.HIDDEN.FIELDS>
+STORE.HIDDEN.FIELDS:
+*** <desc>Store the hidden fields </desc>
+    IF THIS.FIELD.NAME[1,2] EQ 'K.' THEN          ;* If there is any 'K.' type field name(K.TYPE in ENQUIRY,DESIGNER version)in the request
+        THIS.FIELD.NAME  = THIS.FIELD.NAME[3,LEN(THIS.FIELD.NAME)]
+    END
+    IF FIELDS.ON.VERSION NE '' THEN     ;*Form the hidden fields only when  fields are present in version.Comma version might not have fields.
+        LOCATE THIS.FIELD.NAME IN FIELDS.ON.VERSION SETTING FLD.POS ELSE  ;*check if field is present in version
+            LOCATE THIS.FIELD.NAME IN HIDDEN.FIELD.NAMES SETTING HIDE.POS ELSE       ;*check if already added to hidden list
+                BEGIN CASE
+                    CASE THIS.FIELD.POS AND THIS.FIELD.SV.POS   ;*sub value hidden field
+                        HIDDEN.FIELDS<-1> = THIS.FIELD.NAME:"-":1:".":1   ;*update hidden field list
+                        HIDDEN.FIELD.NAMES<-1> = THIS.FIELD.NAME
+                    CASE THIS.FIELD.POS
+                        HIDDEN.FIELDS<-1> = THIS.FIELD.NAME:"-":1         ;*multi value hidden field
+                        HIDDEN.FIELD.NAMES<-1> = THIS.FIELD.NAME
+                    CASE OTHERWISE
+                END CASE
+            END
+        END
+    END ELSE
+        DO.NOT.PROCEED = 1    ;* authorise version, this has no fields
+    END
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= PLACE.ASTERISK.IN.EXPANSION>
+PLACE.ASTERISK.IN.EXPANSION:
+*** <desc>Place asterisk in the expansion so that we dont try to expand the same field  for second validate onwards. </desc>
+* placing a * in the expansion history let's us know if we've already validated
+* and expanded out the hidden fields for this contract.
+    OLD.EXPANSION.STRING = C$EXPANSION.HISTORY:ORIG.EXPANSION:C$EXPANSION.HISTORY.C
+    REMOVED.ASTERISK = ORIG.EXPANSION
+    CHANGE "*" TO "" IN REMOVED.ASTERISK          ;*remove * from old expansion history
+    NEW.EXPANSION.STRING = C$EXPANSION.HISTORY:REMOVED.ASTERISK:"*":C$EXPANSION.HISTORY.C ;*update * in expansion history
+    CHANGE OLD.EXPANSION.STRING TO NEW.EXPANSION.STRING IN MSG.HEADER ;*update the msg header with new expansion history
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name=FIND.EXPANSION.HISTORY>
+FIND.EXPANSION.HISTORY:
+*** <desc>Find the expansion history details from the request </desc>
+    CALL EB.GET.FIELD.DEFINITIONS(THE.APPLICATION,"LOAD")   ;*load the field definitions
+    CHANGE "*" TO "" IN THE.EXPANSION
+    CHANGE "__" TO FM IN THE.EXPANSION
+    NUMBER.OF.HISTORY.EXPANSIONS = DCOUNT(THE.EXPANSION, FM)          ;* how many times did we expand or delete?
+    UNIQUE.FND = 1  ;*set the counter
+    EXPANSION.UNIQUE.DETAILS = ''
+    FOR EXP.CNT = 1 TO NUMBER.OF.HISTORY.EXPANSIONS         ;*form the unique expansion details
+        UNIQUE.EXP.DETS = THE.EXPANSION<EXP.CNT>  ;*get the expansion info
+        LOCATE THE.EXPANSION<EXP.CNT> IN EXPANSION.UNIQUE.DETAILS<1,1> SETTING UNQ.EXP.FND THEN ;*if already present
+            EXPANSION.UNIQUE.DETAILS<2,UNQ.EXP.FND> +=1 ;*just increment the counter
+        END ELSE
+            EXPANSION.UNIQUE.DETAILS<1,-1> = THE.EXPANSION<EXP.CNT>         ;*add the unique expansion details
+            EXPANSION.UNIQUE.DETAILS<2,-1> = UNIQUE.FND
+        END
+    NEXT EXP.CNT
+
+
+    FOR FIELD.CNT = 1 TO NUMBER.OF.FIELDS         ;*get the fields
+        IS.HIDDEN.FIELD = ''
+        GOSUB GET.FIELD.INFO  ;*get the field details
+        GOSUB GET.HIDDEN.FIELD.STRING   ;*is hidden?
+        GOSUB POPULATE.MSG.BODY
+    NEXT FIELD.CNT
+    NO.OF.UNIQUE.DETAILS = DCOUNT(EXPANSION.UNIQUE.DETAILS<1>,VM)     ;*get the no.of unique expansion
+    FOR EXPANSION.HISTORY.COUNT = 1 TO NO.OF.UNIQUE.DETAILS
+        EXPANSION.HISTORY.ITEM = EXPANSION.UNIQUE.DETAILS<1,EXPANSION.HISTORY.COUNT>      ;*Get the expansion details
+        EXPANSION.TYPE = FIELD(EXPANSION.HISTORY.ITEM,"_",2)          ;*check whether EXPAND or DELETE
+        EXPANSION.VALUE = FIELD(EXPANSION.HISTORY.ITEM,"_",3)         ;** determine mv or sv
+        NO.OF.OCCURENCE = EXPANSION.UNIQUE.DETAILS<2,EXPANSION.HISTORY.COUNT>   ;*get the number of expansion occurence
+        VALID.HIDDEN.FIELDS = ''
+        EXPANDED.SET.ARRAY = ''
+        IF EXPANSION.TYPE = "DELETE" THEN         ;* if SV delete the expansion history is different, M followed by an S!
+            IF COUNT(EXPANSION.HISTORY.ITEM, "_") = 3 THEN  ;*sv delete
+                EXPANSION.VALUE = "S"
+            END ELSE
+                EXPAND.LOCAL = FIELD(FIELD(EXPANSION.HISTORY.ITEM,'_',3),":",1) ;*check if local field expansion
+                IF EXPAND.LOCAL = 'S' THEN
+                    EXPANSION.VALUE = "S"         ;*its always sub value expansion
+                END
+            END
+        END
+        BEGIN CASE
+            CASE EXPANSION.TYPE = "EXPAND"
+                GOSUB HISTORY.EXPAND        ;*Form the expansion set array of the current expanded set
+                GOSUB IDENTIFY.HIDDEN.FIELDS          ;*Identify the hidden fields from the request.
+                GOSUB BUILD.HIDDEN.FIELD.STRING       ;*Build the hidden field array
+            CASE EXPANSION.TYPE = "DELETE"
+                GOSUB HISTORY.DELETE        ;*Form the deleted  set array
+                GOSUB IDENTIFY.HIDDEN.FIELDS
+                GOSUB DELETE.HIDDEN.FIELD
+            CASE OTHERWISE
+                * nothing to do
+        END CASE
+    NEXT EXPANSION.HISTORY.COUNT
+
+* mark with a * so we do not expand these hidden fields again
+    GOSUB PLACE.ASTERISK.IN.EXPANSION
+    MSG.BODY:= HIDDEN.MSG.BODY
+    CHANGE "MY.HIDDEN.VALUE" TO '' IN MSG.BODY
+    THE.MSG = MSG.HEADER:MSG.BODY:MSG.FOOTER
+    IF ERR.FLG THEN
+        THE.MSG = ORIG.MSG
+    END
+
+    GOSUB RESTORE.ALL.COMMON
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= HISTORY.EXPAND>
+HISTORY.EXPAND:
+*** <desc>Form the expansion set array of the current expanded set </desc>
+* convert the expansion to fieldnames in sets and store them in an array
+* later we can loop through them and identify the hidden fields.
+* a typical MV expansion looks like this
+* ARC_EXPAND_M_6.2_9.2 - this means we are expanding field 6 to 9, mv position 1
+* (the second value is always incremented by 1)
+    LOC.REF.HIDDEN = ''
+    FIELD.NUMBER.START = FIELD(FIELD(EXPANSION.HISTORY.ITEM,"_",4), ".", 1)     ;*get the expansion set start position
+    IF FIELD.NUMBER.START = LOCAL.REF.FIELD THEN  ;*is it local ref field?
+        GOSUB LRF.EXPAND.SET.ARRAY ; *Expanded set array for local reference field
+
+    END ELSE
+        FIELD.NUMBER.END = FIELD(FIELD(EXPANSION.HISTORY.ITEM,"_",5), ".", 1)
+
+        MV.POSITION.EXPANDED = FIELD(FIELD(EXPANSION.HISTORY.ITEM,"_",4), ".", 2)
+
+        IF EXPANSION.VALUE = "S" THEN
+            * it's a sub value
+            SV.POSITION.EXPANDED = FIELD(FIELD(EXPANSION.HISTORY.ITEM,"_",4), ".", 3)
+        END
+
+        * get all the associated fields in that set
+        FOR FIELD.SET.CNT = FIELD.NUMBER.START TO FIELD.NUMBER.END
+            GOSUB GET.FIELD.NAME        ;*Get the field name
+            * store each expansion in an array
+            EXPANDED.SET.ARRAY<-1> = FIELD.NAME
+        NEXT FIELD.SET.CNT
+        EXPANDED.SET.ARRAY := "_" : MV.POSITION.EXPANDED
+
+        IF SV.POSITION.EXPANDED THEN
+            EXPANDED.SET.ARRAY := "." : SV.POSITION.EXPANDED
+        END
+    END
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= GET.FIELD.NAME>
+GET.FIELD.NAME:
+*** <desc>Get the field name </desc>
+* get the field name, given the field number
+    MV.OR.SV = ""
+    FIELD.NAME = ""
+    DATA.TYPE = ""
+    ERR.MSG = ""
+    CALL FIELD.NUMBERS.TO.NAMES(FIELD.SET.CNT,R.SS,FIELD.NAME,DATA.TYPE,ERR.MSG)          ;*get the field name
+
+    IF NOT(ERR.MSG) THEN
+        * pick up the field names
+        LOCATE FIELD.NAME IN R.SS<SSL.SYS.FIELD.NAME,1> SETTING SPOS THEN
+            MV.OR.SV = R.SS<SSL.SYS.SINGLE.MULT,SPOS>
+        END
+
+        * indicate MV
+        IF MV.OR.SV = 'M' THEN
+            FIELD.NAME = FIELD.NAME:"-1"
+        END
+
+        * indicate SV
+        IF F(FIELD.SET.CNT)[4,2] = "XX" THEN
+            FIELD.NAME = FIELD.NAME:".1"
+        END
+    END ELSE
+        ERR.FLG = 1
+    END
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= IDENTIFY.HIDDEN.FIELDS>
+IDENTIFY.HIDDEN.FIELDS:
+*** <desc>Identify the hidden fields from the request. </desc>
+* loop through our expanded set array and locate all the hidden fields that were
+* present in the request
+    BEGIN CASE
+        CASE EXPANSION.TYPE = "EXPAND"
+            TOTAL.FIELDS = DCOUNT(EXPANDED.SET.ARRAY,FM)
+            FOR SET.CNT = 1 TO TOTAL.FIELDS
+                * check each field to see if it has been defined as hidden
+                THIS.FIELD = FIELD(EXPANDED.SET.ARRAY<SET.CNT>, "_", 1)
+                LOCATE THIS.FIELD IN HIDDEN.FIELDS SETTING HPOS THEN
+                    VALID.HIDDEN.FIELDS<-1> = THIS.FIELD        ;*hidden fields which need expansion
+                    MV.POSITION.EXPANDED = FIELD(EXPANDED.SET.ARRAY,"_",2,2)
+                    VALID.HIDDEN.FIELDS := "_" : MV.POSITION.EXPANDED     ;*position where new field need to be introduced
+                END
+            NEXT SET.CNT
+        CASE EXPANSION.TYPE = "DELETE"
+            TOTAL.FIELDS = DCOUNT(DELETED.SET.ARRAY,FM)
+            FOR SET.CNT = 1 TO TOTAL.FIELDS
+                * check each field to see if it has been defined as hidden
+                THIS.FIELD = FIELD(DELETED.SET.ARRAY<SET.CNT>, "_", 1)
+                LOCATE THIS.FIELD IN HIDDEN.FIELDS SETTING HPOS THEN
+                    VALID.HIDDEN.FIELDS<-1> = THIS.FIELD        ;*hidden fields which need expansion
+                    HIDDEN.FIELDS.EXPANDED<-1> = THIS.FIELD
+                    MV.POSITION.DELETED = FIELD(DELETED.SET.ARRAY,"_",2,2)
+                    VALID.HIDDEN.FIELDS := "_" : MV.POSITION.DELETED      ;*position where new field need to be introduced
+                END
+            NEXT SET.CNT
+        CASE OTHERWISE
+    END CASE
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= BUILD.HIDDEN.FIELD.STRING>
+BUILD.HIDDEN.FIELD.STRING:
+*** <desc>Build the hidden field array </desc>
+* in the case of expansion we need to add a new string of type "field"
+* extract only hidden fields from the request
+    IF VALID.HIDDEN.FIELDS THEN  ;*Not necessary if hidden fields are not present in expansion set.
+        GOSUB PROCESS.HIDDEN.FIELDS         ;*Process the hidden fields that is present in the request
+        GOSUB CHECK.HIDDEN.FIELDS ;*check Hidden fields
+        GOSUB CONVERT.BACK.TO.XML
+    END
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= GET.HIDDEN.FIELD.STRING>
+GET.HIDDEN.FIELD.STRING:
+*** <desc>Identify the hidden fields in request </desc>
+    LOCATE THIS.FIELD.NAME IN HIDDEN.FIELD.NAMES SETTING POS THEN     ;*check it its a hidden field
+        IS.HIDDEN.FIELD = 1   ;*set the hidden flag
+    END
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= POPULATE.MSG.BODY>
+POPULATE.MSG.BODY:
+*** <desc>Populate the message body </desc>
+    IF IS.HIDDEN.FIELD THEN
+        HIDDEN.MSG.BODY := C$REQUEST.FIELD.TAG : UNCONVERTED.STRING : C$REQUEST.FIELD.TAG.C         ;** these are the hidden fields in the existing request
+    END ELSE
+        MSG.BODY := C$REQUEST.FIELD.TAG : UNCONVERTED.STRING : C$REQUEST.FIELD.TAG.C      ;*non hidden field details
+    END
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= PROCESS.HIDDEN.FIELDS>
+PROCESS.HIDDEN.FIELDS:
+*** <desc>Process the hidden fields that is present in the hidden message body </desc>
+    HIDDEN.FIELD.LIST = CHANGE( HIDDEN.MSG.BODY, "</field>", "</field>":FM);
+    NO.OF.HIDDEN.FIELDS = DCOUNT( HIDDEN.FIELD.LIST, FM);
+* remove last empty value
+    DEL HIDDEN.FIELD.LIST<NO.OF.HIDDEN.FIELDS>
+    NO.OF.HIDDEN.FIELDS -= 1
+
+* process each "field" node in the xml
+
+    FOR HIDDEN.CNT = 1 TO NO.OF.HIDDEN.FIELDS
+        CALL OS.GET.TAG.VALUE(HIDDEN.FIELD.LIST<HIDDEN.CNT>, C$FIELD.NAME.REQ.TAG, THIS.FIELD.NAME)
+        CALL OS.GET.TAG.VALUE(HIDDEN.FIELD.LIST<HIDDEN.CNT>, C$MULTI.VALUE.NUMBER.TAG, THIS.FIELD.POS)
+        CALL OS.GET.TAG.VALUE(HIDDEN.FIELD.LIST<HIDDEN.CNT>, C$SUB.VALUE.NUMBER.TAG, THIS.FIELD.SV.POS)
+        CALL OS.GET.TAG.VALUE(HIDDEN.FIELD.LIST<HIDDEN.CNT>, C$VALUE.TAG, THIS.FIELD.VALUE)         ;*populate the actual value instead of null
+        IF NOT(THIS.FIELD.VALUE) THEN
+            THIS.FIELD.VALUE = 'MY.HIDDEN.VALUE'
+        END
+        BEGIN CASE
+            CASE EXPANSION.VALUE = "S" OR (EXPANSION.VALUE = "M" AND THIS.FIELD.SV.POS)
+                * check subvalue expansion or associated sub value sets
+                IF THIS.FIELD.SV.POS THEN
+                    PROCESS.ARRAY<1,-1> = THIS.FIELD.NAME:"-":THIS.FIELD.POS:"-":THIS.FIELD.SV.POS
+                END ELSE
+                    PROCESS.ARRAY<1,-1> = THIS.FIELD.NAME :"-":THIS.FIELD.POS
+                END
+                PROCESS.ARRAY<2,-1> = THIS.FIELD.VALUE
+            CASE EXPANSION.VALUE = "M"
+                PROCESS.ARRAY<1,-1> = THIS.FIELD.NAME:"-":THIS.FIELD.POS
+                PROCESS.ARRAY<2,-1> = THIS.FIELD.VALUE
+            CASE OTHERWISE
+        END CASE
+
+    NEXT HIDDEN.CNT
+* tidy it up
+    GOSUB SORT.PROCESS.ARRAY  ;*Sort the process array
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= SORT.PROCESS.ARRAY>
+SORT.PROCESS.ARRAY:
+*** <desc>Sort the process array </desc>
+* sort the array, these will be added back to the bottom of the XML request...
+* also removes duplicates.
+    FIELD.TOTAL = DCOUNT(PROCESS.ARRAY<1>,VM)     ;*get the process array
+    FOR FIELD.CNT = 1 TO FIELD.TOTAL
+        LOCATE PROCESS.ARRAY<1,FIELD.CNT> IN SORT.ARRAY<1,1> BY "AR" SETTING NEW.POS ELSE ;*sort the array
+            INS PROCESS.ARRAY<1,FIELD.CNT> BEFORE SORT.ARRAY<1,NEW.POS>
+            INS PROCESS.ARRAY<2,FIELD.CNT> BEFORE SORT.ARRAY<2,NEW.POS>
+            IF PROCESS.ARRAY<1,FIELD.CNT> = '' THEN
+                ERR.FLG = 2
+            END
+        END
+    NEXT FIELD.CNT
+    PROCESS.ARRAY = SORT.ARRAY
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= CHECK.HIDDEN.FIELDS>
+CHECK.HIDDEN.FIELDS:
+*** <desc>check Hidden fields </desc>
+*hidden fields in the previous field position may have a value in R.NEW and
+* will cause problems applications that use cross val.
+* so we also need to clear these out!
+
+    TOTAL.NEW.HIDDEN = DCOUNT(VALID.HIDDEN.FIELDS,FM)
+    NULL.FIELD.ARRAY = ''
+    FOR TOTAL.CNT = 1 TO TOTAL.NEW.HIDDEN
+        GOSUB GET.VALID.HIDDEN.FIELD.INFO         ;*Get the hidden field information
+        GOSUB ADD.NULL.FIELDS ;*Add the null values for the expanded hidden fields
+    NEXT TOTAL.CNT
+
+    GOSUB CHECK.PROCESS.ARRAY.FOR.DUP   ;*check the process array for same expansion field if so pushes it
+    PROCESS.ARRAY<1> := VM : NULL.FIELD.ARRAY<1>
+    PROCESS.ARRAY<2> := VM : NULL.FIELD.ARRAY<2>
+*
+    GOSUB SORT.PROCESS.ARRAY
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= GET.VALID.HIDDEN.FIELD.INFO>
+GET.VALID.HIDDEN.FIELD.INFO:
+*** <desc>Get the hidden field information </desc>
+* get information such as field name, the mv or sv expansion value and also
+* whether we are doing mv or sv expansion
+    PROCESS.FIELD.NAME = FIELD(VALID.HIDDEN.FIELDS<TOTAL.CNT>,'_',1)
+    MV.SV.DETAILS = FIELD(PROCESS.FIELD.NAME,"-",2)
+    PROCESS.FIELD.NAME = FIELD(PROCESS.FIELD.NAME,'-',1)
+    PROCESS.MV.POS = FIELD(MV.SV.DETAILS,".",1)
+    PROCESS.SV.POS = FIELD(MV.SV.DETAILS,".",2)
+    INSERT.POS = FIELD(VALID.HIDDEN.FIELDS<TOTAL.CNT>,'_',2,2)
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= ADD.NULL.FIELDS>
+ADD.NULL.FIELDS:
+*** <desc>Add the null values for the expanded hidden fields </desc>
+    IF INDEX(INSERT.POS,'_',1) > 0 THEN ;*local reference multi value
+        LOC.REF.MV  = FIELD(INSERT.POS,'_',2)     ;*get the multi value list
+        CONVERT '*' TO FM IN LOC.REF.MV ;*do conversion for easy manipulation
+        NEW.INSERT.POS = FIELD(INSERT.POS,'_',1)
+        INSERT.POS = LOC.REF.MV<TOTAL.CNT>:'.':FIELD(NEW.INSERT.POS,'.',2)      ;*The position of the hidden fields to be insert
+    END
+    IF EXPANSION.VALUE = 'S' THEN       ;*sub value expansion
+        INS.MV.POS = FIELD(INSERT.POS,'.',1)      ;*get the multi value position
+        INSERT.POS = FIELD(INSERT.POS,'.',2)      ;*get the sub value position
+    END
+    FOR INS.CNT = 1 TO NO.OF.OCCURENCE
+        IF EXPANSION.VALUE = 'S' THEN
+            NULL.FIELD.ARRAY<1,-1> = PROCESS.FIELD.NAME:'-':INS.MV.POS:'-':INSERT.POS     ;*add the field for sub value
+        END ELSE
+            IF PROCESS.SV.POS THEN      ;*sub  value field which is multi valued
+                NULL.FIELD.ARRAY<1,-1> = PROCESS.FIELD.NAME:"-":INSERT.POS:"-":PROCESS.SV.POS       ;*add both sub value and multi value number
+            END ELSE
+                NULL.FIELD.ARRAY<1,-1> = PROCESS.FIELD.NAME:"-":INSERT.POS      ;*add multi value number
+            END
+        END
+        NULL.FIELD.ARRAY<2,-1> = 'MY.HIDDEN.VALUE'          ;*add null value
+        INSERT.POS +=1
+    NEXT INS.CNT
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= CHECK.PROCESS.ARRAY.FOR.DUP>
+CHECK.PROCESS.ARRAY.FOR.DUP:
+*** <desc>check the process array for same expansion field if so pushes it</desc>
+    NO.OF.NULL.INS = DCOUNT(NULL.FIELD.ARRAY<1>,VM)         ;*get the newly inserted array
+    FOR NULL.CNT = 1 TO NO.OF.NULL.INS
+        HIDDEN.NULL.FIELD = NULL.FIELD.ARRAY<1,NULL.CNT>    ;*get the field
+        START.ARR.POS = 1
+CHECK.NEXT.DUP:
+        LOCATE HIDDEN.NULL.FIELD IN PROCESS.ARRAY<1,START.ARR.POS> SETTING DUP.FND THEN   ;*check if already present
+            NEW.MULTI.VALUE = FIELD(PROCESS.ARRAY<1,DUP.FND>,'-',2)
+            NEW.SUB.VALUE = FIELD(PROCESS.ARRAY<1,DUP.FND>,'-',3)
+            PROCESS.FLD.NAME = FIELD(PROCESS.ARRAY<1,DUP.FND>,'-',1)
+            IF EXPANSION.VALUE = 'S' THEN
+                PROCESS.ARRAY<1,DUP.FND> = PROCESS.FLD.NAME :'-':NEW.MULTI.VALUE:'-':NEW.SUB.VALUE+1          ;*push the field down by incrementing sub value number
+            END ELSE
+                IF NEW.SUB.VALUE THEN
+                    PROCESS.ARRAY<1,DUP.FND> = PROCESS.FLD.NAME :'-':NEW.MULTI.VALUE + 1:'-':NEW.SUB.VALUE
+                END ELSE
+                    PROCESS.ARRAY<1,DUP.FND> = PROCESS.FLD.NAME :'-':NEW.MULTI.VALUE + 1  ;*push the field down by incrementing multi value number
+                END
+            END
+            HIDDEN.NULL.FIELD = PROCESS.ARRAY<1,DUP.FND>    ;*check for the newly pushed field again
+            START.ARR.POS = DUP.FND + 1
+            GOTO CHECK.NEXT.DUP
+        END
+    NEXT NULL.CNT
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= Restore common>
+RESTORE.ALL.COMMON:
+*** <desc> set back the common, just in case</desc>
+    CALL EB.GET.FIELD.DEFINITIONS(THE.APPLICATION,"RESTORE")
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name=CONVERT.BACK.TO.XML>
+CONVERT.BACK.TO.XML:
+*** <desc>convert the process array back to xml request</desc>
+    NO.OF.HIDDEN.FIELDS = DCOUNT(PROCESS.ARRAY<1>,VM)
+    HIDDEN.MSG.BODY = ''
+    FOR HIDDEN.CNT = 1 TO NO.OF.HIDDEN.FIELDS
+        THIS.FIELD.NAME = FIELD(PROCESS.ARRAY<1,HIDDEN.CNT>,"-",1)
+        THIS.FIELD.MV.POS = FIELD(PROCESS.ARRAY<1,HIDDEN.CNT>,"-",2)
+        THIS.FIELD.VALUE = PROCESS.ARRAY<2,HIDDEN.CNT>
+        THIS.FIELD.SV.POS = FIELD(PROCESS.ARRAY<1,HIDDEN.CNT>,"-",3)
+        FIELD.STRING = C$REQUEST.FIELD.TAG
+        FIELD.STRING := C$FIELD.NAME.REQ.TAG: THIS.FIELD.NAME :C$FIELD.NAME.REQ.TAG.C
+        FIELD.STRING := C$MULTI.VALUE.NUMBER.TAG: THIS.FIELD.MV.POS :C$MULTI.VALUE.NUMBER.TAG.C
+        IF THIS.FIELD.SV.POS NE '' THEN
+            FIELD.STRING := C$SUB.VALUE.NUMBER.TAG: THIS.FIELD.SV.POS : C$SUB.VALUE.NUMBER.TAG.C
+        END
+        FIELD.STRING := C$VALUE.TAG:THIS.FIELD.VALUE:C$VALUE.TAG.C
+        FIELD.STRING := C$REQUEST.FIELD.TAG.C
+        HIDDEN.MSG.BODY := FIELD.STRING
+    NEXT HIDDEN.CNT
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name=HISTORY.DELETE>
+HISTORY.DELETE:
+*** <desc>Deleting the hidden field value</desc>
+* Form the DELETED.SET.ARRAY from the EXPANSION.HISTORY.ITEM with MV,SV position.
+*
+    LOC.REF.FOUND = ''
+    DELETED.SET.ARRAY = ''
+    IF EXPANSION.VALUE = "S" THEN
+        FIELD.NUMBER.START =   FIELD(FIELD(EXPANSION.HISTORY.ITEM,"_",4),":",2) ;*When delete the SV field which is in MV set
+        FIELD.NUMBER.END = FIELD(FIELD(EXPANSION.HISTORY.ITEM,"_",4),":",3)
+        FIELD.NUMBER = FIELD(FIELD.NUMBER.START,".",1)
+        IF NOT(FIELD.NUMBER.START) THEN
+            FIELD.NUMBER.START = FIELD(EXPANSION.HISTORY.ITEM,":",2)  ;*When delete the SV set / LRF set
+            FIELD.NUMBER = FIELD(FIELD.NUMBER.START,".",1)
+            IF FIELD.NUMBER = LOCAL.REF.FIELD THEN
+                GOSUB LRF.DELETED.SET.ARRAY ; *Form deleted set array for local ref fields
+            END ELSE
+                FIELD.NUMBER.END = FIELD(EXPANSION.HISTORY.ITEM,":",3)
+                FIELD.NUMBER.END = FIELD(FIELD.NUMBER.END,".",1)
+            END
+        END
+        IF NOT(LOC.REF.FOUND) THEN
+            SV.POSITION.DELETED = FIELD(FIELD.NUMBER.END,".",3) - 1
+            MV.POSITION.DELETED = FIELD(FIELD.NUMBER.END, ".", 2)
+            FIELD.NUMBER.END = FIELD(FIELD.NUMBER.END,".",1)
+        END
+    END ELSE
+        FIELD.NUMBER.START = FIELD(EXPANSION.HISTORY.ITEM,":",2) ;* For MV set deletion
+        FIELD.NUMBER = FIELD(FIELD.NUMBER.START,".",1)
+        FIELD.NUMBER.END = FIELD(EXPANSION.HISTORY.ITEM,":",3)
+        MV.POSITION.DELETED = FIELD(FIELD.NUMBER.END, ".", 2) - 1
+        SV.POSITION.DELETED = FIELD(FIELD.NUMBER.END,".",3)
+        FIELD.NUMBER.END = FIELD(FIELD.NUMBER.END, ".", 1)
+    END
+
+    IF NOT(LOC.REF.FOUND) THEN
+        * get all the associated fields in that set
+        FOR FIELD.SET.CNT = FIELD.NUMBER TO FIELD.NUMBER.END
+            GOSUB GET.FIELD.NAME
+            * store each deletion in an array
+            DELETED.SET.ARRAY<-1> = FIELD.NAME
+        NEXT FIELD.SET.CNT
+        DELETED.SET.ARRAY := "_" : MV.POSITION.DELETED
+
+        IF SV.POSITION.DELETED THEN
+            DELETED.SET.ARRAY := "." : SV.POSITION.DELETED
+        END
+    END
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+*** <region name=DELETE.HIDDEN.FIELD>
+DELETE.HIDDEN.FIELD:
+* deleting fields are much easier than expanding. We do not care about previous values
+* since deleting a field decrements the hidden value mv position. The old position is not
+* checked by cross val so errors will not be thrown.
+
+    FOR OCUR.CNT = 1 TO NO.OF.OCCURENCE
+        TEMP.MSG.BODY = HIDDEN.MSG.BODY
+        HIDDEN.FIELD.LIST = CHANGE( TEMP.MSG.BODY, "</field>", "</field>":FM);
+        NO.OF.HIDDEN.FIELDS = DCOUNT( HIDDEN.FIELD.LIST, FM);
+        * remove last empty value
+        DEL HIDDEN.FIELD.LIST<NO.OF.HIDDEN.FIELDS>
+        NO.OF.HIDDEN.FIELDS -= 1
+        HIDDEN.MSG.BODY = ''  ;* get the hidden field msg alone from the request.
+        TOTAL.NEW.HIDDEN = DCOUNT(VALID.HIDDEN.FIELDS,FM)
+        DECREASE.MV = ''
+        FOR DELETE.CNT = 1 TO NO.OF.HIDDEN.FIELDS
+            CALL OS.GET.TAG.VALUE(HIDDEN.FIELD.LIST<DELETE.CNT>, C$FIELD.NAME.REQ.TAG, THIS.FIELD.NAME)
+            CALL OS.GET.TAG.VALUE(HIDDEN.FIELD.LIST<DELETE.CNT>, C$MULTI.VALUE.NUMBER.TAG, THIS.FIELD.POS)
+            CALL OS.GET.TAG.VALUE(HIDDEN.FIELD.LIST<DELETE.CNT>, C$VALUE.TAG, THIS.FIELD.VALUE)
+            CALL OS.GET.TAG.VALUE(HIDDEN.FIELD.LIST<DELETE.CNT>, C$SUB.VALUE.NUMBER.TAG, THIS.FIELD.SV.POS)
+            STRING.ADDED = 0
+            FOR TOTAL.CNT = 1 TO TOTAL.NEW.HIDDEN
+                * remove any hidden fields that need to be expanded to the existing hidden msg body
+                DELETE.HIDDEN.FIELD = FIELD(VALID.HIDDEN.FIELDS<TOTAL.CNT>,"_",1)
+                * remove dash
+                DELETE.HIDDEN.FIELD = FIELD(DELETE.HIDDEN.FIELD,"-",1)
+                DELETE.MV = FIELD(VALID.HIDDEN.FIELDS<TOTAL.CNT>,"_",2,2)
+                IF EXPANSION.VALUE = "S" THEN
+                    GOSUB DELETE.SV.HIDDEN.FIELDS ; *Skip the sub value hidden fields from request and form new request
+                END ELSE
+                    GOSUB DELETE.MV.HIDDEN.FIELDS ; *Skip the mv hidden fields from request and form new request
+                END
+            NEXT TOTAL.CNT
+            IF STRING.ADDED = 0 THEN
+                HIDDEN.MSG.BODY := HIDDEN.FIELD.LIST<DELETE.CNT>
+            END
+        NEXT DELETE.CNT
+    NEXT OCUR.CNT
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= FIND.HIDDEN.FIELDS>
+FIND.HIDDEN.FIELDS:
+*** <desc>Look for hidden fields specified in the version these are normally marked NODISPLAY </desc>
+* look for hidden fields specified in the version
+* these are normally marked NODISPLAY
+    FIELDS.ON.VERSION = ''
+    NO.OF.VER = DCOUNT(versionRecord<EB.VER.FIELD.NO>,VM)   ;*get the version fields
+    FOR VCNT = 1 TO NO.OF.VER
+        IF versionRecord<EB.VER.DISPLAY.TYPE,VCNT> EQ 'NODISPLAY' THEN          ;*check for NODISPLAY
+            * Check for local reference fields, if it is then extract the exact name of the field and assign
+            CHECK.IF.LOCAL = FIELD(versionRecord<EB.VER.FIELD.NO,VCNT>, "-", 1)
+            IF CHECK.IF.LOCAL EQ 'LOCAL.REF' THEN ;*Local reference field
+                GOSUB GET.EXACT.LOCAL.REF.FIELD.NAME        ;*Get the local Reference exact field name
+                HIDDEN.FIELD.NAMES<-1> = LOC.REF.NAME       ;* add to hidden fields array
+                HIDDEN.FIELDS<-1> = LOC.REF.NAME:"-":LOC.POS:'.':LOC.SUB        ;*field name with mv & sv info
+            END ELSE
+                HIDDEN.FIELD.NAMES<-1> = FIELD(versionRecord<EB.VER.FIELD.NO,VCNT>, "-", 1)         ;*get the version fields
+                HIDDEN.FIELDS<-1> = versionRecord<EB.VER.FIELD.NO,VCNT>         ;*field name with mv & sv info
+            END
+        END
+        TMP.FIELD.NAME = FIELD(versionRecord<EB.VER.FIELD.NO,VCNT>, "-", 1)
+        IF TMP.FIELD.NAME[1,2] EQ 'K.' THEN       ;* If the field is 'K.' type
+            FIELDS.ON.VERSION<-1> = TMP.FIELD.NAME[3,LEN(TMP.FIELD.NAME)]       ;*add the field name without 'K.'
+        END ELSE
+            * Check for local reference fields, if it is then extract the exact name of the field and assign
+            CHECK.IF.LOCAL = FIELD(versionRecord<EB.VER.FIELD.NO,VCNT>, "-", 1)
+            IF CHECK.IF.LOCAL EQ 'LOCAL.REF' THEN ;*Local reference field
+                GOSUB GET.EXACT.LOCAL.REF.FIELD.NAME        ;*Get the local Reference exact field name
+                FIELDS.ON.VERSION<-1> = LOC.REF.NAME        ;*form the version field array
+            END ELSE
+                FIELDS.ON.VERSION<-1> = TMP.FIELD.NAME
+            END
+        END
+    NEXT VCNT
+    GOSUB FIND.ASSOC.HIDDEN.FIELDS ; *Find the hidden fields in Associated version.
+
+    RETURN
+*** </region>
+
+
+*-----------------------------------------------------------------------------
+
+*** <region name= DELETE.SV.HIDDEN.FIELDS>
+DELETE.SV.HIDDEN.FIELDS:
+*** <desc>Skip the sub value hidden fields from request and form new request </desc>
+* For local reference multi value field position delimited by "*" to keep track the MV position of the hidden fields.
+    IF INDEX(DELETE.MV,'_',1) > 0 THEN
+        TMP.DEL.MV = FIELD(DELETE.MV,'_',1)
+        DELETE.SV = FIELD(TMP.DEL.MV,'.',2)
+        LOC.DELETE.MV = FIELD(DELETE.MV,'_',2)
+        CONVERT "*" TO FM IN LOC.DELETE.MV
+        DELETE.MV = LOC.DELETE.MV<TOTAL.CNT>
+    END ELSE
+        DELETE.SV = FIELD(DELETE.MV,".",2)
+        DELETE.MV = FIELD(DELETE.MV,".",1)
+    END
+
+    BEGIN CASE
+        CASE (THIS.FIELD.NAME NE DELETE.HIDDEN.FIELD)
+            * ignore
+        CASE (THIS.FIELD.NAME = DELETE.HIDDEN.FIELD) AND (THIS.FIELD.SV.POS = DELETE.SV) AND (THIS.FIELD.POS = DELETE.MV)
+            * don't include in the hidden msg body
+            * this is how it gets removed...
+            STRING.ADDED = 1
+        CASE (THIS.FIELD.NAME = DELETE.HIDDEN.FIELD) AND (THIS.FIELD.SV.POS GT DELETE.SV)
+            * add it back to msg body but decrement the field pos to represent a delete
+            NEW.FIELD.STRING = C$REQUEST.FIELD.TAG
+            NEW.FIELD.STRING := C$FIELD.NAME.REQ.TAG:THIS.FIELD.NAME:C$FIELD.NAME.REQ.TAG.C
+            NEW.FIELD.STRING := C$MULTI.VALUE.NUMBER.TAG:THIS.FIELD.POS: C$MULTI.VALUE.NUMBER.TAG.C
+            NEW.FIELD.STRING := C$SUB.VALUE.NUMBER.TAG:THIS.FIELD.SV.POS-1:C$SUB.VALUE.NUMBER.TAG.C
+            NEW.FIELD.STRING := C$VALUE.TAG:THIS.FIELD.VALUE:C$VALUE.TAG.C
+            NEW.FIELD.STRING := C$REQUEST.FIELD.TAG.C
+            HIDDEN.MSG.BODY := NEW.FIELD.STRING
+            STRING.ADDED = 1
+        CASE (THIS.FIELD.NAME = DELETE.HIDDEN.FIELD)
+            * add field normally, no change
+            HIDDEN.MSG.BODY := HIDDEN.FIELD.LIST<DELETE.CNT>
+            STRING.ADDED = 1
+        CASE OTHERWISE
+    END CASE
+    RETURN
+*** </region>
+
+
+*-----------------------------------------------------------------------------
+
+*** <region name= DELETE.MV.HIDDEN.FIELDS>
+DELETE.MV.HIDDEN.FIELDS:
+*** <desc>Skip the mv hidden fields from request and form new request </desc>
+    BEGIN CASE
+        CASE (THIS.FIELD.NAME NE DELETE.HIDDEN.FIELD)     ;*Different field add as it is in request
+        CASE (THIS.FIELD.NAME = DELETE.HIDDEN.FIELD) AND (THIS.FIELD.POS = DELETE.MV)   ;* This is the field actually deleted
+            STRING.ADDED = 1          ;* we skip the field in request.
+        CASE (THIS.FIELD.NAME = DELETE.HIDDEN.FIELD) AND (THIS.FIELD.POS GT DELETE.MV)  ;*The deleted fields whose MV gt actual delete position needs to be pushed up.
+            NEW.FIELD.STRING = C$REQUEST.FIELD.TAG
+            NEW.FIELD.STRING := C$FIELD.NAME.REQ.TAG:THIS.FIELD.NAME:C$FIELD.NAME.REQ.TAG.C
+            NEW.FIELD.STRING := C$MULTI.VALUE.NUMBER.TAG:THIS.FIELD.POS-1:C$MULTI.VALUE.NUMBER.TAG.C        ;*pushed up by reducing MV number.
+            IF THIS.FIELD.SV.POS NE '' THEN ;*sub value available
+                NEW.FIELD.STRING := C$SUB.VALUE.NUMBER.TAG:THIS.FIELD.SV.POS:C$SUB.VALUE.NUMBER.TAG.C ;*add the sub value tag
+            END
+            NEW.FIELD.STRING := C$VALUE.TAG:THIS.FIELD.VALUE:C$VALUE.TAG.C
+            NEW.FIELD.STRING := C$REQUEST.FIELD.TAG.C
+            HIDDEN.MSG.BODY := NEW.FIELD.STRING
+            STRING.ADDED = 1
+        CASE (THIS.FIELD.NAME = DELETE.HIDDEN.FIELD) ;* same field but above the deleted field so dont disturb.
+            HIDDEN.MSG.BODY := HIDDEN.FIELD.LIST<DELETE.CNT> ;*just add to the string
+            STRING.ADDED = 1
+        CASE OTHERWISE
+    END CASE
+    RETURN
+*** </region>
+
+
+*-----------------------------------------------------------------------------
+
+*** <region name= LRF.DELETED.ARRAY>
+LRF.DELETED.SET.ARRAY:
+*** <desc>Form deleted set array for local ref fields </desc>
+    LOC.REF.FOUND = 1
+    FIELD.NUMBER.END = FIELD(FIELD(EXPANSION.HISTORY.ITEM,":",3),".",2)
+    LOC.REF.DEL.POS = FIELD(FIELD.NUMBER.START,".",3)-1
+    FIELD.NUMBER.START = FIELD(FIELD.NUMBER.START,".",2)
+    FOR LOC.CNT = FIELD.NUMBER.START TO FIELD.NUMBER.END
+        LOC.REF.FLD = LOC.REF.DETAILS<LOC.CNT,9>:"-":LOC.CNT:".1"
+        DELETED.SET.ARRAY<-1> = LOC.REF.FLD
+        LOCATE LOC.REF.FLD IN HIDDEN.FIELDS SETTING LOC.FND THEN    ;*Find the local reference  hidden fields in the set.
+            IF NOT(LOC.REF.HIDDEN) THEN
+                LOC.REF.HIDDEN = LOC.CNT
+            END ELSE
+                LOC.REF.HIDDEN = LOC.REF.HIDDEN :'*':LOC.CNT
+            END
+        END
+    NEXT LOC.CNT
+    DELETED.SET.ARRAY := '_':LOC.CNT:'.':LOC.REF.DEL.POS:'_':LOC.REF.HIDDEN   ;*Append the local reference hidden fields has to be delete.
+    RETURN
+*** </region>
+
+
+*-----------------------------------------------------------------------------
+
+*** <region name= LRF.EXPAND.SET.ARRAY>
+LRF.EXPAND.SET.ARRAY:
+*** <desc>Expanded set array for local reference field </desc>
+*   when a multi value set is expanded for a local reference field multi value will contain the local reference field  position in LRT
+*   and sub value number will contain the actual field start and end
+    FIELD.NUMBER.START = FIELD(FIELD(EXPANSION.HISTORY.ITEM,"_",4), ".",2)  ;*get the start pos
+    FIELD.NUMBER.END = FIELD(FIELD(EXPANSION.HISTORY.ITEM,"_",5), "." ,2)   ;*get the end pos
+    FOR LOC.CNT = FIELD.NUMBER.START TO FIELD.NUMBER.END
+        LOC.REF.FLD = LOC.REF.DETAILS<LOC.CNT,9>:"-":LOC.CNT:".1"        ;*add the local reference field to the expanded array
+        EXPANDED.SET.ARRAY<-1> = LOC.REF.FLD
+        LOCATE LOC.REF.FLD IN HIDDEN.FIELDS SETTING LOC.FND THEN  ;*check if its hidden
+            IF NOT(LOC.REF.HIDDEN) THEN
+                LOC.REF.HIDDEN = LOC.CNT      ;*add the multi value number i.e local reference field position
+            END ELSE
+                LOC.REF.HIDDEN = LOC.REF.HIDDEN :'*':LOC.CNT      ;*add the multi value number i.e local reference field position separated by '*'
+            END
+        END
+    NEXT LOC.CNT
+    MV.POSITION.EXPANDED = FIELD(FIELD(EXPANSION.HISTORY.ITEM,"_",4),".",2)
+    SV.POSITION.EXPANDED = FIELD(FIELD(EXPANSION.HISTORY.ITEM,"_",4),".",3)
+    EXPANDED.SET.ARRAY := "_":MV.POSITION.EXPANDED:".":SV.POSITION.EXPANDED:"_":LOC.REF.HIDDEN
+    RETURN
+*** </region>
+
+
+*-----------------------------------------------------------------------------
+
+*** <region name= FIND.ASSOC.HIDDEN.FIELDS>
+FIND.ASSOC.HIDDEN.FIELDS:
+*** <desc>Find the hidden fields in Associated version. </desc>
+* Associate version
+    IF versionRecord<EB.VER.ASSOC.VERSION> THEN   ;* look for hidden fields specified in the Associated version
+        NO.OF.ASSOC.VER = DCOUNT(versionRecord<EB.VER.ASSOC.VERSION>,VM)        ;*get the number
+        FOR ASS.VER.CNT = 1 TO NO.OF.ASSOC.VER
+            NAME.OF.ASSOC.VER = versionRecord<EB.VER.ASSOC.VERSION,ASS.VER.CNT> ;*get the version name
+            CALL CACHE.READ('F.VERSION', NAME.OF.ASSOC.VER, assocversionRecord, assocretError)      ;*read the version
+            NO.OF.FLD.ASS = DCOUNT(assocversionRecord<EB.VER.FIELD.NO>,VM)
+            FOR ASS.CNT = 1 TO NO.OF.FLD.ASS      ;* Calc number of fields in each assoc version
+                IF assocversionRecord<EB.VER.DISPLAY.TYPE,ASS.CNT> EQ 'NODISPLAY' THEN    ;* Check for local reference fields, if it is then extract the exact name of the field and assign
+                    CHECK.IF.LOCAL = FIELD(assocversionRecord<EB.VER.FIELD.NO,ASS.CNT>, "-", 1)     ;*get the field name
+                    IF CHECK.IF.LOCAL EQ 'LOCAL.REF' THEN   ;*check if local
+                        GOSUB GET.EXACT.LOCAL.REF.FIELD.NAME          ;*get the local ref field name
+                        HIDDEN.FIELD.NAMES<-1> = LOC.REF.NAME         ;* add to hidden fields array
+                        HIDDEN.FIELDS<-1> = LOC.REF.NAME:"-":LOC.POS:'.':LOC.SUB          ;*add the field name with mv & sv details
+                    END ELSE
+                        HIDDEN.FIELD.NAMES<-1> = FIELD(assocversionRecord<EB.VER.FIELD.NO,ASS.CNT>, "-", 1)   ;*core fields
+                        HIDDEN.FIELDS<-1> = assocversionRecord<EB.VER.FIELD.NO,ASS.CNT>   ;*add the field name with mv & sv details
+                    END
+                END
+                ASSOC.FIELD.NAME = FIELD(assocversionRecord<EB.VER.FIELD.NO,ASS.CNT>, "-", 1)       ;*Get the field name
+                IF ASSOC.FIELD.NAME[1,2] EQ 'K.' THEN       ;* If the field is 'K.' type
+                    FIELDS.ON.VERSION<-1> = ASSOC.FIELD.NAME[3,LEN(ASSOC.FIELD.NAME)]     ;*update version fields
+                END ELSE
+                    * Check for local reference fields, if it is then extract the exact name of the field and assign
+                    CHECK.IF.LOCAL = FIELD(assocversionRecord<EB.VER.FIELD.NO,ASS.CNT>, "-", 1)
+                    IF CHECK.IF.LOCAL EQ 'LOCAL.REF' THEN   ;*check if local reference field
+                        GOSUB GET.EXACT.LOCAL.REF.FIELD.NAME          ;*get the field name
+                        FIELDS.ON.VERSION<-1> = LOC.REF.NAME          ;*update version fields
+                    END ELSE
+                        FIELDS.ON.VERSION<-1> = ASSOC.FIELD.NAME      ;*update version fields
+                    END
+                END
+            NEXT ASS.CNT
+        NEXT ASS.VER.CNT
+    END
+    RETURN
+*** </region>
+
+    END
+
+

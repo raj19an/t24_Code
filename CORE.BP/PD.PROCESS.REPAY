@@ -1,0 +1,257 @@
+*-----------------------------------------------------------------------------
+* <Rating>-83</Rating>
+*-----------------------------------------------------------------------------
+* Version 3 16/02/01  GLOBUS Release No. G11.2.00 28/03/01
+*
+    SUBROUTINE PD.PROCESS.REPAY(ENTRY)
+
+*-----------------------------------------------------------------------------
+**
+*** IN - ENTRY
+**
+*
+* 20/10/00 - GB0002725
+*            Only lcy amt is picked up
+*
+* 12/09/01 - CI_10000263
+*            Two new fields in PD(SCHD.ACTIVITY & SCHD.CHG.CODE)
+*            need to be removed as that multivalue set is deleted.
+*
+* 27/05/08 - BG_100018566
+*            reduce compiler ratings
+*
+* 08/01/09 - BG_100021543
+*            Accounting entries should not be raised when called from this routine.
+*
+* 25/03/09 - CI_10061582
+*            Replace RUNNING.UNDER.BATCH with the OP.MODE of SPF record to update
+*            the record correctly where processed from OFS.MESSAGE.SERVICE
+*-----------------------------------------------------------------------------
+
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+
+    $INSERT I_F.PD.PAYMENT.DUE
+    $INSERT I_F.PD.PARAMETER
+    $INSERT I_PD.COMMON
+    $INSERT I_F.STMT.ENTRY
+    $INSERT I_ACCT.COMMON
+    $INSERT I_PD.SCHEDULE.LIST
+    $INSERT I_F.PD.BALANCES
+    $INSERT I_F.PD.RATES
+    $INSERT I_F.DATES
+    $INSERT I_F.SPF
+*
+    GOSUB INITIALISE
+*
+    GOSUB PROCESS.REPAY
+*
+    RETURN
+
+*
+INITIALISE:
+*==========
+    IF R.SPF.SYSTEM<SPF.OP.MODE> = 'B'  THEN
+        DIM R.NEW(C$SYSDIM)
+        MAT R.NEW = ''
+    END
+*
+    ENT.ACC = ENTRY<1,AC.STE.ACCOUNT.NUMBER>
+    ENT.AMT = ENTRY<1,AC.STE.AMOUNT.LCY>
+    ENT.AMT.FCY = ENTRY<1,AC.STE.AMOUNT.FCY>      ;* GB002725 s
+    IF ENT.AMT.FCY THEN
+        ENT.AMT = ENT.AMT.FCY ;* GB002725 e
+    END   ;* BG_100018566 S/E
+*
+    FN.PD.PAYMENT.DUE = 'F.PD.PAYMENT.DUE'
+    F.PD.PAYMENT = ''
+    CALL OPF(FN.PD.PAYMENT.DUE,F.PD.PAYMENT.DUE)
+*
+    FN.PD.ONLINE.PAYMENT = 'F.PD.ONLINE.PAYMENT'
+    F.PD.ONLINE.PAYMENT = ''
+    CALL OPF(FN.PD.ONLINE.PAYMENT,F.PD.ONLINE.PAYMENT)
+
+    RETURN
+
+*
+PROCESS.REPAY:
+*=============
+
+    CALL PD.LOAD.COMMON('LOCK')
+    R.NEW(PD.OPERATION) = 'REPAYMENT'
+    R.NEW(PD.REPAYMENT.DATE) = ENTRY<1,AC.STE.VALUE.DATE>
+    R.NEW(PD.REPAYMENT.ACCT) = R.NEW(PD.ORIG.STLMNT.ACT)<1,1>
+    IF ENT.AMT > R.NEW(PD.TOTAL.OVERDUE.AMT) THEN
+        R.NEW(PD.TOT.REPAY.AMT) = R.NEW(PD.TOTAL.OVERDUE.AMT)
+        R.NEW(PD.TOT.AFTER.DEDUCT) = R.NEW(PD.TOTAL.OVERDUE.AMT)
+    END ELSE
+        R.NEW(PD.TOT.REPAY.AMT) = ENT.AMT
+        R.NEW(PD.TOT.AFTER.DEDUCT) = ENT.AMT
+*
+    END
+* Get the repayment details...
+*
+    CALL PD.GET.REPAYMENT.ACCT
+*
+* Distribute the repayment amount among the various compenents..
+*
+    CALL PD.DISTRIBUTE.REPAYMENT
+*
+    MATBUILD R$PD.PAYMENT.DUE FROM R.NEW
+*
+* Call the PD.REPAYMENT file with the repayment details...
+*
+    CALL PD.UPDATE.REPAYMENT
+*
+* Process the schedules and update the relevant files for repayment.
+*
+    CALL PD.BUILD.SCHEDULE.LIST
+
+    PD.PROCESS.DATE = ""
+* This routine is triggered only when we repay PDAC contracts. At this stage
+* system need not raise accounting entries.
+    IF R.SPF.SYSTEM<SPF.OP.MODE> EQ "B" THEN
+        PD.PROCESS.DATE = "":FM:"1"
+    END
+    CALL PD.PROCESS.SCHEDULES(0,PD.PROCESS.DATE)
+
+    CALL PD.UPDATE.FILES('AUTH')
+*
+    NO.PAYMENTS.DUE = DCOUNT(R.NEW(PD.PAYMENT.DTE.DUE),VM)
+    FOR AV = 1 TO NO.PAYMENTS.DUE
+        IF R.NEW(PD.REPAID.STATUS)<1,AV> MATCHES 'RPD':VM:'WOF' THEN
+            FOR AF = PD.PAYMENT.DTE.DUE TO PD.REPAID.STATUS
+                DEL R.NEW(AF)<1,AV>
+            NEXT AF
+            AV -= 1 ; NO.PAYMENTS.DUE -= 1
+        END
+    NEXT AV
+*
+* Recalculate the total fields
+*
+    NO.STATII = DCOUNT(R.NEW(PD.REPAID.STATUS),VM)
+    R.NEW(PD.STATUS) = R.NEW(PD.REPAID.STATUS)<1,NO.STATII>
+*
+* Update status if no repayments due
+*
+    IF R.NEW(PD.TOTAL.AMT.TO.REPAY) = '' OR R.NEW(PD.TOTAL.AMT.TO.REPAY) = 0 THEN
+        R.NEW(PD.STATUS) = 'CUR'
+    END
+*
+* Update the OVERDUE.STATUS field on the underlying contract if the
+* PD is fully repaid or written off
+*
+    UL.UPDATE = ''
+    UL.STATUS = ''
+*
+    IF R.NEW(PD.OPERATION) = 'REPAYMENT' THEN
+        IF R.NEW(PD.TOTAL.AMT.TO.REPAY) = '' OR R.NEW(PD.TOTAL.AMT.TO.REPAY) = 0 THEN
+            UL.UPDATE = 1
+            UL.STATUS = R.NEW(PD.STATUS)          ;* Always "CUR"
+        END
+    END
+*
+** Clear out input fields etc
+*
+    R.NEW(PD.OPERATION) = ''
+*
+* Clear the Schedule fields
+*
+    IF UL.UPDATE THEN
+        R.NEW(PD.TOTAL.AMT.TO.REPAY) = ''
+        R.NEW(PD.TOTAL.OVERDUE.AMT) = ''
+        R.NEW(PD.TOTAL.OVERDUE.TAX) = ''
+        R.NEW(PD.TOT.OVRDUE.TYPE) = ''
+        R.NEW(PD.TOT.OD.TYPE.AMT) = ''
+    END
+*
+    NO.OF.SCHEDS = DCOUNT(R.NEW(PD.SCHD.TYPE),VM)
+    FOR AV = 1 TO NO.OF.SCHEDS
+        IF R.NEW(PD.SCHD.TYPE)<1,AV> NE '' THEN
+            IF LEN(R.NEW(PD.SCHD.DATE.FREQ)<1,AV>) = 8 THEN ;* One off date not, frequency
+                GOSUB SHEC.DATE.FREQ    ;* BG_100018566 S/E
+            END
+        END
+    NEXT AV
+*
+* Now clear the Repayment fields
+* Only if the OPERATION field is empty. If level down occurs this will be cleared
+* on the way back if the OPERATION is not set
+*
+    FOR AF = PD.REPAYMENT.DATE TO PD.TOT.AFTER.DEDUCT
+*
+* Do not clear the repayment account
+*
+        IF AF <> PD.REPAYMENT.ACCT THEN
+            R.NEW(AF) = ''
+        END
+    NEXT AF
+*
+    NO.CHG.TYPES = DCOUNT(R.NEW(PD.CHARGE.TYPE),VM)
+    FOR AV = 1 TO NO.CHG.TYPES
+        IF R.NEW(PD.CHARGE.TYPE)<1,AV> NE '' THEN
+            FOR AF = PD.CHARGE.TYPE TO PD.CHARGE.AMT
+                DEL R.NEW(AF)<1,AV>
+            NEXT AF
+            AV -= 1 ; NO.CHG.TYPES -= 1
+        END
+    NEXT AV
+*
+    NO.CHG.TAX.CDES = DCOUNT(R.NEW(PD.CHARGE.TAX.CODE),VM)
+    FOR AV = 1 TO NO.CHG.TAX.CDES
+        IF R.NEW(PD.CHARGE.TAX.CODE)<1,AV> NE '' THEN
+            FOR AF = PD.CHARGE.TAX.CODE TO PD.CHARGE.TAX.XRTE
+                DEL R.NEW(AF)<1,AV>
+            NEXT AF
+            AV -= 1 ; NO.CHG.TAX.CDES -= 1
+        END
+    NEXT AV
+*
+    NO.REPAY.TYPES = DCOUNT(R.NEW(PD.REPAY.TYPE),VM)
+    FOR AV = 1 TO NO.REPAY.TYPES
+        IF R.NEW(PD.REPAY.TYPE)<1,AV> NE '' THEN
+            FOR AF = PD.REPAY.TYPE TO PD.RD.TAX.LCY
+                DEL R.NEW(AF)<1,AV>
+            NEXT AF
+            AV -= 1 ; NO.REPAY.TYPES -= 1
+        END
+    NEXT AV
+*      END
+
+    GOSUB WRITE.PD.RECORD
+
+    IF R.SPF.SYSTEM<SPF.OP.MODE> = 'O' THEN
+        GOSUB DELETE.PD.ONLINE.RECORD
+    END
+
+    RETURN
+*
+**************
+SHEC.DATE.FREQ:
+**************
+
+    IF NOT(R.NEW(PD.SCHD.DATE.FREQ)<1,AV> GT TODAY) THEN
+        IF NOT(R.NEW(PD.SCHD.TYPE)<1,AV>[1,2] = 'CH') THEN  ;* Need to leave chasers for EOD
+            FOR AF = PD.SCHD.TYPE TO PD.SCHD.CHG.CODE       ;* CI_10000263 S/E
+                DEL R.NEW(AF)<1,AV>
+            NEXT AF
+            AV -= 1 ; NO.OF.SCHEDS -= 1
+        END
+    END
+    RETURN
+WRITE.PD.RECORD:
+*===============
+
+* GB0002725
+    CALL F.MATWRITE(FN.PD.PAYMENT.DUE,C$PD.ID,MAT R.NEW, PD.AUDIT.DATE.TIME)
+
+
+    RETURN
+
+DELETE.PD.ONLINE.RECORD:
+*======================
+
+    CALL F.DELETE(FN.PD.ONLINE.PAYMENT, C$PD.ID)
+    RETURN
+*
+END

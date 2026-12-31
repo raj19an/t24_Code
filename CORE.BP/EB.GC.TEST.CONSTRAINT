@@ -1,0 +1,966 @@
+*-----------------------------------------------------------------------------
+* <Rating>-425</Rating>
+*-----------------------------------------------------------------------------
+* Version 3 02/06/00  GLOBUS Release No. G11.0.00 29/06/00
+    SUBROUTINE EB.GC.TEST.CONSTRAINT(CONSTRAINT.ID,TX.DATE,CUST.NO,CONSTRAINT.VALID)
+*-----------------------------------------------------------------------------
+* Program Description : Test current record in R.NEW against a Global
+*                       Constraint record to see if constraint breached.
+*
+* Parameters passed in: CONSTRAINT.ID    - key for EB.GC.CONSTRAINTS record
+*                       TX.DATE          - transaction date
+*                       CUST.NO          - customer field no being processed
+*
+* Parameters returned : CONSTRAINT.VALID - flag set to 1 if valid constraint
+*-----------------------------------------------------------------------------
+*** <region name= Modifications>
+*** <desc> </desc>
+*
+* Modification History:
+*
+* 18/08/2005 - BG_100002979
+*              Usage of NE in EB.GC.CONSTRAINTS gives error when constraints
+*              are checked in DX.TRADE - COMPARE.DATA evaluation of 'NE'
+*              operand. Condition changed from 'LE' to 'NE' - was incorrectly
+*              raising error code 99.
+*
+* 28/10/2005 - BG_1000009596
+*              Range Operand not working correctly - changed LT & GT to LE & GE
+*
+* 16/01/2006 - EN_10002736
+*              Enhanced to allow group and 'GLOBAL' constraints.
+*              Now uses LOGIC field to control constraint application.
+*              Changed to set AF to field number of test field for constraints.
+*              For TTS0651743 checks for OVERRIDE field before raising an
+*              override and raises an error if not present.
+*
+* 05/06/2007 - BG_100014084
+*              When generating error message in a multivalued field, should
+*              display error against each instance/multivalue of that field
+*              which breaches constraint.
+*
+* 26/12/2007 - BG_100015980 - aleggett@temenos.com
+*              Global Constraints should allow definition of constants within
+*              the rules, such as !USER, !TODAY, !COMPANY, !LANGUAGE, !LOCAL.CCY
+*              !LAST.WORKING.DAY and !NEXT.WORKING.DAY
+*
+* 21/07/2008 - BG_100019257 - aleggett@temenos.com
+*              Cache should only be used for parameter tables
+*              CACHE.READs converted to F.READs and EB.GETFIELD used with cache
+*              argument set to false.  Part of TTS0802537.
+*
+* 22/07/2008 - EN_10003765 - aleggett@temenos.com
+*              Extend Global Constraints processing to work with type 'L' applications
+*              via call to API
+*
+* 28/08/2008 - BG_100019722 - aleggett@temenos.com
+*              Allow user to define null value in EVAL.VALUE via pair of quotes or
+*              !NULL constant.  (ref TTS0803162).
+*
+* 21/08/2009 - BG_100024882 - aleggett@temenos.com
+*              Enable use of value pairs.  'Value Set' introduced.
+*              Ref: TTS0907197 / RTC Work Item 2203
+*
+* 07/07/2010 - Task:65547 - Defect:63528
+*              Unable to input the local reference field name in TEST.KEY
+*              and EVAL.KEY fields of EB.GC.CONSTRAINTS application.
+*
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= Inserts>
+*** <desc> </desc>
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.COMPANY
+    $INSERT I_F.DATES
+    $INSERT I_F.EB.GC.PARAMETER
+    $INSERT I_F.EB.GC.ACTIVE
+    $INSERT I_F.EB.GC.CONSTRAINTS
+    $INSERT I_F.EB.GC.DIAGNOSTIC
+    $INSERT I_EB.GC.COMMON
+    $INSERT I_F.EB.GC.GLOBAL ; * EN_10002736 S
+    $INSERT I_F.STANDARD.SELECTION ; * EN_10002736 E
+
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= Main body of routine>
+*** <desc> </desc>
+
+    SAVE.AF = AF
+
+    GOSUB S10000.INITIALISE
+
+    GOSUB S20000.CHECK.CONSTRAINT.VALID
+
+    IF CONSTRAINT.VALID THEN
+        GOSUB S30000.TEST.CONSTRAINT
+    END
+
+    AF = SAVE.AF
+
+    RETURN
+
+
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= S10000.INITIALISE>
+*** <desc>Initialise variables and open files </desc>
+S10000.INITIALISE:
+
+    CONSTRAINT.VALID = 0
+    TEST.DATA = ''
+    EVAL.DATA = ''
+    ERROR.CODE = 0
+    ERR.TEXT = ''
+    DIAGNOSTICS.ON = 0
+    TIME.TO.LIVE = 0
+    PRE.TEST.DATA = ''
+    PRE.EVAL.DATA = ''
+
+* EN_10002736 S
+    CONSTRAINT.HAS.BEEN.TESTED = 0
+    CHK.GROUP.ID = FIELD(CONSTRAINT.ID, '/', 1)
+    CALL EB.GC.CHECK.GLOBAL.OR.GROUP(CHK.GROUP.ID, IS.GROUP, IS.GLOBAL)
+    FN.EB.GC.GLOBAL = 'F.EB.GC.GLOBAL'
+    F.EB.GC.GLOBAL = ''
+    CALL OPF(FN.EB.GC.GLOBAL,F.EB.GC.GLOBAL)
+* EN_10002736 E
+
+    FN.EB.GC.CONSTRAINTS = 'F.EB.GC.CONSTRAINTS'
+    F.EB.GC.CONSTRAINTS = ''
+    CALL OPF(FN.EB.GC.CONSTRAINTS,F.EB.GC.CONSTRAINTS)
+
+    CALL EB.GC.READ.PARAMETER(PARAMETER.REC,YERR)
+    IF NOT(YERR) THEN
+
+        * Work out if diagnostics should be on or not
+
+        COM.DIAG.STATE = PARAMETER.REC<EB.GCP.COM.DIAG>
+        APP.DIAG.STATE = EB$R.EB.GC.ACTIVE<EB.GCA.APP.DIAG>
+        IF COM.DIAG.STATE = 'ON' AND APP.DIAG.STATE = 'ON' THEN
+            DIAGNOSTICS.ON = 1
+
+            FN.EB.GC.DIAGNOSTIC = 'F.EB.GC.DIAGNOSTIC'
+            F.EB.GC.DIAGNOSTIC = ''
+            CALL OPF(FN.EB.GC.DIAGNOSTIC,F.EB.GC.DIAGNOSTIC)
+
+            * Work out local region for working days calculation
+
+            IF NOT(R.COMPANY(EB.COM.LOCAL.REGION)) THEN
+                YREGION = R.COMPANY(EB.COM.LOCAL.COUNTRY):'00'
+            END ELSE
+                YREGION = R.COMPANY(EB.COM.LOCAL.REGION)
+            END
+
+            * Work out the time for diagnostic record to live for
+            TIME.TO.LIVE = PARAMETER.REC<EB.GCP.COM.DIAG.LIFE>
+            APP.TIME.TO.LIVE = EB$R.EB.GC.ACTIVE<EB.GCA.APP.DIAG.LIFE>
+            IF APP.TIME.TO.LIVE THEN
+                TIME.TO.LIVE = APP.TIME.TO.LIVE
+            END
+        END
+    END
+
+* Define constants for rules.
+
+    constantList = 'USER' : FM : 'TODAY' : FM : 'COMPANY' : FM : 'LANGUAGE' : FM
+    constantList:= 'LOCAL.CCY' : FM : 'LAST.WORKING.DAY' : FM : 'NEXT.WORKING.DAY' : FM
+    constantList:= 'NULL' ; * BG_100019722 S/E
+    constantDefs = OPERATOR : FM : TODAY : FM : ID.COMPANY : FM : LNGG : FM
+    constantDefs:= LCCY : FM : R.DATES(EB.DAT.LAST.WORKING.DAY) : FM
+    constantDefs:= R.DATES(EB.DAT.NEXT.WORKING.DAY) : FM : '' ; * BG_100019722 S/E
+
+* Set CURR.NO for constraints processing
+
+    IF EB$GC.FUNCTION.CALL THEN ; * EN_10003765 S
+        currNoField = ''
+        CALL EB.GETFIELD('','','CURR.NO',currNoField,0,'','','')
+    END ELSE
+        currNoField = R.NEW(V-9)
+    END
+    currNo = DCOUNT(currNoField,VM) + 1 ; * EN_10003765 E
+
+    RETURN
+
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= S20000.CHECK.CONSTRAINT.VALID>
+*** <desc>Check that the constraint is valid for the transaction date </desc>
+S20000.CHECK.CONSTRAINT.VALID:
+
+    EB.GC.CONSTRAINTS.ID = CONSTRAINT.ID
+
+* Don't cache read EB.GC.CONSTRAINTS as potentially high number of constraints
+* records read per session would fill up the cache (limit of 500 records before
+* cache starts to replace oldest records).
+
+    CALL F.READ(FN.EB.GC.CONSTRAINTS,EB.GC.CONSTRAINTS.ID,R.EB.GC.CONSTRAINTS,F.EB.GC.CONSTRAINTS,YERR)
+
+    EB$R.EB.GC.CONSTRAINT = R.EB.GC.CONSTRAINTS
+
+* Transaction must fall within first and last valid dates of constraint
+
+    IF NOT(YERR) THEN
+        FIRST.VALID.DATE = R.EB.GC.CONSTRAINTS<EB.GCC.FIRST.VALID.DATE>
+        LAST.VALID.DATE = R.EB.GC.CONSTRAINTS<EB.GCC.LAST.VALID.DATE>
+        IF TX.DATE GE FIRST.VALID.DATE THEN
+            IF NOT(LAST.VALID.DATE) OR (TX.DATE LE LAST.VALID.DATE) THEN
+                CONSTRAINT.VALID = 1
+            END
+        END
+    END
+
+    RETURN
+
+
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= S30000.TEST.CONSTRAINT>
+*** <desc>Test the transaction against the rules in the constraint </desc>
+S30000.TEST.CONSTRAINT:
+
+* Check each constraint with in the EB.GC.CONSTRAINTS record
+
+    TEST.FIELDS = R.EB.GC.CONSTRAINTS<EB.GCC.TEST.FIELD>
+    NUM.CONSTRAINTS = DCOUNT(TEST.FIELDS,VM)
+* EN_10002736 S
+    LAST.CONSTRAINT.BREACHED = ''
+    LAST.CONSTRAINT.LOGIC = ''
+    FOR CONSTRAINT.NO = 1 TO NUM.CONSTRAINTS
+        IF (LAST.CONSTRAINT.LOGIC NE 'AND') OR LAST.CONSTRAINT.BREACHED THEN
+            GOSUB S31000.GET.CONSTRAINT.DATA
+            IF NOT(GLOBAL.FIELD.MISSING) THEN
+                GOSUB S32000.PROCESS.CONSTRAINT
+            END
+        END
+        LAST.CONSTRAINT.LOGIC = R.EB.GC.CONSTRAINTS<EB.GCC.LOGIC, CONSTRAINT.NO>
+    NEXT CONSTRAINT.NO
+    IF (IS.GROUP OR IS.GLOBAL) AND NOT(CONSTRAINT.HAS.BEEN.TESTED) THEN
+        *... we didn't get any valid fields to test.
+        CONSTRAINT.VALID = @FALSE
+    END
+
+* EN_10002736 E
+
+    RETURN
+
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= S31000.GET.CONSTRAINT.DATA>
+*** <desc>Get the data from the transaction against which to test the constraint </desc>
+S31000.GET.CONSTRAINT.DATA:
+
+* Extract the fields for this constraint
+
+    GOSUB S31100.GET.DATA.SOURCES
+
+* EN_10002736 S
+    DIAG.MSG.TEXT = ''
+    CURRENT.FLD = ''
+    THIS.CONSTRAINT.LOGIC = R.EB.GC.CONSTRAINTS<EB.GCC.LOGIC, CONSTRAINT.NO>
+    LAST.CONSTRAINT.BREACHED = ''
+    GLOBAL.FIELD.MISSING = ''
+
+    IF IS.GLOBAL OR IS.GROUP THEN
+        *... Resolve global fields - only if they are from this file.
+        *... Currently test key can only be @ID for global and group constraints.
+        IF NOT(TEST.KEY) THEN
+            GET.FIELDS = TEST.FIELD
+            GOSUB S31200.GET.GLOBAL.FIELDS ; * Gets the correct fields to test for this application.
+            TEST.FIELD = GLOBAL.FIELDS
+        END
+        IF NOT(EVAL.KEY) THEN
+            GET.FIELDS = EVAL.FIELD
+            GOSUB S31200.GET.GLOBAL.FIELDS ; * Gets the correct fields to test for this application.
+            EVAL.FIELD = GLOBAL.FIELDS
+        END
+    END
+
+    IF NOT(GLOBAL.FIELD.MISSING) THEN
+        * EN_10002736 E
+
+        * Get data keys if from other records
+
+        GOSUB S31400.GET.DATA.KEYS
+
+        * Get data from external files
+
+        GOSUB S31500.GET.DATA.FIELDS
+
+        * Call external routines and interpret constants as required
+
+        GOSUB S31600.MODIFY.DATA
+
+        * Set fields required for diagnostics
+
+        POST.TEST.DATA = TEST.DATA
+        POST.EVAL.DATA = EVAL.DATA
+        MULTI.TEST = TEST.DATA
+        MULTI.EVAL = EVAL.DATA
+    END ; * EN_10002736 S/E
+
+    CONVERT VM TO FM IN EVAL.DATA
+
+    RETURN
+
+
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= S31100.GET.DATA.SOURCES>
+*** <desc>Get the data sources for this constraint </desc>
+S31100.GET.DATA.SOURCES:
+
+    TEST.FILE = R.EB.GC.CONSTRAINTS<EB.GCC.TEST.FILE,CONSTRAINT.NO>
+    TEST.KEY = R.EB.GC.CONSTRAINTS<EB.GCC.TEST.KEY,CONSTRAINT.NO>
+    TEST.FIELD = RAISE(RAISE(TEST.FIELDS<1,CONSTRAINT.NO>)) ; * EN_10002736 S/E
+    TEST.ASSOC = R.EB.GC.CONSTRAINTS<EB.GCC.TEST.ASSOC,CONSTRAINT.NO>
+    TEST.ROUTINE = R.EB.GC.CONSTRAINTS<EB.GCC.TEST.ROUTINE,CONSTRAINT.NO>
+    OPERAND = R.EB.GC.CONSTRAINTS<EB.GCC.OPERAND,CONSTRAINT.NO>
+    EVAL.FILE = R.EB.GC.CONSTRAINTS<EB.GCC.EVAL.FILE,CONSTRAINT.NO>
+    EVAL.KEY = R.EB.GC.CONSTRAINTS<EB.GCC.EVAL.KEY,CONSTRAINT.NO>
+    EVAL.FIELD = R.EB.GC.CONSTRAINTS<EB.GCC.EVAL.FIELD,CONSTRAINT.NO>
+    EVAL.ASSOC = R.EB.GC.CONSTRAINTS<EB.GCC.EVAL.ASSOC,CONSTRAINT.NO>
+    EVAL.VALUE = R.EB.GC.CONSTRAINTS<EB.GCC.EVAL.VALUE,CONSTRAINT.NO>
+    SEPARATOR = R.EB.GC.CONSTRAINTS<EB.GCC.SEPARATOR,CONSTRAINT.NO>
+    ERR.OVER = R.EB.GC.CONSTRAINTS<EB.GCC.ERROR.OVERRIDE,CONSTRAINT.NO>
+    NARRATIVE = R.EB.GC.CONSTRAINTS<EB.GCC.NARRATIVE,CONSTRAINT.NO>
+
+    RETURN
+
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= S31200.GET.GLOBAL.FIELDS>
+S31200.GET.GLOBAL.FIELDS:
+*** <desc>Gets the fields to test for this application.</desc>
+
+* EN_10002736 S
+
+    GLOBAL.FIELDS = ''
+    GLOBAL.POINTER = ''
+    LOOP
+        REMOVE GLOBAL.POINTER FROM GET.FIELDS SETTING GLOBAL.POINTER.MARK
+    WHILE GLOBAL.POINTER : GLOBAL.POINTER.MARK
+        IF GLOBAL.POINTER NE '' AND GLOBAL.POINTER[1,1] NE '!' THEN
+            GOSUB S31210.GET.GLOBAL.FIELD
+        END
+    UNTIL GLOBAL.FIELD.MISSING
+    REPEAT
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= S31210.GET.GLOBAL.FIELD>
+*** <desc>Get the field contents for this global pointer </desc>
+S31210.GET.GLOBAL.FIELD:
+
+    R.EB.GC.GLOBAL = ''
+    YERR = ''
+    CALL F.READ(FN.EB.GC.GLOBAL,GLOBAL.POINTER,R.EB.GC.GLOBAL,F.EB.GC.GLOBAL,YERR)
+    IF NOT(YERR) THEN
+        SOURCE.APPLICATION.LIST = RAISE(R.EB.GC.GLOBAL<EB.GCG.APPLICATION>)
+        LOCATE APPLICATION IN SOURCE.APPLICATION.LIST<1> SETTING POS THEN
+            GLOBAL.FIELDS<1,1,-1> = R.EB.GC.GLOBAL<EB.GCG.TARGET.FIELD, POS>
+        END ELSE
+            GLOBAL.FIELDS = GLOBAL.POINTER
+            GLOBAL.FIELD.MISSING = 1
+        END
+    END ELSE
+        GLOBAL.FIELDS = GLOBAL.POINTER
+        GLOBAL.FIELD.MISSING = 1
+    END
+
+    RETURN
+
+
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= S31300.GET.MULTI.DATA>
+*** <desc>Get data for single valued or multivalued field. </desc>
+S31300.GET.MULTI.DATA:
+
+    MULTI.DATA = ''
+    RETURNED.DATA = ''
+
+    CALL EB.GC.RESOLVE.FIELD(GF.FILE,MULTI.ID,GF.FIELD,RETURNED.DATA,'','')
+    IF MULTI.ASSOC = 'CUSTOMER' THEN
+        MULTI.DATA = RETURNED.DATA<CUST.NO>
+    END ELSE
+        MULTI.DATA = RETURNED.DATA
+    END
+
+    RETURN
+
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= S31400.GET.DATA.KEYS>
+*** <desc>Get data keys if from other records </desc>
+S31400.GET.DATA.KEYS:
+
+    TEST.ID = ''
+    EVAL.ID = ''
+
+    BEGIN CASE
+        CASE TEST.KEY EQ '@ID'
+            TEST.ID = ID.NEW ; * EN_10002736 S/E
+        CASE TEST.KEY EQ ''
+        CASE OTHERWISE
+            CALL EB.GC.RESOLVE.FIELD('','',TEST.KEY,TEST.ID,'','')
+    END CASE
+
+    IF TEST.ID EQ '' THEN
+        TEST.ID = TEST.KEY
+    END
+
+    BEGIN CASE
+        CASE EVAL.KEY = '@ID'
+            EVAL.ID = ID.NEW ; * EN_10002736 S/E
+        CASE EVAL.KEY = ''
+        CASE OTHERWISE
+            CALL EB.GC.RESOLVE.FIELD('','',EVAL.KEY,EVAL.ID,'','')
+    END CASE
+
+    IF EVAL.ID = '' THEN
+        EVAL.ID = EVAL.KEY
+    END
+
+    RETURN
+
+
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= S31500.GET.DATA.FIELDS>
+*** <desc>Get data from external files </desc>
+S31500.GET.DATA.FIELDS:
+
+    GF.FILE = TEST.FILE
+    GF.FIELD = TEST.FIELD
+
+    CONVERT SM TO FM IN GF.FIELD
+    MULTI.ID = TEST.ID
+    MULTI.ASSOC = TEST.ASSOC
+    GOSUB S31300.GET.MULTI.DATA
+    TEST.DATA = MULTI.DATA
+
+    GF.FILE = EVAL.FILE
+    GF.FIELD = EVAL.FIELD
+    CONVERT SM TO FM IN GF.FIELD
+    MULTI.ID = EVAL.ID
+    MULTI.ASSOC = EVAL.ASSOC
+    GOSUB S31300.GET.MULTI.DATA
+    EVAL.DATA = MULTI.DATA
+
+    RETURN
+
+
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= S31600.MODIFY.DATA>
+*** <desc>Call external routines or interpret constants as required </desc>
+S31600.MODIFY.DATA:
+
+    IF TEST.ROUTINE NE '' THEN
+        COMI = TEST.DATA
+        PRE.TEST.DATA = TEST.DATA
+        ROUTINE = FIELD(TEST.ROUTINE,'@',2)
+        CALL @ROUTINE
+        TEST.DATA = COMI
+    END
+
+    ROUTINE = FIELD(EVAL.VALUE,'@',2)
+
+    IF ROUTINE NE '' THEN
+        EVAL.ROUTINE = '@':ROUTINE
+        COMI = EVAL.DATA
+        PRE.EVAL.DATA = EVAL.DATA
+        CALL @ROUTINE
+        EVAL.DATA = COMI
+    END ELSE
+        IF EVAL.DATA = '' THEN
+            EVAL.DATA = EVAL.VALUE
+            CONVERT SEPARATOR TO FM IN EVAL.DATA ; * EN_10002736
+            GOSUB S31610.EVAL.DATA.STRIP.QUOTES ; * BG_100019722 S/E
+        END
+    END
+
+* Check each EVAL.DATA field for constants
+
+    evalDataValues = DCOUNT(EVAL.DATA,FM)
+    FOR instance = 1 TO evalDataValues
+        dataInstance = EVAL.DATA<instance>
+
+        ignoreConstant = @FALSE
+
+        * Constants begin with a '!'
+
+        * Don't translate the constant if it has an extra '!' at the start.
+        * User may wish to check for the string '!USER' by specifying '!!USER'.
+
+        IF dataInstance[1,2] = '!!' THEN
+            EVAL.DATA<instance> = dataInstance[2,LEN(dataInstance)-1]
+            ignoreConstant = @TRUE
+        END
+
+        IF dataInstance[1,1] = '!' AND NOT(ignoreConstant) THEN
+            chkConstant = FIELD(dataInstance,'!',2)
+
+            * Try to find the constant in the list to translate into a value
+            * If this isn't in the list, leave the value as stated - it could
+            * just be a value starting with an exclamation mark.
+
+            LOCATE chkConstant IN constantList SETTING constantNo THEN
+                EVAL.DATA<instance> = constantDefs<constantNo>
+            END
+
+        END
+
+    NEXT instance
+
+    RETURN
+
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= S31610.EVAL.DATA.STRIP.QUOTES>
+*** <desc>Strip outermost quotes from each instance of EVAL.DATA if it only contains another pair of matched quotes and the outermost quotes are matched.  If the EVAL.DATA instance contains only two matching quote marks, set to null.</desc>
+S31610.EVAL.DATA.STRIP.QUOTES:
+
+* Strip outermost quotes from each instance of EVAL.DATA if it only contains another
+* pair of matched quotes and the outermost quotes match in type.
+* If the instance of EVAL.DATA contains only two matching quote marks, set it to null.
+
+    evalData.count = DCOUNT(EVAL.DATA,@FM) ; * BG_100019722 S
+
+    FOR evalData.instance = 1 TO evalData.count
+
+        evalData.value = EVAL.DATA<evalData.instance>
+        evalData.length = LEN(evalData.value)
+        evalData.firstChar = evalData.value[1,1]
+        evalData.lastChar = evalData.value[evalData.length,1]
+
+        quoteList = "'" : FM : '"'
+
+        matchingQuotes = @FALSE
+
+        IF evalData.firstChar EQ evalData.lastChar THEN
+            IF INDEX(quoteList,evalData.firstChar,1) THEN
+                matchingQuotes = @TRUE
+            END
+        END
+
+        BEGIN CASE
+
+                * Two double-quotes or two single-quotes should be evaluated as a null value.
+
+            CASE matchingQuotes AND evalData.length = 2
+                EVAL.DATA<evalData.instance> = ''
+
+                * Two double-quotes or two single-quotes surrounding matching quotes should be interpreted as
+                * the data contained in the outer quotes.
+
+            CASE matchingQuotes AND evalData.length = 4
+                IF evalData.value[2,1] EQ evalData.value[3,1] AND INDEX(quoteList,evalData.value[2,1],1) THEN
+                    EVAL.DATA<evalData.instance> = evalData.value[2,2]
+                END
+
+                * Note that one double-quote or single-quote or a string surrounded by quotes is evaluated as-is.
+
+        END CASE
+
+    NEXT evalData.instance ; * BG_100019722 E
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= S32000.PROCESS.CONSTRAINT>
+*** <desc>Process the constraint-related data, value by value</desc>
+S32000.PROCESS.CONSTRAINT:
+
+* Compare the data
+    FIELD.COUNT = DCOUNT(MULTI.TEST, FM) ;* Field count
+* Field count should be at least 1 in case we are checking for a null value.
+    IF FIELD.COUNT = 0 THEN ; * BG_100019722 S
+        FIELD.COUNT = 1
+    END ; * BG_100019722 E
+    FOR FIELD.NO = 1 TO FIELD.COUNT ;* For each field count
+        MULTIFIELD.COUNT = DCOUNT(MULTI.TEST, VM);* Multi-value field count
+* Multi value field count should be at least 1 in case we are checking for a null value.
+        IF MULTIFIELD.COUNT = 0 THEN
+            MULTIFIELD.COUNT = 1
+        END
+        FOR MULTIFIELD.NO = 1 TO MULTIFIELD.COUNT  ;* for each multi-value field count
+            SUBFIELD.COUNT = DCOUNT(MULTI.TEST, SM) ;* Sub-value field count
+* Subfield count should be at least 1 in case we are checking for a null value.
+
+            IF SUBFIELD.COUNT = 0 THEN 
+                SUBFIELD.COUNT = 1
+            END 
+            FOR SUBFIELD.NO = 1 TO SUBFIELD.COUNT ;* For each sub-value field count
+                TEST.DATA = MULTI.TEST<FIELD.NO,MULTIFIELD.NO,SUBFIELD.NO>      ;* get the correct value
+                IF EVAL.ASSOC EQ 'TEST' THEN
+                    EVAL.DATA = MULTI.EVAL<FIELD.NO,MULTIFIELD.NO,SUBFIELD.NO>  ;* get the correct value
+                END
+                ERROR.CODE = 0
+                GOSUB S32100.COMPARE.DATA
+                * Raise errors or diagnostics as required
+                IF ERROR.CODE THEN
+                    GOSUB S32200.SET.ERROR
+                END
+
+            NEXT SUBFIELD.NO
+        NEXT MULTIFIELD.NO
+    NEXT FIELD.NO
+
+    RETURN
+
+
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= S32100.COMPARE.DATA>
+*** <desc>Compare the data as per constraint rules and deal with rule breaches accordingly. </desc>
+S32100.COMPARE.DATA:
+
+
+    NUM.EVAL.ARGS = DCOUNT(EVAL.DATA,FM)
+
+* Should have at least one arg in case we are testing for null
+
+    IF NUM.EVAL.ARGS = 0 THEN ; * BG_100019722 S
+        NUM.EVAL.ARGS = 1
+    END ; * BG_100019722 E
+
+    CONSTRAINT.BREACHED = 0
+
+* Check TEST.DATA against EVAL.DATA using OPERAND
+
+    BEGIN CASE
+
+        CASE OPERAND MATCHES 'LT':VM:'LE':VM:'GT':VM:'GE'
+            FOR EVAL.ARG.NO = 1 TO NUM.EVAL.ARGS ; * BG_100009279 S
+                GOSUB S32110.COMPARE.MAGNITUDE
+            NEXT EVAL.ARG.NO
+
+        CASE OPERAND = 'EQ' OR OPERAND = 'NE' ; * BG_100009279 E
+            FOR EVAL.ARG.NO = 1 TO NUM.EVAL.ARGS
+                GOSUB S32120.COMPARE.MATCH
+            NEXT EVAL.ARG.NO
+
+        CASE OTHERWISE ; * OPERAND is 'RG' or 'NR'
+            IF NUM.EVAL.ARGS = 2 THEN
+                GOSUB S32130.COMPARE.RANGE
+            END ELSE ; * Data from routine was incorrect for this operand
+                ERROR.CODE = 99
+            END
+
+    END CASE
+
+    IF CONSTRAINT.BREACHED THEN
+        LAST.CONSTRAINT.BREACHED = 1 ; * EN_10002736 S
+        *... Only raise the constraint if this constraint is not dependent on others.
+        IF THIS.CONSTRAINT.LOGIC NE 'AND' THEN
+            *... sucessfully tested a constraint
+            CONSTRAINT.HAS.BEEN.TESTED = 1 ; * EN_10002736 E
+            IF ERR.OVER = 'ERROR' THEN
+                ERROR.CODE = 1
+            END ELSE
+                ERROR.CODE = 2
+            END
+        END
+    END ELSE ; * EN_10002736 S
+        IF NOT(ERROR.CODE) THEN
+            *... sucessfully tested a constraint without error.
+            CONSTRAINT.HAS.BEEN.TESTED = 1
+        END
+    END ; * EN_10002736 E
+
+    RETURN
+
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= S32110.COMPARE.MAGNITUDE>
+*** <desc>Compare two values by their size </desc>
+S32110.COMPARE.MAGNITUDE:
+
+    BEGIN CASE
+        CASE OPERAND = 'LT' AND TEST.DATA LT EVAL.DATA<EVAL.ARG.NO>
+            CONSTRAINT.BREACHED = 1
+        CASE OPERAND = 'LE' AND TEST.DATA LE EVAL.DATA<EVAL.ARG.NO>
+            CONSTRAINT.BREACHED = 1
+        CASE OPERAND = 'GT' AND TEST.DATA GT EVAL.DATA<EVAL.ARG.NO>
+            CONSTRAINT.BREACHED = 1
+        CASE OPERAND = 'GE' AND TEST.DATA GE EVAL.DATA<EVAL.ARG.NO>
+            CONSTRAINT.BREACHED = 1
+    END CASE
+
+    RETURN
+
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= S32120.COMPARE.MATCH>
+*** <desc>Compare two values to see if they match </desc>
+S32120.COMPARE.MATCH:
+
+    IF OPERAND = 'EQ' THEN
+        IF TEST.DATA = EVAL.DATA<EVAL.ARG.NO> THEN
+            CONSTRAINT.BREACHED = 1
+        END
+    END ELSE ; * OPERAND is 'NE'
+        IF TEST.DATA NE EVAL.DATA<EVAL.ARG.NO> THEN
+            CONSTRAINT.BREACHED = 1
+        END
+    END
+
+    RETURN
+
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= S32130.COMPARE.RANGE>
+*** <desc>Compare a value against a range limit </desc>
+S32130.COMPARE.RANGE:
+
+    IF OPERAND = 'RG' THEN ; * is test data within range of both numbers?
+        IF TEST.DATA GE EVAL.DATA<1> AND TEST.DATA LE EVAL.DATA<2> THEN ; * BG_1000009596 S/E
+            CONSTRAINT.BREACHED = 1
+        END
+    END ELSE ; * OPERAND is 'NR' - is test data outside range?
+        IF TEST.DATA LT EVAL.DATA<1> OR TEST.DATA GT EVAL.DATA<2> THEN ; * BG_100009596 S/E
+            CONSTRAINT.BREACHED = 1
+        END
+    END
+
+    RETURN
+
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= S32200.SET.ERROR>
+*** <desc>Set an error condition</desc>
+S32200.SET.ERROR:
+
+* EN_10002736 S
+    BEGIN CASE
+        CASE ERROR.CODE = 99 ; * @ROUTINE error
+            ERR.TEXT = 'Invalid number of arguments for ':OPERAND
+        CASE OTHERWISE
+            ERR.TEXT = NARRATIVE
+    END CASE
+* EN_10002736 E
+
+* If an override, check that it has not already been raised
+
+    NEW.OVERRIDE.OR.ERROR = @TRUE
+    IF ERROR.CODE = 2 THEN
+
+        IF EB$GC.FUNCTION.CALL THEN ; * EN_10003765 S
+            PREVIOUS.OVERRIDES = ''
+            CALL EB.GETFIELD('','','OVERRIDE',PREVIOUS.OVERRIDES,0,'','','')
+        END ELSE
+            PREVIOUS.OVERRIDES = R.NEW(V-9)
+        END ; * EN_10003765 E
+
+        IF INDEX(PREVIOUS.OVERRIDES,ERR.TEXT,1) THEN ; * EN_10002736
+            NEW.OVERRIDE.OR.ERROR = @FALSE
+        END
+        ERR.TEXT2 = NARRATIVE:"{":CONSTRAINT.ID:"}":CONSTRAINT.NO
+        PREVIOUS.OVERRIDES = RAISE(PREVIOUS.OVERRIDES)
+        LOCATE ERR.TEXT2 IN PREVIOUS.OVERRIDES SETTING DUMMY THEN
+            NEW.OVERRIDE.OR.ERROR = @FALSE
+        END
+    END
+
+* If an override has already been raised, don't raise it again
+
+    IF NEW.OVERRIDE.OR.ERROR THEN
+        GOSUB S32210.RAISE.ERROR
+        IF DIAGNOSTICS.ON THEN
+            GOSUB S32220.DIAGNOSTICS
+        END
+    END
+
+    RETURN
+
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= S32210.RAISE.ERROR>
+*** <desc>Raise an error or override for the application </desc>
+S32210.RAISE.ERROR:
+
+    TEXT = ERR.TEXT
+
+    BEGIN CASE ; * EN_10003765 S
+
+        CASE ERROR.CODE = 2 AND EB$GC.FUNCTION.CALL ; * set common block for function call
+
+            *... get field number to associate the override with.
+            GOSUB S32230.GET.TEST.FIELD.NUMBER
+            EB$GC.RESULT<-1> = 'OVERRIDE'
+            EB$GC.NARRATIVE<-1> = TEXT
+            EB$GC.CONS.POS<-1> = AF : VM : AV : VM : AS
+            EB$GC.CONS.ID<-1> = CONSTRAINT.ID
+            DIAG.MSG.TEXT = ERR.TEXT
+            TEXT = '' ; * treat as if override accepted (since the override will be handled elsewhere)
+
+        CASE ERROR.CODE = 2 AND INDEX(F(V-9), 'OVERRIDE', 1) ; * EN_10002736 S
+
+            *... get field number to associate the override with.
+            GOSUB S32230.GET.TEST.FIELD.NUMBER
+            DIAG.MSG.TEXT = TEXT
+            CALL STORE.OVERRIDE(currNo)
+            IF TEXT = 'NO' THEN ; * Override rejected
+                TEXT = 'EB.RTN.NO.REPLIED.LOCAL.OVERRIDE'
+            END ELSE
+                TEXT = '' ; * Override accepted - don't raise error
+            END
+
+        CASE ERROR.CODE = 2
+            *... This application does not have an override field!!!
+            *... Raising an OVERRIDE writes data to R.NEW(V-9) so
+            *... we raise an error instead of potentially ovewriting data.
+            ERROR.CODE = 1
+            TEXT = 'EB-APP.HAS.NO.OVERRIDE.FLD':FM:APPLICATION ; * EN_10002736 E
+
+    END CASE
+
+    BEGIN CASE
+
+        CASE TEXT NE '' AND EB$GC.FUNCTION.CALL ; * set common block for function call
+
+            GOSUB S32230.GET.TEST.FIELD.NUMBER
+
+            *... get field number to associate the error with.
+            EB$GC.RESULT<-1> = 'ERROR'
+            EB$GC.NARRATIVE<-1> = TEXT
+            EB$GC.CONS.POS<-1> = AF : VM : AV : VM : AS
+            EB$GC.CONS.ID<-1> = CONSTRAINT.ID
+
+            DIAG.MSG.TEXT = ERR.TEXT
+
+        CASE TEXT NE '' ; * Raise error message
+
+            *... get field number to associate the error with.
+            GOSUB S32230.GET.TEST.FIELD.NUMBER ; * EN_10002736 S
+            MESSAGE = 'ERROR'
+            ETEXT = TEXT
+            T.ETEXT = ''
+            V$ERROR = 1
+            CALL STORE.END.ERROR ; * EN_10002736 E
+            DIAG.MSG.TEXT = ETEXT
+
+    END CASE ; * EN_10003765 E
+
+    RETURN
+
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= S32220.DIAGNOSTICS>
+*** <desc>Create diagnostic record for constraint breach </desc>
+S32220.DIAGNOSTICS:
+
+* set diagnostics key
+    EB.GC.DIAGNOSTIC.ID = APPLICATION:'*':ID.NEW:'*':TODAY:'*':OPERATOR
+
+* attempt to read diagnostics record
+* Need to bypass transaction processing because we are writing on error
+    READ R.EB.GC.DIAGNOSTIC FROM F.EB.GC.DIAGNOSTIC, EB.GC.DIAGNOSTIC.ID ELSE ; * EN_10002736 S
+        R.EB.GC.DIAGNOSTIC = ''
+    END
+
+* set data to write or append to diagnostics record
+    THIS.VALUE = DCOUNT(R.EB.GC.DIAGNOSTIC<EB.GCD.GC.KEY>,VM) + 1
+    D.EVAL.DATA = EVAL.DATA
+    D.EVAL.VALUE = EVAL.VALUE
+    D.TEST.DATA = TEST.DATA
+    D.EVAL.FIELD = EVAL.FIELD
+    CONVERT FM TO SEPARATOR IN D.EVAL.DATA
+    CONVERT FM TO SEPARATOR IN POST.TEST.DATA
+    CONVERT FM TO SEPARATOR IN PRE.TEST.DATA
+    CONVERT FM TO SEPARATOR IN POST.EVAL.DATA
+    CONVERT FM TO SEPARATOR IN PRE.EVAL.DATA
+    CONVERT FM TO SEPARATOR IN D.EVAL.VALUE
+    CONVERT FM TO SEPARATOR IN D.TEST.DATA
+    CONVERT FM TO SEPARATOR IN D.EVAL.FIELD
+    R.EB.GC.DIAGNOSTIC<EB.GCD.GC.KEY, THIS.VALUE> = CONSTRAINT.ID
+    R.EB.GC.DIAGNOSTIC<EB.GCD.TEST.FILE, THIS.VALUE> = TEST.FILE
+    R.EB.GC.DIAGNOSTIC<EB.GCD.TEST.KEY, THIS.VALUE> = TEST.KEY
+    R.EB.GC.DIAGNOSTIC<EB.GCD.TEST.ID, THIS.VALUE> = TEST.ID
+    R.EB.GC.DIAGNOSTIC<EB.GCD.TEST.FIELD, THIS.VALUE> = CURRENT.FLD
+    R.EB.GC.DIAGNOSTIC<EB.GCD.TEST.ASSOC, THIS.VALUE> = TEST.ASSOC
+    R.EB.GC.DIAGNOSTIC<EB.GCD.TEST.ROUTINE, THIS.VALUE> = TEST.ROUTINE
+    R.EB.GC.DIAGNOSTIC<EB.GCD.PRE.TEST.DATA, THIS.VALUE> = PRE.TEST.DATA
+    R.EB.GC.DIAGNOSTIC<EB.GCD.POST.TEST.DATA, THIS.VALUE> = POST.TEST.DATA
+    R.EB.GC.DIAGNOSTIC<EB.GCD.SUB.TEST.DATA, THIS.VALUE> = D.TEST.DATA
+    R.EB.GC.DIAGNOSTIC<EB.GCD.OPERAND, THIS.VALUE> = OPERAND
+    R.EB.GC.DIAGNOSTIC<EB.GCD.EVAL.FILE, THIS.VALUE> = EVAL.FILE
+    R.EB.GC.DIAGNOSTIC<EB.GCD.EVAL.KEY, THIS.VALUE> = EVAL.KEY
+    R.EB.GC.DIAGNOSTIC<EB.GCD.EVAL.ID, THIS.VALUE> = EVAL.ID
+    R.EB.GC.DIAGNOSTIC<EB.GCD.EVAL.FIELD, THIS.VALUE> = D.EVAL.FIELD
+    R.EB.GC.DIAGNOSTIC<EB.GCD.EVAL.ASSOC, THIS.VALUE> = EVAL.ASSOC
+    R.EB.GC.DIAGNOSTIC<EB.GCD.EVAL.VALUE, THIS.VALUE> = D.EVAL.VALUE
+    R.EB.GC.DIAGNOSTIC<EB.GCD.PRE.EVAL.DATA, THIS.VALUE> = PRE.EVAL.DATA
+    R.EB.GC.DIAGNOSTIC<EB.GCD.POST.EVAL.DATA, THIS.VALUE> = POST.EVAL.DATA
+    R.EB.GC.DIAGNOSTIC<EB.GCD.SUB.EVAL.DATA, THIS.VALUE> = D.EVAL.DATA
+    R.EB.GC.DIAGNOSTIC<EB.GCD.SEPARATOR, THIS.VALUE> = SEPARATOR
+    R.EB.GC.DIAGNOSTIC<EB.GCD.ERR.OVER, THIS.VALUE> = ERR.OVER
+    R.EB.GC.DIAGNOSTIC<EB.GCD.NARRATIVE, THIS.VALUE> = NARRATIVE
+    R.EB.GC.DIAGNOSTIC<EB.GCD.ERROR.CODE, THIS.VALUE> = ERROR.CODE
+    R.EB.GC.DIAGNOSTIC<EB.GCD.FIRST.VALID, THIS.VALUE> = FIRST.VALID.DATE
+    R.EB.GC.DIAGNOSTIC<EB.GCD.LAST.VALID, THIS.VALUE> = LAST.VALID.DATE
+    R.EB.GC.DIAGNOSTIC<EB.GCD.MSG.TEXT, THIS.VALUE> = DIAG.MSG.TEXT
+    R.EB.GC.DIAGNOSTIC<EB.GCD.TIME, THIS.VALUE> = OCONV(TIME(),'MTS')
+
+* stamp audit data
+
+    DEATH.DATE = TODAY
+    DAYS.FORWARD = '+':TIME.TO.LIVE:'W'
+    CALL CDT(YREGION,DEATH.DATE,DAYS.FORWARD)
+
+    R.EB.GC.DIAGNOSTIC<EB.GCD.DATE> = TODAY
+    R.EB.GC.DIAGNOSTIC<EB.GCD.USER> = OPERATOR
+    R.EB.GC.DIAGNOSTIC<EB.GCD.DEATH.DATE> = DEATH.DATE
+*... Need to break transaction processing here as we are writing diagnostic data
+*... when errors occur.
+    WRITE R.EB.GC.DIAGNOSTIC ON F.EB.GC.DIAGNOSTIC, EB.GC.DIAGNOSTIC.ID ; * EN_10002736 E
+
+    RETURN
+
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= S32230.GET.TEST.FIELD.NUMBER>
+S32230.GET.TEST.FIELD.NUMBER:
+*** <desc>Gets a field number in the current application to associate an error or override with</desc>
+    AF = '' ; * EN_10002736 S
+    AV = MULTIFIELD.NO ;* multi-field position
+    AS = SUBFIELD.NO ;* sub-field position
+    BEGIN CASE
+        CASE TEST.KEY
+            CURRENT.FLD = TEST.KEY
+            CALL EB.GC.RESOLVE.FIELD('','',CURRENT.FLD,'',FLD.DEFS,'')
+            AF = FLD.DEFS<1,SSL.SYS.FIELD.NO>
+        CASE TEST.ASSOC EQ 'CUSTOMER'
+            CURRENT.FLD = TEST.FIELD<CUST.NO>
+            CALL EB.GC.RESOLVE.FIELD('','',CURRENT.FLD,'',FLD.DEFS,'')
+            AF = FLD.DEFS<1,SSL.SYS.FIELD.NO>
+        CASE OTHERWISE
+            CURRENT.FLD = TEST.FIELD<FIELD.NO>
+            CALL EB.GC.RESOLVE.FIELD('','',CURRENT.FLD,'',FLD.DEFS,'')
+            AF = FLD.DEFS<1,SSL.SYS.FIELD.NO>
+    END CASE
+
+    IF AF[1,9] = "LOCAL.REF" THEN ; * BG_100019722 S
+        AV = FIELD(FIELD(AF,",",2),">",1)         ;* Nth local.ref field for an application
+        CALL EB.GETFIELD('','',"LOCAL.REF",'',0,LCL.FLD.DEFS,'','')
+        AF = LCL.FLD.DEFS<1,SSL.SYS.FIELD.NO>
+    END ; * BG_100019722 E
+
+*... Belt and braces, if all else fails place then error against the key.
+    IF AF = '' THEN
+        CURRENT.FLD = '@ID'
+        AF = 0
+        AV = 0
+        AS = 0
+    END
+
+    RETURN
+
+* EN_10002736 E
+
+*** </region>
+*-----------------------------------------------------------------------------
+    END

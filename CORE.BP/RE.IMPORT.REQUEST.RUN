@@ -1,0 +1,689 @@
+*-----------------------------------------------------------------------------
+* <Rating>1342</Rating>
+*-----------------------------------------------------------------------------
+* Version 4 07/06/01  GLOBUS Release No. G12.0.00 29/06/01
+
+    SUBROUTINE RE.IMPORT.REQUEST.RUN
+
+********************************************************************************
+* CRB from separate databases.
+* This routine is called from RE.IMPORT.REQUEST.
+*
+* This will perform the actual Import of the CRB data for the
+* Companies specified in R.NEW(CO.TO.IMPORT). If it says
+* "ALL.COMP" then the PARAMETER is read to find out which
+* companies are used in the Import process.
+*
+* NOTE: This Import process can ONLY be done Online.
+*
+* The export process involves 3 stages:
+* 1. The copied data is then brought into the system either
+*    from tape or using any Unix transfer process. The Unix
+*    command is given in R.NEW(TRANSFER.CMD).
+* 2. The CRB data and the Control files are copied from the
+*    staging area - F.CRB.IMPORT into the Globus database. Checks are made
+*    to ensure that the database that the CRB files are coming from is
+*    similar to this database by comparing a few key records in the
+*    CTRL file.
+* 3. The Report Lines for the Reporting Company is then Re-calculated
+*    using RE.RECALC.REP.LINES.
+*
+********************************************************************************
+* Modifications:
+*
+* 27/03/00 - GB0000611
+*            jBase Compatibility
+*            ON ERROR is esential
+*
+* 20/02/03 - GLOBUS_BG_100003483
+*            Conversion of '$' to '_' in routine name.
+*
+* 04/06/03 - GLOBUS_BG_100004358
+*            Conversion of "$" & "_"  to "."  in routine name.
+*            (overwrite/ignore the previous conversion of  "$" to "_").
+*            This is to ensure that routines will compile and work in
+*            jBASE 4.1 and on non ASCII platforms.
+*
+* 23/05/05 - EN_10002483
+*            Call to read CONSOLIDATE.COND changed to RE.READ.CONSOLIDATE.COND
+*
+* 16/02/06 - CI_10038996
+*            RE.REP.LINE.CALCULATE record id suffixed with CO.CODE
+*
+* 09/03/09 - BG_100022552
+*            The way of fetching the record from dimensional array is modified
+*            and hence array subscript error will not occur.
+*
+********************************************************************************
+*
+* Inserts
+
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_SCREEN.VARIABLES
+    $INSERT I_F.COMPANY
+    $INSERT I_F.RE.IMPORT.REQUEST
+    $INSERT I_F.RE.TRANSFER.PARAMETER
+    $INSERT I_F.DATES
+    $INSERT I_F.CONSOLIDATE.COND
+    $INSERT I_F.SPF
+* Equate for F.RE.REP.LINE.CALCULATE
+    EQU RE.RLC.REPORT TO 1
+
+
+    GOSUB INITIALISE
+
+* Continue with Import process only if this company is
+* a "N"ormal company.
+    IF R.COMPANY(EB.COM.CONSOLIDATION.MARK) <> "N" THEN
+        YERR.MSG = "Import can be done ONLY from a PROCESSING Company"
+        GOSUB PROG.ABORT
+    END
+
+    GOSUB OPEN.FILES
+
+    IF R.NEW(RE.RIR.TRANSFER.CMD) <> '' THEN
+        GOSUB TRANSFER.CRB.DATA
+    END
+
+    IF R.NEW(RE.RIR.CO.TO.IMPORT) <> '' THEN
+        GOSUB IMPORT.PROCESS
+    END
+
+    GOSUB LOAD.ORIGINAL.COMPANY
+
+    RETURN
+
+*======================================================================
+
+INITIALISE:
+*==========
+
+    YORIGINAL.COMPANY = ID.COMPANY
+    YERR.MSG = ''
+    ETEXT = ''
+    YRT.PARAM.REC = ''
+    YIMP.COS = ''
+    YIMP.MNE = ''
+
+* Set up a list of files that have to be transferred.
+* There are 2 lists - one which has the GLOBUS files
+* and another that describes the TEMPorary file names.
+* The TEMP file names are Hardcoded in the sense that
+* the file names MUST be in the format F.mne.I.XXXX
+* where "mne" is the Company Mnemonic and the "E" ("I")
+* following the mnemonic signifies that the file is used
+* import (export).
+
+    YGLOBUS.FILES = "F.CONSOLIDATE.ASST.LIAB" ; YTEMP.FILES = "F.mne.E.CAL"
+    YGLOBUS.FILES := FM:"F.CONSOLIDATE.ASST.LIAB" ; YTEMP.FILES := FM:"F.mne.I.CAL"
+    YGLOBUS.FILES := FM:"F.CONSOLIDATE.PRFT.LOSS" ; YTEMP.FILES := FM:"F.mne.E.CPL"
+    YGLOBUS.FILES := FM:"F.CONSOLIDATE.PRFT.LOSS" ; YTEMP.FILES := FM:"F.mne.I.CPL"
+
+
+    RETURN
+*===================================================================
+
+OPEN.FILES:
+*==========
+
+    F.RE.TRANSFER.PARAMETER = "F.RE.TRANSFER.PARAMETER"
+    YF.RE.TRANSFER.PARAMETER = ''
+    CALL OPF(F.RE.TRANSFER.PARAMETER:FM:"NO FATAL ERROR",YF.RE.TRANSFER.PARAMETER)
+    IF ETEXT <> '' THEN
+        YERR.MSG = "Unable to open F.TRANSFER.PARAMETER for Company Mnemonic ":R.COMPANY(EB.COM.MNEMONIC)
+        GOSUB PROG.ABORT
+    END
+
+* OPEN the STAT.LINE.CONT file in the Processing Company.
+
+    F.ORIG.SLC = "F.RE.STAT.LINE.CONT" ; YF.ORIG.SLC = ''
+    CALL OPF(F.ORIG.SLC,YF.ORIG.SLC)
+
+    RETURN
+*===================================================================
+
+TRANSFER.CRB.DATA:
+*=================
+*
+* The field TRANSFER.CMD is Multi- and Sub - valued to allow for
+* more than one long Unix command.
+* It is to be noted that any UNIX command must be given in the
+* format - SH -c "unix.command". This is because the transfer
+* can be done using a user written program if neccessary.
+* This program will simply EXECUTE whatever is there in
+* R.NEW(RE.RIR.TRANSFER.CMD)
+* Every value in this Multi value field is a separate Command.
+* So if 2 Unix shell commands have to be executed, SH -c must be
+* present in each of the values otherwise the command will not
+* work.
+
+    TRANSFER.CMD = R.NEW(RE.RIR.TRANSFER.CMD)
+
+    CONVERT SM TO '' IN TRANSFER.CMD
+    CONVERT VM TO FM IN TRANSFER.CMD
+
+* Clear the screen
+    FOR I = 4 TO 19
+        CRT @(0,I):S.CLEAR.EOL
+    NEXT I
+    CRT @(0,4):' '  ;* Position Cursor in the display area
+
+    CRT "EXECUTE(ing) the command:"
+    CRT TRANSFER.CMD
+
+* Allow operator to cancel the transfer
+
+    TEXT = "Continue with the TRANSFER ??"
+    CALL OVE
+    CRT @(0,7):''   ;* Position the cursor back in the middle of the screen
+    IF TEXT = "NO" THEN CRT "Aborting TRANSFER Process" ; GOTO END.OF.TRANSFER
+
+    EXECUTE TRANSFER.CMD
+
+* Allow operator to start Transfer again in case something goes wrong
+
+    TEXT = "TRANSFER successful ??"
+    CALL OVE
+    IF TEXT = "NO" THEN GOTO TRANSFER.CRB.DATA
+
+END.OF.TRANSFER:
+
+
+    RETURN
+*===================================================================
+IMPORT.PROCESS:
+*==============
+* Get the list of COs for which the export has to be done.
+* R.NEW could have "ALL.COMP" in which case ALL the Processing
+* Companies defined in the PARAMETER has to be used.
+
+* YIMP.COS contains the CO.CODEs separated by FM
+* YIMP.MNE contains the Mnemonics for the Companies taking
+*          into account the Mnemonic Mapping separated by FM
+
+    ETEXT = ''
+READ.PARAM.REC:
+    READU YRT.PARAM.REC FROM YF.RE.TRANSFER.PARAMETER , "SYSTEM"
+    LOCKED
+        TEXT = F.RE.TRANSFER.PARAMETER
+        CALL LCK
+        GOTO READ.PARAM.REC
+    END
+    THEN
+        IF R.NEW(RE.RIR.CO.TO.IMPORT) = "ALL.COMP" THEN
+            YIMP.COS = RAISE(YRT.PARAM.REC<RE.RTP.COMPANY.CODE>)
+            YIMP.MNE = RAISE(YRT.PARAM.REC<RE.RTP.MNE.MAPPED.TO>)
+        END ELSE
+            YIMP.COS = RAISE(R.NEW(RE.RIR.CO.TO.IMPORT))
+            LOOP REMOVE YIMP.CO FROM YIMP.COS SETTING EOL
+            WHILE YIMP.CO <> ''
+                LOCATE YIMP.CO IN YRT.PARAM.REC<RE.RTP.COMPANY.CODE,1> SETTING YCO.POS THEN
+                    YIMP.MNE<YCO.POS> = YRT.PARAM.REC<RE.RTP.MNE.MAPPED.TO,YCO.POS>
+                END ELSE
+                    YERR.MSG = "Unable to Locate ":YIMP.CO:" in PARAMETER"
+                    GOSUB PROG.ABORT
+                END
+            REPEAT
+        END
+    END
+    ELSE
+        YERR.MSG = "UNABLE TO READ SYSTEM RECORD FROM ":F.RE.TRANSFER.PARAMETER
+        GOSUB PROG.ABORT
+    END
+
+* Now process each company.
+
+    YIMP.COUNT = COUNT(YIMP.COS,FM) + 1
+
+    FOR YII = 1 TO YIMP.COUNT
+        YIMP.CO = '' ; YIMP.CO = YIMP.COS<YII>
+        YIMP.MNEM = '' ; YIMP.MNEM = YIMP.MNE<YII>
+
+        IF YIMP.CO = '' OR YIMP.MNEM = '' THEN    ;* Should not happen
+            YERR.MSG = "CO.CODE without MNEMONIC or MNEMONIC without CO.CODE"
+            GOSUB PROG.ABORT
+        END ELSE
+            GOSUB IMPORT.CRB.DATA
+        END
+
+    NEXT YII
+
+    GOSUB WRITE.PARAM.REC
+    RETURN
+*===================================================================
+
+IMPORT.CRB.DATA:
+*==============
+
+* Clear the screen if running Online so that messages can be displayed
+    FOR I = 4 TO 19
+        CRT @(0,I):S.CLEAR.EOL
+    NEXT I
+
+    CALL LOAD.COMPANY(YIMP.CO)
+
+* Import of CRB data is allowed only for a Reporting Company
+
+    IF R.COMPANY(EB.COM.CONSOLIDATION.MARK) <> "R" THEN
+        CRT
+        CRT "Import can be done only for a REPORTING Company"
+        CRT
+        CRT "Skipping Import process for Company ":R.COMPANY(EB.COM.COMPANY.NAME)<1,LNGG>
+        SLEEP 3
+        RETURN
+    END
+
+
+
+* Check if the data to be imported into this databse is OK.
+
+    YALL.FILES.OK = 1
+
+    GOSUB CHECK.CRB.DATA
+
+    CRT @(0,4):"              Importing CRB data for ":R.COMPANY(EB.COM.COMPANY.NAME)<1,LNGG>
+    CRT
+    IF NOT(YALL.FILES.OK) THEN
+        CRT
+        CRT YERR.MSG
+        CRT
+        CRT "Skipping Import process for Company ":R.COMPANY(EB.COM.COMPANY.NAME)<1,LNGG>
+        SLEEP 3
+        RETURN
+    END
+* Export the files as specified in the array YGLOBUS.FILES
+
+    YFILES.TO.IMPORT = COUNT(YGLOBUS.FILES,FM) + 1
+    FOR Y.IMP.FILE.NAME = 1 TO YFILES.TO.IMPORT
+        Y.INP.FILE = YTEMP.FILES<Y.IMP.FILE.NAME> ; YF.INP.FILE = ''
+
+* If the file is xxx.E.xxx then it is an Export file so
+* disregard it.
+
+        IF Y.INP.FILE[6,3] = ".E." THEN GOTO NEXT.FILE
+
+        Y.OUT.FILE = YGLOBUS.FILES<Y.IMP.FILE.NAME> ; YF.OUT.FILE = ''
+        CALL OPF(Y.OUT.FILE:FM:"NO FATAL ERROR", YF.OUT.FILE)
+        IF ETEXT <> '' THEN
+            YERR.MSG = "Unable to open ":Y.OUT.FILE:" for Company Mnemonic ":R.COMPANY(EB.COM.MNEMONIC)
+            CRT YERR.MSG
+            CRT "Skipping Import Process for Company ":R.COMPANY(EB.COM.COMPANY.NAME)<1,LNGG>
+            SLEEP 3
+            GOTO IMPORT.CRB.DATA.RTN
+        END
+
+        CONVERT "mne" TO YIMP.MNEM IN Y.INP.FILE
+
+        OPEN '', Y.INP.FILE TO YF.INP.FILE ELSE
+            YERR.MSG = "Unable to Open ":Y.INP.FILE
+            CRT YERR.MSG
+            CRT "Skipping Import Process for Company ":R.COMPANY(EB.COM.COMPANY.NAME)<1,LNGG>
+            SLEEP 3
+            GOTO IMPORT.CRB.DATA.RTN
+        END
+
+        CRT "Processing ":Y.OUT.FILE
+
+        IF (YCLEAR.CRB.FILES) THEN CLEARFILE YF.OUT.FILE
+
+        IF YSKIP.IMPORT THEN GOTO NEXT.FILE
+
+        EXECUTE "SELECT ":Y.INP.FILE
+        LOOP
+            REC.KEY = '' ; REC = ''
+            READNEXT REC.KEY ELSE REC.KEY = ''
+        WHILE REC.KEY <> ''
+            READ REC FROM YF.INP.FILE, REC.KEY ELSE
+                YERR.MSG = "Unable to read ":REC.KEY:" from ":Y.INP.FILE
+                GOSUB FATAL.ERROR
+            END
+            WRITE REC TO YF.OUT.FILE, REC.KEY ON ERROR      ;* GB0000611
+                YERR.MSG = "Unable to write ":REC.KEY:" to ":YF.OUT.FILE
+                GOSUB FATAL.ERROR
+            END
+        REPEAT
+
+NEXT.FILE:
+    NEXT Y.IMP.FILE.NAME
+
+* Update the file F.RE.REP.LINE.CALCULATE with the Report Names
+* as specified in the PARAMETER so that the REP.LINES can be
+* Recalculated.
+
+    GOSUB RECALCULATE.LINES
+
+* Update the field DT.LAST.IMPORT on the PARAMETER with the CRB Date.
+
+    LOCATE ID.COMPANY IN YRT.PARAM.REC<RE.RTP.COMPANY.CODE,1> SETTING YCO.POS THEN
+        YRT.PARAM.REC<RE.RTP.DT.LAST.IMPORT,YCO.POS> = YCRB.DATE
+    END ELSE
+        YERR.MSG = "Unable to Locate ":ID.COMPANY:" in PARAMETER"
+        GOSUB FATAL.ERROR
+    END
+
+IMPORT.CRB.DATA.RTN:
+
+    RETURN
+*===================================================================
+
+CHECK.CRB.DATA:
+*==============
+
+* The following checks are done by comparing the data in the F.mne.I.CTRL
+* file with the files in the database
+*
+* 1. If the LCCY in R.COMPANY and the R.COMPANY as it is in the CTRL file
+*    are different, then the Import prcess is skipped.
+* 2. If the records ASSET&LIAB and PROFIT&LOSS in the file
+*    F.CONSOLIDATE.COND in this database is different from the records
+*    that have come in from the other (exporting) database, then skip the
+*    Import process.
+* 3. Compare the Globus release levels between the two databases by
+*    checking the R.SPF.SYSTEN in this dB and R.SPF in F.mne.I.CTRL
+*    Issue override if different and skip the Import process if
+*    not Overridden.
+* 4. Check for a Date Mismatch by comparing TODAY on this database
+*    with R.DATES in the file F.mne.I.CTRL - should be equal to TODAY
+*    (if the Export was done Online) or NEXT.WORKING.DAY (if the Export
+*    was done in the Batch). The record R.SPF in F.mne.I.CTRL is used
+*    to determine if the export was done Online or in the Batch. This is
+*    not a foolproof method since the Verify on RE.EXPORT.REQUEST could
+*    have been done while the Batch was running afetr the DATE.CHANGE
+*    process had been run.
+*
+*    On any of the above error conditions do the following:
+*         If the field PROCESS.TYPE on the RE.TRANSFER.PARAMETER record
+*         says:
+*         "C" - Continue with the Import.
+*         "S" - Skip the Import so that the old CRB files (previously imported)
+*               files are used for the Consolidation.
+*         "D" - Clear the CRB files for this company AND skip the Import
+*               process so that this Company's CRB data is not taken into
+*               the Consolidation.
+
+    YDATA.ERROR = 0 ; YDATA.ERR.MSG = ''
+    YPROCESS.TYPE = YRT.PARAM.REC<RE.RTP.PROCESS.TYPE>
+    YCLEAR.CRB.FILES = 1 ; YSKIP.IMPORT = 0
+
+    GOSUB READ.CTRL.DATA
+
+    IF NOT(YALL.FILES.OK) THEN GOTO CHECK.CRB.DATA.RETURN:
+
+    IF R.COMPANY(EB.COM.LOCAL.CURRENCY) # YIMP.COMPANY<EB.COM.LOCAL.CURRENCY> THEN
+        YALL.FILES.OK = 0
+        YERR.MSG = "Local Currency = ":R.COMPANY(EB.COM.LOCAL.CURRENCY)
+        YERR.MSG := " Imported Local Currency = ":YIMP.COMPANY<EB.COM.LOCAL.CURRENCY>
+        GOTO CHECK.CRB.DATA.RETURN
+    END
+
+    IF Y.CC.AL # YIMP.CC.AL THEN
+        YDATA.ERROR = 1
+        YDATA.ERR.MSG<-1> = "CONSOLIDATE.COND - record ASSET&LIAB not same in both DATABASES"
+    END
+
+    IF Y.CC.PL # YIMP.CC.PL THEN
+        YDATA.ERROR = 1
+        YDATA.ERR.MSG<-1> = "CONSOLIDATE.COND record PROFIT&LOSS not same in both DATABASES"
+    END
+
+    IF R.SPF.SYSTEM<SPF.CURRENT.RELEASE> # YIMP.SPF<SPF.CURRENT.RELEASE> THEN
+        YDATA.ERR.MSG<-1> = "Current GLOBUS Release = ":R.SPF.SYSTEM<SPF.CURRENT.RELEASE>:" Import Database Release = ":YIMP.SPF<SPF.CURRENT.RELEASE>
+        YDATA.ERROR = 1
+    END
+
+    IF YIMP.TODAY # TODAY THEN
+        YDIFF.DAYS = ABS(ICONV(TODAY,"D") - ICONV(YIMP.TODAY,"D"))
+        YDATE.TODAY = OCONV(ICONV(TODAY,"D"),"D2")
+        YDATE.IMP.TODAY = OCONV(ICONV(YIMP.TODAY,"D"),"D2")
+        YDATA.ERROR = 1
+        YDATA.ERR.MSG<-1> = "Local dt = ":YDATE.TODAY:" Imported dt = ":YDATE.IMP.TODAY:"- Diff = ":YDIFF.DAYS:" Days"
+    END
+
+CHECK.CRB.DATA.RETURN:
+
+    IF YDATA.ERROR THEN
+        IF YPROCESS.TYPE = "S" THEN
+            YCLEAR.CRB.FILES = 0
+            YSKIP.IMPORT = 1
+        END
+        IF YPROCESS.TYPE = "D" THEN
+            YCLEAR.CRB.FILES = 1
+            YSKIP.IMPORT = 1
+        END
+        IF YPROCESS.TYPE = "C" THEN
+            LOOP REMOVE TEXT FROM YDATA.ERR.MSG SETTING ERRPOS
+            WHILE TEXT:ERRPOS
+                CALL OVE
+                IF TEXT = "NO" THEN YALL.FILES.OK = 0
+            REPEAT
+        END
+    END
+
+    RETURN
+*===================================================================
+
+READ.CTRL.DATA:
+*==============
+    YIMP.COMPANY = '' ; YIMP.SPF = '' ; YIMP.DATES = ''
+    YIMP.CC.AL = '' ; Y.CC.AL = ''
+    YIMP.CC.PL = '' ; Y.CC.PL = ''
+    YIMP.TODAY = '' ; YCRB.DATE = ''
+
+
+! Do not continue if the LCCY can not be read from the CURRENCY file.
+
+    YF.CCY = '' ; F.CCY = "F.CURRENCY"
+    CALL OPF(F.CCY,YF.CCY)
+
+    YCCY.REC = '' ; YCCY.ID = LCCY
+    READ YCCY.REC FROM YF.CCY , YCCY.ID ELSE
+        YERR.MSG = "Unable to Read ":YCCY.ID:" from ":F.CCY
+        YALL.FILES.OK = 0 ; RETURN
+    END
+
+* Open the  only the files required for the Checking of the CTRL data
+
+    F.I.CTRL = "F.":YIMP.MNEM:".I.CTRL" ; YF.I.CTRL = ''
+    OPEN '', F.I.CTRL TO YF.I.CTRL ELSE
+        YERR.MSG = "UNABLE TO OPEN ":F.I.CTRL
+        YALL.FILES.OK = 0 ; RETURN
+    END
+
+    READ YIMP.COMPANY FROM YF.I.CTRL, "R.COMPANY" ELSE
+        YERR.MSG = "Unable to read R.COMPANY record from ":F.I.CTRL
+        YALL.FILES.OK = 0 ; RETURN
+    END
+
+    READ YIMP.SPF FROM YF.I.CTRL, "R.SPF" ELSE
+        YERR.MSG = "Unable to read R.SPF record from ":F.I.CTRL
+        YALL.FILES.OK = 0 ; RETURN
+    END
+
+    READ YIMP.DATES FROM YF.I.CTRL, "R.DATES" ELSE
+        YERR.MSG = "unable to read R.DATES record from ":F.I.CTRL
+        YALL.FILES.OK = 0 ; RETURN
+    END
+
+    IF YIMP.SPF<SPF.OP.MODE> = "B" THEN
+        YIMP.TODAY = YIMP.DATES<EB.DAT.NEXT.WORKING.DAY>
+        YCRB.DATE = YIMP.DATES<EB.DAT.TODAY>
+    END ELSE
+        YIMP.TODAY = YIMP.DATES<EB.DAT.TODAY>
+        YCRB.DATE = YIMP.DATES<EB.DAT.LAST.WORKING.DAY>
+    END
+
+    YREC = '' ; ERR.MSG = ''
+    CALL RE.READ.CONSOLIDATE.COND("ASSET&LIAB", YREC, ERR.MSG)
+    IF ERR.MSG THEN
+        YERR.MSG = "Unable to read ASSET&LIAB record from CONSOLIDATE.COND"
+        YALL.FILES.OK = 0 ; RETURN
+    END
+
+* Only take data up till the OVERRIDE field
+    FOR YCON = 1 TO (RE.CON.OVERRIDE -1)
+        Y.CC.AL<YCON> = YREC<YCON>
+    NEXT YCON
+    YREC = ''
+    READ YREC FROM YF.I.CTRL, "CONS.COND.A&L" ELSE
+        YERR.MSG = "Unable to read CONS.COND.A&L record from ":F.I.CTRL
+        YALL.FILES.OK = 0 ; RETURN
+    END
+
+* Only take data up till the OVERRIDE field
+    FOR YCON = 1 TO (RE.CON.OVERRIDE -1)
+        YIMP.CC.AL<YCON> = YREC<YCON>
+    NEXT YCON
+
+    YREC = '' ; ERR.MSG = ''
+    CALL RE.READ.CONSOLIDATE.COND("PROFIT&LOSS", YREC, ERR.MSG)
+    IF ERR.MSG THEN
+        YERR.MSG = "Unable to read PROFIT&LOSS record from CONSOLIDATE.COND"
+        YALL.FILES.OK = 0 ; RETURN
+    END
+
+* Only take data up till the OVERRIDE field
+    FOR YCON = 1 TO (RE.CON.OVERRIDE -1)
+        Y.CC.PL<YCON> = YREC<YCON>
+    NEXT YCON
+    YREC = ''
+    READ YREC FROM YF.I.CTRL, "CONS.COND.P&L" ELSE
+        YERR.MSG = "Unable to read CONS.COND.P&L record from ":F.I.CTRL
+        YALL.FILES.OK = 0 ; RETURN
+    END
+
+* Only take data up till the OVERRIDE field
+    FOR YCON = 1 TO (RE.CON.OVERRIDE -1)
+        YIMP.CC.PL<YCON> = YREC<YCON>
+    NEXT YCON
+
+    RETURN
+*=====================================================================
+RECALCULATE.LINES:
+*=================
+
+* Update F.RE.REP.LINE.CALCULATE with the Report names given in the
+* PARAMETER record.
+
+    YREP.NAMES = RAISE(YRT.PARAM.REC<RE.RTP.REP.NAMES>)
+
+    F.RE.REP.LINE.CALCULATE = "F.RE.REP.LINE.CALCULATE"
+    YF.RE.REP.LINE.CALCULATE = ''
+    CALL OPF(F.RE.REP.LINE.CALCULATE,YF.RE.REP.LINE.CALCULATE)
+
+* Open the RE.STAT.LINE.CONT in this REP.Co and in the
+* from where this Import process was kicked off - should
+* be a "N"ormal Company.
+* Clear the file so that the contents of the Original SLC
+* can be copied in (SLC could have changed due to a change
+* in the REP.LINEs).
+
+    F.SLC = "F.RE.STAT.LINE.CONT" ; YF.SLC = ''
+    CALL OPF(F.SLC,YF.SLC)
+    CLEARFILE YF.SLC
+
+    YYII = 1
+    LOOP YREP.NAME = YREP.NAMES<YYII>
+        YYII += 1
+    WHILE YREP.NAME <> ''
+        EXECUTE "SELECT ":F.ORIG.SLC:" WITH @ID LIKE ":YREP.NAME:"..."
+        LOOP READNEXT YREP.ID ELSE YREP.ID = ''
+        UNTIL YREP.ID = ''
+            YTEMP.SLC.REC = ''
+            READ YTEMP.SLC.REC FROM YF.ORIG.SLC, YREP.ID ELSE
+                YERR.MSG = " UNABLE TO READ ":YREP.ID:" FROM ":F.ORIG.SLC
+                GOSUB FATAL.ERROR
+            END
+            WRITE YTEMP.SLC.REC TO YF.SLC, YREP.ID ON ERROR ;* GB0000611
+                YERR.MSG = "UNABLE TO WRITE ":YREP.ID:" TO ":F.SLC
+                GOSUB FATAL.ERROR
+            END
+        REPEAT
+    REPEAT
+    YRLC.ID.LIST = "ASSET":FM:"PROFIT":FM:"PROFIT.YTD"
+
+    LOOP REMOVE YRLC.ID FROM YRLC.ID.LIST SETTING EOL
+    WHILE YRLC.ID <> ''
+        YRLC.ID :="-":ID.COMPANY
+        YRLC.REC = '' ; YERR = ''
+
+READU.RECORD:
+
+        READU YRLC.REC FROM YF.RE.REP.LINE.CALCULATE , YRLC.ID
+        LOCKED
+            TEXT = F.RE.REP.LINE.CALCULATE
+            CALL LCK
+            GOTO READU.RECORD:
+        END ELSE NULL
+
+        YYII = 1
+        LOOP YREP.NAME = YREP.NAMES<YYII>
+            YYII += 1
+        WHILE YREP.NAME <> ''
+            LOCATE YREP.NAME IN YRLC.REC<RE.RLC.REPORT,1> SETTING YREP.POS ELSE
+                INS YREP.NAME BEFORE YRLC.REC<RE.RLC.REPORT,YREP.POS>
+            END
+        REPEAT
+* Write the records out immediately instead of F.WRITE so that
+* The Recalculation program can use it if necessary
+        WRITE YRLC.REC TO YF.RE.REP.LINE.CALCULATE,YRLC.ID ON ERROR NULL        ;* GB0000611
+    REPEAT
+
+* CCall RE.RECALC.REP.LINES if requested in R.NEW
+
+    IF R.NEW(RE.RIR.RECALCULATE) = 'Y' THEN
+        CRT "RECALCulating Report Lines for ":R.COMPANY(EB.COM.COMPANY.NAME)<1,LNGG>
+        CALL RE.RECALC.REP.LINES
+    END
+
+    RETURN
+*===================================================================
+
+WRITE.PARAM.REC:
+*==================
+
+    WRITE YRT.PARAM.REC TO YF.RE.TRANSFER.PARAMETER, "SYSTEM" ON ERROR          ;* GB0000611
+        YERR.MSG = "UNABLE TO WRITE SYSTEM RECORD FROM ":F.RE.TRANSFER.PARAMETER
+        GOSUB FATAL.ERROR
+    END
+
+    RETURN
+*===================================================================
+LOAD.ORIGINAL.COMPANY:
+*=====================
+
+    CALL LOAD.COMPANY(YORIGINAL.COMPANY)
+
+    CALL STANDARD.DISPLAY     ;! Repaint screen before exiting
+
+
+    RETURN
+*===================================================================
+
+PROG.ABORT:
+*==========
+
+
+    GOSUB LOAD.ORIGINAL.COMPANY:
+
+    TEXT = YERR.MSG:" ABORTING..." ; CALL REM
+
+PROG.ABORT.RTN:
+
+    RETURN TO PROG.ABORT.RTN
+
+    RETURN
+*===================================================================
+
+FATAL.ERROR:
+*===========
+
+    GOSUB LOAD.ORIGINAL.COMPANY
+
+    TEXT = YERR.MSG
+    CALL FATAL.ERROR("RE.IMPORT.REQUEST.RUN")
+
+    RETURN
+*===================================================================
+
+END

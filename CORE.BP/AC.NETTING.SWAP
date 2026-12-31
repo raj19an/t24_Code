@@ -1,0 +1,343 @@
+*-----------------------------------------------------------------------------
+* <Rating>105</Rating>
+*-----------------------------------------------------------------------------
+* Version 14 07/06/01  GLOBUS Release No. G12.0.00 29/06/01
+
+    SUBROUTINE AC.NETTING.SWAP(PGM, TYPE, ENTRIES, FORWARD)
+
+*-----------------------------------------------------------------------------
+* Accounting sub-system routine for Payment netting.
+*
+* Arguments Description
+* ---------------------
+*  Incoming:
+*
+*   PGM = Standard abbreviation of calling application
+*
+*   TYPE = Dynamic array, where first field is action type, and second
+*          field is optional to say 'STORE.OVERRIDES'
+*
+*          ACTION.TYPE can be :-
+*            ADD, AUT, ADD.AUT, CHG, REV, DEL, SNP   Where :-
+*
+*     "ADD" & "CHG"
+*            Backout cash flow for previous entries (if record in FWD.ENTRY.HOLD, ignoring any
+*            entries marked as 'REV'). If there is an authorised set of entries for the
+*            transaction, then read in thsese entries and generate opposite signed entries along
+*            with the new entries passed. Put all the new entries onto the hold file.  The
+*            opposite signed entries should be marked as so by placing the message 'REV' on the
+*            STMT.ENTRY field 'SUSPENSE.CATEGORY', and the 'only call cashflow for debits to
+*            non-nostro accounts' rule should be ignored for these.
+*
+*     "AUT"
+*            Read in the hold record and any previously authorised records.  Delete all
+*            previously authorised records and all entries from the hold record if marked as
+*            'REV'.  Add the remaining entries on the hold record to the STMT.ENTRY,
+*            ACCT.ENT.FWD, and TRANS.FWD files.  Call cashflow for all non- debits to non-nostro
+*            accounts.  Delete the hold record.
+*
+*     "ADD.AUT"
+*            Use entry array instead of FWD.ENTRY.HOLD and proceed as per ADD and AUT.
+*
+*     "REV"
+*            Use TRANS.FWD and backout all entries from cash flow.
+*
+*     "REV.AUT"
+*            Process as per 'REV' and delete the concats for the transaction.
+*
+*     "DEL"
+*            Use FWD.ENTRY.HOLD, backout cash flow & delete the FWD.ENTRY.HOLD record.
+*
+*     "SNP"
+*            Process as per ADD.AUT, but return to calling program if any error condition occurs.
+*            Any entries.already posted will be backed out. If the second field of the type is
+*            UNAUTH, the accounting will be written to FWD.ENTRY.HOLD if there are no overrides
+*
+*   R.MULTI.ENTRY - Multiple forward entries for a transaction in the form of an array
+*                   (SM=VM, VM=FM, and FM= record delimiters)
+*
+*   EB.ACCOUNTING - Set if called from EB.ACCOUNTING. This means that the entries will be passed
+*                   in STMT.ENTRY format and that the calling application can handle overrides.
+*
+*  Outgoing:
+*
+*   TEXT     - Set to "NO" on no to override, or error message if call TYPE is 'SNP'.
+*-----------------------------------------------------------------------------
+* M O D I F I C A T I O N S
+*-----------------------------------------------------------------------------
+* 15/11/99 - GB9901601
+*            Replace hard coded override messages with their key to the
+*            override message file.
+*
+* 05/09/02 - GLOBUS_EN_10001063
+*            Conversion Of all Error Messages to Error Codes
+*
+* 08/04/03 - GLOBUS_EN_10001681 - Netting of REPO Contracts
+*            The key to NETTING.AGREEMENT has changed so update this program to utilise new keys
+*
+* 18/09/03 - CI_10012743
+*            TYPE variable value is reassigned with the STORE.OVERRIDES flag
+*
+* 19/07/05 - CI_10032403
+*            System generated incorrect STMT.ENTRY-NETTED FX contracts
+*
+* 09/11/06 - BG_100012393
+*            FX contracts with netting and SOD.MAT problem. Real Entries are
+*            generated for nostro accts instead of internal accounts on the VALUE.DATE.
+*
+* 06/12/06 - CI_10045951
+*            For Fx netting the real entries are raised for nostro accounts insteadof
+*            suspense accounts
+*
+* 02/05/08 - BG_100018336
+*            Cache.read ACCOUNT.CLASS record.
+*
+* 06/10/09 - CI_10066585
+*            Performance fix by restricting the unwanted read on SS.
+*
+* 16/11/09 - CI_10067570
+*            Check included to exclude a currency from netting procss, when it is
+*            added between the deal and value dates of a deal in NETTING.AGREEMENT
+*
+*-----------------------------------------------------------------------------
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_DE.EQUATES
+    $INSERT I_F.ACCOUNT
+    $INSERT I_F.ACCOUNT.CLASS
+    $INSERT I_F.COMPANY
+    $INSERT I_F.CONSOL.ENT.TODAY
+    $INSERT I_F.FWD.ENTRY
+    $INSERT I_F.INTERCO.PARAMETER
+    $INSERT I_F.NETTING.AGREEMENT
+    $INSERT I_F.STANDARD.SELECTION
+    $INSERT I_F.STMT.ENTRY
+    $INSERT I_F.USER
+    $INSERT I_BATCH.FILES
+    $INSERT I_F.NETTING.ENTRY
+*-----------------------------------------------------------------------------
+* Get netting status position by using the standard selection record for this application. Test
+* this position because the user can override this transaction by inputing 'N' in the
+* NETTING.STATUS field.
+
+    NETTING.FILE.POSITION = ''
+    GOSUB GET.FILE.POSITION
+    IF NETTING.FILE.POSITION THEN
+        GOSUB INITIALISE
+        IF NOT(E) THEN        ;* If no error do netting
+            BCK.VALUE.DEAL = FALSE
+            GOSUB NOSTRO.2.NETT
+            IF NETTING.OVERRIDE THEN    ;* Netting agreement but User wants override.
+                ICURR.NO = DCOUNT(R.NEW(V-9),@VM) + 1
+                TEXT = 'NETTING.OVERRIDE'
+                AF = NETTING.FILE.POSITION
+                CALL STORE.OVERRIDE(ICURR.NO)
+                IF TEXT = "NO" THEN
+                    RETURN
+                END
+            END ELSE
+                IF NET.ACTION THEN
+                    R.NEW(NETTING.FILE.POSITION) = 'Y'      ;* Netting done no delivery.
+                END
+            END
+        END
+    END
+*
+    RETURN
+
+*-----------------------------------------------------------------------------
+INITIALISE:
+* Initialise variables
+
+    NETTING.CLASS.NAME = 'NETTING' ; NET.ACTION = ''
+    NETT.PARAM = '.PARAMETERS' ; NETTING.OVERRIDE = ''
+    E = ''
+    NET.CCY.FOUND = 1
+
+    ORIG.ACC.COMPANY = ID.COMPANY
+    ORIG.ACC.MNE = R.COMPANY(EB.COM.MNEMONIC)
+
+    CURRENT.ACC.COMPANY = ORIG.ACC.COMPANY
+    CURRENT.ACC.MNE = ORIG.ACC.MNE
+
+    STORE.OVER = TYPE<2> EQ 'STORE.OVERRIDES'
+    UNAUTH = TYPE<2> EQ "UNAUTH"
+
+* GLOBUS_CI_10012743 - S/E  - TYPE variable value is reassigned with the STORE.OVERRIDES flag
+*     TYPE = TYPE<1>
+
+    START.BACKOUT = ''
+    TEXT = ''
+
+    FN.NETTING.AGREEMENT = 'F.NETTING.AGREEMENT'
+    F.NETTING.AGREEMENT = ''
+    CALL OPF(FN.NETTING.AGREEMENT, F.NETTING.AGREEMENT)
+
+    FN.NETTING.PARAMETERS = 'F.NETTING.PARAMETERS'
+    F.NETTING.PARAMETERS = ''
+    CALL OPF(FN.NETTING.PARAMETERS, F.NETTING.PARAMETERS)
+
+    CALL CACHE.READ("F.ACCOUNT.CLASS",NETTING.CLASS.NAME, R.ACCOUNT.CLASS,F.ERR)
+    IF F.ERR THEN
+        E ="AC.RTN.NO.NETTING.ACCOUNT.CLASS.LOADED"
+    END
+
+    FN.NETTING.ENTRY = 'F.NETTING.ENTRY'
+    F.NETTING.ENTRY = ''
+    CALL OPF(FN.NETTING.ENTRY,F.NETTING.ENTRY)
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+NOSTRO.2.NETT:
+* For customers that have agreements :-
+
+* Change all notro movements to netting accounts based on the NETTING account class
+    NO.OF.ENTS = DCOUNT(ENTRIES,FM)
+
+    TEXT = ''
+    FOR I = 1 TO NO.OF.ENTS
+        IF NOT(TEXT) THEN
+            CURR.ENT = ENTRIES<I>
+            ACCTIS = CURR.ENT<1,AC.STE.ACCOUNT.NUMBER>
+            IF CURR.ENT AND ACCTIS THEN
+                GOSUB NETT.AGREEMENT
+                NET.ERR = ''
+                NET.ENT.ID = CURR.ENT<1,AC.STE.TRANS.REFERENCE>
+                READ R.NETTING.ENTRY FROM F.NETTING.ENTRY,NET.ENT.ID ELSE
+                    NET.ERR = 1
+                END
+                IF NOT(NET.ERR) THEN
+                    GOSUB INCLUDED.CCY.CHK
+                END
+                GOSUB ACCOUNT.CHANGE
+                ENTRIES<I> = CURR.ENT
+            END
+        END
+    NEXT I
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+NETT.AGREEMENT:
+* Determine that an agreement exists and is still valid
+
+    ACTION.AGREEMENT = ""
+    COUNTER.PARTY = CURR.ENT<1,AC.STE.COUNTERPARTY>
+    SYSID = CURR.ENT<1,AC.STE.SYSTEM.ID>[1,2]     ;* EN_10001681 S
+    K.CCY = CURR.ENT<1,AC.STE.CURRENCY>
+    VALUE.DATE = CURR.ENT<1,AC.STE.VALUE.DATE>
+    IF VALUE.DATE < TODAY THEN
+        BCK.VALUE.DEAL = TRUE
+    END
+    IF ORIG.APPLICATION[1,2] EQ 'FX' THEN
+*  This condition is considered as a generic condition.But in future this may be changed.
+        BCK.VALUE.DEAL = FALSE          ;* CI_10032403 S/E
+    END
+
+    TEST.DATA = ''
+    TEST.DATA<1> = COUNTER.PARTY        ;* Customer/Counterparty
+    TEST.DATA<2> = SYSID      ;* Module
+    TEST.DATA<3> = VALUE.DATE ;* Netting Date
+    TEST.DATA<4> = K.CCY      ;* Currency
+    AGREEMENT.NO = ''
+
+    CALL GET.NETTING.AGREEMENT(TEST.DATA, AGREEMENT.NO, '')
+    IF AGREEMENT.NO THEN
+        ACTION.AGREEMENT = 'Y'
+    END   ;* EN_10001681 E
+
+    IF R.NEW(NETTING.FILE.POSITION) EQ 'N' AND ACTION.AGREEMENT = 'Y' THEN
+        NETTING.OVERRIDE = 'Y'
+    END
+
+    IF ACTION.AGREEMENT = 'Y' THEN
+        NET.ACTION = 'Y'
+    END
+
+* Clear Etext , error here is controled.
+
+    ETEXT = ''
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+ACCOUNT.CHANGE:
+* If not already - Change stmt entry for wash net account
+    IF ACTION.AGREEMENT AND NETTING.OVERRIDE EQ '' AND NOT(BCK.VALUE.DEAL) THEN
+        IF R.NEW(NETTING.FILE.POSITION) # 'N' AND NET.CCY.FOUND AND NUM(ACCTIS[1,3]) THEN
+            ORIGINAL.ACC = ACCTIS
+            NCCY = CURR.ENT<1,AC.STE.CURRENCY>
+            DEPT = CURR.ENT<1,AC.STE.ACCOUNT.OFFICER>
+            IF DEPT = "" THEN
+                DEPT = R.USER<EB.USE.DEPARTMENT.CODE>
+            END
+
+* Assign netting account number
+            ACCNO = NCCY:R.ACCOUNT.CLASS<AC.CLS.CATEGORY>:'0001'
+            CURR.ENT<1,AC.STE.ACCOUNT.NUMBER> = ACCNO
+            CURR.ENT<1,AC.STE.PRODUCT.CATEGORY> = R.ACCOUNT.CLASS<AC.CLS.CATEGORY>
+
+* Let ACCOUNT.VERFIY attach this field
+            CURR.ENT<1,AC.STE.ACCOUNT.OFFICER> = ''
+
+* Insert new narrative
+            NARR = 'ORIGINAL ACCOUNT ':ORIGINAL.ACC:' NP ACCOUNT ':ACCNO
+            CURR.ENT<1,AC.STE.NARRATIVE> = INSERT(CURR.ENT<1,AC.STE.NARRATIVE>,1,1,1,NARR)
+        END
+    END
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+GET.FILE.POSITION:
+* Use the standard selection to find the netting status on the calling application. All
+* applications using NETTING must have this field another delivery could be produced twice.
+
+    NAME.SELECT = ''
+    ORIG.APPLICATION = ''     ;* CI_10032403/S
+    ORIG.APPLICATION = APPLICATION
+
+    IF APPLICATION[1,2] EQ 'FX' THEN
+*  This condition is considered as a generic condition.But in future this may be changed.
+        APPLICATION = 'FOREX'
+    END
+
+* Avoid the unwanted read on SS to improve the performance.
+    R.STD = ''
+    IF RUNNING.UNDER.BATCH THEN
+        IF APPLICATION NE BATCH.INFO<3> THEN      ;* Variable BATCH.INFO<3> holds the current job name during COB
+            CALL GET.STANDARD.SELECTION.DETS(APPLICATION, R.STD)
+        END
+    END ELSE
+        CALL GET.STANDARD.SELECTION.DETS(APPLICATION, R.STD)
+    END
+
+    LOCATE 'NETTING.STATUS' IN R.STD<SSL.SYS.FIELD.NAME,1> SETTING NET.POS ELSE
+        NET.POS=''
+    END
+    IF NET.POS THEN
+        NETTING.FILE.POSITION = R.STD<SSL.SYS.FIELD.NO,NET.POS>
+    END
+    APPLICATION = ORIG.APPLICATION      ;* CI_10032403 S/E
+
+    RETURN
+
+*----------------------------------------------------------------------------------------------
+INCLUDED.CCY.CHK:
+
+    ACCT.CCY = ''
+    NET.ENT.CCY = ''
+    NET.ENT.POS = ''
+    NET.CCY.FOUND = ''
+
+    ACCT.CCY = CURR.ENT<1,AC.STE.CURRENCY>
+    NET.ENT.CCY = R.NETTING.ENTRY<AC.NTE.CURRENCY>
+    LOCATE ACCT.CCY IN NET.ENT.CCY<1,1> SETTING NET.ENT.POS THEN
+        NET.CCY.FOUND = 1
+    END
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+END

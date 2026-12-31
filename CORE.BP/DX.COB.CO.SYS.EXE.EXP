@@ -1,0 +1,429 @@
+* Version 1 13/04/00  GLOBUS Release No. G14.0.00 03/07/03
+*-----------------------------------------------------------------------------
+* <Rating>-57</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE DX.COB.CO.SYS.EXE.EXP(DX.TRADE.TRANS.ID)
+*-----------------------------------------------------------------------------
+* Mutli-threaded Close of Business routine
+*
+* This record routine will check whether the transaction is in the money or not.
+* if the trade is in the money and also a BUY trade then system will exercise elseif
+* the transaction is out the money and for both BUY and SELL system will do the expiry.
+*-----------------------------------------------------------------------------
+* Modification History:
+*
+* 07/05/09 - BG_100023537
+*            Internal Offset price needs to be considered while exercising.
+*
+* 05/01/10 - RTC WI 10953
+*            Automatic closeout with offset not giving desired results
+*
+* 12/05/10 - 5335
+*            In MultiBook setup, system always generates the DX.CLOSEOUT Records in the Lead Company.
+*
+* 18/06/10 - 59802
+*            Margins not reversed after exercise.
+*
+* 06/01/12 - Defect-159839 / Task-335114
+*            COB crashes in the job DX.COB.REVALUE with error reading
+*            transaction record
+*
+*-----------------------------------------------------------------------------
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_DX.COB.CO.SYS.EXE.EXP.COMMON
+    $INSERT I_F.DX.TRANSACTION
+    $INSERT I_F.DX.PARAMETER
+    $INSERT I_F.DX.CONTRACT.MASTER
+    $INSERT I_F.DX.CUSTOMER
+    $INSERT I_F.DX.EXCHANGE.MASTER
+    $INSERT I_F.SEC.ACC.MASTER
+*-----------------------------------------------------------------------------
+* Perform the transaction/contract processing in this routine. All files & standard
+* variables should be setup in DX.COB.CO.SYS.EXE.EXP.LOAD and passed using the named common I_DX.COB.CO.SYS.EXE.EXP.COMMON
+
+* DX.CLOSEOUT Records needs to be generated in the Portfolio company.
+
+* To get the transactions for option exercise or expiry for the selected trade
+    DX.TRANS.ID = ""
+    DX.TRADE.ID = FIELD(DX.TRADE.TRANS.ID,"/",1)
+    TRANS.CNT = DCOUNT(DX.TRADE.TRANS.ID,"/")
+    DX.TRANS.ID = FIELD(DX.TRADE.TRANS.ID,"/",2,TRANS.CNT)
+    CONVERT '/' TO @FM IN DX.TRANS.ID
+
+    SYS.EXERCISE = @FALSE
+    SYS.EXPIRE = @FALSE
+    SAVE.COMPANY.ID = ""
+
+    LOOP
+        REMOVE ID FROM DX.TRANS.ID SETTING TRANS.POS
+    WHILE ID : TRANS.POS
+        CALL F.READ(FN.DX.TRANSACTION, ID, R.DX.TRANSACTION, F.DX.TRANSACTION, ERR)
+
+        CONTRACT.CODE = R.DX.TRANSACTION<DX.TX.CONTRACT.CODE>
+        CALL CACHE.READ(FN.DX.CONTRACT.MASTER, CONTRACT.CODE, R.DX.CONTRACT.MASTER, ERR)
+
+        IF R.DX.CONTRACT.MASTER<DX.CM.SYSTEM.EXERCISE>[1,1] EQ 'Y' THEN
+            SYS.EXERCISE = @TRUE
+        END
+
+        IF R.DX.CONTRACT.MASTER<DX.CM.SYSTEM.EXPIRY>[1,1] EQ 'Y' THEN
+            SYS.EXPIRE = @TRUE
+        END
+
+        GOSUB GET.DEC.DATE               ;* to get the declaration date
+
+        IF (RUNNING.UNDER.BATCH) AND (C$MULTI.BOOK) THEN
+            GOSUB LOAD.SAM.COMPANY ; *Load the Portfolio Company
+        END
+
+        GOSUB PROCESS.EXE.OR.EXP         ;* to process the system exercise and expiry
+
+        IF (SAVE.COMPANY.ID NE ID.COMPANY) THEN
+            CALL LOAD.COMPANY(SAVE.COMPANY.ID)           ;* Re-load the current company
+        END
+    REPEAT
+    RETURN
+
+*----------------------------------------------------------------------------------------------------
+***<region = GET.DEC.DATE>
+***
+GET.DEC.DATE:
+***<desc>to get the declaration date for a transaction</desc>
+
+    CONTRACT.ID = R.DX.TRANSACTION<DX.TX.CONTRACT.CODE>
+    MATURITY = R.DX.TRANSACTION<DX.TX.MATURITY.DATE>
+
+    RETURN.DEC.DATE = ''
+    RETURN.CODE = ''
+    DATE.TO.GET = "DEC.DATE"
+    ETEXT = ''
+
+    CALL DX.GET.CONTRACT.DATES(RETURN.DEC.DATE, CONTRACT.ID ,MATURITY, DATE.TO.GET, RETURN.CODE)
+
+    RETURN
+
+*----------------------------------------------------------------------------------------------------
+***<region = PROCESS.EXE.OR.EXP>
+***
+PROCESS.EXE.OR.EXP:
+***<desc>to get the market price of the contract and then process the system exercise or expiry</desc>
+
+    MAT.DEC.DATE = ''
+
+    EXERCISE.TRANS.ARRAY.LIST = ''
+    EXPIRE.TRANS.ARRAY.LIST = ''
+
+    IF MATURITY EQ R.DX.TRANSACTION<DX.TX.MATURITY.DATE> AND RETURN.DEC.DATE LE TODAY THEN
+
+        PRICE.SET = R.DX.PARAMETER<DX.PAR.EOE.PRICE.SET>
+        MAT.DEC.DATE<1> = MATURITY
+        MAT.DEC.DATE<2> = RETURN.DEC.DATE
+        STRIKE = R.DX.TRANSACTION<DX.TX.INT.STRIKE>
+        CALL.OR.PUT = R.DX.TRANSACTION<DX.TX.CALL.PUT>
+        INT.MARKET.PRICE = ''
+        EXT.MARKET.PRICE = ''
+        RETURN.CODE = ''
+
+        CALL DX.GET.UNDERLYING.EDSP(PRICE.SET,CONTRACT.CODE,MAT.DEC.DATE,STRIKE,CALL.OR.PUT,INT.MARKET.PRICE,EXT.MARKET.PRICE,RETURN.CODE)
+
+        IF R.DX.TRANSACTION<DX.TX.BUY.SELL> EQ 'BUY' AND (SYS.EXERCISE OR SYS.EXPIRE) THEN
+            GOSUB BUY.TRANS
+        END ELSE
+            IF R.DX.TRANSACTION<DX.TX.BUY.SELL> EQ 'SELL' AND SYS.EXPIRE THEN
+                GOSUB SELL.TRANS
+            END
+        END
+
+        GOSUB CALL.EXER.OR.EXP
+    END
+
+    RETURN
+
+*----------------------------------------------------------------------------------------------------
+***<region = BUY.TRANS>
+***
+BUY.TRANS:
+***<desc>to check whether the contract is in the money or not,
+*** if it is in the money then add the transaction id and lots to exercise array list
+*** else add the transaction and the number of lots to expire array list.</desc>
+
+    RETN.INTHE.MONEY = @FALSE
+    PRICE.DIFF = 0
+    GOSUB CHECK.EXCHANGE.MEMBER
+
+* For Call Option If int strike is greater than int market price than apply exercise offset, alse apply expire offset
+* for example if STRIKE IS 40, MARKET PRICE IS 45 then apply exercise offset,
+* and suppose STRIKE is 40, MARKET PRICE is 35, apply expiry offset,
+* For put option it is vice versa
+
+*First check without offset
+
+    CALL DX.EVAL.OPTION.IN.THE.MONEY(RETN.INTHE.MONEY, CALL.OR.PUT, STRIKE, PRICE.DIFF, INT.MARKET.PRICE)
+
+    IF RETN.INTHE.MONEY THEN
+        *If it is in the money Check with offset
+        *Apply exercise offset
+
+        IF EXCHANGE.MEMBER THEN
+            PRICE.DIFF = R.DX.CONTRACT.MASTER<DX.CM.INT.EXER.PRI.MEM> + 0
+        END ELSE
+            PRICE.DIFF = R.DX.CONTRACT.MASTER<DX.CM.INT.EXER.PRI.NON> + 0
+        END
+
+        CALL DX.EVAL.OPTION.IN.THE.MONEY(RETN.INTHE.MONEY, CALL.OR.PUT, STRIKE, PRICE.DIFF, INT.MARKET.PRICE)
+
+        IF RETN.INTHE.MONEY THEN
+
+            IF SYS.EXERCISE THEN
+                EXERCISE.TRANS.ARRAY.LIST<1,-1> = ID
+                EXERCISE.TRANS.ARRAY.LIST<2,-1> = R.DX.TRANSACTION<DX.TX.LOTS>
+            END
+
+        END ELSE
+            IF SYS.EXPIRE THEN
+
+                GOSUB CHECK.EXPIRY.OFFSET.DAYS
+
+                IF EXPIRE THEN
+                    EXPIRE.TRANS.ARRAY.LIST<1,-1> =  ID
+                    EXPIRE.TRANS.ARRAY.LIST<2,-1> = R.DX.TRANSACTION<DX.TX.LOTS>
+                END
+
+            END
+        END
+
+    END ELSE
+
+        * If it is out the money apply expiry offset
+
+        PRICE.DIFF = (R.DX.CONTRACT.MASTER<DX.CM.INT.EXPIRY.PRI> + 0) * -1
+        CALL DX.EVAL.OPTION.IN.THE.MONEY(RETN.INTHE.MONEY, CALL.OR.PUT, STRIKE, PRICE.DIFF, INT.MARKET.PRICE)
+
+        *After applying expiry offset if it is in the money exercise it else expire
+
+
+        IF RETN.INTHE.MONEY THEN        ;*10953
+
+            IF SYS.EXERCISE THEN
+                EXERCISE.TRANS.ARRAY.LIST<1,-1> = ID
+                EXERCISE.TRANS.ARRAY.LIST<2,-1> = R.DX.TRANSACTION<DX.TX.LOTS>
+            END
+
+        END ELSE
+
+            IF SYS.EXPIRE THEN
+
+                GOSUB CHECK.EXPIRY.OFFSET.DAYS
+
+                IF EXPIRE THEN
+                    EXPIRE.TRANS.ARRAY.LIST<1,-1> =  ID
+                    EXPIRE.TRANS.ARRAY.LIST<2,-1> = R.DX.TRANSACTION<DX.TX.LOTS>
+                END
+
+            END
+
+        END
+    END
+
+    RETURN
+*----------------------------------------------------------------------------------------------------
+***<region = SELL.TRANS>
+***
+SELL.TRANS:
+***<desc>if the contract is SELL and out the money then the system will expire the transaction.</desc>
+
+    OPTION.IS.IN.THE.MONEY = ''
+    EXPIRY.PRICE.OFFSET = (R.DX.CONTRACT.MASTER<DX.CM.INT.EXPIRY.PRI> + 0) * -1
+
+    CALL DX.EVAL.OPTION.IN.THE.MONEY(OPTION.IS.IN.THE.MONEY,R.DX.TRANSACTION<DX.TX.CALL.PUT>,STRIKE, EXPIRY.PRICE.OFFSET, INT.MARKET.PRICE)
+
+    GOSUB CHECK.EXPIRY.OFFSET.DAYS
+*From seller perspective if it is out the money is as good as a buyer is in the money so donot expire
+
+    IF NOT(OPTION.IS.IN.THE.MONEY) AND EXPIRE THEN
+        EXPIRE.TRANS.ARRAY.LIST<1,-1> =  ID
+        EXPIRE.TRANS.ARRAY.LIST<2,-1> = R.DX.TRANSACTION<DX.TX.LOTS>
+    END
+
+    RETURN
+
+***</region>
+*----------------------------------------------------------------------------------------------------
+***<region = CHECK.EXPIRY.OFFSET.DAYS>
+CHECK.EXPIRY.OFFSET.DAYS:
+***<desc></desc>
+
+*** Check if there is an expiry delay period for the contract. If so this
+*** is added on to Declaration date.
+
+    EXPIRY.OFFSET.DAYS = R.DX.CONTRACT.MASTER<DX.CM.ADD.EXPIRY.DAYS> + 0
+
+    ADD.WDAYS = EXPIRY.OFFSET.DAYS + 0
+
+    IF ADD.WDAYS THEN
+        ADD.WDAYS := "W"      ;* Business days
+        EXCH.REGION = ''
+
+        CALL F.READ(FN.DX.EXCHANGE.MASTER,ID.DX.EXCHANGE.MASTER,R.DX.EXCHANGE.MASTER,F.DX.EXCHANGE.MASTER,YERR)
+        EXCH.REGION = R.DX.EXCHANGE.MASTER<DX.EM.REGION>
+
+        IF ETEXT THEN
+            E = ETEXT
+        END ELSE
+            CALL CDT(EXCH.REGION, RETURN.DEC.DATE, ADD.WDAYS)
+            IF ETEXT THEN
+                E = ETEXT
+            END
+        END
+    END
+
+    IF RETURN.DEC.DATE LE TODAY THEN
+        EXPIRE = @TRUE
+    END
+
+    RETURN
+***</region>
+*----------------------------------------------------------------------------------------------------
+
+***<region = CALL.EXER.OR.EXP>
+***
+CALL.EXER.OR.EXP:
+***<desc></desc>
+
+* Application needs to be set to determine the event types for accounting.
+
+
+    IF EXERCISE.TRANS.ARRAY.LIST THEN
+
+        SAVE.APPLICATION = APPLICATION
+        APPLICATION = "DX.CO.EXERCISE.AUTO"
+
+        CALL DX.CO.EXERCISE(EXERCISE.TRANS.ARRAY.LIST, 'SYSTEM', RET.ERROR)
+
+        APPLICATION = SAVE.APPLICATION
+
+    END
+
+    IF EXPIRE.TRANS.ARRAY.LIST THEN
+
+        SAVE.APPLICATION = APPLICATION
+        APPLICATION = "DX.CO.EXPIRE.AUTO"
+
+        CALL DX.CO.EXPIRE(EXPIRE.TRANS.ARRAY.LIST, 'SYSTEM', RET.ERROR)
+
+        APPLICATION = SAVE.APPLICATION
+
+    END
+
+    RETURN
+
+***</region>
+*----------------------------------------------------------------------------------------------------
+***<region = CHECK.EXCHANGE.MEMBER>
+CHECK.EXCHANGE.MEMBER:
+***<desc> Lookup on DX.CUSTOMER to find out which exchange customer belongs to. </desc>
+
+    GOSUB READ.DX.CUSTOMER
+
+    IF NOT(CUST.ERR) THEN
+        EXCHANGE.MEMBER = @FALSE
+        TRADING.EXCHANGES = R.DX.CUSTOMER<DX.CU.EXCHANGE>
+        THIS.EOE.EXCHANGE = R.DX.CONTRACT.MASTER<DX.CM.EXCHANGE>
+
+        * Test for current exchange
+        LOCATE THIS.EOE.EXCHANGE IN TRADING.EXCHANGES<1,1> SETTING EXCH.POS ELSE
+            EXCH.POS = ""
+        END
+        IF EXCH.POS THEN
+            * Current exchange found
+        END ELSE
+            * ....or they might be a member of "ALL" exchanges
+            LOCATE "ALL" IN TRADING.EXCHANGES<1,1> SETTING EXCH.POS ELSE
+                EXCH.POS = ""
+            END
+        END
+
+        IF EXCH.POS THEN
+            IF TRADING.EXCHANGES<1,EXCH.POS> = "NONE" THEN
+                EXCHANGE.MEMBER = @FALSE
+            END ELSE
+                EXCHANGE.MEMBER = @TRUE
+            END
+        END ELSE
+            * Not in either category so by default customer is not an exchange member
+        END
+    END
+
+    RETURN
+
+***</region>
+*-----------------------------------------------------------------------------------------------------
+***<region = READ.DX.CUSTOMER>
+READ.DX.CUSTOMER:
+***<desc>read the DX.CUSTOMER record</desc>
+
+    CUSTOMER.NUMBER = R.DX.TRANSACTION<DX.TX.CUSTOMER>
+    R.DX.CUSTOMER = ''
+    CUST.ERR = ''
+
+    CALL F.READ(FN.DX.CUSTOMER, CUSTOMER.NUMBER, R.DX.CUSTOMER, F.DX.CUSTOMER, CUST.ERR)
+
+    RETURN
+
+***</region>
+
+*** <region name= LOAD.SAM.COMPANY>
+LOAD.SAM.COMPANY:
+*** <desc>Load the Portfolio Company </desc>
+
+    SAVE.COMPANY.ID = ID.COMPANY
+
+    PORT.ID = FIELD(ID,'.',2)
+
+    IF (RUNNING.UNDER.BATCH) AND (C$MULTI.BOOK) THEN
+        GOSUB GET.SAM.COMPANY ; *Get Portfolio Company
+        IF (SAM.COMPANY) AND (SAM.COMPANY <> ID.COMPANY) THEN
+            CALL LOAD.COMPANY(SAM.COMPANY)
+        END
+    END
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= GET.SAM.COMPANY>
+GET.SAM.COMPANY:
+*** <desc>Get Portfolio Company </desc>
+
+    SECURITY.ACCOUNT = PORT.ID
+
+    GOSUB READ.SAM.RECORD ; *Get SEC.ACC.MASTER Record
+
+    IF NOT(SEC.ERR) THEN
+        SAM.COMPANY = R.SEC.ACC.MASTER<SC.SAM.CO.CODE>
+    END
+
+    RETURN
+*** </region>
+
+
+*-----------------------------------------------------------------------------
+
+*** <region name= READ.SAM.RECORD>
+READ.SAM.RECORD:
+*** <desc>Get SEC.ACC.MASTER Record </desc>
+
+
+    R.SEC.ACC.MASTER = ''
+    SEC.ERR = ''
+
+    CALL F.READ(FN.SEC.ACC.MASTER,SECURITY.ACCOUNT,R.SEC.ACC.MASTER,F.SEC.ACC.MASTER,SEC.ERR)
+
+
+    RETURN
+*** </region>
+
+    END
+

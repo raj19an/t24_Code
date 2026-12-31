@@ -1,0 +1,513 @@
+*-----------------------------------------------------------------------------
+* <Rating>-209</Rating>
+*-----------------------------------------------------------------------------
+* Version 14 22/06/01  GLOBUS Release No. G12.1.00 24/10/01
+*
+* Processing routine of the multithreaded job MG.EOD.LIQ.TO.HIS
+
+    SUBROUTINE MG.EOD.LIQ.TO.HIS(CONTRACT.ID)
+
+* This routine will remove all LIQ contracts that matured before or on
+* a user defined date, from the live files and archive them to histroy.
+* This is a batch routine that should be run as part of the end of day
+* batch. This can be run on a frequency or ad hoc basis.
+*
+* 20/03/96 - GB9600334
+*            Do not write deals to history if PD contract is not
+*            repaid or written off
+*
+* 12/09/97 - GB9701044
+*            Use MG.AUDIT.DATE.TIME rather than hard coded array
+*
+* 19/09/00 - GB0002231
+*            If the Mortgage Account is closed during the period
+*            specified in DAYS.POST.MAT set in the MG.PARAMETER,
+*            the MG record does not move to HIST from LIVE even
+*            after the DAYS.POST.MAT.
+*
+* 31/08/01 - GB0101026
+*            When a MG.PAYMENT is done with a back value date,
+*            the system moves the MG as well as the PD record
+*            for the MG to history (inspiteof having amounts
+*            outstanding on the PD contract) with the status
+*            changed to MAT.
+*
+* 05/11/01 - BG_100000214
+*            Cancel the above pif. The change has been done to exclude
+*            contracts with null status in overdue status field.
+*            This means no MG without PDs will move into history.
+*            Re-instating the condition.
+*
+* 10/01/02 - EN_10000369
+*            Multi-threading MG End of Day Jobs
+*
+* 24/10/02 - CI_10004338
+*            The crash occurs,due to wrong syntax in F.WRITE.
+*            One more problem in MG history, the field contract.status is
+*            assigned with record.status field which is wrong.
+*
+* 02/12/02 - CI_10005125
+*            Change the variable F.FILE$HIS to F.MG.MORTGAGE$HIS.FILE
+*            to fix the crash in MG.EOD.LIQ.TO.HIS.
+*
+* 27/12/02 - CI_10005878
+*            EOD crash in a multicompany area. The variable APPLICATION
+*            gets overwritten by another variable SAVE.APPLICATION
+*            which has null value.Because of this EOD crashes.
+*
+* 07/04/03 - CI_10008098
+*            To update mg balances hist file only for years after
+*            the value date of the contract.
+*
+* 08/04/03 - EN_10001653
+*            Check to see if there is a debit balance on the interest
+*            liquidation account.
+*
+* 23/04/03 - CI_10008530
+*            MG record is not moving to history even after crossing the
+*            days post maturity, where the mortgage account is closed
+*            after the MG record become 'LIQ'.
+*
+* 11/01/04 - EN_10002146
+*            PD Provision and Debt movement mini version.
+*            When the status of the PD contract is "FWOF" additionaly
+*            check if MOVE.TO.HIS is set.
+*
+* 29/06/04 - BG_100006721
+*            Prov balances file should be removed wheh MG moves to
+*            history
+*
+* 08/07/04 - BG_100006901
+*            Reset V$FUNCTION as it may carry over to subsequent
+*            transaction. Deletion of LN.PROV.BALANCES.DETAILS
+*            file is now handled in LN.UPDATE.PROV.BALANCES rtn itself.
+* 08/09/04 - EN_10002338
+*            Next Working day for MG schedules.
+*
+* 06/05/05 - CI_10018432/CI_10022306/CI_10029982
+*            COB crashes in job MG.EOD.LIQ.TO.HIS.
+*
+* 29/08/05 - CI_10034016
+*            On preclosing MG.Contract, Mg.Customer and Mg.Mortgage.Account
+*            gets cleared during COB when record is in PD.
+*
+* 03/07/06 - CI_10042323
+*            OPF needs to be done for MG.CUSTOMER and MG.MORTGAGE.ACCOUNT
+*            concat files.
+*
+* 17/07/06 - CI_10042682
+*            Fatal error in PD.LOAD.UNDERLYING.REC If there is no
+*            consol.key found in PD
+*
+* 29/05/08 - BG_100018583
+*            Reducing the compiler rating
+*
+* 20/01/08 - CI_10060142
+*            Performance problem  in job MG.EOD.SCHEDULES
+*
+* 25/02/09 - CI_10060981
+*            The MGs with PDMGs are not moving to history file even after
+*            crossing the maturity date and writes an error in EXCEPTION.LOG.FILE
+*
+* 23/05/11 - Enhancement - 182581 / Task- 191536
+*            Moving Balances to ECB from Account Balance Fields.
+*
+*************************************************************************
+
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.MG.MORTGAGE
+    $INSERT I_F.MG.PARAMETER
+    $INSERT I_F.MG.BALANCES
+    $INSERT I_F.MG.PAYMENT
+    $INSERT I_F.MG.ADVICES
+    $INSERT I_F.MG.SCHEDULES
+    $INSERT I_F.MG.PAYMENT.CONTROL
+    $INSERT I_MG.COMMON
+    $INSERT I_F.ACCOUNT
+    $INSERT I_MG.EOD.LIQ.TO.HIS.COMMON  ;*EN_10000369S/E
+    $INSERT I_F.PD.PAYMENT.DUE          ;* EN_10002146 S/E
+    $INSERT I_AccountService_WorkingBalance
+
+* The incoming argument is Split into the contract id and date
+* The date thus extracted is used as the LIQ.LIST.KEY
+
+
+    SAVE.APPLICATION = APPLICATION      ;*CI_10005878 S/E
+    GOSUB PROCESS.LIQ.LIST
+    APPLICATION = SAVE.APPLICATION
+
+    RETURN
+
+
+*************************************************************************
+*                        INTERNAL ROUTINES
+*************************************************************************
+
+
+PROCESS.LIQ.LIST:
+*=================
+
+* This routine will start a new process for each contract id...
+*This id will be moved to history if required
+
+    CONT.ID=CONTRACT.ID
+    CONTRACT$ID=CONT.ID
+    ERROR.LIST = ""
+    ERRORS.FOUND =0
+    NO.ERRORS.FOUND = 1
+    EXCEP.MSG = ""
+    GOSUB GET.CONTRACT.DATA
+    IF NO.ERRORS.FOUND THEN
+        GOSUB CHECK.FOR.ERRORS
+        IF NO.ERRORS.FOUND THEN
+            GOSUB MOVE.TO.HISTORY
+        END ELSE
+            ERRORS.FOUND += 1
+        END
+    END ELSE
+        ERRORS.FOUND += 1
+    END
+    IF ERRORS.FOUND THEN
+        PRINT ERRORS.FOUND:" ERRORS"
+    END ELSE
+        PRINT
+    END
+
+* If any error conditions were detected then write the error.list back
+* to MG.LIQ.LIST
+
+    IF NOT(ERROR.LIST) THEN
+        GOSUB DELETE.CONCATFILES        ;* CI_10029982 S/E ; * CI_10034016 S/E
+    END
+
+    RETURN
+
+
+GET.CONTRACT.DATA:
+*=================
+
+* GB9701044
+    CALL F.MATREAD("F.MG.MORTGAGE", CONTRACT$ID, MAT R$MORTGAGE, MG.AUDIT.DATE.TIME, F$MG.MORTGAGE, ETEXT)
+    IF ETEXT THEN
+        EXCEP.MSG = "RECORD MISSING"
+        EXCEP.FILE = F$MG.MORTGAGE.FILE
+    END ELSE
+        CALL F.MATREAD("F.MG.BALANCES", CONTRACT$ID, MAT R$BALANCES, 50, F$MG.BALANCES, ETEXT)
+        IF ETEXT THEN
+            EXCEP.MSG = "RECORD MISSING"
+            EXCEP.MSG = F$MG.BALANCES.FILE
+        END
+    END
+    IF EXCEP.MSG THEN
+        GOSUB WRITE.EXCEPTION.LOG
+        ERROR.LIST<-1> = CONTRACT$ID
+        NO.ERRORS.FOUND = ""
+    END
+
+    RETURN
+
+
+CHECK.FOR.ERRORS:
+*================
+
+    EXCEP.MSG = ""
+    BEGIN CASE
+    CASE R$MORTGAGE(MG.CONTRACT.STATUS) NE "LIQ"
+        EXCEP.MSG = "CONTRACT STATUS INVALID MUST BE LIQ"
+        EXCEP.FILE = F$MG.MORTGAGE.FILE
+    CASE R$MORTGAGE(MG.OVERDUE.STATUS) EQ "FWOF"  ;* EN_10002146 S
+        MOVE.TO.HIS = ""
+        CALL DBR('PD.PAYMENT.DUE':FM:PD.MOVE.TO.HIS,"PD":CONT.ID,MOVE.TO.HIS)
+        IF NOT(MOVE.TO.HIS) THEN
+            EXCEP.MSG = "PD CONTRACT IS IN FWOF"
+            EXCEP.FILE = F$MG.MORTGAGE.FILE
+        END         ;* EN_10002146 E
+    CASE NOT(R$MORTGAGE(MG.OVERDUE.STATUS) MATCHES "":VM:"CUR":VM:"WOF":VM:"")  ;* GB0101026 S/E; * BG_100000214 S/E
+        EXCEP.MSG = "OUTSTANDING DUE PAYMENT"
+        EXCEP.FILE = F$MG.MORTGAGE.FILE
+    CASE R$BALANCES(MG.BAL.PRIN.BALANCE)<1,1>
+        EXCEP.MSG = "CONTRACT HAS OUTSTANDING PRINCIPAL"
+        EXCEP.FILE = F$MG.BALANCES.FILE
+    CASE R$BALANCES(MG.BAL.OTS.INTEREST)
+        EXCEP.MSG = "CONTRACT HAS OUTSTANDING INTEREST"
+        EXCEP.FILE = F$MG.BALANCES.FILE
+    CASE 1
+
+* Check no NAU records are present
+        GOSUB MG.RECORD       ;* BG_100018583 S/E
+
+    END CASE
+
+    IF EXCEP.MSG THEN
+        GOSUB WRITE.EXCEPTION.LOG
+        ERROR.LIST<-1> = CONTRACT$ID
+        NO.ERRORS.FOUND = ""
+    END
+
+    RETURN
+************************************************************
+
+MG.RECORD:
+**********
+
+
+    NAU.REC = ""
+    CALL F.READ(FN.MG.MORTGAGE$NAU, CONTRACT$ID, NAU.REC, F.MG.MORTGAGE$NAU, ETEXT)       ;*EN_10000369S/E
+    IF NOT(ETEXT) THEN
+        EXCEP.MSG = "UNAUTHORISED CONTRACT RECORD EXISTS"
+        EXCEP.FILE = FN.MG.MORTGAGE$NAU ;*EN_10000369S/E
+    END ELSE
+        PAY.CON.REC = ""
+        CALL F.READ(F$MG.PAYMENT.CONTROL.FILE, CONTRACT$ID, PAY.CON.REC, F$MG.PAYMENT.CONTROL, ETEXT)
+        IF NOT(ETEXT) THEN
+            IF PAY.CON.REC<MG.PC.NAU.RECORD> THEN
+                EXCEP.MSG = "UNAUTHORISED PAYMENT RECORD EXISTS"
+                EXCEP.FILE = F$MG.PAYMENT.CONTROL.FILE
+            END
+        END
+    END
+
+* Check to see if there is a debit balance on the nmortgage account. If
+* so then do not archive the contract. In this way it will still appear
+* on the overdue report.
+
+    GOSUB READ.ACCOUNT.FILE
+    IF ACCOUNT.BALANCE LT 0 AND R$MORTGAGE(MG.LIQUIDATION.MODE) = "AUTOMATIC" THEN
+        EXCEP.MSG = "OUTSTANDING BALANCE ON MORTGAGE ACCOUNT "
+        EXCEP.MSG := R$MORTGAGE(MG.MORTGAGE.ACCOUNT)
+        EXCEP.FILE = FN.ACCOUNT         ;*EN_10000369S/E
+    END
+* Check the same above validation for Interest liquidation account also.
+    GOSUB READ.INT.LIQ.ACCOUNT.FILE     ;* EN_10001653 S
+    IF ACCOUNT.BALANCE LT 0 AND R$MORTGAGE(MG.LIQUIDATION.MODE) = "AUTOMATIC" THEN
+        EXCEP.MSG = "OUTSTANDING BALANCE ON INTEREST LIQ ACCOUNT "
+        EXCEP.MSG := R$MORTGAGE(MG.INT.LIQ.ACCOUNT)
+        EXCEP.FILE = FN.ACCOUNT         ;* EN_10001653 E
+    END
+    RETURN
+
+
+MOVE.TO.HISTORY:
+*===============
+
+* Delete any existing schedules. This is a safety measure as by this
+* stage there should be no remaing schedules on file for this contract.
+
+    SCHED.FUNC = "DEL"
+    SCHED.DATE = "ALL"
+    SCHED.REC = ""
+    R.SCHED.DATES = ""
+    CALL MG.MAINTAIN.SCHEDULES(SCHED.DATE, SCHED.REC, SCHED.FUNC, R.SCHED.DATES)
+
+* Split the R$BALANCES record into history records, one for each year.
+* The split date for each year is found onthe parameter record.
+
+    DIM R.BALANCES.HIST(MG.BAL.CHARGE.TAX.AMT)        ;*EN_10000369S/E ; *EN_10002338
+    MAT R.BALANCES.HIST = ""
+    LAST.HIST.DATE = R$PARAMETER(MG.PAR.BALANCE.HIST.DATE)
+    LOOP
+    UNTIL R$BALANCES(MG.BAL.PRIN.EFF.DATE)<1,1> LT LAST.HIST.DATE
+        HIST.YEAR = LAST.HIST.DATE[1,4] + 1
+        NEXT.HIST.DATE = HIST.YEAR:LAST.HIST.DATE[5,4]
+        IF NEXT.HIST.DATE GE R$MORTGAGE(MG.VALUE.DATE) THEN ;* CI_10008098 - S/E
+            CALL MG.UPDATE.BALANCES.HIST(NEXT.HIST.DATE, MAT R.BALANCES.HIST)
+            HIST.ID = CONTRACT$ID:".":HIST.YEAR
+            GOSUB WRITE.MG.BALANCES.HIST
+        END         ;* CI_10008098 - S/E
+        LAST.HIST.DATE = NEXT.HIST.DATE
+    REPEAT
+
+    GOSUB DELETE.MG.BALANCES
+
+* Now write the main contract record to history.
+
+    ID.NEW = CONTRACT$ID
+    ID.OLD = ID.NEW
+    MAT R.NEW = MAT R$MORTGAGE
+    MAT R.OLD = MAT R$MORTGAGE
+
+    GOSUB DELETE.PROV.BALANCES          ;* BG_100006721
+
+    SAVE.APPLICATION = APPLICATION      ;*EN_10000369S/E
+    APPLICATION = "MG.MORTGAGE"
+    FULL.FNAME = 'F.MG.MORTGAGE'        ;* CI_10029982 S
+    F.FILE = F.MG.MORTGAGE
+    F(1) = ''       ;* CI_10029982 E
+    V = MG.AUDIT.DATE.TIME    ;* CI_10004338 S/E
+    CALL AUTH.AND.HIST.WRITE  ;* CI_10029982 S
+    APPLICATION = SAVE.APPLICATION
+    MAT R$MORTGAGE = MAT R.NEW
+
+* Write to the history file
+
+    R$MORTGAGE(MG.RECORD.STATUS) = 'MAT'
+    GOSUB GET.T.DATE
+    R$MORTGAGE(MG.DATE.TIME) = T.DATE
+    R$MORTGAGE(MG.INPUTTER) = TNO:"_MG.EOD.LIQ.TO.HIS"
+    R$MORTGAGE(MG.AUTHORISER) = TNO:"_MG.EOD.LIQ.TO.HIS"
+    HIST.ID = ID.NEW:";":R$MORTGAGE (MG.CURR.NO)
+    CALL F.MATWRITE('F.MG.MORTGAGE$HIS',HIST.ID,MAT R$MORTGAGE,MG.AUDIT.DATE.TIME)
+*
+* Delete MG contract from Live File
+    CALL F.DELETE(FN.MG.MORTGAGE,CONTRACT$ID)     ;* CI_10029982 E
+
+    RETURN
+
+GET.T.DATE:
+*==========
+* Function to set the T.DATE variable ; * CI_10029982 S
+*
+    TIME.STAMP = TIMEDATE()
+    X = OCONV(DATE(),"D-")
+    T.DATE = X[9,2]:X[1,2]:X[4,2]:TIME.STAMP[1,2]:TIME.STAMP[4,2]
+
+    RETURN          ;* CI_10029982 E
+
+READ.ACCOUNT.FILE:
+*=================
+
+    ETEXT = ""
+    R.ACCOUNT = ""
+    CALL F.READ(FN.ACCOUNT, R$MORTGAGE(MG.MORTGAGE.ACCOUNT), R.ACCOUNT, F.ACCOUNT,ETEXT)  ;*EN_10000369S/E
+
+    IF ETEXT THEN
+        ACCOUNT.BALANCE = 0   ;*GB0002231 S/E
+    END ELSE
+* Change the account balance to zero when the account is closed and still in live file.
+        accountKey = R$MORTGAGE(MG.MORTGAGE.ACCOUNT)
+        GOSUB GET.WORKING.BAL
+
+        IF workingBal<Balance.workingBal> EQ 0 THEN         ;* CI_10008530 S
+            ACCOUNT.BALANCE = 0
+        END ELSE    ;* CI_10008530 E
+            ACCOUNT.BALANCE = workingBal<Balance.workingBal>
+        END         ;* CI_10008530 S/E
+    END
+
+    RETURN
+
+READ.INT.LIQ.ACCOUNT.FILE:    * EN_10001653 S
+*=========================
+
+    ETEXT = ""
+    R.ACCOUNT = ""
+    CALL F.READ(FN.ACCOUNT, R$MORTGAGE(MG.INT.LIQ.ACCOUNT), R.ACCOUNT, F.ACCOUNT,ETEXT)
+
+    IF ETEXT THEN
+        ACCOUNT.BALANCE = 0
+    END ELSE
+        accountKey = R$MORTGAGE(MG.INT.LIQ.ACCOUNT)
+        GOSUB GET.WORKING.BAL
+        ACCOUNT.BALANCE = workingBal<Balance.workingBal>
+    END
+
+    RETURN          ;* EN_10001653 E
+*------------------------------------------------------------------------------------------------
+GET.WORKING.BAL:
+*==============
+*get balance using service routine.
+    response.Details = ''
+    workingBal = ''
+    CALL AccountService.getWorkingBalance(accountKey, workingBal, response.Details)
+
+    RETURN
+*--------------------------------------------------------------------------------------------------------
+DELETE.CONCATFILES:
+******************
+    AC.POS = ''     ;* CI_10029982 S
+    ACCT.REC = ''
+
+    CALL F.READU(FN.MG.MORTGAGE.ACCOUNT,R$MORTGAGE(MG.MORTGAGE.ACCOUNT),ACCT.REC,F.MG.MORTGAGE.ACCOUNT,ERR.MSG,'')
+    LOCATE CONTRACT$ID IN ACCT.REC<1> SETTING AC.POS ELSE
+        AC.POS = ''
+    END   ;* BG_100018583 S/E
+    IF AC.POS THEN  ;* Delete mortgage account from MG.MORTGAGE.ACCOUNT file.
+        DEL ACCT.REC<AC.POS>
+        IF ACCT.REC EQ '' THEN
+            CALL F.DELETE(FN.MG.MORTGAGE.ACCOUNT,R$MORTGAGE(MG.MORTGAGE.ACCOUNT))
+        END ELSE
+            CALL F.WRITE(FN.MG.MORTGAGE.ACCOUNT,R$MORTGAGE(MG.MORTGAGE.ACCOUNT),ACCT.REC)
+        END
+    END ELSE
+        CALL F.RELEASE(FN.MG.MORTGAGE.ACCOUNT,R$MORTGAGE(MG.MORTGAGE.ACCOUNT),F.MG.MORTGAGE.ACCOUNT)
+    END
+
+    CU.POS = ''
+    CUST.REC = ''
+    CALL F.READU(FN.MG.CUSTOMER,R$MORTGAGE(MG.CUSTOMER),CUST.REC,F.MG.CUSTOMER,ERR.MSG,'')
+    LOCATE CONTRACT$ID IN CUST.REC<1> SETTING AC.POS ELSE
+        AC.POS = ''
+    END   ;* BG_100018583 S/E
+    IF AC.POS THEN  ;* Delete customer from MG.CUSTOMER file.
+        DEL CUST.REC<AC.POS>
+        IF CUST.REC EQ '' THEN
+            CALL F.DELETE(FN.MG.CUSTOMER,R$MORTGAGE(MG.CUSTOMER))
+        END ELSE
+            CALL F.WRITE(FN.MG.CUSTOMER,R$MORTGAGE(MG.CUSTOMER),CUST.REC)
+        END
+    END ELSE
+        CALL F.RELEASE(FN.MG.CUSTOMER,R$MORTGAGE(MG.CUSTOMER),F.MG.CUSTOMER)
+    END
+
+    RETURN          ;* CCI_10029982 E
+
+DELETE.MG.BALANCES:
+*=================
+
+    CALL F.DELETE(F$MG.BALANCES.FILE, CONTRACT$ID)
+
+    RETURN
+
+DELETE.PROV.BALANCES:
+*=====================
+
+    IF R$MORTGAGE(MG.ASSET.CLASS) THEN
+        V$FUNCTION = "R"
+        CALL LN.UPDATE.PROV.BALANCES
+        V$FUNCTION = ''       ;*BG_100006901
+    END
+
+    RETURN
+
+
+WRITE.MG.BALANCES.HIST:
+*======================
+
+    CALL F.MATWRITE(FN.MG.BALANCES.HIST.FILE, HIST.ID, MAT R.BALANCES.HIST, MG.BAL.CHARGE.TAX.AMT)      ;*EN_10000369S/E ; *EN_10002338
+
+
+    RETURN
+
+
+WRITE.EXCEPTION.LOG:
+*===================
+
+* Write all errors to the exception.log.file.
+
+    EXCEP.OFFICER.DEPT = R$MORTGAGE(MG.MIS.ACCT.OFFICER)
+    EXCEP.KEY = CONTRACT$ID
+    EXCEP.CURR.NO = R$MORTGAGE(MG.CURR.NO)
+
+    CALL EXCEPTION.LOG("U",
+    "MG",
+    "MG.EOD.LIQ.TO.HIS",
+    "MG.EOD.LIQ.TO.HIS",
+    "120",
+    "",
+    EXCEP.FILE,
+    EXCEP.KEY,
+    EXCEP.CURR.NO,
+    EXCEP.MSG,
+    EXCEP.OFFICER.DEPT)
+
+
+    EXCEP.MSG = ""
+    RETURN
+
+
+
+*************************************************************************
+
+END
+

@@ -1,0 +1,823 @@
+* Version 9 07/06/01  GLOBUS Release No. G15.0.04 29/11/04
+*-----------------------------------------------------------------------------
+* <Rating>-362</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE INTERCO.ACCOUNTING (ENTRY.LIST)
+*
+*------------------------------------------------------------------------
+*
+* Generates intercompany & interdepartmental balancing entries from a
+* list of transaction entries.
+* Each entry is checked - if it's for a different company/dept then
+* balancing entries are raised and the originating entry amended if
+* company 2 has a different local currency.
+*
+* The new entries will be constructed thus:
+*
+*               Company 1            Company 2             Original 2
+*               =========            =========             ==========
+*
+* a/c number  : ccy:interco:subdiv2  ccy:interco:subdiv1   a/c number
+* company     : company 1            company 2             company 2
+* local amt   : original local       -(new local)          new local
+* txn code    : interco param        interco param         original
+* a/c officer : subdiv2              subdiv1               original
+* product cat : interco              interco               original
+* foreign amt : original             -(new foreign)        new foreign
+* trans ref   : original             orig/mnemonic2        orig/mnemonic2
+*
+* There are three instances where the currency & amount fields will alter
+* when posting to company 2. Where the entry if foreign in 2 & local in 1,
+* Local in 2 & foreign in 1 and Foreign in 1 & 2. Only relevant when
+* the two companies have a different local currency.
+*
+* The changes will be:
+*
+*              Local Amount        Foreign Amount        Rate
+*              ============        ==============        ====
+* F2/L1        foreign*rate        local 1               mid rate
+* L2/F1        foreign 1           null                  null
+* F2/F1        foreign*rate        foreign 1             mid rate
+*
+* Once the additional entries have been constructed they are appended
+* to the entry list (passed argument) and returned. The accounting
+* routine will then assign entry numbers & perform the necessary updates.
+*
+* 17/09/92 - GB9200814
+*            Put the entry's value date on the interco entry - for
+*            value dated accounting. Also add on suspense details.
+*
+* 03/02/95 - GB9500190
+*            Add "INTERCO ENTRY" narrative
+*
+* 07/07/95 - GB9500811
+*            Value date is missing in company 2 entry
+*
+* 03/03/00 - GB0000202
+*            Add the ACCOUNTING.DATE to the entries if present
+*
+* 09/09/02 - GLOBUS_EN_10001086
+*          Conversion Of all Error Messages to Error Codes
+*
+*
+* 03/01/03 - EN_10001513
+*          Add sub account volume processing
+*
+* 29/05/03 - EN_10001636
+*            Handle multi book accounting here.
+*
+* 13/06/03 - BG_100004479
+*            Initialise ACCOUNT.COMPANY correctly
+* 01/09/03 - BG_100005040
+*            Check for Group Level Accounting
+*
+* 08/09/03 - EN_10002003
+*            Generate interco accounting from CRF only entries, i.e.
+*            updating CRF in company B from company A.
+*
+* 03/11/03 - BG_100005584
+*            make sure we pick up the correct menmonic for PL entry when in multi book
+*
+* 19/04/04 - CI_10019095
+*            The company Mnemonic is assigned, from the PL Category entry in MULTIBOOK enviroment
+*            before reading F.MNEMONIC.COMPANY to avoid fatal error in LOAD.COMPANY
+*            Few more changes done which include removal of ACCOUNT.DBR,
+*            usage of CACHE.READ etc.
+* 20/10/04 - EN_10002356
+*            improve that cache reads and simplify check for interco entry
+*            allow MB/MC to coincide
+* 17/03/05 - CI_1002388
+*            if mnemonic just cache read mnemonic.company
+* 13/04/05 - CI_10029256
+*            Move the case statement to check the mnemonic to the top
+*
+* 26/05/05 - EN_10002531
+*            Allow use of a routing company to cut down on the number of interco accounts
+*            for sites with lots of branches. An addtional pair of entires will be raised
+*            in the routing company to move from the source to target account.
+*            6 entries
+*            source company  - dr customer            cr interco for routing company
+*            routing company - dr interco for source  cr interco for target
+*            target company  - dr interco for routing cr customer
+*
+* 24/06/05 - CI_10031612
+*            Don't generate an interco entry for contigent accounts or crf types
+*            phase 2 will alow for contingent interco accounts
+*
+* 28/09/05 - EN_10002682
+*            Add sub account processing if set up and interco locked by other user,
+*            make sure interco is locked if creating new one or using current one
+*
+* 15/09/06 - CI_10044114
+*            Make sure that the routing company is correctly set.
+*
+* 31/10/08 - CI_10058526
+*            For Inter-company transactions between Contingent accounts, ensure that
+*            correct company is used, but inter-company transactions must not be raised.
+*
+* 14/07/09 - CI_10064555
+*            Inter-company entries not consolidated.
+*
+* 09/09/09 - EN_10004356
+*            Always call EB.SUB.ACCOUNT.PROCESS, don't check max.sub.account.
+*
+* 07/04/10 - Defect - 35789 , Task - 38214.
+*            In STMT.ENTRY, amount field is not updated when an FT is inputted with other
+*            branch contingent accounts.
+*
+* 08/06/10 - Task 52321
+*            Performance changes-Remove explicit OPF in the routines as F.READ will do.
+*
+* 24/06/10 - Defect - 43293 , Task - 51278.
+*            For IA position.type, changes made to take the category from the
+*            record INTERCO-IA in ACCOUNT.CLASS application.
+*
+* 23/08/10 - Task 79074
+*            System fatals out if POSITION.TYPE of the incoming entry is null.
+*            System tries to read "INTERCO-" record from ACCOUNT.CLASS instead of "INTERCO".
+*            There is no such record hence system fatals out
+*
+* 21/09/2010 - DEFECT 87641 / TASK 89906
+*              For Inter-company transactions between Contingent accounts, ensure that
+*              Account number in the entry has to be updated without mnemonic.
+
+* 10/10/2011 - Defect 287834 / Task 289591
+*              During company change the interco entry will take the processing date of original entry
+*------------------------------------------------------------------------
+*
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.SPF
+*
+    $INSERT I_IO.EQUATE
+*
+    $INSERT I_F.INTERCO.PARAMETER
+    $INSERT I_F.STMT.ENTRY
+    $INSERT I_F.COMPANY
+    $INSERT I_F.ACCOUNT
+    $INSERT I_F.ACCOUNT.CLASS
+*
+*------------------------------------------------------------------------
+*              P R O G R A M   C O N T R O L
+*------------------------------------------------------------------------
+*
+    GOSUB INITIALISATION
+    GOSUB CHECK.EACH.ENTRY
+    GOSUB APPEND.BALANCING.ENTRIES
+*
+    RETURN
+*
+*------------------------------------------------------------------------
+*              M A I N    S U B R O U T I N E S
+*------------------------------------------------------------------------
+*
+INITIALISATION:
+*
+    ETEXT = ""      ;* Any error message returned here
+*
+* Check that intercompany/dept processing is required.
+    IF NOT(R.INTERCO.PARAMETER<ST.ICP.BALANCE.INTERCOMP> MATCHES "YES":VM:"GROUP") AND R.INTERCO.PARAMETER<ST.ICP.BALANCE.INTERDEPT> NE "YES" THEN    ;* BG_100005040
+        ETEXT = ""
+        GOSUB PROGRAM.ABORT   ;* Return immediately - no error though
+    END
+*
+    F.ACCOUNT = ""
+    F.COMPANY = ""
+
+*
+    MATBUILD R.COMPANY1 FROM R.COMPANY  ;* company of txn
+*
+    IF R.COMPANY1<EB.COM.INTER.COM.CATEGORY> = "" THEN      ;* Should never happen
+        CALL CACHE.READ("F.ACCOUNT.CLASS","INTERCO",R.ACCOUNT.CLASS,ER)
+        IF ER THEN
+            TEXT = "'INTERCO' NOT DEFINED ON ACCOUNT CLASS"
+            CALL FATAL.ERROR("INTERCO.ACCOUNTING")
+        END
+        R.COMPANY1<EB.COM.INTER.COM.CATEGORY> = R.ACCOUNT.CLASS<AC.CLS.CATEGORY>          ;* For next time
+    END
+
+    INTERCO.CATEGORY.TR = R.COMPANY1<EB.COM.INTER.COM.CATEGORY>          ;* There can only be one category for all companies.
+*
+    ID.COMPANY1 = ID.COMPANY  ;* Checked when aborting
+    BALANCING.ENTRY = ""      ;* Holds balancing entries
+    COMPANY.STAMP = "\":R.COMPANY1<EB.COM.MNEMONIC>         ;* Used for appending to txn ref
+    CURRENT.COMPANY2 = ""     ;* Id of second company
+    ROUTING.COMPANY= ""
+*
+    RETURN
+*
+*------------------------------------------------------------------------
+*
+CHECK.EACH.ENTRY:
+*
+    E.IDX=0
+    LOOP E.IDX+=1 ; ENTRY = ENTRY.LIST<E.IDX> UNTIL ENTRY = ""
+        GOSUB DETERMINE.INTERCO.ENTRY   ;* Determines if entry is for another company
+
+        BEGIN CASE
+            CASE INTERCO.ENTRY    ;* Yep - raise balancing entries.
+                GOSUB GET.COMPANY2          ;* Reads in company 2's details
+                ORIGINAL.ENTRY = ENTRY      ;* Save entry - for building balancing entry
+                GOSUB RAISE.BAL.ENTRY.1     ;* Raise balancing entry in company 1
+                IF ROUTING.COMPANY THEN     ;* Need a pair of entries in routing company
+                    GOSUB RAISE.ROUTING.ENTRIES       ;* Raise a pair of entries in the routing company
+                END
+                GOSUB LOAD.NEW.COMPANY      ;* Really load company
+                GOSUB MODIFY.THIS.ENTRY     ;* Change to entry in Company 2
+                GOSUB RAISE.BAL.ENTRY.2     ;* Raise balancing entry in company 2
+                GOSUB RESTORE.ORIGINAL.COMPANY        ;* Put system back
+
+
+            CASE  INTERCO.CONT    ;*  Special processing for contingent accounts
+                GOSUB GET.COMPANY2
+                GOSUB LOAD.NEW.COMPANY
+                GOSUB MODIFY.THIS.ENTRY
+                GOSUB RESTORE.ORIGINAL.COMPANY        ;* Put system back
+        END CASE
+
+    REPEAT
+*
+    RETURN
+*
+*------------------------------------------------------------------------
+*
+APPEND.BALANCING.ENTRIES:
+*
+* Adds new entries to the end of the entry list and returns to the
+* accounting routine.
+*
+    IF BALANCING.ENTRY THEN   ;* We have raised some
+        CALL EB.SUB.ACCOUNT.PROCESS(BALANCING.ENTRY)  ; * let this routine work out if we need sub accounts
+        ENTRY.LIST<-1> = BALANCING.ENTRY          ;* Append
+    END
+*
+    RETURN
+*
+*------------------------------------------------------------------------
+*              S U B R O U T I N E S
+*------------------------------------------------------------------------
+*
+DETERMINE.INTERCO.ENTRY:
+* Examines account number & determines if the entry is an intercompany
+* entry or not - Returns INTERCO.ENTRY flag. If it's a customer account
+* then the branch code will define the company. If it's a P&L or internal
+* entry then the target company can be defined using \mmm (where mmm is
+* the company mnemonic).
+*
+    ACCOUNT.NUMBER = ENTRY<1,AC.STE.ACCOUNT.NUMBER>         ;* A/C number
+    ACCOUNT.COMPANY = ""
+
+    IF ACCOUNT.NUMBER THEN    ;* It will be in cache anyway
+        R.ACCOUNT = ""
+        CALL F.READ("F.ACCOUNT",ACCOUNT.NUMBER,R.ACCOUNT,F.ACCOUNT,ER)
+        ACCOUNT.COMPANY = R.ACCOUNT<AC.CO.CODE>
+    END
+    PL.CATEGORY = ENTRY<1,AC.STE.PL.CATEGORY>     ;* P&L category
+    INTERCO.ENTRY = 0         ;* Default
+    INTERCO.CONT = 0          ;* Default
+*
+    BEGIN CASE
+            *
+        CASE ACCOUNT.NUMBER AND R.ACCOUNT<AC.CONTINGENT.INT> NE ''        ;* Not for contingent account
+
+            IF ACCOUNT.COMPANY AND  ACCOUNT.COMPANY NE ID.COMPANY1 THEN
+                INTERCO.CONT = 1
+                ID.COMPANY2 = ACCOUNT.COMPANY
+            END
+
+            IF FIELD(ACCOUNT.NUMBER,"\",2) THEN
+                ENTRY<1,AC.STE.ACCOUNT.NUMBER> = FIELD(ACCOUNT.NUMBER,"\",1) ;* Update the account number alone
+            END
+
+        CASE FIELD(ACCOUNT.NUMBER,"\",2) OR FIELD(PL.CATEGORY,"\",2)
+            IF ACCOUNT.NUMBER THEN          ;* Stmt entry
+                MNEMONIC = FIELD(ACCOUNT.NUMBER,"\",2)
+                ENTRY<1,AC.STE.ACCOUNT.NUMBER> = FIELD(ACCOUNT.NUMBER,"\",1)
+            END ELSE
+                MNEMONIC = FIELD(PL.CATEGORY,'\',2)   ;* Company mnemonic
+                ENTRY<1,AC.STE.PL.CATEGORY> = FIELD(PL.CATEGORY,'\',1)    ;* Reset in entry
+            END
+            IF MNEMONIC <> R.COMPANY1<EB.COM.MNEMONIC> THEN     ;* Different company
+                CALL GET.COMPANY(MNEMONIC,ID.COMPANY2,"","")
+                IF ID.COMPANY2 AND ID.COMPANY2 NE ID.COMPANY1 THEN
+                    INTERCO.ENTRY = 1
+                END
+            END
+        CASE ACCOUNT.COMPANY AND ACCOUNT.COMPANY NE ID.COMPANY1 ;* inter book / company
+            INTERCO.ENTRY = 1
+            ID.COMPANY2 = ACCOUNT.COMPANY
+        CASE C$MULTI.BOOK AND ACCOUNT.NUMBER = "" AND PL.CATEGORY = ""
+            IF ENTRY<1,AC.STE.CRF.TYPE> AND ENTRY<1,AC.STE.COMPANY.CODE> NE ID.COMPANY1 THEN
+                CRF.TYPE = ENTRY<1,AC.STE.CRF.TYPE>
+                CALL AC.CHECK.ASSET.TYPE(CRF.TYPE,"*ALL.CB",CONTINGENT)
+                IF NOT(CONTINGENT) THEN
+                    INTERCO.ENTRY = 1
+                    ID.COMPANY2 = ENTRY<1,AC.STE.COMPANY.CODE>
+                END
+            END
+            *
+    END CASE
+*
+* Determine the currency of the entry. Null = Local. Use this when
+* creating the account number or determining if local to company BUT
+* do not use it when loading the currency field of the entry. This should
+* be null if the entry is local.
+*
+    CURRENCY.OF.ENTRY = ENTRY<1,AC.STE.CURRENCY>
+    IF CURRENCY.OF.ENTRY = "" THEN      ;* Default
+        CURRENCY.OF.ENTRY = R.COMPANY1<EB.COM.LOCAL.CURRENCY>         ;* to local
+    END
+    ROUTING.COMPANY = R.INTERCO.PARAMETER<ST.ICP.INTERCOMP.CO>
+    IF INTERCO.ENTRY AND ROUTING.COMPANY THEN
+        IF ID.COMPANY1 = ROUTING.COMPANY OR ID.COMPANY2 = ROUTING.COMPANY THEN
+            ROUTING.COMPANY = ""        ;* Don't need it work as normal
+        END ELSE
+            CALL CACHE.READ("F.COMPANY",ROUTING.COMPANY,R.ROUTING,ER)
+        END
+    END ELSE
+        ROUTING.COMPANY = ""  ;* No Routing for contingent account.
+    END
+
+
+    RETURN
+*
+*------------------------------------------------------------------------
+*
+GET.COMPANY2:
+* Read in the company record of the 'target' company - if we haven't
+* alread done so.
+*
+    IF ID.COMPANY2 # CURRENT.COMPANY2 THEN        ;* Read it
+        CALL CACHE.READ("F.COMPANY",ID.COMPANY2,R.COMPANY2,ER)
+        IF ER THEN
+            ETEXT = "AC.RTN.INVALID.COMP.ENTRY.A/C":FM:ID.COMPANY2:VM:ACCOUNT.NUMBER
+            GOSUB PROGRAM.ABORT
+        END
+    END
+*
+    CURRENT.COMPANY2 = ID.COMPANY2      ;* Store this new company id
+*
+    RETURN
+*
+*------------------------------------------------------------------------
+*
+LOAD.ROUTING.COMPANY:
+*
+    CALL LOAD.COMPANY(ROUTING.COMPANY)
+
+    TARGET.COMPANY = ROUTING.COMPANY
+    TARGET.LCCY = R.ROUTING<EB.COM.LOCAL.CURRENCY>
+    SOURCE.LCCY= R.COMPANY1<EB.COM.LOCAL.CURRENCY>
+
+*
+    RETURN
+*
+*------------------------------------------------------------------------
+*
+LOAD.NEW.COMPANY:
+*
+    CALL LOAD.COMPANY(ID.COMPANY2)
+
+    TARGET.COMPANY = ID.COMPANY2
+    TARGET.LCCY = R.COMPANY2<EB.COM.LOCAL.CURRENCY>
+    IF ROUTING.COMPANY = "" THEN
+        SOURCE.LCCY= R.COMPANY1<EB.COM.LOCAL.CURRENCY>
+        SOURCE.SUBDIVISION.CODE = R.COMPANY1<EB.COM.SUB.DIVISION.CODE>
+    END ELSE
+        SOURCE.LCCY= R.ROUTING<EB.COM.LOCAL.CURRENCY>
+        SOURCE.SUBDIVISION.CODE = R.ROUTING<EB.COM.SUB.DIVISION.CODE>
+    END
+*
+    RETURN
+*
+*------------------------------------------------------------------------
+*
+RESTORE.ORIGINAL.COMPANY:
+*
+    CALL LOAD.COMPANY(ID.COMPANY1)
+*
+    RETURN
+*
+*------------------------------------------------------------------------
+*
+MODIFY.THIS.ENTRY:
+* Change entry to the 'target' company.
+*
+    ENTRY<1,AC.STE.COMPANY.CODE> = TARGET.COMPANY
+*
+    IF SOURCE.LCCY # TARGET.LCCY THEN
+        IF CURRENCY.OF.ENTRY = SOURCE.LCCY THEN
+            LOCAL1 = 1        ;* Local in company 1
+        END ELSE
+            LOCAL1 = 0        ;* Foreign in company 1
+        END
+        IF CURRENCY.OF.ENTRY = TARGET.LCCY THEN
+            LOCAL2 = 1        ;* Local in company 2
+        END ELSE
+            LOCAL2 = 0        ;* Foreign in company 2
+        END
+        *
+        BEGIN CASE
+            CASE LOCAL1 AND NOT(LOCAL2)     ;* Change local to foreign entry
+                ENTRY<1,AC.STE.AMOUNT.FCY> = ENTRY<1,AC.STE.AMOUNT.LCY>   ;* Local amt to foreign amt
+                ENTRY<1,AC.STE.CURRENCY> = CURRENCY.OF.ENTRY    ;* In case it is not set
+                GOSUB GET.LOCAL.AMOUNT      ;* Return LOCAL.AMT & RATE
+                ENTRY<1,AC.STE.AMOUNT.LCY> = LOCAL.AMT
+                ENTRY<1,AC.STE.EXCHANGE.RATE> = RATE
+            CASE LOCAL2 AND NOT(LOCAL1)     ;* Change foreign to local
+                ENTRY<1,AC.STE.AMOUNT.LCY> = ENTRY<1,AC.STE.AMOUNT.FCY>
+                ENTRY<1,AC.STE.AMOUNT.FCY> = ""
+                ENTRY<1,AC.STE.EXCHANGE.RATE> = ""
+            CASE NOT(LOCAL1) AND NOT(LOCAL2)          ;* Foreign to Foreign diff local
+                GOSUB GET.LOCAL.AMOUNT
+                ENTRY<1,AC.STE.AMOUNT.LCY> = LOCAL.AMT
+                ENTRY<1,AC.STE.EXCHANGE.RATE> = RATE
+        END CASE
+    END
+*
+* Put the original company mnemonic on the end of the transaction reference.
+*
+    IF ENTRY<1,AC.STE.TRANS.REFERENCE>[4] # COMPANY.STAMP THEN        ;* if routing could have been done already
+        ENTRY<1,AC.STE.TRANS.REFERENCE> = ENTRY<1,AC.STE.TRANS.REFERENCE>:COMPANY.STAMP
+    END
+*
+* Put the modified entry back into the list of entries.
+*
+    ENTRY.LIST<E.IDX> = ENTRY<1>
+*
+    RETURN
+*
+*------------------------------------------------------------------------
+*
+RAISE.BAL.ENTRY.1:
+* Create a balancing entry in company 1. The intercompany
+* settlement account number is derived from the currency, the intercompany
+* category in R.COMPANY and the sub division code from R.COMPANY2.
+*
+    IF ROUTING.COMPANY THEN
+        TARGET.COMPANY = ROUTING.COMPANY
+        TARGET.SUBDIVISION = R.ROUTING<EB.COM.SUB.DIVISION.CODE>
+    END ELSE
+        TARGET.COMPANY = ID.COMPANY2
+        TARGET.SUBDIVISION = R.COMPANY2<EB.COM.SUB.DIVISION.CODE>
+    END
+
+    GOSUB CHECK.GAAP.TYPE
+    BAL.ENTRY = ""
+    BAL.ENTRY<1,AC.STE.ACCOUNT.NUMBER> = CURRENCY.OF.ENTRY: INTERCO.CATEGORY: TARGET.SUBDIVISION    ;* ccy: interco: subdiv2
+*
+    IF C$MULTI.BOOK THEN
+        BAL.ENTRY<1,AC.STE.ACCOUNT.NUMBER> := R.COMPANY1<EB.COM.SUB.DIVISION.CODE>
+    END
+    GOSUB CHECK.ACCOUNT.OPEN  ;* Open the account if necessary
+*
+    BAL.ENTRY<1,AC.STE.COMPANY.CODE> = ID.COMPANY
+    BAL.ENTRY<1,AC.STE.AMOUNT.LCY> = ORIGINAL.ENTRY<1,AC.STE.AMOUNT.LCY>
+    IF ORIGINAL.ENTRY<1,AC.STE.AMOUNT.LCY> < 0 THEN
+        BAL.ENTRY<1,AC.STE.TRANSACTION.CODE> = R.INTERCO.PARAMETER<ST.ICP.DR.TXN.CODE>
+    END ELSE
+        BAL.ENTRY<1,AC.STE.TRANSACTION.CODE> = R.INTERCO.PARAMETER<ST.ICP.CR.TXN.CODE>
+    END
+    BAL.ENTRY<1,AC.STE.ACCOUNT.OFFICER> = R.INTERCO.ACCOUNT<AC.ACCOUNT.OFFICER> ;* Read by Check Account Open
+    BAL.ENTRY<1,AC.STE.PRODUCT.CATEGORY> = INTERCO.CATEGORY
+    BAL.ENTRY<1,AC.STE.CURRENCY> = ORIGINAL.ENTRY<1,AC.STE.CURRENCY>
+    BAL.ENTRY<1,AC.STE.VALUE.DATE> = ORIGINAL.ENTRY<1,AC.STE.VALUE.DATE>
+    BAL.ENTRY<1,AC.STE.AMOUNT.FCY> = ORIGINAL.ENTRY<1,AC.STE.AMOUNT.FCY>
+    BAL.ENTRY<1,AC.STE.EXCHANGE.RATE> = ORIGINAL.ENTRY<1,AC.STE.EXCHANGE.RATE>
+    BAL.ENTRY<1,AC.STE.POSITION.TYPE> = ORIGINAL.ENTRY<1,AC.STE.POSITION.TYPE>
+    BAL.ENTRY<1,AC.STE.CURRENCY.MARKET> = ORIGINAL.ENTRY<1,AC.STE.CURRENCY.MARKET>
+    BAL.ENTRY<1,AC.STE.DEPARTMENT.CODE> = ORIGINAL.ENTRY<1,AC.STE.DEPARTMENT.CODE>
+    BAL.ENTRY<1,AC.STE.TRANS.REFERENCE> = ORIGINAL.ENTRY<1,AC.STE.TRANS.REFERENCE>
+    BAL.ENTRY<1,AC.STE.NARRATIVE> = "INTERCO ENTRY"
+    BAL.ENTRY<1,AC.STE.NARRATIVE,2> = ORIGINAL.ENTRY<1,AC.STE.CUSTOMER.ID>
+    BAL.ENTRY<1,AC.STE.OUR.REFERENCE> = ORIGINAL.ENTRY<1,AC.STE.OUR.REFERENCE>
+    BAL.ENTRY<1,AC.STE.SYSTEM.ID> = ORIGINAL.ENTRY<1,AC.STE.SYSTEM.ID>
+    BAL.ENTRY<1,AC.STE.BOOKING.DATE> = ORIGINAL.ENTRY<1,AC.STE.BOOKING.DATE>
+    BAL.ENTRY<1,AC.STE.SUSPENSE.CATEGORY> = ORIGINAL.ENTRY<1,AC.STE.SUSPENSE.CATEGORY>
+    BAL.ENTRY<1,AC.STE.SUSPNSE.VALUE.DATE> = ORIGINAL.ENTRY<1,AC.STE.SUSPNSE.VALUE.DATE>
+    BAL.ENTRY<1,AC.STE.SUPPRESS.POSITION> = ORIGINAL.ENTRY<1,AC.STE.SUPPRESS.POSITION>
+    BAL.ENTRY<1,AC.STE.ACCOUNTING.DATE> = ORIGINAL.ENTRY<1,AC.STE.ACCOUNTING.DATE>
+    BAL.ENTRY<1,AC.STE.PROCESSING.DATE> = ORIGINAL.ENTRY<1,AC.STE.PROCESSING.DATE>
+
+*
+    GOSUB SET.NET.PARAM
+*
+    BALANCING.ENTRY<-1> = BAL.ENTRY     ;* Store for later
+*
+    RETURN
+*
+*------------------------------------------------------------------------
+*
+RAISE.ROUTING.ENTRIES:
+* Raise an entry to move money from routing company account for company 1 to
+* routing company account for company 2
+*
+* 1 load routing company
+* 2 modify entry
+* 3 raise 2 balancing entries
+*
+    GOSUB LOAD.ROUTING.COMPANY
+
+    GOSUB MODIFY.THIS.ENTRY
+
+    GOSUB ROUTING.ENTRY.1
+
+    GOSUB ROUTING.ENTRY.2
+
+    RETURN
+*
+*------------------------------------------------------------------------
+*
+ROUTING.ENTRY.1:
+* Raise a balancing entry in the routing company. The intercompany settlement
+* account is derived from the currency, interco from R.COMPANY1 & the
+* subdivision code from R.COMPANY. The amount signs are reversed.
+*
+    BAL.ENTRY = ""
+    BAL.ENTRY<1,AC.STE.ACCOUNT.NUMBER> = CURRENCY.OF.ENTRY: INTERCO.CATEGORY: R.COMPANY1<EB.COM.SUB.DIVISION.CODE>      ;* ccy: interco: subdiv1
+    IF C$MULTI.BOOK THEN
+        BAL.ENTRY<1,AC.STE.ACCOUNT.NUMBER> := R.ROUTING<EB.COM.SUB.DIVISION.CODE>
+    END
+*
+    GOSUB CHECK.ACCOUNT.OPEN  ;* Open account if necessary
+*
+    BAL.ENTRY<1,AC.STE.COMPANY.CODE> = ROUTING.COMPANY
+*
+    AMOUNT = ENTRY<1,AC.STE.AMOUNT.LCY>
+    GOSUB NEGATE.AMOUNT       ;* Changes amount sign
+    BAL.ENTRY<1,AC.STE.AMOUNT.LCY> = AMOUNT
+    IF BAL.ENTRY<1,AC.STE.AMOUNT.LCY> < 0 THEN
+        BAL.ENTRY<1,AC.STE.TRANSACTION.CODE> = R.INTERCO.PARAMETER<ST.ICP.DR.TXN.CODE>
+    END ELSE
+        BAL.ENTRY<1,AC.STE.TRANSACTION.CODE> = R.INTERCO.PARAMETER<ST.ICP.CR.TXN.CODE>
+    END
+*
+    BAL.ENTRY<1,AC.STE.ACCOUNT.OFFICER> = R.INTERCO.ACCOUNT<AC.ACCOUNT.OFFICER> ;* Read by Check Account Open
+    BAL.ENTRY<1,AC.STE.PRODUCT.CATEGORY> = INTERCO.CATEGORY
+    BAL.ENTRY<1,AC.STE.CURRENCY> = ENTRY<1,AC.STE.CURRENCY>
+    BAL.ENTRY<1,AC.STE.VALUE.DATE> = ENTRY<1,AC.STE.VALUE.DATE>
+*
+    AMOUNT = ENTRY<1,AC.STE.AMOUNT.FCY>
+    IF AMOUNT # "" THEN       ;* May not be a foreign entry
+        GOSUB NEGATE.AMOUNT
+        BAL.ENTRY<1,AC.STE.AMOUNT.FCY> = AMOUNT
+    END
+*
+    BAL.ENTRY<1,AC.STE.EXCHANGE.RATE> = ENTRY<1,AC.STE.EXCHANGE.RATE>
+    BAL.ENTRY<1,AC.STE.POSITION.TYPE> = ENTRY<1,AC.STE.POSITION.TYPE>
+    BAL.ENTRY<1,AC.STE.CURRENCY.MARKET> = ENTRY<1,AC.STE.CURRENCY.MARKET>
+    BAL.ENTRY<1,AC.STE.DEPARTMENT.CODE> = ENTRY<1,AC.STE.DEPARTMENT.CODE>
+    BAL.ENTRY<1,AC.STE.TRANS.REFERENCE> = ENTRY<1,AC.STE.TRANS.REFERENCE>       ;* Already has company stamp
+    BAL.ENTRY<1,AC.STE.OUR.REFERENCE> = ENTRY<1,AC.STE.OUR.REFERENCE> ;* Already has company stamp
+    BAL.ENTRY<1,AC.STE.NARRATIVE> = "INTERCO ENTRY"
+    BAL.ENTRY<1,AC.STE.SYSTEM.ID> = ENTRY<1,AC.STE.SYSTEM.ID>
+    BAL.ENTRY<1,AC.STE.BOOKING.DATE> = ENTRY<1,AC.STE.BOOKING.DATE>
+    BAL.ENTRY<1,AC.STE.SUSPENSE.CATEGORY> = ENTRY<1,AC.STE.SUSPENSE.CATEGORY>
+    BAL.ENTRY<1,AC.STE.SUSPNSE.VALUE.DATE> = ENTRY<1,AC.STE.SUSPNSE.VALUE.DATE>
+    BAL.ENTRY<1,AC.STE.SUPPRESS.POSITION> = ENTRY<1,AC.STE.SUPPRESS.POSITION>
+    BAL.ENTRY<1,AC.STE.ACCOUNTING.DATE> = ENTRY<1,AC.STE.ACCOUNTING.DATE>
+    BAL.ENTRY<1,AC.STE.PROCESSING.DATE> = ENTRY<1,AC.STE.PROCESSING.DATE>
+*
+** Look at the interco account to see if high volume processing is required
+*
+    GOSUB SET.NET.PARAM
+*
+    BALANCING.ENTRY<-1> = BAL.ENTRY     ;* Store for later
+*
+    RETURN
+*
+*------------------------------------------------------------------------
+*
+ROUTING.ENTRY.2:
+
+    GOSUB CHECK.GAAP.TYPE
+    BAL.ENTRY = ""
+    BAL.ENTRY<1,AC.STE.ACCOUNT.NUMBER> = CURRENCY.OF.ENTRY: INTERCO.CATEGORY: R.COMPANY2<EB.COM.SUB.DIVISION.CODE>      ;* ccy: interco: subdiv1
+    IF C$MULTI.BOOK THEN
+        BAL.ENTRY<1,AC.STE.ACCOUNT.NUMBER> := R.ROUTING<EB.COM.SUB.DIVISION.CODE>
+    END
+*
+    GOSUB CHECK.ACCOUNT.OPEN  ;* Open account if necessary
+*
+    BAL.ENTRY<1,AC.STE.COMPANY.CODE> = ROUTING.COMPANY
+*
+    BAL.ENTRY<1,AC.STE.AMOUNT.LCY> = ENTRY<1,AC.STE.AMOUNT.LCY>
+    IF BAL.ENTRY<1,AC.STE.AMOUNT.LCY> < 0 THEN
+        BAL.ENTRY<1,AC.STE.TRANSACTION.CODE> = R.INTERCO.PARAMETER<ST.ICP.DR.TXN.CODE>
+    END ELSE
+        BAL.ENTRY<1,AC.STE.TRANSACTION.CODE> = R.INTERCO.PARAMETER<ST.ICP.CR.TXN.CODE>
+    END
+*
+    BAL.ENTRY<1,AC.STE.ACCOUNT.OFFICER> = R.INTERCO.ACCOUNT<AC.ACCOUNT.OFFICER> ;* Read by Check Account Open
+    BAL.ENTRY<1,AC.STE.PRODUCT.CATEGORY> = INTERCO.CATEGORY
+    BAL.ENTRY<1,AC.STE.CURRENCY> = ENTRY<1,AC.STE.CURRENCY>
+    BAL.ENTRY<1,AC.STE.AMOUNT.FCY> = ENTRY<1,AC.STE.AMOUNT.FCY>
+    BAL.ENTRY<1,AC.STE.VALUE.DATE> = ENTRY<1,AC.STE.VALUE.DATE>
+    BAL.ENTRY<1,AC.STE.EXCHANGE.RATE> = ENTRY<1,AC.STE.EXCHANGE.RATE>
+    BAL.ENTRY<1,AC.STE.POSITION.TYPE> = ENTRY<1,AC.STE.POSITION.TYPE>
+    BAL.ENTRY<1,AC.STE.CURRENCY.MARKET> = ENTRY<1,AC.STE.CURRENCY.MARKET>
+    BAL.ENTRY<1,AC.STE.DEPARTMENT.CODE> = ENTRY<1,AC.STE.DEPARTMENT.CODE>
+    BAL.ENTRY<1,AC.STE.TRANS.REFERENCE> = ENTRY<1,AC.STE.TRANS.REFERENCE>       ;* Already has company stamp
+    BAL.ENTRY<1,AC.STE.OUR.REFERENCE> = ENTRY<1,AC.STE.OUR.REFERENCE> ;* Already has company stamp
+    BAL.ENTRY<1,AC.STE.NARRATIVE> = "INTERCO ENTRY"
+    BAL.ENTRY<1,AC.STE.SYSTEM.ID> = ENTRY<1,AC.STE.SYSTEM.ID>
+    BAL.ENTRY<1,AC.STE.BOOKING.DATE> = ENTRY<1,AC.STE.BOOKING.DATE>
+    BAL.ENTRY<1,AC.STE.SUSPENSE.CATEGORY> = ENTRY<1,AC.STE.SUSPENSE.CATEGORY>
+    BAL.ENTRY<1,AC.STE.SUSPNSE.VALUE.DATE> = ENTRY<1,AC.STE.SUSPNSE.VALUE.DATE>
+    BAL.ENTRY<1,AC.STE.SUPPRESS.POSITION> = ENTRY<1,AC.STE.SUPPRESS.POSITION>
+    BAL.ENTRY<1,AC.STE.ACCOUNTING.DATE> = ENTRY<1,AC.STE.ACCOUNTING.DATE>
+    BAL.ENTRY<1,AC.STE.PROCESSING.DATE> = ENTRY<1,AC.STE.PROCESSING.DATE>
+*
+** Look at the interco account to see if high volume processing is required
+*
+    GOSUB SET.NET.PARAM
+*
+    BALANCING.ENTRY<-1> = BAL.ENTRY     ;* Store for later
+
+    RETURN
+*
+*------------------------------------------------------------------------
+*
+RAISE.BAL.ENTRY.2:
+* Raise a balancing entry in company 2. The intercompany settlement
+* account is derived from the currency, interco from R.COMPANY2 & the
+* subdivision code from R.COMPANY. The amount signs are reversed.
+*
+    BAL.ENTRY = ""
+    BAL.ENTRY<1,AC.STE.ACCOUNT.NUMBER> = CURRENCY.OF.ENTRY: INTERCO.CATEGORY: SOURCE.SUBDIVISION.CODE         ;* ccy: interco: subdiv1
+    IF C$MULTI.BOOK THEN
+        BAL.ENTRY<1,AC.STE.ACCOUNT.NUMBER> := R.COMPANY2<EB.COM.SUB.DIVISION.CODE>
+    END
+*
+    GOSUB CHECK.ACCOUNT.OPEN  ;* Open account if necessary
+*
+    BAL.ENTRY<1,AC.STE.COMPANY.CODE> = ID.COMPANY2
+*
+    AMOUNT = ENTRY<1,AC.STE.AMOUNT.LCY>
+    GOSUB NEGATE.AMOUNT       ;* Changes amount sign
+    BAL.ENTRY<1,AC.STE.AMOUNT.LCY> = AMOUNT
+    IF BAL.ENTRY<1,AC.STE.AMOUNT.LCY> < 0 THEN
+        BAL.ENTRY<1,AC.STE.TRANSACTION.CODE> = R.INTERCO.PARAMETER<ST.ICP.DR.TXN.CODE>
+    END ELSE
+        BAL.ENTRY<1,AC.STE.TRANSACTION.CODE> = R.INTERCO.PARAMETER<ST.ICP.CR.TXN.CODE>
+    END
+*
+    BAL.ENTRY<1,AC.STE.ACCOUNT.OFFICER> = R.INTERCO.ACCOUNT<AC.ACCOUNT.OFFICER> ;* Read by Check Account Open
+    BAL.ENTRY<1,AC.STE.PRODUCT.CATEGORY> = INTERCO.CATEGORY
+    BAL.ENTRY<1,AC.STE.CURRENCY> = ENTRY<1,AC.STE.CURRENCY>
+    BAL.ENTRY<1,AC.STE.VALUE.DATE> = ENTRY<1,AC.STE.VALUE.DATE>
+*
+    AMOUNT = ENTRY<1,AC.STE.AMOUNT.FCY>
+    IF AMOUNT # "" THEN       ;* May not be a foreign entry
+        GOSUB NEGATE.AMOUNT
+        BAL.ENTRY<1,AC.STE.AMOUNT.FCY> = AMOUNT
+    END
+*
+    BAL.ENTRY<1,AC.STE.EXCHANGE.RATE> = ENTRY<1,AC.STE.EXCHANGE.RATE>
+    BAL.ENTRY<1,AC.STE.POSITION.TYPE> = ENTRY<1,AC.STE.POSITION.TYPE>
+    BAL.ENTRY<1,AC.STE.CURRENCY.MARKET> = ENTRY<1,AC.STE.CURRENCY.MARKET>
+    BAL.ENTRY<1,AC.STE.DEPARTMENT.CODE> = ENTRY<1,AC.STE.DEPARTMENT.CODE>
+    BAL.ENTRY<1,AC.STE.TRANS.REFERENCE> = ENTRY<1,AC.STE.TRANS.REFERENCE>       ;* Already has company stamp
+    BAL.ENTRY<1,AC.STE.OUR.REFERENCE> = ENTRY<1,AC.STE.OUR.REFERENCE> ;* Already has company stamp
+    BAL.ENTRY<1,AC.STE.NARRATIVE> = "INTERCO ENTRY"
+    BAL.ENTRY<1,AC.STE.SYSTEM.ID> = ENTRY<1,AC.STE.SYSTEM.ID>
+    BAL.ENTRY<1,AC.STE.BOOKING.DATE> = ENTRY<1,AC.STE.BOOKING.DATE>
+    BAL.ENTRY<1,AC.STE.SUSPENSE.CATEGORY> = ENTRY<1,AC.STE.SUSPENSE.CATEGORY>
+    BAL.ENTRY<1,AC.STE.SUSPNSE.VALUE.DATE> = ENTRY<1,AC.STE.SUSPNSE.VALUE.DATE>
+    BAL.ENTRY<1,AC.STE.SUPPRESS.POSITION> = ENTRY<1,AC.STE.SUPPRESS.POSITION>
+    BAL.ENTRY<1,AC.STE.ACCOUNTING.DATE> = ENTRY<1,AC.STE.ACCOUNTING.DATE>
+    BAL.ENTRY<1,AC.STE.PROCESSING.DATE> = ENTRY<1,AC.STE.PROCESSING.DATE>
+*
+** Look at the interco account to see if high volume processing is required
+*
+    GOSUB SET.NET.PARAM
+*
+    BALANCING.ENTRY<-1> = BAL.ENTRY     ;* Store for later
+*
+    RETURN
+*
+*------------------------------------------------------------------------
+*
+GET.LOCAL.AMOUNT:
+* Returns local amount & rate - used when company 2 has a different local
+* currency to company 1. Note: Company2 has been LOADED at this point
+* hence middle rate conv check will be accessing the rates from Company2's
+* currency file. The loacl amount comes back formatted to the correct
+* number of decimal places.
+*
+    FOREIGN.AMOUNT = ENTRY<1,AC.STE.AMOUNT.FCY>
+    FOREIGN.CCY = CURRENCY.OF.ENTRY
+    LOCAL.AMT = ""
+    RATE = ""
+*
+    CALL MIDDLE.RATE.CONV.CHECK(FOREIGN.AMOUNT,FOREIGN.CCY,RATE,"",LOCAL.AMT,"","")
+*
+    RETURN
+*
+*------------------------------------------------------------------------
+*
+NEGATE.AMOUNT:
+* Change the sign of the amount - used to raise the balancing entry in
+* company 2.
+*
+    ND = LEN(FIELD(AMOUNT,'.',2))       ;* Number of decimal places
+    FMASK = LEN(AMOUNT)+1:'R':ND        ;* FMT mask eg 7R2 +1 for sign
+*
+    AMOUNT = TRIMF( FMT(AMOUNT*-1,FMASK) )        ;* +ve/-ve flip & format & remove blanks
+*
+    RETURN
+*
+*------------------------------------------------------------------------
+*
+CHECK.ACCOUNT.OPEN:
+* The settlement account may not be open - invoke INT.ACC.OPEN if read
+* fails. If the open fails then we have to fatal error as ACCOUNTING.AUT
+* which calls this program in on-line mode does not return an error
+* condition to the application.
+*
+    INTERNAL.ACCOUNT = BAL.ENTRY<1,AC.STE.ACCOUNT.NUMBER>   ;* The account
+    ER = ""
+    F.ACCOUNT = ""
+    R.INTERCO.ACCOUNT = ""    ;* Will hold the account record of the settlement account
+
+    RETRY = "E"     ;* return immediatly if its locked by someone else
+    CALL F.READU("F.ACCOUNT",INTERNAL.ACCOUNT,R.INTERCO.ACCOUNT,F.ACCOUNT,ER,RETRY)
+    IF ER NE "" THEN          ;* if er = "" then record exists and we have the lock
+        IF ER = "RECORD LOCKED" THEN    ;* could exist or someone else is trying to create it
+            CALL F.READ("F.ACCOUNT",INTERNAL.ACCOUNT,R.INTERCO.ACCOUNT,F.ACCOUNT,ER)
+            IF R.INTERCO.ACCOUNT<AC.MAX.SUB.ACCOUNT> THEN   ;* use a sub account
+                USE.SUB.ACCOUNT = "1"
+            END
+        END ELSE    ;* it doesn't exist and we have the lock
+            IF ER = "RECORD NOT FOUND" THEN       ;* New internal account
+                GOSUB OPEN.ACCOUNT
+            END
+            RETRY = ""        ;* wait for the record
+            CALL F.READU("F.ACCOUNT",INTERNAL.ACCOUNT,R.INTERCO.ACCOUNT,F.ACCOUNT,ER,RETRY)
+            IF ER = "RECORD NOT FOUND" THEN       ;* Still can't read it
+                TEXT = "Cannot read intercompany settlement account ":INTERNAL.ACCOUNT
+                CALL FATAL.ERROR("INTERCO.ACCOUNTING")
+            END
+        END
+    END
+*
+    RETURN
+
+*
+*----------------------------------------------------------------------------
+OPEN.ACCOUNT:
+*************
+    CALL INT.ACC.OPEN(INTERNAL.ACCOUNT,ERROR.CODE)
+    IF ERROR.CODE THEN
+        TEXT = "Cannot open intercompany settlement account ":INTERNAL.ACCOUNT:" error code ":ERROR.CODE
+        CALL FATAL.ERROR("INTERCO.ACCOUNTING")
+    END
+    RETURN
+*------------------------------------------------------------------------
+*              P R O G R A M    E X I T
+*------------------------------------------------------------------------
+*
+PROGRAM.ABORT:
+*
+    RETURN TO PROGRAM.ABORT
+*
+*
+*------------------------------------------------------------------------
+
+*** <region name= SET.NET.PARAM>
+SET.NET.PARAM:
+***
+
+    NET.PARAM = R.INTERCO.ACCOUNT<AC.CONSOLIDATE.ENT>
+    IF NET.PARAM EQ "" THEN
+        NET.PARAM = "DEFAULT"
+    END
+    BAL.ENTRY<1, AC.STE.NET.PARAM> = NET.PARAM
+
+    RETURN
+
+*** </region>
+*----------------------------------------------------------------------------
+CHECK.GAAP.TYPE:
+****************
+*If the entry's POSITION.TYPE is present and if it is 'TR' then defaulting
+*category code from its corresponding company record or the category in INTERCO record.
+*else if the POSITION.TYPE is not 'TR' then the corresponding record from ACCOUNT.CLASS
+*is read and the category code is populated.
+
+    IF ORIGINAL.ENTRY<1,AC.STE.POSITION.TYPE> AND ORIGINAL.ENTRY<1,AC.STE.POSITION.TYPE> NE 'TR' THEN
+        INTERCO.TYPE = 'INTERCO-':ORIGINAL.ENTRY<1,AC.STE.POSITION.TYPE>
+        CALL F.READ('F.ACCOUNT.CLASS',INTERCO.TYPE,R.ACCOUNT.CLASS,'',ER)
+        IF ER THEN
+            TEXT = INTERCO.TYPE : ' NOT DEFINED ON ACCOUNT CLASS'
+            CALL FATAL.ERROR("INTERCO.ACCOUNTING")
+        END
+        INTERCO.CATEGORY = R.ACCOUNT.CLASS<AC.CLS.CATEGORY>
+    END ELSE
+        INTERCO.CATEGORY = INTERCO.CATEGORY.TR
+    END
+    RETURN
+*---------------------------------------------------------------------------
+
+    END
+

@@ -1,0 +1,415 @@
+    SUBROUTINE LC.MATURE.USANCE(ID)
+*-----------------------------------------------------------------------------
+* <Rating>-188</Rating>
+*----------------------------------------------------------------
+*MODIFICATION HISTORY:
+*---------------------
+*
+* 01/07/02 - EN_10000792
+*            Introduced this program for Multi-threading
+*            job LC.MATURE
+*
+* 20/08/02 - BG_100001802
+*            Bug fixes for Multi-threading
+*
+* 05/09/02 - EN_10001069
+*            Conversion of error messages to error codes.
+*
+* 20/02/03 - BG_100003422
+*            QA Bug fixes for G13.2 Enhancements
+*
+* 28/07/04 - CI_10021597
+*            LC records are locked in the record routine.
+*
+* 01/10/04 - EN_10002346
+*            SEAT changes - Cache read CURRENCY
+*
+* 23/08/05 - CI_10033783
+*            Input a Sight Discounted drawings and on maturity date extend the
+*            due date for another period through DR.DISC.AMENDMENTS and which
+*            falls on a holiday. After running COB when the system date is passed
+*            the due date the Drawings become MAT  but still the field DR.DEBIT.TO.CUST
+*            is in NOTDEBITED status and the entry not getting reversed.
+*
+* 02/03/07 - BG_100013043
+*            CODE.REVIEW changes.
+*
+* 14/09/11 - Task:180994
+*            COB level changes for the Syndicated LC enhancement.
+*            Ref : 120563
+*
+*----------------------------------------------------------------
+
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_LC.COMMON
+    $INSERT I_LC.MATURE.COMMON
+    $INSERT I_F.DRAWINGS
+    $INSERT I_F.SL.PARAMETER
+    $INSERT I_F.LETTER.OF.CREDIT
+    $INSERT I_F.FACILITY
+    $INSERT I_F.EB.TXN.TRACER
+    $INSERT I_F.LC.TYPES
+    $INSERT I_F.CURRENCY
+
+    ID.NEW = ID[12,14] ; ID.CON = ID[12,12] ; CONTRACT$ID = ID.NEW
+    EVENT.DATE = ID[1,8] ; CCY = ID[9,3]
+    MAT R$ACCOUNT.BALANCES = ''         ;*BG_1802
+    Y.TRACER.REF = ''
+*
+    CONCAT.FILE = "F.LC.MATURE.USANCE"
+    CONCAT.FILEID = F.LC.MATURE.USANCE
+*
+* Get the days delivery from the ccy record
+*
+    DELIV.DAYS = 0
+
+* EN_10002346 -s
+    CCY.REC = '' ; ER = ''
+    CALL CACHE.READ('F.CURRENCY', CCY, CCY.REC, ER)
+    DELIV.DAYS = CCY.REC<EB.CUR.DAYS.DELIVERY>
+* EN_10002346 -e
+
+*
+* Call WORKING.DAY to find the next payment day
+*
+    CALL WORKING.DAY("",EVENT.DATE,"-",DELIV.DAYS:"W","B",
+    CCY[1,2],"",ADV.DATE,"","")
+*
+* If contract matures on or before today, then process
+* for maturity. If maturity advices are to be sent, then
+* process for advices
+*
+    IF (EVENT.DATE < NEXT.DAY) OR (ADV.DATE < NEXT.DAY) THEN
+
+
+        GOSUB READ.DRAWINGS.RECORD      ;* BG_100013043 - S / E
+
+        BEGIN CASE
+
+            CASE DRAWING.TYPE MATCHES 'AC':VM:'DP'    ;* Acceptence GB9601508 / GB9601607
+                IF MAT.DATE EQ EVENT.DATE THEN
+
+                    GOSUB MATURE.ACCEPTANE.CONTRACTS  ;* BG_100013043 - S / E
+
+                END ELSE
+
+                    GOSUB CALL.LC.MATURE.ACCOUNTING   ;* BG_100013043 - S / E
+
+                END
+
+            CASE DRAWING.TYPE EQ 'SP'       ;* Sight Pay
+
+                GOSUB MATURE.SIGHT.PAY      ;* BG_100013043 - S / E
+
+            CASE DRAWING.TYPE EQ 'CO'       ;* Collection
+
+                GOSUB MATURE.COLLECTION.CONTRACTS     ;* BG_100013043 - S / E
+
+            CASE DRAWING.TYPE EQ 'DC'       ;* Doc Collection
+
+                GOSUB MATURE.DOC.COLLECTIONS          ;* BG_100013043 - S / E
+
+            CASE DRAWING.TYPE MATCHES 'MA':VM:'MD'    ;* GB9601607 +
+                CONCAT.ID = ID
+                GOSUB DELETE.CONCAT
+                CONCAT.ID = MAT.DATE:CCY:ID.NEW
+                GOSUB WRITE.CONCAT          ;* GB9601607 -
+
+        END CASE
+
+        * Write the records away
+
+        IF R.NEW(TF.DR.RECORD.STATUS) = 'MAT' THEN          ;* GB0002136 +
+            IF R.NEW(TF.DR.TRACE.DATE) THEN
+                Y.TRACER.REF = ID.NEW
+                CUST.NO = R.NEW(TF.DR.CUSTOMER.LINK)
+            END
+            GOSUB TRACER.MATURE
+        END         ;* GB0002136 -
+
+        CALL F.MATWRITE("F.DRAWINGS",ID.NEW,MAT R.NEW,V.DR)
+        CALL F.MATWRITE("F.LETTER.OF.CREDIT",ID.CON,MAT LC.REC,V.LC)
+
+    END ELSE
+        GOSUB SPLIT.MONTH.END.PROCESS
+    END
+    RETURN
+*****************************************************************************
+FATAL.ERROR:
+*
+    TEXT = ETEXT
+    CALL FATAL.ERROR(ERROR.DET)
+    RETURN
+*
+************************************************************************
+DO.MAT.EVENT:
+
+*
+* Documentary Collection and Advised not confirmed Export LCs
+* do not maturity automatically at maturity. If the Colection
+* is discounted then automatically mature.
+
+    DO.MAT.EVENT = 0
+    IMPORT = ''
+    CALL DBR("LC.TYPES":FM:LC.TYP.IMPORT.EXPORT,R.NEW(TF.DR.LC.CREDIT.TYPE),IMPORT)
+    IF IMPORT NE 'I' THEN
+        BEGIN CASE
+
+            CASE R.NEW(TF.DR.DISCOUNT.AMT) GT 0
+                DO.MAT.EVENT = 1
+
+            CASE LC.REC(TF.LC.CONFIRM.INST)[1,1] EQ 'C' AND LC.REC(TF.LC.CONFIRMATION.AMT) EQ ''        ;*GB0101040
+
+                DO.MAT.EVENT = 1
+
+        END CASE
+
+    END ELSE
+        DO.MAT.EVENT = 1
+    END
+
+    RETURN
+*******************************************************************
+CHANGE.DR.TYPE:
+
+* Change the drawing type to matured
+
+    OLD.DR.TYPE = R.NEW(TF.DR.DRAWING.TYPE)
+    BEGIN CASE
+        CASE R.NEW(TF.DR.DRAWING.TYPE) = "AC"
+            R.NEW(TF.DR.DRAWING.TYPE) = "MA"
+        CASE R.NEW(TF.DR.DRAWING.TYPE) = "DP"
+            R.NEW(TF.DR.DRAWING.TYPE) = "MD"
+    END CASE
+
+    DRAWING.TYPE = R.NEW(TF.DR.DRAWING.TYPE)
+
+    RETURN
+*
+************************************************************************
+PROCESS.DR.ADVICES:
+
+    CALL LC.DRAW.ADVICES ('')
+
+    RETURN
+************************************************************************
+*
+WRITE.CONCAT:
+
+    REC = ""
+    CALL F.READ(CONCAT.FILE,CONCAT.ID,REC,CONCAT.FILEID,ER)
+    IF ER <> "" THEN
+        CALL F.WRITE(CONCAT.FILE,CONCAT.ID,REC)
+    END
+
+    RETURN
+*
+************************************************************************
+*
+DELETE.CONCAT:
+
+    REC = ""
+    CALL F.READ(CONCAT.FILE,CONCAT.ID,REC,CONCAT.FILEID,ER)
+    IF ER = "" THEN
+        CALL F.DELETE(CONCAT.FILE,CONCAT.ID)
+    END
+
+    RETURN
+*
+************************************************************************
+SPLIT.MONTH.END.PROCESS:
+
+    IF SPLIT.MONTH.END THEN
+        IF EVENT.DATE < NEXT.WORK.DAY THEN
+            CONCAT.ID = ID
+            GOSUB DELETE.CONCAT
+            CONCAT.FILE = "F.LC.SPLIT.MONTH.END"
+            CONCAT.FILEID = F.LC.SPLIT.MONTH.END
+            CONCAT.ID = EVENT.DATE:ID.NEW
+            GOSUB WRITE.CONCAT
+        END
+    END
+    RETURN
+
+************************************************************************
+TRACER.MATURE:      *GB0002136 +
+
+    DIM HANDOFF.INFO(9)
+    IF Y.TRACER.REF EQ '' THEN
+        RETURN      ;*GB0002727;* BG_100013043 - S
+    END   ;* BG_100013043 - E
+    CALL DBR("EB.TXN.TRACER":FM:EB.TX.EB.FREE.MSG.ID,Y.TRACER.REF,Y.TRACER.ID)
+    IF Y.TRACER.ID THEN
+        Y.CUST.NO = CUST.NO
+        CALL EB.UPDATE.TRACER(APPLICATION,ID.NEW,Y.TRACER.REF,"STOP",Y.CUST.NO,MAT HANDOFF.INFO,ACTIVITY.NO,Y.ERR)
+    END
+    RETURN          ;*GB0002136 -
+*************************************************************************************************************
+* BG_100013043 - S
+*===========================
+MATURE.ACCEPTANE.CONTRACTS:
+*===========================
+
+    GOSUB DO.MAT.EVENT
+    IF DO.MAT.EVENT THEN
+        GOSUB CHANGE.DR.TYPE
+        IF ADV.DATE < NEXT.DAY THEN
+            IF R.NEW(TF.DR.MAT.ADVICE.DATE) EQ '' THEN
+                GOSUB PROCESS.DR.ADVICES
+                R.NEW(TF.DR.MAT.ADVICE.DATE) = TODAY
+            END
+        END
+        IF MAT.DATE < NEXT.DAY THEN
+            LD.AMT = '' ; DIS.AMT = '' ; LD.LCY = '' ; DIS.LCY = ''   ;*GB9601437
+            DR.TYPE = DRAWING.TYPE
+            CALL LC.MATURE.ACCOUNTING(OLD.DR.TYPE,DR.TYPE,EVENT.DATE,MAT.DATE,VAL.DATE,'DR')
+            *                           GOSUB PROC.DR.LIMITS
+            CONCAT.ID = ID
+            GOSUB DELETE.CONCAT
+            R.NEW(TF.DR.RECORD.STATUS) = 'MAT'
+            IF LC.REC(TF.LC.SL.REF.TRANCHE) AND R$FACI.REC<FAC.REVOL.TYPE> EQ 'REVOLVING' THEN
+                ACTION<1> = 'REV'
+                ACTION<2> = 'DR'
+                CALL LC.UPDATE.FACI.BALANCES(ACTION)
+                PROD.TYPE =  LC.REC(TF.LC.PRODUCT.TYPE)
+                ACTION<1> = 'R'
+                ACTION<2> = 'DR'
+                CALL FACI.PROD.DETAILS.UPDATE(ACTION,PROD.TYPE)
+                
+                CALL LC.UPDATE.FACILITY('DRCALL')
+            END
+        END ELSE
+            GOSUB SPLIT.MONTH.END.PROCESS         ;* GB9800868
+            R.NEW(TF.DR.DRAWING.TYPE) = OLD.DR.TYPE
+        END
+    END
+
+    RETURN
+*************************************************************************************************************
+*===========================
+CALL.LC.MATURE.ACCOUNTING:
+*===========================
+
+    IF VAL.DATE EQ EVENT.DATE THEN
+        IF VAL.DATE < NEXT.DAY THEN
+            CALL LC.DRAW.FOREX
+            *GOSUB PROC.DR.ACCOUNTING
+            CALL LC.MATURE.ACCOUNTING(OLD.DR.TYPE,DR.TYPE,EVENT.DATE,MAT.DATE,VAL.DATE,'DR')
+            CONCAT.ID = ID
+            GOSUB DELETE.CONCAT
+            CONCAT.ID = MAT.DATE:CCY:ID.NEW
+            GOSUB WRITE.CONCAT
+        END
+    END
+    RETURN
+*************************************************************************************************************
+*================
+MATURE.SIGHT.PAY:
+*=================
+    IF VAL.DATE EQ EVENT.DATE THEN
+        IF VAL.DATE < NEXT.DAY THEN
+            *GOSUB PROC.DR.ACCOUNTING
+            CALL LC.MATURE.ACCOUNTING(OLD.DR.TYPE,DR.TYPE,EVENT.DATE,MAT.DATE,VAL.DATE,'DR')
+            CONCAT.ID = ID
+            GOSUB DELETE.CONCAT
+            * CI_10033783 S
+            IF R.NEW(TF.DR.DR.DEBIT.TO.CUST) NE "NOTDEBITED" THEN
+                R.NEW(TF.DR.RECORD.STATUS) = 'MAT'
+            END     ;* CI_10033783 E
+        END
+    END
+
+    IF MAT.DATE AND MAT.DATE EQ EVENT.DATE THEN   ;*BG_3422 +
+        IF MAT.DATE < NEXT.DAY THEN
+            CONCAT.ID = ID
+            GOSUB DELETE.CONCAT
+            * CI_10033783 S
+            IF R.NEW(TF.DR.DR.DEBIT.TO.CUST) NE "NOTDEBITED" THEN
+                R.NEW(TF.DR.RECORD.STATUS) = 'MAT'
+            END     ;* CI_10033783 E
+        END
+    END   ;*BG_3422 -
+    RETURN
+*************************************************************************************************************
+*===========================
+MATURE.COLLECTION.CONTRACTS:
+*===========================
+    IF VAL.DATE EQ EVENT.DATE THEN
+        IF VAL.DATE < NEXT.DAY THEN
+            *GOSUB PROC.DR.ACCOUNTING
+            CALL LC.MATURE.ACCOUNTING(OLD.DR.TYPE,DR.TYPE,EVENT.DATE,MAT.DATE,VAL.DATE,'DR')
+            CONCAT.ID = ID
+            GOSUB DELETE.CONCAT
+            R.NEW(TF.DR.RECORD.STATUS) = 'MAT'
+        END
+    END
+    RETURN
+*************************************************************************************************************
+*======================
+MATURE.DOC.COLLECTIONS:
+*======================
+    IF VAL.DATE EQ EVENT.DATE THEN
+        IF VAL.DATE < NEXT.DAY THEN
+            *GOSUB PROC.DR.ACCOUNTING
+            CALL LC.MATURE.ACCOUNTING(OLD.DR.TYPE,DR.TYPE,EVENT.DATE,MAT.DATE,VAL.DATE,'DR')
+            CONCAT.ID = ID
+            GOSUB DELETE.CONCAT
+            R.NEW(TF.DR.RECORD.STATUS) = 'MAT'
+        END
+    END
+    RETURN
+*************************************************************************************************************
+*====================
+READ.DRAWINGS.RECORD:
+*====================
+    CALL F.MATREAD("F.DRAWINGS",ID.NEW,MAT R.NEW,V.DR,F.DRAWINGS,ER)
+
+    IF ER THEN
+        ETEXT = "LC.RTN.DR.REC.MISS.,ID":FM:ID.NEW
+        ERROR.DET<2> = "LC"   ;* GB9800597 +
+        ERROR.DET<3> = ID.NEW
+        ERROR.DET<4> = "DRAWING RECORD MISSING"
+        GOSUB FATAL.ERROR
+    END
+
+    CALL F.MATREADU("F.LETTER.OF.CREDIT",ID.CON,MAT LC.REC,V.LC,F.LETTER.OF.CREDIT,ER,"")
+
+    IF ER THEN
+        ETEXT = "LC.RTN.MISS.LC.REC.ID":FM:ID.NEW
+        ERROR.DET<2> = "LC"
+        ERROR.DET<3> = ID.CON
+        ERROR.DET<4> = "LC RECORD MISSING"
+        GOSUB FATAL.ERROR     ;* GB9800597 -
+    END
+    FAC.ID = LC.REC(TF.LC.SL.REF.TRANCHE)[1,14]
+    IF FAC.ID THEN
+        CALL F.READ('F.FACILITY', FAC.ID, R$FACI.REC, F.FACILITY, FAC.ERR)
+        SL.PARAMETER.REC = ''
+        C$SL.PARAM.ID = ''
+        CALL EB.READ.PARAMETER("F.SL.PARAMETER",'N','',SL.PARAMETER.REC,C$SL.PARAM.ID,'',ETEXT)
+        C$OWN.BANK = SL.PARAMETER.REC<SL.PARAM.OWN.CUST.REF>
+    END
+    LOCATE C$OWN.BANK IN LC.REC(TF.LC.PARTICIPANT)<1,1> SETTING OWN.BANK.POS ELSE
+        OWN.BANK.POS = ''
+    END
+    IF R$FACI.REC THEN
+        TRANCHE.CODE = LC.REC(TF.LC.SL.REF.TRANCHE)[15,3]
+        TRANCHE.CODE.LIST = R$FACI.REC<FAC.TRANCHE.CODE>
+        LOCATE TRANCHE.CODE IN TRANCHE.CODE.LIST<1,1> SETTING TRANCHE.POS ELSE
+            TRANCHE.POS = ''
+        END
+    END
+    LC.YCURR.NO = R.NEW(TF.DR.OVERRIDE) NE ''     ;* GB9800065 +
+    LC.YCURR.NO = COUNT(R.NEW(TF.DR.OVERRIDE),VM) + LC.YCURR.NO       ;* GB9800065 -
+
+    DRAWING.TYPE = R.NEW(TF.DR.DRAWING.TYPE)
+    VAL.DATE = R.NEW(TF.DR.VALUE.DATE)
+    MAT.DATE = R.NEW(TF.DR.MATURITY.REVIEW)
+
+    DR.TYPE = DRAWING.TYPE
+    OLD.DR.TYPE=''  ;*GB9901566
+    RETURN          ;* BG_10013043 - E
+*************************************************************************************************************
+    END
+

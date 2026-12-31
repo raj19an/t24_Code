@@ -1,0 +1,347 @@
+* Version 1 13/04/00  GLOBUS Release No. 200508 30/06/05
+*-----------------------------------------------------------------------------
+* <Rating>-63</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE AM.PF.FEES.CREATION(SEC.ACC.MASTER.ID)
+*-----------------------------------------------------------------------------
+* Multi-threaded Close of Business routine
+*
+* It generates performance fees for a portfolio in AM.PERFORMANCE.FEES for the current period
+* and reset the frequency to next fee period.
+* @author - timirbaran@temenos.com
+*-----------------------------------------------------------------------------
+* Modification History:
+*
+*
+* 01/06/11 - ENHANCEMENT_219454
+*            Advanced Alerts
+*
+*-----------------------------------------------------------------------------
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_AM.PF.FEES.CREATION.COMMON
+    $INSERT I_AM.PF.FEES.ACCRUAL.COMMON
+    $INSERT I_F.AM.PF.FEES.CONFIG
+    $INSERT I_F.SEC.ACC.MASTER
+    $INSERT I_F.AM.PERFORMANCE.FEES
+    $INSERT I_F.ACCOUNT
+    $INSERT I_F.USER
+    $INSERT I_F.DATES
+    $INSERT I_F.CUSTOMER
+    $INSERT I_F.COMPANY
+
+*-----------------------------------------------------------------------------
+* Perform the transaction/contract processing in this routine. All files & standard
+* variables should be setup in XX.EOD.LOAD and passed using the named common I_AM.PERF.FEES.CREATE.COMMON
+
+    GOSUB READ.SAM  ;*Read the SEC.ACC.MASTER record
+
+    IF PROCESS.PORTFOLIO THEN
+        GOSUB GET.LATEST.DATE ;*Get the Latest date , ie. Either PF.FEES.START or PF.FEES.LAST whichever is latest
+        IF R.AM.PF.FEES.CONFIG<AM.PFC.ACCRUAL> MATCHES ('Monthly':VM:'Daily') ELSE
+            CALL AM.PERF.FEES.BUILD.DETAIL(SEC.ACC.MASTER.ID,START.DATE,TODAY,0,REV3,REV2,REV1)     ;* Build fee detail for the current period.
+            GOSUB READ.SAM    ;*Read the updated SEC.ACC.MASTER record
+        END
+
+        GOSUB READ.ACCOUNT.NO ;*read the customer  account no
+        R.AM.PERFORMANCE.FEES = ''      ;*Intialise the record variable
+        GOSUB BUILD.AM.PERFORMANCE.FEES ;*Build AM.PERFORMANCE.FEES record
+
+        IF CREATE.FEES THEN
+            GOSUB WRITE.AM.PERFORMANCE.FEES       ;*Create AM.PERFORMANCE.FEES
+            GOSUB PROCESS.EVENT.DETECTION
+        END
+
+        GOSUB UPDATE.SAM      ;*Update SEC.ACC.MASTER fields
+    END
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+*** <region name= READ.SAM>
+READ.SAM:
+*** <desc>Read the SEC.ACC.MASTER record </desc>
+
+    R.SEC.ACC.MASTER = ''
+    SAM.ERR = ''
+    CALL F.READ(FN.SEC.ACC.MASTER,SEC.ACC.MASTER.ID,R.SEC.ACC.MASTER,F.SEC.ACC.MASTER,SAM.ERR)
+
+    PROCESS.PORTFOLIO = @FALSE
+    COMPANY.FREQ = R.AM.PF.FEES.CONFIG<AM.PFC.COMPANY.WIDE>
+    FEE.START.DATE = R.SEC.ACC.MASTER<SC.SAM.PF.FEES.START>
+    CLOSED.TODAY = R.SEC.ACC.MASTER<SC.SAM.CLOSURE.DATE> EQ TODAY
+    PF.FEES = R.SEC.ACC.MASTER<SC.SAM.PF.FEES.ACML> OR R.SEC.ACC.MASTER<SC.SAM.PF.FEES.ACCRUED>     ;* if customer to be charged or accrual to be adjusted.
+    ACTIVE.PERIOD = @FALSE
+    IF FEE.START.DATE AND FEE.START.DATE LE TODAY THEN ACTIVE.PERIOD = @TRUE
+
+    IF COMPANY.FREQ AND (ACTIVE.PERIOD OR PF.FEES) THEN     ;* Process this portfolio if not active but with outstanding accumulation.
+        PROCESS.PORTFOLIO = @TRUE
+    END
+
+    IF R.SEC.ACC.MASTER<SC.SAM.PF.FEES.FREQ>[1,8] LT R.DATES(EB.DAT.NEXT.WORKING.DAY) AND NOT(COMPANY.FREQ) THEN
+        IF ACTIVE.PERIOD OR PF.FEES THEN
+            PROCESS.PORTFOLIO = @TRUE
+        END
+    END
+
+    IF CLOSED.TODAY AND (PF.FEES OR ACTIVE.PERIOD) THEN
+        PROCESS.PORTFOLIO = @TRUE       ;* Create fee record for closed portfolios with outstanding accumulation.
+    END
+
+    RETURN
+
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= READ.ACCOUNT.NO>
+READ.ACCOUNT.NO:
+*** <desc>read the customer  account no </desc>
+
+    SAM.REF.CCY = R.SEC.ACC.MASTER<SC.SAM.REFERENCE.CURRENCY>
+    ACCOUNT.CCY = SAM.REF.CCY
+    ACCOUNT.NO = ''
+    CUST.NO = FIELD(SEC.ACC.MASTER.ID,'-',1)
+    Y.PORT.NO = FIELD(SEC.ACC.MASTER.ID,'-',2)
+* Get settlement account defined for performance fees or a default account.
+    CALL GET.SETTLEMENT.DEFAULTS(CUST.NO,ACCOUNT.CCY,'1','AM',Y.PORT.NO,'P',ACCOUNT.NO,'','','')
+    IF NOT(ACCOUNT.NO) THEN   ;* Get Default account given in SEC.ACC.MASTER
+        CALL GET.SETTLEMENT.DEFAULTS(CUST.NO,ACCOUNT.CCY,'1','SC',Y.PORT.NO,'P',ACCOUNT.NO,'','','')
+    END
+    R.ACCOUNT = ''
+    YERR = ''
+    CALL F.READ(FN.ACCOUNT,ACCOUNT.NO,R.ACCOUNT,F.ACCOUNT,YERR)
+    ACCOUNT.CCY = R.ACCOUNT<AC.CURRENCY>
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= GET.LATEST.DATE>
+GET.LATEST.DATE:
+*** <desc>Get the Latest date , ie. Either PF.FEES.START or PF.FEES.LAST whichever is latest </desc>
+
+    START.DATE = R.SEC.ACC.MASTER<SC.SAM.PF.FEES.START>     ;* Start date
+    LAST.DATE = R.SEC.ACC.MASTER<SC.SAM.PF.FEES.LAST>       ;* Last fee calculate date
+    IF START.DATE GT LAST.DATE THEN     ;* Whichever is latest
+        LATEST.DATE = START.DATE
+    END ELSE
+        LATEST.DATE = LAST.DATE
+    END
+
+    RETURN
+*** </region>
+
+
+*-----------------------------------------------------------------------------
+
+
+*** <region name= BUILD.AM.PERFORMANCE.FEES>
+BUILD.AM.PERFORMANCE.FEES:
+*** <desc>Build AM.PERFORMANCE.FEES record </desc>
+
+    PF.FEES = R.SEC.ACC.MASTER<SC.SAM.PF.FEES.ACML>
+    R.AM.PERFORMANCE.FEES<AM.PF.PORTFOLIO> = SEC.ACC.MASTER.ID
+    R.AM.PERFORMANCE.FEES<AM.PF.CALCULATION.DATE> = TODAY
+    R.AM.PERFORMANCE.FEES<AM.PF.PERIOD.START> = LATEST.DATE
+    R.AM.PERFORMANCE.FEES<AM.PF.PF.FEES> = R.SEC.ACC.MASTER<SC.SAM.PF.FEES.ACML>
+    R.AM.PERFORMANCE.FEES<AM.PF.ADJUSTMENT.AMT> = 0
+    R.AM.PERFORMANCE.FEES<AM.PF.TOTAL.FEES> = R.AM.PERFORMANCE.FEES<AM.PF.PF.FEES>
+    R.AM.PERFORMANCE.FEES<AM.PF.ACCRUED.FEES> = R.SEC.ACC.MASTER<SC.SAM.PF.FEES.ACCRUED>  ;* Fees posted in PL
+    R.AM.PERFORMANCE.FEES<AM.PF.ACCR.FEES.LCY> = R.SEC.ACC.MASTER<SC.SAM.PF.FEES.ACCR.LCY>
+    R.AM.PERFORMANCE.FEES<AM.PF.ADJUST.ACCRUAL> = R.AM.PF.FEES.CONFIG<AM.PFC.ADJUST.ACCRUAL>
+    R.AM.PERFORMANCE.FEES<AM.PF.ACCOUNT.NO> = ACCOUNT.NO
+
+    CREATE.FEES = @FALSE
+    FEES.CHARGABLE = R.SEC.ACC.MASTER<SC.SAM.PF.FEES.ACML> GT 0
+    FEES.ACCRUED = (R.SEC.ACC.MASTER<SC.SAM.PF.FEES.ACCRUED> NE 0) AND (R.SEC.ACC.MASTER<SC.SAM.PF.FEES.ACCRUED> NE '')
+
+    IF FEES.CHARGABLE OR FEES.ACCRUED THEN        ;* create fee record if customer to be charged or accrual to be adjusted.
+        CREATE.FEES = @TRUE
+    END
+
+    BUY.CCY = ACCOUNT.CCY
+    GOSUB GET.CUST.RATE       ;*Get BUY  rate
+    R.AM.PERFORMANCE.FEES<AM.PF.EXCH.RATE.ACC> = CUST.RATE
+
+    BUY.CCY = SAM.REF.CCY
+    SELL.CCY = LCCY
+    BUY.AMT = 1
+    SELL.AMT = ''
+    EXCH.RATE = ''
+    GOSUB GET.EXCHANGE.RATE   ;*Get the exhcange rate
+
+    R.AM.PERFORMANCE.FEES<AM.PF.EXCH.RATE.REF> = EXCH.RATE
+    R.AM.PERFORMANCE.FEES<AM.PF.STATUS> = 'Calculated'
+    R.AM.PERFORMANCE.FEES<AM.PF.NOTES> = ''
+    GOSUB BUILD.AUDIT.FIELDS  ;*Build Audit fields for AM.PERFORMANCE.FEES
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+
+*** <region name= GET.CUST.RATE>
+GET.CUST.RATE:
+*** <desc>Get BUY rate </desc>
+
+    LCY.AMOUNT = ""
+    BUY.AMT = 1000
+    SELL.CCY = SAM.REF.CCY
+    SELL.AMT = ""
+    BASE.CCY = ""
+    DIFFERENCE = ""
+    CCY.MKT = "1"
+    LCY.AMT=""
+    CUST.RATE = ""
+    TREASURY.RATE = ""
+    CUST.SPREAD = ""
+    SPREAD.PCT = ""
+    LOCAL.CCY.BUY = ""
+    LOCAL.CCY.SELL = ""
+    RETURN.CODE=""
+    IF BUY.CCY NE SELL.CCY THEN
+        CALL CUSTRATE(CCY.MKT,BUY.CCY,BUY.AMT,SELL.CCY,SELL.AMT,BASE.CCY,TREASURY.RATE,CUST.RATE,CUST.SPREAD,SPREAD.PCT,LOCAL.CCY.BUY,LOCAL.CCY.SELL,RETURN.CODE)
+    END
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= GET.EXCHANGE.RATE>
+GET.EXCHANGE.RATE:
+*** <desc>Get the exhcange rate </desc>
+
+    EXCH.RATE = ''
+    CALL EXCHRATE(CCY.MKT,BUY.CCY,BUY.AMT,SELL.CCY,SELL.AMT,BASE.CCY,EXCH.RATE,DIFFERENCE,LCY.AMT,RETURN.CODE)
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+
+*** <region name= BUILD.AUDIT.FIELDS>
+BUILD.AUDIT.FIELDS:
+*** <desc>Build Audit fields for AM.PERFORMANCE.FEES </desc>
+
+    TIME.STAMP = TIMEDATE()
+    IF ACCOUNT.NO EQ '' THEN
+        R.AM.PERFORMANCE.FEES<AM.PF.RECORD.STATUS> = 'IHLD'
+        R.AM.PERFORMANCE.FEES<AM.PF.NOTES> = 'No default account determined.'
+    END ELSE
+        R.AM.PERFORMANCE.FEES<AM.PF.CURR.NO> = 1
+    END
+    R.AM.PERFORMANCE.FEES<AM.PF.INPUTTER> = TNO:"_":OPERATOR
+    X = OCONV(DATE(),"D-")
+    R.AM.PERFORMANCE.FEES<AM.PF.DATE.TIME> = X[9,2]:X[1,2]:X[4,2]:TIME.STAMP[1,2]:TIME.STAMP[4,2]
+    R.AM.PERFORMANCE.FEES<AM.PF.AUTHORISER> = TNO:"_":OPERATOR
+    R.AM.PERFORMANCE.FEES<AM.PF.CO.CODE> = ID.COMPANY
+    R.AM.PERFORMANCE.FEES<AM.PF.DEPT.CODE> = R.USER<EB.USE.DEPARTMENT.CODE>
+    R.AM.PERFORMANCE.FEES<AM.PF.AUDITOR.CODE> = ""
+    R.AM.PERFORMANCE.FEES<AM.PF.AUDIT.DATE.TIME> = ""
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= WRITE.AM.PERFORMANCE.FEES>
+WRITE.AM.PERFORMANCE.FEES:
+*** <desc>Write into AM.PERFORMANCE.FEES record </desc>
+
+    AM.PERF.ID = SEC.ACC.MASTER.ID:'.':TODAY
+    IF R.AM.PERFORMANCE.FEES<AM.PF.RECORD.STATUS> = 'IHLD' THEN
+        CALL F.WRITE(FN.AM.PERF.FEES$NAU,AM.PERF.ID,R.AM.PERFORMANCE.FEES)
+    END ELSE
+        CALL F.WRITE(FN.AM.PERF.FEES,AM.PERF.ID,R.AM.PERFORMANCE.FEES)
+    END
+
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= UPDATE.SAM>
+UPDATE.SAM:
+*** <desc>Update SEC.ACC.MASTER fields </desc>
+
+
+    R.SEC.ACC.MASTER<SC.SAM.PF.FEES.ACCRUED> = 0
+    R.SEC.ACC.MASTER<SC.SAM.PF.FEES.ACCR.LCY> = 0
+    R.SEC.ACC.MASTER<SC.SAM.PF.FEES.LAST> = TODAY
+
+*... If frequeny set at portfoli level
+
+    COMI = R.SEC.ACC.MASTER<SC.SAM.PF.FEES.FREQ>
+    CALL CFQ
+    R.SEC.ACC.MASTER<SC.SAM.PF.FEES.FREQ> = COMI  ;*cycle the frequency
+
+    IF R.SEC.ACC.MASTER<SC.SAM.CARRY.LOSS> EQ '' THEN
+        CARRY.LOSS = R.AM.PF.FEES.CONFIG<AM.PFC.CARRY.LOSS>
+    END ELSE
+        CARRY.LOSS = R.SEC.ACC.MASTER<SC.SAM.CARRY.LOSS>
+    END
+
+    IF NOT(R.SEC.ACC.MASTER<SC.SAM.PF.FEES.ACML> LT 0 AND CARRY.LOSS EQ 'Yes') THEN
+        R.SEC.ACC.MASTER<SC.SAM.PF.FEES.ACML> = 0
+    END
+
+    IF R.SEC.ACC.MASTER<SC.SAM.PF.FEES.START> = '' THEN     ;* No next fee period. No need to carry over losses.
+        R.SEC.ACC.MASTER<SC.SAM.PF.FEES.ACML> = 0
+    END
+
+    CALL F.WRITE(FN.SEC.ACC.MASTER,SEC.ACC.MASTER.ID,R.SEC.ACC.MASTER)
+
+    RETURN
+
+*** </region>
+
+
+*-----------------------------------------------------------------------------
+
+*** <region name= PROCESS.EVENT.DETECTION>
+PROCESS.EVENT.DETECTION:
+*** <desc> Raise an alert when the Performance Fees is calculated. </desc>
+
+    DIM LINKED.VALUE(9)
+    MAT LINKED.VALUE = ''
+
+    GOSUB GET.CUSTOMER.DETAILS
+
+    DE.O.HEADER.DET = ''
+    DE.O.HEADER.DET = ID.COMPANY        ;*Position 1 - COMPANY
+    DE.O.HEADER.DET := FM:R.COMPANY(EB.COM.CUSTOMER.COMPANY)          ;*Position 2 - CUSTOMER COMPANY
+    DE.O.HEADER.DET := FM:R.SEC.ACC.MASTER<SC.SAM.DEPT.CODE>          ;*Position 3 - DEP
+    DE.O.HEADER.DET := FM:R.CUSTOMER<EB.CUS.LANGUAGE>       ;*Position 4 - CUSTOMER LANGUAGE
+    DE.O.HEADER.DET := FM:ID.NEW        ;*Position 5 - TRANSACTION REF
+    DE.O.HEADER.DET := FM:CUST.NO       ;*Position 6 - CUSTOMER
+    DE.O.HEADER.DET := FM:SEC.ACC.MASTER.ID     ;*Position 7 - SUBSCRIBER/PORTFOLIO
+    DE.O.HEADER.DET := FM:R.SEC.ACC.MASTER<SC.SAM.START.DATE>         ;*Position 8
+
+    LINKED.VALUE(1) = R.AM.PERFORMANCE.FEES
+    LINKED.VALUE(2) = R.SEC.ACC.MASTER
+    LINKED.VALUE(3) = R.CUSTOMER
+    LINKED.VALUE(8) = DE.O.HEADER.DET
+
+    CALL TEC.RECORD.EVENT('PWM.RESPMAN.FEES.PERF',SEC.ACC.MASTER.ID,'',R.AM.PERFORMANCE.FEES,MAT LINKED.VALUE,'','','')
+    
+    RETURN
+
+*-----------------------------------------------------------------------------
+
+*** <region name= GET.CUSTOMER.DETAILS>
+GET.CUSTOMER.DETAILS:
+*** <desc> Get the Customer Details </desc>
+
+    FN.CUSTOMER = 'F.CUSTOMER'
+    F.CUSTOMER = ''
+    CALL OPF(FN.CUSTOMER,F.CUSTOMER)
+    CALL F.READ(FN.CUSTOMER,CUST.NO,R.CUSTOMER,F.CUSTOMER,CUST.ERR)
+
+    RETURN
+*-----------------------------------------------------------------------------
+END
+

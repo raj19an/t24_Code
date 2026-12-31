@@ -1,0 +1,367 @@
+*-----------------------------------------------------------------------------
+* <Rating>-144</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE FT.COVER.LIMIT.PROCESS(SENDER.ID, FT.UPDATE.STATUS, ERR.MSG)
+*
+*************************************************************
+*
+* Input Parameter:
+*    SENDER.ID          - Senders BIC code
+*
+* Output Parameter:
+* 1. FT.UPDATE.STATUS   - Can have one of the following values
+*      a. ""       - If LIMIT.ACTIVE.Y.N is "N"
+*                    {FT can be processed as usual}
+*
+*      b. "HOLD"   - If Payment Value < Today
+*                    {FT should deliberately be put on Hold}
+*
+*      c. "UNAUTH" - If ER.COVER.LIMIT rec does not exist for the
+*                    senders BIC code or if Limit amount is unavailable
+*                    or if Payment Value > Limit Expiry Date
+*                     {FT should deliberately be put on Unauth stage}
+*
+*      d. "AUTH"   - If Limit amount is available
+*                    or if Matching RC record is found
+*                    {FT can be authorised}
+*
+* 2. ERR.MSG       - If any erros are encountered
+*                   {Raise the error in FT against the field EXPECTED.COVER.ID}
+*
+* 26/03/03 - BG_100003911
+*             Bug Fix : Limit of Correspondent Bank
+*             - change the REMARKS content as SYSTEM CREATED
+*
+* 17/02/07 - BG_100013036
+*            CODE.REVIEW changes.
+*
+
+*************************************************************
+* MODIFICATION HISTORY:
+*
+* 10/03/03 - EN_10001656
+*            New version
+*
+* 10/11/09 - CI_10067238
+*            Releasing the lock explicitly for ER.COVER.LIMIT
+*
+*************************************************************
+*
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_AC.EXP.RECS.COVER.COMMON
+    $INSERT I_F.FUNDS.TRANSFER
+    $INSERT I_F.ER.COVER.LIMIT
+    $INSERT I_F.AC.EXPECTED.RECS
+    $INSERT I_F.ER.PARAMETER
+*$INSERT I_F.USER
+**************************************************************
+    GOSUB INITIALISE
+
+    IF ERR.MSG = '' THEN
+        GOSUB PROCESS.RECS
+        FT.UPDATE.STATUS = ERC$FT.STATUS
+    END
+
+    IF READ.WITH.LOCK THEN
+        CALL F.RELEASE(ERC$FN.COVER,ERC$NEW.COVER.REF,ERC$FV.COVER)
+    END
+
+    RETURN
+**************************************************************
+INITIALISE:
+
+    ERR.MSG = '' ; FT.UPDATE.STATUS = ''
+    READ.WITH.LOCK = ''
+
+* Initialise the needed common variables for further processing
+    CALL AC.EXP.RECS.COVER.INIT.COMMON('Y', 'Y')
+
+
+*READ parameter file
+    R.ER.PARAMETER = ''
+    ER.PARAMETER.ID = 'COVER'
+
+    CALL F.READ(ERC$FN.ER.PARM, ER.PARAMETER.ID, R.ER.PARAMETER, ERC$FV.ER.PARM, RETURN.VALUE)
+
+    IF RETURN.VALUE NE '' THEN
+        ERR.MSG = 'COVER ID MISSING IN ER.PARAMETER'
+    END
+
+    RETURN
+**************************************************************
+PROCESS.RECS:
+
+
+    ERC$OLD.COVER.REF = SENDER.ID
+
+
+* Try to Read ER.COVER.LIMIT for the Sender ID
+    CALL READ.ER.COVER.LIMIT
+    READ.WITH.LOCK = 1
+
+    IF ERC$COVER.REC = '' THEN
+
+* As ER.COVER.LIMIT record is not found for the sender's id (implies that
+* the COVER has also not yet arrived), Create a new ER.COVER.LIMIT record
+* and AC.EXPECTED.RECS with status "UN" and put the FT record in "Unauth"
+
+        GOSUB PROCESS.1.ER.COVER.LIMIT.MISSING
+        RETURN
+
+    END ELSE
+
+
+* As ER.COVER.LIMIT rec is found, Check if field LIMIT.ACTIVE.Y.N is
+* set to 'Y' to proceed with this COVER LIMIT processing.  If not 'Y',
+* then it is implied that cover limit processing need not be done
+* for this sender.  Hence, do not proceed, just return.
+*
+
+        IF ERC$COVER.REC<ER.CL.LIMIT.ACTIVE.Y.N> NE 'Y' THEN
+
+            ERC$FT.STATUS = ''
+            RETURN
+
+        END ELSE
+
+* Go ahead with the matching process ...
+            GOSUB MATCHING.PROCESS
+
+        END
+    END
+
+    RETURN
+
+**************************************************************
+MATCHING.PROCESS:
+
+* Populate AC.EXPECTED.RECS with the FT info
+    CALL CREATE.AC.EXP.RECS.FOR.FT("P")
+
+
+* Try to find a matching RC record
+    MATCHING.FOR = "RC"
+    CALL AC.EXP.RECS.MATCHING.PROCESS(MATCHING.FOR)
+    IF ERC$ERROR.FLAG THEN
+        ERR.MSG = ERC$ERROR.FLAG
+        RETURN
+    END
+
+    IF ERC$MATCHED.ID NE '' THEN
+* Matching RC record found...
+
+        GOSUB PROCESS.2.MATCHING
+
+    END ELSE
+
+* No matching RC record....
+
+        GOSUB PROCESS.UNMATCHED.RECORD
+
+    END
+
+
+    RETURN
+**************************************************************
+PROCESS.UNMATCHED.RECORD:
+
+* If no matching RC record is found then check for
+* EXPIRY.DATE, LIMIT availability, Value Date and update
+* AC.EXPECTED.RECS and FT accordingly.
+*
+*
+    EXPIRY.DATE = ERC$COVER.REC<ER.CL.EXPIRY.DATE>
+
+    IF (EXPIRY.DATE = '') OR (R.NEW(FT.PROCESSING.DATE) LE EXPIRY.DATE) THEN
+
+        GOSUB CHECK.IF.LIMIT.AVAILABLE
+        IF ERR.MSG THEN
+            RETURN  ;* BG_100013036 - S
+        END         ;* BG_100013036 - E
+
+        IF LIMIT.AVAILABLE THEN
+
+            IF R.NEW(FT.PROCESSING.DATE) GE TODAY THEN
+                GOSUB PROCESS.3.LIMIT.AVAILABLE
+            END ELSE
+
+* Create AC.EXPECTED.REC with "HO" status as Payment Value < Today
+                ERC$NEW.EXP.REC<AC.EXP.STATUS> = "HO" ; CALL CREATE.AC.EXP.RECS.FOR.FT("W")
+
+                R.NEW(FT.EXPECTED.COVER.ID) = ERC$NEW.EXP.ID
+                ERC$FT.STATUS = "HOLD"
+            END
+
+        END ELSE
+
+* Limit amount is not available, hence create AC.EXPECTED.REC with "UAL" status
+            ERC$NEW.EXP.REC<AC.EXP.STATUS> = "UAL" ; CALL CREATE.AC.EXP.RECS.FOR.FT("W")
+
+            R.NEW(FT.EXPECTED.COVER.ID) = ERC$NEW.EXP.ID
+            ERC$FT.STATUS = "UNAUTH"
+        END
+
+    END ELSE
+
+* Create AC.EXPECTED.REC with "UA" status as Payment Value > Limit Expiry Date
+        ERC$NEW.EXP.REC<AC.EXP.STATUS> = "UA" ; CALL CREATE.AC.EXP.RECS.FOR.FT("W")
+
+        R.NEW(FT.EXPECTED.COVER.ID) = ERC$NEW.EXP.ID
+        ERC$FT.STATUS = "UNAUTH"
+    END
+
+    RETURN
+
+**************************************************************
+CHECK.IF.LIMIT.AVAILABLE:
+
+* Check if Limit amount is available (which can be utilised and FT can be authorised)
+
+    GOSUB GET.TRANS.CCY
+
+    TRANS.AMOUNT = ''
+    IF R.NEW(FT.DEBIT.AMOUNT) = '' THEN
+        TRANS.AMOUNT = R.NEW(FT.AMOUNT.DEBITED)[4,99]
+    END ELSE
+        TRANS.AMOUNT = R.NEW(FT.DEBIT.AMOUNT)
+    END
+
+    IF ERC$TRANS.CCY NE ERC$COVER.REC<ER.CL.CURRENCY> THEN
+* Do currency conversion
+        GOSUB GET.LIMIT.CCY.AMT
+        IF ERR.MSG THEN
+            RETURN  ;* BG_100013036 - S
+        END         ;* BG_100013036 - E
+    END ELSE
+        NEW.TRANS.AMOUNT = TRANS.AMOUNT
+    END
+
+
+    IF NEW.TRANS.AMOUNT LE ERC$COVER.REC<ER.CL.AVAILABLE.LIMIT> THEN
+* Limit amount available and so FT can be authorised on using the limit amt
+        LIMIT.AVAILABLE = 1
+
+    END ELSE
+* Limit amt not available and so FT should be in Unauth stage
+        LIMIT.AVAILABLE = 0
+
+    END
+
+    ERC$NEW.EXP.REC<AC.EXP.COVER.CCY.AMT> = NEW.TRANS.AMOUNT
+
+    RETURN
+
+**************************************************************
+GET.TRANS.CCY:
+
+    IF R.NEW(FT.DEBIT.CURRENCY) THEN
+        ERC$TRANS.CCY = R.NEW(FT.DEBIT.CURRENCY)
+    END ELSE
+        ERC$TRANS.CCY = R.NEW(FT.CREDIT.CURRENCY)
+    END
+
+    RETURN
+
+**************************************************************
+PROCESS.1.ER.COVER.LIMIT.MISSING:
+
+* Create a new ER.COVER.LIMIT record
+    ERC$NEW.COVER.REF = ERC$OLD.COVER.REF         ;* Contents of field ACCOUNT.ID
+    ERC$COVER.REMARKS = "SYSTEM CREATED-":ID.NEW  ;* Will have the FT ref id      ; * BG_100003911 - S/E
+    GOSUB GET.TRANS.CCY
+    CALL CREATE.ER.COVER.LIMIT
+
+* Create AC.EXPECTED.REC with "UA" status
+    ERC$EXP.STATUS = "UA"
+    CALL CREATE.AC.EXP.RECS.FOR.FT("N")
+
+* FT should be in 'Unauth'
+    ERC$FT.STATUS = "UNAUTH"
+    R.NEW(FT.EXPECTED.COVER.ID) = ERC$NEW.EXP.ID  ;* New AC.EXPECTED.RECS created with status = "UA" (Funds.Type = 'EC')
+
+
+    RETURN
+
+**************************************************************
+PROCESS.2.MATCHING:
+
+* Create AC.EXPECTED.REC with "M" status.  Also, update MATCH.WITH field with the "RC" id matched
+
+    ERC$NEW.EXP.REC<AC.EXP.STATUS> = "M"
+    ERC$NEW.EXP.REC<AC.EXP.MATCH.WITH> = ERC$MATCHED.ID
+    CALL CREATE.AC.EXP.RECS.FOR.FT("W")
+    ERC$NEW.EXP.REC<AC.EXP.DATE.MATCHED> = TODAY
+
+    CALL F.WRITE(ERC$FN.AC.EXP.REC, ERC$NEW.EXP.ID, ERC$NEW.EXP.REC)
+
+* Update RC record with status "M".  Also, update MATCHED.WITH field with "EC" id matched
+
+    CALL F.READ(ERC$FN.AC.EXP.REC, ERC$MATCHED.ID, MATCHED.RC.REC, ERC$FV.AC.EXP.REC, RC.ERR)
+
+    MATCHED.RC.REC<AC.EXP.STATUS.HIST> = MATCHED.RC.REC<AC.EXP.STATUS>
+    MATCHED.RC.REC<AC.EXP.STATUS.DATE> = TODAY
+    MATCHED.RC.REC<AC.EXP.STATUS> = "M"
+
+    MATCHED.RC.REC<AC.EXP.MATCHED.WITH> = ERC$NEW.EXP.ID
+    MATCHED.RC.REC<AC.EXP.DATE.MATCHED> = TODAY
+
+    CALL F.WRITE (ERC$FN.AC.EXP.REC, ERC$MATCHED.ID, MATCHED.RC.REC)
+
+
+* FT should be 'Authorised'
+
+    ERC$FT.STATUS = "AUTH"
+    R.NEW(FT.EXPECTED.COVER.ID) = ERC$NEW.EXP.ID  ;* Update with the AC.EXPECTED.RECS id
+
+
+    RETURN
+
+**************************************************************
+PROCESS.3.LIMIT.AVAILABLE:
+
+* Create AC.EXPECTED.RECS with the status available in variable ERC$EXP.STATUS
+
+    ERC$NEW.EXP.REC<AC.EXP.STATUS> = "AU"
+    CALL CREATE.AC.EXP.RECS.FOR.FT("W")
+
+
+* Decrease the Avaialble limit amount
+    ERC$COVER.REC<ER.CL.AVAILABLE.LIMIT> -= NEW.TRANS.AMOUNT
+    ERC$COVER.REC<ER.CL.UTILISED.LIMIT> += NEW.TRANS.AMOUNT
+
+    CALL F.WRITE(ERC$FN.COVER, ERC$NEW.COVER.REF, ERC$COVER.REC)
+    READ.WITH.LOCK = ''
+
+* FT should be 'Authorised'
+    ERC$FT.STATUS = "AUTH"
+    R.NEW(FT.EXPECTED.COVER.ID) = ERC$NEW.EXP.ID  ;* Update with the AC.EXPECTED.RECS id created with status = "UA" (Funds.Type = 'EC')
+
+
+
+    RETURN
+
+**************************************************************
+GET.LIMIT.CCY.AMT:
+    CCY.MKT = R.ER.PARAMETER<ER.PAR.CCY.MKT>
+    CCY.BUY = ERC$TRANS.CCY
+    BUY.AMT = TRANS.AMOUNT
+    CCY.SELL = ERC$COVER.REC<ER.CL.CURRENCY>
+    SELL.AMT = ''
+    BASE.CCY = ERC$COVER.REC<ER.CL.CURRENCY>
+    EXCHANGE.RATE = ''
+    DIFFERENCE = ''
+    LCY.AMT = ''
+    RETURN.CODE = ''
+    CALL EXCHRATE(CCY.MKT,CCY.BUY,BUY.AMT,CCY.SELL,SELL.AMT,BASE.CCY,EXCHANGE.RATE,DIFFERENCE,LCY.AMT,RETURN.CODE)
+    IF ETEXT THEN
+        ERR.MSG = ETEXT
+        ETEXT = ''
+        RETURN
+    END
+    NEW.TRANS.AMOUNT = SELL.AMT
+    RETURN
+***************************************************************************************************************
+
+
+END

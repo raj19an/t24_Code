@@ -1,0 +1,414 @@
+*-----------------------------------------------------------------------------
+* <Rating>-148</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE SC.EOD.BULK.PROCESS(TXN.REF)
+******************************************************************************
+* Multi-threaded job that handles the bulk processing of trades.
+* It either runs as an online T24 service attached to batch SC.BULK.TRADE
+* or during the end of day in the batch SC.BATCH.APP
+******************************************************************************
+* 30/05/03 - GLOBUS_EN_10001849
+*            New routine copied from SC.BULK.PROCESS as part of changes
+*            done for Multi-threading. Removed updation of text message
+*            and calls to Journal update.
+*
+* 05/08/03 - CI_10011466
+*            SEC.REVERSAL.TODAY is not getting updated in case
+*            of reversed bulk trade.
+*
+* 21/05/04 - EN_10002167
+*            Replace Settle dated accounting with core accounting functionality.
+*
+* 06/07/04 - BG_100006882
+*            BG for EN_10002167.
+*
+* 14/12/04 - EN_10002382
+*            Securities Phase I non stop processing.
+*
+* 03/02/05 - CI_10026985
+*            Introducing online service for bulk trade.
+*
+* 21/07/06 - CI_10042862
+*            Problem with bulk trade processing in a book
+*
+* 23/02/07 - EN_10003221
+*            Accounting entries not raised in case of Actual Settlement setup.
+*
+* 12/06/07 - EN_10003311
+*            SAR-2007-02-22-0004  dadkinson@temenos.com
+*            Support service-based processing
+*
+* 18/10/07 - CI_10051991
+*            Integration of LOCAL.TRADING
+*
+* 19/12/08 - GLOBUS_BG_100021383 - dgearing@temenos.com
+*            Call sc.upd.sc.hold.pos for updating sc.hold.pos
+*
+* 13/07/09 - GLOBUS_BG_100024470
+*            During bulk Trade Processing ,Trade references were not updated in
+*            ENTITLEMENT for the Rights security .
+*
+*
+* 18/09/09 - CI_10066200
+*            When a bulk SEC.TRADE  record is reversed and authorised, reversed nominal
+*            is not getting updated in related SC.POS.ASSET
+*
+*******************************************************************************
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.DATES
+    $INSERT I_F.SEC.TRADE
+    $INSERT I_F.SC.TRANS.TYPE
+    $INSERT I_F.SEC.ACC.MASTER
+    $INSERT I_F.SC.PARAMETER
+    $INSERT I_F.SC.STD.SEC.TRADE
+    $INSERT I_F.SC.ORD.PROCESSING
+    $INSERT I_SC.BULK.PROCESS.COMMON
+
+    GOSUB INITIALISE
+    IF PROCESS.TRADE THEN
+        GOSUB MAIN.PROCESSING
+    END
+
+    RETURN
+*******************************************************************************
+INITIALISE:
+
+    ID.NEW = TXN.REF
+    CALL SC.GET.SYSTEM.STATUS('',COB.IS.ON,IS.NS.INSTALLED,'','','')
+    PROCESS.TRADE = 1
+    IF COB.IS.ON AND IS.NS.INSTALLED THEN
+        AFTER.COB.TXN = 0
+        CALL NS.CONTRACT.CHECK(TXN.REF,AFTER.COB.TXN)
+        IF AFTER.COB.TXN EQ 1 THEN
+            PROCESS.TRADE = 0
+        END
+    END
+
+    CALLED.FROM = 'SEC.TRADE' ;* EN_10003311 SEC.TRADE.xxx routines will assume R.NEW is populated
+
+    RETURN
+*******************************************************************************
+MAIN.PROCESSING:
+
+    SAVE.ID.COMPANY = ID.COMPANY
+
+    LOCAL.TRADING = R.SC.PARAMETER<SC.PARAM.SC.LOCAL.TRADING>         ;* CI_10051991
+
+    ETEXT = ''
+    R.SC.ORD.PROCESSING = ''
+    CALL F.READ(FN.SC.ORD.PROCESSING,ID.NEW,R.SC.ORD.PROCESSING,F.SC.ORD.PROCESSING,ETEXT)
+
+    ID.OLD = ''
+    MAT R.OLD = ''
+    RETRY = ""
+    CALL F.MATREADU(FN.SEC.TRADE,ID.NEW,MAT R.OLD,SC.SBS.AUDIT.DATE.TIME,F.SEC.TRADE,ETEXT,RETRY)
+    IF NOT(ETEXT) THEN
+        ID.OLD = ID.NEW
+    END
+
+    MAT R.NEW = ''
+    RETRY = ""
+    CALL F.MATREADU(FN.SEC.TRADE.NAU,ID.NEW,MAT R.NEW,SC.SBS.AUDIT.DATE.TIME,F.SEC.TRADE.NAU,ETEXT,RETRY)
+    IF NOT(ETEXT) THEN
+        CUR.ID.COMPANY = R.NEW(SC.SBS.CO.CODE)
+        IF C$MULTI.BOOK AND CUR.ID.COMPANY <> ID.COMPANY THEN
+            CALL LOAD.COMPANY(CUR.ID.COMPANY)
+        END
+        GOSUB AUTHORISE.TRADE
+        IF SAVE.ID.COMPANY <> ID.COMPANY THEN
+            CALL LOAD.COMPANY(SAVE.ID.COMPANY)
+        END
+    END
+
+    RETURN
+*******************************************************************************
+AUTHORISE.TRADE:
+
+    R.SEC.MASTER = ''
+    ID.SEC.MASTER = R.NEW(SC.SBS.SECURITY.CODE)
+    CALL F.READ(FN.SECURITY.MASTER,ID.SEC.MASTER,R.SEC.MASTER,F.SECURITY.MASTER,ETEXT)
+
+    GOSUB PROCESS.SETTLEMENT
+
+    IF R.SC.ORD.PROCESSING<SC.ORP.ACCOUNTING.DONE> NE 'YES' AND R.NEW(SC.SBS.STATEMENT.NOS) # '' THEN
+        CALL EB.ACCOUNTING('SC','AUT','','')
+    END
+
+    REV.FLAG = ''
+    IF R.SC.ORD.PROCESSING<9> = 'R' THEN
+        REV.FLAG<1> = '1'
+        R.NEW(SC.SBS.RECORD.STATUS) = 'RNAU'
+    END ELSE
+        REV.FLAG<1> = ''
+        R.NEW(SC.SBS.RECORD.STATUS) = 'INAU'
+    END
+
+    IF R.SC.ORD.PROCESSING<SC.ORP.CONTRIBUTION.DONE> NE 'YES' THEN
+        CALL SEC.TRADE.CONTRIB(REV.FLAG)
+        CALL SEC.TRADE.CONTRIB.NEW(REV.FLAG)
+    END
+
+* Produce Delivery advices.
+    IF R.SC.ORD.PROCESSING<SC.ORP.DELIVERY.DONE> NE 'YES' THEN
+        CALL SEC.TRADE.DELIVERY(CALLED.FROM,R.SEC.MASTER,REV.FLAG,'','')        ;* EN_10003311
+        IF REV.FLAG = 'ABORT' THEN
+            GOSUB PROCESSING.ERROR
+        END
+    END
+
+    IF R.SC.STD.SEC.TRADE<SC.SST.CRF.POST> = 'Y' THEN
+        CRF.FLAG = 1
+    END ELSE
+        CRF.FLAG = 0
+    END
+
+    IF R.SC.ORD.PROCESSING<SC.ORP.CRF.UPDATE.DONE> NE 'YES' THEN
+        GOSUB CRF.UPDATE
+        IF R.NEW(SC.SBS.CASH.HOLD.SETTLE) EQ 'YES' THEN
+            CONSOL.TYPE = 'FORWARD'
+        END
+        IF CONSOL.TYPE = 'FORWARD' THEN
+            CALL SC.UPD.SETTL.DATE.CONTROL(ID.NEW,TRANS.FLAG,VALUE.DATE,CRF.IND,ACCOUNT.NO,FIN.TRANS.CODES,CUST.NO,ACC.CCY,AMT,NARRATIVE)
+        END
+    END
+
+    GOSUB UPDATE.TRN.CON.DATE
+
+    IF R.SC.ORD.PROCESSING<SC.ORP.CONCAT.DONE> NE 'YES' THEN
+        GOSUB UPDATE.CONCATS
+    END
+
+    GOSUB CHECK.AND.PROCESS.AUTO.SETTLEMENT
+
+    CALL F.READ(FN.SC.RIGHTS,ID.SEC.MASTER,R.SC.RIGHTS,F.SC.RIGHTS,ETEXT)
+    IF ETEXT ELSE
+        CALL SC.RIGHTS.UPDATE
+    END
+
+    TIME.STAMP = TIMEDATE()
+    CALL AUTH.RECORD.WRITE
+    IF MESSAGE = "ERROR" THEN
+        JOURNAL.BYPASS = ''
+        GOSUB PROCESSING.ERROR
+    END
+    CALL F.DELETE('F.SC.ORD.PROCESSING',ID.NEW)
+
+    RETURN
+*******************************************************************************
+PROCESS.SETTLEMENT:
+
+    IF R.NEW(SC.SBS.SEC.HOLD.SETTLE) = 'YES' OR R.NEW(SC.SBS.CASH.HOLD.SETTLE) = 'YES' THEN
+        IF R.NEW(SC.SBS.SEC.HOLD.SETTLE) = 'NO' OR R.NEW(SC.SBS.SEC.HOLD.SETTLE) = '' THEN
+            GOSUB BROKER.POS.UPDATE
+        END
+        IF R.NEW(SC.SBS.RECORD.STATUS)[1,1] = 'R' THEN
+            CALL SC.SETTLEMENT.BUILD('REV')
+        END ELSE
+            IF ID.OLD = '' THEN
+                CALL SC.SETTLEMENT.BUILD('INS')
+            END
+        END
+    END ELSE
+        GOSUB BROKER.POS.UPDATE
+    END
+
+    RETURN
+*******************************************************************************
+BROKER.POS.UPDATE:
+
+    IF R.SC.PARAMETER<SC.PARAM.SETTLE.METHOD> NE 'US' THEN
+        RETURN
+    END
+    IF R.NEW(SC.SBS.VALUE.DATE) LE TODAY AND R.NEW(SC.SBS.BROKER.NO) AND R.NEW(SC.SBS.RECORD.STATUS) <> 'RNAB' THEN
+        CALL SC.BROKER.POS.UPDATE
+        RETURN
+    END
+
+    SAVE.APPLICATION = APPLICATION      ;* BG_100021383 s
+    APPLICATION = 'SEC.TRADE'
+    CALL SC.UPD.SC.HOLD.POS(FN.SC.HOLD.POS,F.SC.HOLD.POS)
+    APPLICATION = SAVE.APPLICATION      ;* BG_100021383 e
+
+    RETURN
+*******************************************************************************
+CRF.UPDATE:
+
+    CONSOL.TYPE = 'LIVE'
+    IF R.SC.ORD.PROCESSING<9> = 'R' THEN
+        TRANS.FLAG = 'DEL'
+    END ELSE
+        TRANS.FLAG = 'ADD'
+    END
+    IF TRANS.FLAG = 'DEL' THEN
+        ID.REC = ID.NEW:';':R.NEW(SC.SBS.CURR.NO)
+    END ELSE
+        ID.REC = ID.NEW
+    END
+    VALUE.DATE = R.NEW(SC.SBS.VALUE.DATE)
+    CRF.IND = ''
+    ACCOUNT.NO = '' ; CUST.NO = '' ; ACC.CCY = '' ; AMT = '' ; NARRATIVE = '' ; FIN.TRANS.CODES = ''
+    NO.CUSTOMERS = DCOUNT(R.NEW(SC.SBS.CUSTOMER.NO),VM)
+    FOR CUST.POS = 1 TO NO.CUSTOMERS
+        GOSUB CONSOL.UPDATE
+    NEXT CUST.POS
+
+    RETURN
+*******************************************************************************
+CONSOL.UPDATE:
+
+    SEC.ACC.NO = R.NEW(SC.SBS.CUST.SEC.ACC)<1,CUST.POS>
+    R.SAM = '' ; SAM.ERR = ''
+    CALL F.READ(FN.SEC.ACC.MASTER,SEC.ACC.NO,R.SAM,F.SEC.ACC.MASTER,SAM.ERR)
+    DEAL.BOOK = R.SAM<SC.SAM.DEALER.BOOK>
+    IF DEAL.BOOK THEN
+        CRF.TRADE = 1
+    END ELSE
+        CRF.TRADE = ''
+    END
+    IF CRF.TRADE AND NOT(CRF.IND) THEN
+        CRF.IND = 1
+    END
+
+    COMI4 = R.NEW(SC.SBS.CUST.TRANS.CODE)<1,CUST.POS>
+    GOSUB CHECK.TRANS
+
+    IF TRANS.CODE = 'CR' THEN
+        FIN.TRANS.CODE = CREDIT.FIN.CODE
+    END ELSE
+        FIN.TRANS.CODE = DEBIT.FIN.CODE
+    END
+
+    POSN.KEY = R.NEW(SC.SBS.CUST.SEC.ACC)<1,CUST.POS>:'.':R.NEW(SC.SBS.SECURITY.CODE)
+    IF R.NEW(SC.SBS.CUST.INTR.AMT)<1,CUST.POS> THEN
+        ACCRUAL.TYPE = 'IENC'
+    END ELSE
+        ACCRUAL.TYPE = ''
+    END
+    IF R.NEW(SC.SBS.CU.CAP.INT.AMT)<1,CUST.POS> THEN
+        ACCRUAL.TYPE<1,2> = "CIENC"
+    END
+
+    IF CRF.TRADE AND CRF.FLAG AND CONSOL.TYPE = 'LIVE' THEN
+        CONSOL.TYPE = 'LIVE.BAL.UPD'
+        CALL SC.UPD.CONSOL.TODAY(POSN.KEY,ID.NEW,ID.REC,CONSOL.TYPE,ACCRUAL.TYPE,VALUE.DATE,TRANS.CODE,TRANS.FLAG)
+    END
+
+    RETURN
+*******************************************************************************
+CHECK.TRANS:
+
+    TRANS.KEY = '' ; R.SC.TRA.CODE = '' ; R.SC.TRANS.TYPE = ''
+    CR.CODE = '' ; DR.CODE = '' ; CREDIT.FIN.CODE = '' ; DEBIT.FIN.CODE = ''
+
+    CALL CACHE.READ('F.SC.TRA.CODE',COMI4,R.SC.TRA.CODE,'')
+    TRANS.KEY = R.SC.TRA.CODE<1>
+
+    CALL CACHE.READ('F.SC.TRANS.TYPE',TRANS.KEY,R.SC.TRANS.TYPE,'')
+
+    CR.CODE = R.SC.TRANS.TYPE<SC.TRN.SECURITY.CR.CODE>
+    DR.CODE = R.SC.TRANS.TYPE<SC.TRN.SECURITY.DR.CODE>
+
+    CREDIT.FIN.CODE = R.SC.TRANS.TYPE<SC.TRN.FIN.CR.TRA.CODE>
+    DEBIT.FIN.CODE = R.SC.TRANS.TYPE<SC.TRN.FIN.DR.TRA.CODE>
+
+    IF COMI4 = CR.CODE THEN
+        COMI4 = 'CREDIT'
+        TRANS.CODE = 'DB'
+    END ELSE
+        COMI4 = 'DEBIT'
+        TRANS.CODE = 'CR'
+    END
+
+    RETURN
+*******************************************************************************
+UPDATE.TRN.CON.DATE:
+
+    MY.MESSAGE = "UPD.DATE"
+    NO.OF.BROKERS = COUNT(R.NEW(SC.SBS.BROKER.NO),VM)+(R.NEW(SC.SBS.BROKER.NO) # '')
+    IF R.SC.ORD.PROCESSING<SC.ORP.TRANS.UPDATE.DONE> NE 'YES' THEN
+        IF R.SC.ORD.PROCESSING<9> = 'R' THEN
+            V$INS = 'D'
+            MY.MESSAGE = 'REV':FM:'RA'
+        END ELSE
+            V$INS = 'I'
+* Add a new field value into the MY.MESSAGE array.This field will be used by the called program
+* to process the SECS.UNAUTH file.
+            MY.MESSAGE = MY.MESSAGE:FM:'IA'
+        END
+        CALL SC.TRANS.UPDATE(CALLED.FROM,MY.MESSAGE,'','')
+        CALL SEC.TRADE.ADJUST.UPDATE
+    END
+
+    RETURN
+*******************************************************************************
+UPDATE.CONCATS:
+
+    YCUST.OPEN.ORDERS = R.NEW(SC.SBS.CU.ORDER.NOS)
+    CONVERT SM TO '' IN YCUST.OPEN.ORDERS
+    CONVERT VM TO '' IN YCUST.OPEN.ORDERS
+    IF YCUST.OPEN.ORDERS THEN
+        YID = ID.COMPANY
+        YFIELD = ID.NEW
+        IF NOT(LOCAL.TRADING) THEN      ;* CI_10051991
+            CALL CONCAT.FILE.UPDATE('F.EXECUTED.ORDER',YID,YFIELD,V$INS,'AR')
+        END         ;* CI_10051991
+    END
+
+* Update the broker concat file for each broker where the key is the broker number
+* and insert ID.NEW in the record.
+
+    FOR BRKR = 1 TO NO.OF.BROKERS
+        IF R.NEW(SC.SBS.CONF.BY.BROKER)<1,BRKR> = '' THEN
+            YID = R.NEW(SC.SBS.BROKER.NO)<1,BRKR>
+            YFIELD = ID.NEW
+            YFIELD := VM:R.NEW(SC.SBS.SECURITY.CODE)
+            YFIELD := VM:R.NEW(SC.SBS.TRADE.DATE)
+            YFIELD := VM:R.NEW(SC.SBS.VALUE.DATE)
+            YFIELD := VM:R.NEW(SC.SBS.TRADE.CCY)
+            YFIELD := VM:R.NEW(SC.SBS.BR.NET.AM.TRD)<1,BRKR>
+            CALL CONCAT.FILE.UPDATE('F.SC.BROKER.UNCONF',YID,YFIELD,V$INS,'AR')
+        END
+    NEXT BRKR
+
+    YID = ID.COMPANY
+    YFIELD = ID.NEW
+    CALL CONCAT.FILE.UPDATE('F.SEC.TRADES.TODAY',YID,YFIELD,V$INS,'AR')
+
+    IF V$INS = 'D' AND (ID.NEW[7,5] NE R.DATES(EB.DAT.JULIAN.DATE)[3,5]) THEN
+        MYFILE = 'F.SEC.REVERSAL.TODAY'
+        YID = ID.COMPANY : '*' : ID.NEW
+        YFLD = ID.NEW ; INS.DEL = ''
+        INS.DEL = 'I'
+        CALL CONCAT.FILE.UPDATE(MYFILE,YID,YFLD,INS.DEL,'AR')
+    END
+
+    MY.MULTI.STMT = ''
+
+    RETURN
+*******************************************************************************
+CHECK.AND.PROCESS.AUTO.SETTLEMENT:
+
+    LOCATE 'YES' IN R.NEW(SC.SBS.AUTO.CUST.SETT)<1,1> SETTING AUTO.CUST.SETT ELSE
+        AUTO.CUST.SETT = ''
+    END
+    LOCATE 'YES' IN R.NEW(SC.SBS.AUTO.BROK.SETT)<1,1> SETTING AUTO.BROK.SETT ELSE
+        AUTO.BROK.SETT = ''
+    END
+    IF R.NEW(SC.SBS.VALUE.DATE) LE TODAY AND (R.NEW(SC.SBS.SEC.HOLD.SETTLE) EQ 'YES' OR R.NEW(SC.SBS.CASH.HOLD.SETTLE) EQ 'YES') AND (AUTO.CUST.SETT OR AUTO.BROK.SETT) THEN
+        BATCH.ONLINE = 'ONLINE'
+        ID.SC.SETTLEMENT = ID.NEW
+        CALL SC.SETT.AUTO.SETTLEMENT(ID.SC.SETTLEMENT,BATCH.ONLINE)
+        V = SC.SBS.AUDIT.DATE.TIME
+    END
+
+    RETURN
+*******************************************************************************
+PROCESSING.ERROR:
+
+    TEXT = E
+    CALL FATAL.ERROR('SC.EOD.BULK.PROCESS')
+
+    RETURN
+*******************************************************************************
+END

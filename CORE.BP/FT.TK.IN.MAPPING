@@ -1,0 +1,1333 @@
+* Version 18 29/05/01  GLOBUS Release No. 200511 31/10/05
+*-----------------------------------------------------------------------------
+* <Rating>8894</Rating>
+*-----------------------------------------------------------------------------
+      SUBROUTINE FT.TK.IN.MAPPING(TAPE.SEQ.NUMBER, TAPE.NAME)
+*
+$INSERT I_COMMON
+$INSERT I_EQUATE
+$INSERT I_F.FUNDS.TRANSFER
+$INSERT I_F.ACCOUNT
+$INSERT I_F.FT.LOCAL.CLEARING
+$INSERT I_F.FT.BC.PARAMETER
+$INSERT I_FT.LOCAL.COMMON
+$INSERT I_F.CUSTOMER.CHARGE
+$INSERT I_F.COMPANY
+$INSERT I_F.USER
+$INSERT I_FT.TAPE.TEXT
+$INSERT I_F.FT.TAPE.REFERENCE
+$INSERT I_F.CARD.ISSUE
+$INSERT I_F.ACCOUNT.CLASS
+$INSERT I_F.PAYMENT.STOP
+$INSERT I_F.CUSTOMER
+$INSERT I_F.FT.APPL.DEFAULT
+$INSERT I_F.FT.GROUP.CONDITION
+$INSERT I_F.FT.TXN.TYPE.CONDITION
+$INSERT I_F.AGENCY
+$INSERT I_F.FT.COMMISSION.TYPE
+$INSERT I_F.FT.CHARGE.TYPE
+$INSERT I_F.FTCOM
+*
+** This routine will process DTA type tapes. This includes BANCOMAT,
+** LSV, and ECV (cheque clearing). It will
+** extract information from he tape and generate the Funds Transfers
+** from this. The funds transfers are fully authorised if possible,
+** otherwise they are placed on HLD. It is intended that this routine
+** is run on-line by the operator from the FT.TAPES routine, in the
+** UPDATE mode.
+*
+**  08/04/92 - GB9200208
+**             Incorporate into LONDON release
+**
+**  16/03/92 - HY9200698
+**             Allow CHEQUE NUMBER field to be used for ECV transactions
+*
+*  21/04/97 - GB9700339
+*             EB.ACCOUNTING must be called instead of ACCOUNTING.AUT
+*
+*  24/07/97 - GB9700841
+*             Date check to ensure century (2000) compliance
+*
+* 23/09/02 - GLOBUS_EN_10001180
+*          Conversion Of all Error Messages to Error Codes
+***************************************************************************
+** Dimension arrays then initialise other variables and open files.
+*
+      GOSUB OPEN.FILES
+*
+      GOSUB INITIALISE
+*
+      IF EXIT.PGM THEN GOTO PGM.EXIT
+      GOSUB PROCESS.RECORDS
+      GOSUB PROCESS.BATCH.TXNS           ; * Batched entries
+      GOSUB GENERATE.PL.TRANSFER
+*
+** Succesful finish delete locking
+*
+      CALL F.DELETE("F.LOCKING",TAPE.REC.ID)
+      CALL JOURNAL.UPDATE(ID.NEW)
+*
+      GOSUB PRODUCE.SUMMARY
+      CALL PRINTER.CLOSE("TELEKURS.TAPE.RPT","","")
+*
+PGM.EXIT:
+      RETURN
+*
+*-------------------------------------------------------------------------
+OPEN.FILES:
+*==========
+*
+      F.FUNDS.TRANSFER = ""
+      CALL OPF("F.FUNDS.TRANSFER",F.FUNDS.TRANSFER)
+*
+      F.FUNDS.TRANSFER$NAU = ""
+      CALL OPF("F.FUNDS.TRANSFER$NAU",F.FUNDS.TRANSFER$NAU)
+*
+      F.FT.TAPE.REFERENCE = ""
+      CALL OPF("F.FT.TAPE.REFERENCE",F.FT.TAPE.REFERENCE)
+*
+      F.ACCOUNT = ""
+      CALL OPF("F.ACCOUNT",F.ACCOUNT)
+*
+      F.LIMIT = ""
+      CALL OPF("F.LIMIT",F.LIMIT)
+*
+      F.CARD.ISSUE = ""
+      CALL OPF("F.CARD.ISSUE",F.CARD.ISSUE)
+*
+      F.PAYMENT.STOP.TYPE = ""
+      CALL OPF("F.PAYMENT.STOP.TYPE",F.PAYMENT.STOP.TYPE)
+*
+      RETURN
+*
+*------------------------------------------------------------------------
+INITIALISE:
+*==========
+*
+      END.OF.PROCESS = 0                 ; * End of Data
+      APP.IND = "BGC"                    ; * For generation of FT ID
+      V = FT.AUDIT.DATE.TIME
+      TEXT = "" ; ETEXT = ""
+      TAPE.REC.ID = TAPE.NAME:".":TAPE.SEQ.NUMBER
+      LOCKING.COUNT = ""                 ; * Counter for recovery
+      EXIT.PGM = ""                      ; * Set if FATAL type error
+      RECORD.COUNT = ""                  ; * Count of records on the tape
+      FT.COUNT = ""                      ; * No of FTs produced
+      TAPE.TOTAL = ""                    ; * Total of tape entries
+      SNB.TOTAL = ""                     ; * Total of SNB amounts
+      CHARGE.TOTAL = ""                  ; * Total Charges for PTT
+      MTX = "-":CHARX(003):CHARX(001)    ; * Front of header
+      FIELD.STORE = ""                   ; * Last field NO
+      EC.PRFT = ""                       ; * Profit on Foreign cheques
+      BMAT.CHARGE = ""                   ; * Charges for other bancomat
+      BMAT.COMM = ""                     ; * Commission earnt from BMT
+      BATCH.BI.TOT = ""                  ; * Running total from BMAT
+      SEQ.NR = ""                        ; * Sequence number
+      PROCESSING.BATCH = ""              ; * When gen batched entries
+*
+** Convert HYPO sort codes for check with tape ie no 0 or check digit
+*
+      HYPO.SORT.CODES = FTLC$LOCAL.CLEARING(FT.LC.BC.CODE)
+      YI = 1
+      LOOP UNTIL HYPO.SORT.CODES<1,YI> = ""
+         HYPO.SORT.CODES<1,YI> = HYPO.SORT.CODES<1,YI>[1,5] * 1
+         YI += 1
+      REPEAT
+*
+** Store the CHEQUE SUSPENSE category code from ACCOUNT.CLASS
+*
+      CHQSUSP = ""
+      CALL DBR("ACCOUNT.CLASS":FM:AC.CLS.CATEGORY,"CHQSUSP",CHQSUSP)
+      ETEXT = ""
+*
+** Store the categories for Profit and Loss to be booked to
+** This may need to be amended to use a parameter record.
+*
+      BMAT.CHARGE.CAT = "PL52610"
+      BMAT.COMM.CAT = "PL52610"
+      EC.PRFT.CAT = "PL53015"
+*
+** Open the FT.IN.TAPE for reading. It is assumed that the tape data
+** will reside in the record TAPE.NAME .SEQ.NR (passed from FT.TAPES)
+*
+      FT.TAPE.FILE = "FT.IN.TAPE"
+      OPENSEQ FT.TAPE.FILE, TAPE.REC.ID TO TAPE.FILE ELSE
+         ETEXT ="FT.RTN.MISS.DIRECTORY.1":FM:FT.TAPE.FILE:VM:TAPE.REC.ID
+         EXIT.PGM = 1
+         RETURN
+      END
+*
+** Obtain the tape date for the report
+*
+      READ YTAPE.REF FROM F.FT.TAPE.REFERENCE, TAPE.NAME ELSE YTAPE.REF = ""
+      LOCATE TAPE.SEQ.NUMBER IN YTAPE.REF<FT.TR.TAPE.SEQ.NR,1> SETTING YPOS THEN
+         TAPE.DATE = YTAPE.REF<FT.TR.TAPE.DATE,YPOS>
+         TAPE.NUMBER = YTAPE.REF<FT.TR.TAPE.NUMBER,YPOS>
+      END ELSE TAPE.DATE = ""
+*
+** Read the LOCKING.COUNT record from LOCKING if present the system has
+** been restored during a tape.
+*
+      CALL F.READ("F.LOCKING",TAPE.REC.ID,LOCKING.COUNT,F.LOCKING,"")
+*
+** Open the spool record PTT.TAPE.REPORT for the journal of all records
+*
+      DIM YREP.TEXT(100)
+      MAT YREP.TEXT = ""
+      MAT YREP.TEXT = ""
+      CALL APP.STATIC.TEXT(MAT YREP.TEXT, "FT.TAPE.TEXT")
+      GOSUB REPORT.HEADING
+*
+      RETURN
+*
+*------------------------------------------------------------------------
+INIT.ELEMENTS:
+*=============
+** Initialise elements to be extracted from the tape. These should also
+** be used to produce a Journal of the tape contents.
+*
+      TXN.CODE = ""                      ; * Transaction type
+      PAYMENT.TYPE = ""                  ; * Type of payment
+      DR.CR.IND = ""                     ; * Debit or Credit indicator
+      DEBIT.BC.CODE = ""                 ; * Debit Bank code
+      CREDIT.BC.CODE = ""                ; * Credit Bank Code
+      ISSUER.REF = ""                    ; * Field 20
+      SNB.VALUE = ""                     ; * From record header
+      CREDIT.VALUE = ""                  ; * Field 32
+      SNB.AMOUNT = ""                    ; * Amount from field 32
+      ORDERING.CUST = ""                 ; * Field  50
+      CHEQUE.DETAILS = ""                ; * Details of Cheques
+      PAYMENT.DETS = ""                  ; * Field 70
+      CARD.NO = ""                       ; * Card Number
+      BATCH.TXNS = ""                    ; * Flag for Batching TXNS
+      BANK.RATE = "" ; CUST.RATE = ""
+      DELIV.CODE = "" ; STOP.CODE = "" ; EC.CODE = ""
+      BEN.DETS = "" ; BEN.BANK = ""
+      SALARY.CODE = "" ; CARD.DETS = "" ; TRANSACTION.DETS = ""
+*
+      FIELD.STORE = ""                   ; * Reset
+      RETURN
+*
+*-----------------------------------------------------------------------
+INIT.FT.DATA:
+*============
+** Initialise the data required for generating a Funds Transfer
+*
+      COMMENT = ""                       ; * Printed on the report
+      ETEXT = "" ; TEXT = "" ; END.ERROR = ""
+      HOLD = ""                          ; * Set if transaction is to be put on hold
+      ID.NEW = ""                        ; * Id of the FT
+      MAT R.NEW = ""                     ; * FT record
+      CUST.AMT = ""                      ; * Customer amount
+*
+      YPRINT.ACCT = ""                   ; * Account for rpt
+      YPRINT.AMT = ""                    ; * Amount for report
+      YACCT.ORIG = ""                    ; * Original acct no
+      YACCT.CCY = ""                     ; * Acct ccy
+      YPRINT.CARD = ""                   ; * Card or Cheque number
+      YDETAILS = ""                      ; * Print details
+      CARD.STOPPED = ""                  ; * Card cancelled
+*
+      TIME.STAMP=TIMEDATE()              ; * Set date and time
+      V$DATE=OCONV(ICONV(FIELD(TIME.STAMP,' ',2,3),'D'),'D2/E')
+      V$DATE=V$DATE[7,2]:V$DATE[4,2]:V$DATE[1,2]
+      V$TIME=TIME.STAMP[1,2]:TIME.STAMP[4,2]
+      DATE.TIME = V$DATE:V$TIME
+*
+      RETURN
+*
+*-------------------------------------------------------------------------
+PROCESS.RECORDS:
+*=============
+** Each record is read block by block and split into data so that a
+** Funds transfer can be generated, The FT record will be validated by
+** FT.COMPLETE.XVALIDATION. For the time being this program will only
+** handle Credits to accounts held within the bank, although debit
+** transactions may be possible at sites other than Hypo bank.
+*
+      LOOP
+*
+         YREC = ""
+         READSEQ YREC FROM TAPE.FILE ELSE
+            BEGIN CASE
+               CASE STATUS() = -1
+                  ETEXT ="FT.RTN.CANT.READ.FT.IN.TAPE":FM:TAPE.REC.ID
+                  EXIT.PGM = 1
+               CASE STATUS() = 2
+                  ETEXT ="FT.RTN.READ.TIMED.OUT.ON.FT.IN.TAPE":FM:TAPE.REC.ID
+                  EXIT.PGM = 1
+               CASE STATUS() = 1
+                  END.OF.PROCESS = 1
+            END CASE
+         END
+*
+      UNTIL END.OF.PROCESS OR EXIT.PGM
+*
+** Find the header. This is fixed length. From this we can extract the
+** Transaction code and Debit credit flag. Transactions code 801 and 882
+** should be ignored.
+*
+         CONVERT CHARX(013) TO "" IN YREC
+         FIELD.ID = FIELD(YREC,":",2)    ; * Field Tag
+         BEGIN CASE
+            CASE NOT(RECORD.COUNT)
+               GOSUB INIT.ELEMENTS
+               RECORD.COUNT += 1
+               PRINT @(8,22):@(-4):"PROCESSING TAPE RECORD ":RECORD.COUNT
+               TXN.CODE = YREC[48,3]
+               PAYMENT.CODE = YREC[51,1]
+               DR.CR.IND = YREC[52,1]
+               IF YREC[8,9] MATCHES "'07'7N" THEN  ; * OCR line
+                  DEBIT.BC.CODE = YREC[10,5] * 1   ; * Minus leading zeroes
+               END ELSE
+                  DEBIT.BC.CODE = YREC[8,5]
+               END
+               SNB.VALUE = YREC[2,6]
+               CREDIT.BC.CODE = YREC[31,5]
+               SEQ.NR = YREC[20,5]
+            CASE YREC[1,3] = MTX         ; * Header
+               GOSUB DECIDE.FT.TYPE      ; * Generate Funds Transfer
+               GOSUB INIT.ELEMENTS       ; * Reset the vars
+               RECORD.COUNT += 1
+               PRINT @(8,22):@(-4):"PROCESSING TAPE RECORD ":RECORD.COUNT
+               TXN.CODE = YREC[50,3]
+               PAYMENT.CODE = YREC[53,1]
+               DR.CR.IND = YREC[54,1]
+               IF YREC[10,9] MATCHES "'07'7N" THEN           ; * OCR line
+                  DEBIT.BC.CODE = YREC[12,5] * 1   ; * Minus leading zeroes
+               END ELSE
+                  DEBIT.BC.CODE = YREC[10,5]
+               END
+               SNB.VALUE = YREC[4,6]
+               CREDIT.BC.CODE = YREC[33,5]
+               SEQ.NR = YREC[22,5]
+            CASE TXN.CODE MATCHES "801":VM:"890"   ; * Nothing
+            CASE YREC[1,3] = "+20"       ; * Reference
+               ISSUER.REF = YREC[5,16]   ; * Issuer Ref
+            CASE FIELD.ID = "25"         ; * Credit account
+               ORD.ACCT.NO = YREC[5,24]  ; * Credit acct at SNB
+            CASE FIELD.ID = "32A"        ; * Value date CHF amount
+               CREDIT.VALUE = YREC[6,6]  ; * Value at SNB
+               CREDIT.CCY = YREC[15,15]  ; * Amount for SNB
+               SNB.AMOUNT = YREC[15,15]  ; * Amount for SNB
+            CASE FIELD.ID = "36"         ; * Mid Exchange Rate
+               BANK.RATE = YREC[5,12]    ; * Bank rates
+            CASE FIELD.ID = "36A"        ; * Customer Rate
+               CUST.RATE = YREC[6,12]    ; * Rate for Customer
+            CASE FIELD.ID = "50"         ; * Recipient details
+               ORDERING.CUST = TRIM(YREC[5,24])    ; * Machine Loc / ordering cust
+               FIELD.STORE = FIELD.ID    ; * Last field processed
+            CASE FIELD.ID = "50E"        ; * Cheque details
+               DELIV.CODE = YREC[7,1]    ; * Delivery code
+               STOP.CODE = YREC[8,1]     ; * Cheque stop status
+               EC.CODE = YREC[9,1]       ; * EC code
+            CASE FIELD.ID = "55"         ; * Ben details
+               BEN.DETS = YREC[5,30]     ; * Beneficiary details
+               FIELD.STORE = FIELD.ID    ; * Last field processed
+            CASE FIELD.ID = "57A"        ; * Ben Bank details
+               BEN.BANK = YREC[6,35]     ; * Swift Address of BEN BANK
+               FIELD.STORE = FIELD.ID    ; * Last field processed
+            CASE FIELD.ID = "57D"        ; * Name and address
+               BEN.BANK = YREC[6,35]     ; * Name and address
+               FIELD.STORE = FIELD.ID    ; * Last field processed
+            CASE FIELD.ID = "59"         ; * Recipient
+               BEN.ACCT.NO = YREC[5,35]  ; * Account / Card no line
+               FIELD.STORE = FIELD.ID    ; * Last field processed
+            CASE FIELD.ID = "70"         ; * Payment details
+               PAYMENT.DETS = YREC[5,35]           ; * Bancomat Date Time
+               FIELD.STORE = FIELD.ID    ; * Last field processed
+            CASE FIELD.ID = "72"         ; * bank to Bank info
+               BANK.TO.BANK = YREC[5,35]           ; * Bank instructions
+               FIELD.STORE = FIELD.ID    ; * Last field processed
+            CASE FIELD.ID = "75"         ; * Miscellaneous
+               CHEQUE.DETAILS = YREC[5,22]
+            CASE FIELD.ID = "75C"        ; * Cheque Details
+               CHEQUE.DETAILS = YREC[6,9]
+               FIELD.STORE = FIELD.ID
+            CASE FIELD.STORE = "50"
+               IF YREC THEN
+                  ORDERING.CUST<1,-1> = TRIM(YREC)
+               END
+            CASE FIELD.STORE = "59"
+               IF YREC THEN
+                  CARD.DETS<1,-1> = YREC
+               END
+            CASE FIELD.STORE = "70"
+               IF YREC THEN
+                  TRANSACTION.DETS<1,-1> = YREC    ; * Exchange details
+               END
+            CASE FIELD.STORE = "72"
+               IF YREC THEN
+                  BANK.TO.BANK<1,-1> = YREC
+               END
+            CASE FIELD.STORE = "75C"
+               IF YREC THEN
+                  CHEQUE.DETAILS<1,-1> = YREC
+               END
+         END CASE
+*
+** The last record should be the Total record so the last FT will have
+** been processed.
+*
+      REPEAT
+*
+      RETURN
+*
+*------------------------------------------------------------------------
+DECIDE.FT.TYPE:
+*==============
+** Decide what type of Funds Transfer we are going to do. We may need to
+** generate 2 funds transfers in cases where the beneficiary and debit
+** customer both bank with Hypo.
+** In this case the transaction will appear twice on the tape so we must
+** only process according to the DR.CR.IND as the other side will be
+** with the flag set in the opposite way.
+*
+      IF NOT(TXN.CODE MATCHES "801":VM:"802":VM:"890") THEN
+         IF DR.CR.IND THEN               ; * Debit BC CODE = hypo
+            CONVERT " " TO "" IN DEBIT.BC.CODE
+            LOCATE DEBIT.BC.CODE IN HYPO.SORT.CODES<1,1> SETTING BC.POS ELSE BC.POS = 1
+            IF TXN.CODE GE 870 THEN      ; * Create a BD transaction
+               FT.TYPE = "BD"
+***!               IF TXN.CODE = 870 AND PAYMENT.CODE LT 5 THEN ;* Batch LSVs
+***!                  BATCH.TXNS = 1
+***!               END
+            END ELSE
+               FT.TYPE = "BI"
+            END
+            GOSUB INIT.FT.DATA
+            GOSUB BUILD.FT.RECORD
+*
+         END ELSE                        ; * Credit BC code = Hypo
+            CONVERT " " TO "" IN CREDIT.BC.CODE
+            LOCATE CREDIT.BC.CODE IN HYPO.SORT.CODES<1,1> SETTING BC.POS ELSE BC.POS = 1
+*
+** Do not generate 1 funds transfer per Bancomat credit (type 870) as
+** only the total amount should be credited to the bancomat account
+** Hold all these type of transactions by account no and value date
+*
+            IF TXN.CODE = 870 AND PAYMENT.CODE GE 5 THEN
+               BATCH.TXNS = 1            ; * Set flag
+            END
+            IF TXN.CODE GE 870 THEN      ; * Create BI
+               FT.TYPE = "BI"
+            END ELSE
+               IF TXN.CODE LT 870 THEN   ; * Batch Debit LSV
+                  BATCH.TXNS = 1
+               END
+               FT.TYPE = "BD"
+            END
+            GOSUB INIT.FT.DATA
+            GOSUB BUILD.FT.RECORD
+         END
+      END
+*
+      RETURN
+*
+*-------------------------------------------------------------------------
+BUILD.FT.RECORD:
+*===============
+** Check that the tape element is for the bank, ie check that the VESR
+** Number is defined on FT.LOCAL.CLEARING, and get the assocaited acct
+** officer and PTT NOSTRO account.
+** If the sequence number is less than the locking count we are in a
+** recovery, so don't generate FT's until we exceed the locking count
+*
+NEW.ID:
+      IF NOT(BATCH.TXNS) AND SEQ.NR GT LOCKING.COUNT THEN    ; * Actually raise FT
+         CALL FT.GENERATE.ID(APP.IND,ID.NEW)
+         IF ETEXT THEN                   ; * Error in ID generation
+            GOTO FATAL.ERROR
+         END
+*
+** Read and lock the Funds Transfer to check that it is a new record,
+** and also to lock it.
+*
+         YERR = ""
+         CALL F.MATREADU("F.FUNDS.TRANSFER", ID.NEW, MAT R.NEW, FT.AUDIT.DATE.TIME, F.FUNDS.TRANSFER, YERR, "")
+         IF NOT(YERR) THEN               ; * Already exists, try again
+            CALL F.RELEASE("F.FUNDS.TRANSFER", ID.NEW, F.FUNDS.TRANSFER)
+            GOTO NEW.ID
+         END ELSE                        ; * Check NAU rec
+            YERR = ""
+            CALL F.MATREADU("F.FUNDS.TRANSFER$NAU", ID.NEW, MAT R.NEW, FT.AUDIT.DATE.TIME, F.FUNDS.TRANSFER$NAU, YERR, "")
+            IF NOT(YERR) THEN            ; * Already exists
+               CALL F.RELEASE("F.FUNDS.TRANSFER", ID.NEW, F.FUNDS.TRANSFER)
+               CALL F.RELEASE("F.FUNDS.TRANSFER$NAU", ID.NEW, F.FUNDS.TRANSFER$NAU)
+               GOTO NEW.ID
+            END
+            PRINT @(8,22):@(-4):"PROCESSING FUNDS.TRANSFER ":ID.NEW
+         END
+*
+         FT.COUNT += 1                   ; * Keep track of no
+         GOSUB FT.REC.BASIC              ; * Basic Defaults
+         R.NEW(FT.TRANSACTION.TYPE) = FT.TYPE      ; * Maybe BI or BD
+      END
+*
+** Find the SNB Nostro for the transaction type from FT.LOCAL.CLEARING
+** Determine the other account number from either field 25 or 59 .
+*
+      IF FT.TYPE = "BI" THEN
+         R.NEW(FT.DEBIT.ACCT.NO) = FTLC$LOCAL.CLEARING(FT.LC.BRNCH.NOSTRO.BI)<1,BC.POS>
+      END ELSE
+         R.NEW(FT.CREDIT.ACCT.NO) = FTLC$LOCAL.CLEARING(FT.LC.BRNCH.NOSTRO.BD)<1,BC.POS>
+      END
+*
+** Format date correctly
+*
+      IF LEN(CREDIT.VALUE) = 6 THEN
+* GB9700841
+         CALL EB.CHECK.DATE(CREDIT.VALUE)
+      END
+      IF LEN(SNB.VALUE) = 6 THEN
+* GB9700841
+         CALL EB.CHECK.DATE(SNB.VALUE)
+      END
+*
+      GOSUB OBTAIN.ACCOUNT.NO            ; * Debit Acct and Card No
+*
+      GOSUB OBTAIN.AMOUNT                ; * Get Debit amt etc
+*
+      IF FT.TYPE = "BD" THEN
+         BEGIN CASE
+            CASE TXN.CODE = "BMAT.CHARGE"          ; * PL Transfer
+               R.NEW(FT.ORDERING.CUST) = "SNB BANCOMAT COMMISSION"
+               R.NEW(FT.BEN.CUSTOMER) = FTLC$LOCAL.CLEARING(FT.LC.LOCAL.CUST.NO)<1,1>
+               R.NEW(FT.PAYMENT.DETAILS) = "BANCOMAT CHARGES"
+               R.NEW(FT.PROFIT.CENTRE.DEPT) = FTLC$LOCAL.CLEARING(FT.LC.ACCT.OFFICER)<1,BC.POS>
+            CASE PROCESSING.BATCH        ; * LSV's
+               YTXT = "DTA DEBIT" ; CALL TXT(YTXT)
+               R.NEW(FT.BEN.CUSTOMER) = YTXT
+               R.NEW(FT.PAYMENT.DETAILS) = YDETAILS
+               R.NEW(FT.IN.BEN.CUSTOMER) = YTXT
+               R.NEW(FT.IN.PAYMENT.DETAILS) = YDETAILS
+            CASE TXN.CODE GE 880         ; * Cheque Debits
+               R.NEW(FT.BEN.CUSTOMER) = "CHEQUE NR. ":CHEQUE.DETAILS<1,1>[2,8]
+               R.NEW(FT.IN.BEN.CUSTOMER) = "CHEQUE NR. ":CHEQUE.DETAILS<1,1>
+               R.NEW(FT.CHEQUE.NUMBER) = CHEQUE.DETAILS<1,1>[2,8]
+               YPRINT.CARD = CHEQUE.DETAILS<1,1>
+            CASE (TXN.CODE EQ 870 AND PAYMENT.CODE GE 5) OR TXN.CODE EQ 871      ; * Bancomat
+*
+** Store details of card used for withdrawal and date time of TXN
+*
+               R.NEW(FT.BEN.CUSTOMER) =PAYMENT.DETS[5,2]:"-":PAYMENT.DETS[3,2]:"-":PAYMENT.DETS[1,2]:" ":PAYMENT.DETS[7,2]:".":PAYMENT.DETS[9,2]
+               R.NEW(FT.BEN.CUSTOMER)<1,-1> = TRIM(ORDERING.CUST)<1,1>           ; * Machine location
+               R.NEW(FT.BEN.CUSTOMER)<1,-1> = "CARD NR. ":CARD.DETS<1,2>[1,2]:" ":FIELD(BEN.ACCT.NO,"/",3)
+               R.NEW(FT.IN.BEN.CUSTOMER) = TRIM(ORDERING.CUST)<1,1>
+               R.NEW(FT.IN.BEN.CUSTOMER)<1,-1> = FIELD(BEN.ACCT.NO,"/",3)
+               R.NEW(FT.IN.BEN.CUSTOMER)<1,-1> = CARD.DETS<1,2>
+               R.NEW(FT.IN.PAYMENT.DETAILS) = PAYMENT.DETS
+               YPRINT.CARD = CARD.DETS<1,2>[1,2]:"-":FIELD(BEN.ACCT.NO,"/",3)
+               YDETAILS = PAYMENT.DETS:" ":TRIM(ORDERING.CUST)<1,1>
+            CASE BATCH.TXNS              ; * Accum DTA/LSV debits
+*
+** The dynamic array BATCH.BI.TOT holds details of the accumulated
+** debit txns
+** 1,x holds the acct no :"-": value date :"-": BD:TXN CODE
+** 2,x holds the customer amounts
+** 3,x holds the original acct no (only if not existing)
+** 4,x holds the sort code of the bank
+** 5,x holds the total commission for the machine
+** 6,x No of txns
+*
+               AC.VAL = ""
+               IF R.NEW(FT.DEBIT.ACCT.NO) THEN     ; * Valid acct no
+                  AC.VAL = R.NEW(FT.DEBIT.ACCT.NO):"-":SNB.VALUE:"-BD":TXN.CODE
+               END ELSE
+                  AC.VAL = R.NEW(FT.IN.DEBIT.ACCT.NO):"-":SNB.VALUE:"-BD":TXN.CODE
+               END
+               LOCATE AC.VAL IN BATCH.BI.TOT<1,1> SETTING YBMCR.POS THEN
+                  BATCH.BI.TOT<2,YBMCR.POS> = BATCH.BI.TOT<2,YBMCR.POS> + SNB.AMOUNT
+                  BATCH.BI.TOT<6,YBMCR.POS> = BATCH.BI.TOT<6,YBMCR.POS>+1
+               END ELSE
+                  BATCH.BI.TOT<1,YBMCR.POS> = AC.VAL
+                  BATCH.BI.TOT<2,YBMCR.POS> = SNB.AMOUNT
+                  BATCH.BI.TOT<3,YBMCR.POS> = R.NEW(FT.IN.DEBIT.ACCT.NO)
+                  BATCH.BI.TOT<4,YBMCR.POS> = DEBIT.BC.CODE
+                  BATCH.BI.TOT<6,YBMCR.POS> = 1
+               END
+               YFLD = ORDERING.CUST
+               GOSUB STRIP.NON.SWIFT     ; * Remove slashes etc
+               YDETAILS = YFLD
+*
+            CASE 1                       ; * LSV
+               YFLD = ORDERING.CUST
+               GOSUB STRIP.NON.SWIFT     ; * Remove slashes etc
+               R.NEW(FT.IN.BEN.CUSTOMER) = ORDERING.CUST     ; * Store ordering cust
+               R.NEW(FT.BEN.CUSTOMER) = YFLD       ; * Ordering cust or Machine
+               YDETAILS = YFLD
+*
+               YFLD = CARD.DETS
+               GOSUB STRIP.NON.SWIFT
+               R.NEW(FT.IN.ORDERING.CUST) = CARD.DETS        ; * Store inward details
+               R.NEW(FT.ORDERING.CUST) = YFLD
+*
+               R.NEW(FT.IN.PAYMENT.DETAILS) = PAYMENT.DETS:VM:TRANSACTION.DETS
+               YFLD = PAYMENT.DETS:VM:TRANSACTION.DETS ; GOSUB STRIP.NON.SWIFT
+               R.NEW(FT.PAYMENT.DETAILS) = YFLD
+*
+         END CASE
+*
+** Store the BC SORT CODE of the other bank
+*
+         IF TXN.CODE MATCHES "3N" THEN
+            IF TXN.CODE GE 870 THEN
+               YFLD = CREDIT.BC.CODE
+               R.NEW(FT.CREDIT.VALUE.DATE) = CREDIT.VALUE
+            END ELSE
+               YFLD = DEBIT.BC.CODE
+               R.NEW(FT.DEBIT.VALUE.DATE) = SNB.VALUE
+            END
+            GOSUB BUILD.BC.CODE
+         END ELSE
+            YFLD = FTLC$LOCAL.CLEARING(FT.LC.BC.CODE)<1,1>
+            R.NEW(FT.CREDIT.VALUE.DATE) = TODAY
+            R.NEW(FT.DEBIT.VALUE.DATE) = TODAY
+         END
+         R.NEW(FT.BC.BANK.SORT.CODE) = YFLD
+      END ELSE
+         BEGIN CASE
+            CASE TXN.CODE = "EC.PRFT"    ; * PL transfer
+               R.NEW(FT.PAYMENT.DETAILS) = "EURO CHEQUE EXCHANGE PROFIT"
+               R.NEW(FT.PROFIT.CENTRE.DEPT) = FTLC$LOCAL.CLEARING(FT.LC.ACCT.OFFICER)<1,BC.POS>
+            CASE TXN.CODE = "BMAT.COMM"  ; * PL transfer
+               R.NEW(FT.PAYMENT.DETAILS) = "BANCOMAT COMMISSION"
+               R.NEW(FT.PROFIT.CENTRE.DEPT) = FTLC$LOCAL.CLEARING(FT.LC.ACCT.OFFICER)<1,BC.POS>
+            CASE PROCESSING.BATCH        ; * Batched entries (BMAT)
+               YTXT = "BANCOMAT MACHINE WITHDRAWALS &":FM:SNB.VALUE
+               CALL TXT(YTXT) ; R.NEW(FT.PAYMENT.DETAILS) = YTXT
+               YAMT = BATCH.BI.TOT<5,YIND> ; YCCY = LCCY ; GOSUB CONVERT.AMT
+               IF YAMT THEN
+                  YTXT = "TOTAL SNB COMMISSION AMT ":YAMT ; CALL TXT(YTXT)
+                  R.NEW(FT.PAYMENT.DETAILS)<1,-1> = YTXT
+               END
+               R.NEW(FT.PAYMENT.DETAILS)<1,-1> = YDETAILS
+            CASE TXN.CODE GE 880         ; * Cheques (SUSPENSED)
+               R.NEW(FT.ORDERING.CUST) = "CHEQUE NR. ":CHEQUE.DETAILS<1,1>[2,8]
+               R.NEW(FT.IN.ORDERING.CUST) = "CHEQUE NR. ":CHEQUE.DETAILS<1,1>
+               YPRINT.CARD = CHEQUE.DETAILS<1,1>
+            CASE BATCH.TXNS              ; * Accum BMAT credits
+*
+** Store details of card used for withdrawal and date time of TXN
+** The dynamic array BATCH.BI.TOT holds details of the accumulated
+** 870 credit txns
+** 1,x holds the acct no :"-": value date
+** 2,x holds the customer amounts
+** 3,x holds the original acct no (only if not existing)
+** 4,x holds the sort code of the bank
+** 5,x holds the total commission for the machine
+*
+               AC.VAL = ""
+               IF R.NEW(FT.CREDIT.ACCT.NO) THEN    ; * Valid acct no
+                  AC.VAL = R.NEW(FT.CREDIT.ACCT.NO):"-":SNB.VALUE:"-BI":TXN.CODE
+               END ELSE
+                  AC.VAL = R.NEW(FT.IN.BEN.ACCT.NO):"-":SNB.VALUE:"-BI":TXN.CODE
+               END
+               LOCATE AC.VAL IN BATCH.BI.TOT<1,1> SETTING YBMCR.POS THEN
+                  BATCH.BI.TOT<2,YBMCR.POS> = BATCH.BI.TOT<2,YBMCR.POS> + CUST.AMT
+                  BATCH.BI.TOT<5,YBMCR.POS> = BATCH.BI.TOT<5,YBMCR.POS> + (SNB.AMOUNT - CUST.AMT)
+                  BATCH.BI.TOT<6,YBMCR.POS> = BATCH.BI.TOT<6,YBMCR.POS>+1
+               END ELSE
+                  BATCH.BI.TOT<1,YBMCR.POS> = AC.VAL
+                  BATCH.BI.TOT<2,YBMCR.POS> = CUST.AMT
+                  BATCH.BI.TOT<3,YBMCR.POS> = R.NEW(FT.IN.BEN.ACCT.NO)
+                  BATCH.BI.TOT<4,YBMCR.POS> = CREDIT.BC.CODE
+                  BATCH.BI.TOT<5,YBMCR.POS> = SNB.AMOUNT - CUST.AMT
+                  BATCH.BI.TOT<6,YBMCR.POS> = 1
+               END
+               YDETAILS = PAYMENT.DETS:" ":CARD.DETS<1,2>[1,2]:"-":FIELD(BEN.ACCT.NO,"/",3)
+            CASE 1
+               YFLD = ORDERING.CUST
+               GOSUB STRIP.NON.SWIFT     ; * Remove slashes etc
+               R.NEW(FT.IN.ORDERING.CUST) = ORDERING.CUST    ; * Store ordering cust
+               R.NEW(FT.ORDERING.CUST) = YFLD      ; * Ordering cust or Machine
+               YDETAILS = YFLD           ; * Report
+*
+               R.NEW(FT.IN.PAYMENT.DETAILS) = PAYMENT.DETS:VM:TRANSACTION.DETS
+               YFLD = PAYMENT.DETS:VM:TRANSACTION.DETS ; GOSUB STRIP.NON.SWIFT
+               R.NEW(FT.PAYMENT.DETAILS) = YFLD
+               R.NEW(FT.IN.BEN.CUSTOMER) = CARD.DETS         ; * Store inward details
+         END CASE
+*
+** Store the BC SORT CODE of the other bank
+*
+         IF TXN.CODE MATCHES "3N" THEN
+            IF TXN.CODE GE 870 THEN
+               YFLD = DEBIT.BC.CODE
+               R.NEW(FT.DEBIT.VALUE.DATE) = SNB.VALUE
+            END ELSE
+               YFLD = CREDIT.BC.CODE
+               R.NEW(FT.CREDIT.VALUE.DATE) = CREDIT.VALUE
+            END
+            GOSUB BUILD.BC.CODE
+         END ELSE
+            YFLD = FTLC$LOCAL.CLEARING(FT.LC.BC.CODE)<1,1>
+            R.NEW(FT.CREDIT.VALUE.DATE) = TODAY
+            R.NEW(FT.DEBIT.VALUE.DATE) = TODAY
+         END
+         R.NEW(FT.BC.BANK.SORT.CODE) = YFLD
+*
+      END
+*
+      IF NOT(BATCH.TXNS) AND SEQ.NR GT LOCKING.COUNT THEN    ; * Validate FT
+         R.NEW(FT.DELIVERY.INREF) = TAPE.NUMBER:"-":SEQ.NR
+         R.NEW(FT.INWARD.PAY.TYPE) = TAPE.NAME:TXN.CODE:"-LCL"
+         R.NEW(FT.PROCESSING.DATE) = TODAY
+*
+         IF STOP.CODE GE 1 THEN          ; * Cheque stoppped
+            HOLD = 1
+            TEXT = "CHEQUE STOPPED - STOP CODE &":FM:STOP.CODE ; CALL TXT(TEXT)
+            GOSUB EXCEPTION.MESSAGE
+         END
+*
+** HY9200656 If the txn is BD with card NO, see if the card has been
+** cancelled. If so then put on HOLD
+*
+         IF CARD.STOPPED THEN
+            HOLD = 1
+            TEXT = "CARD CANCELLED ON & &":FM:CARD.STOPPED<1>:VM:CARD.STOPPED<2> ; CALL TXT(TEXT)
+            GOSUB EXCEPTION.MESSAGE
+         END
+*
+         IF R.NEW(FT.CREDIT.CURRENCY) NE LCCY OR R.NEW(FT.DEBIT.CURRENCY) NE LCCY THEN
+            TEXT = "FOREIGN ACCOUNT TRANSFER - PUT ON HOLD" ; HOLD = 1 ; CALL TXT(TEXT)
+            GOSUB EXCEPTION.MESSAGE
+         END
+*
+         IF NOT(HOLD) THEN               ; * Validate through FT
+            IF FT.TYPE = "BI" THEN
+               R.NEW(FT.TRANSACTION.TYPE) = "IC"
+            END ELSE
+               R.NEW(FT.TRANSACTION.TYPE) = "BC"   ; * Set temporarily
+            END
+            CALL FT.COMPLETE.XVALIDATION("","","")
+            R.NEW(FT.TRANSACTION.TYPE) = FT.TYPE   ; * Reset
+            IF END.ERROR OR ETEXT THEN
+               HOLD = 1
+               IF ETEXT THEN
+                  TEXT = ETEXT           ; * Already translated
+               END ELSE
+                  TEXT = "CROSS VALIDATION ERROR IN FUNDS TRANSFER" ; CALL TXT(TEXT)
+               END
+               GOSUB EXCEPTION.MESSAGE
+            END
+         END
+*
+         IF NOT(HOLD) THEN               ; * Accounting
+            TEXT = ""
+            CALL FT.INPUT.ACCOUNTING("","","")
+            IF ETEXT THEN
+               HOLD = 1 ; TEXT = ETEXT ; CALL TXT(TEXT)
+               GOSUB EXCEPTION.MESSAGE
+            END ELSE
+               IF TEXT THEN              ; * Override
+                  CALL TXT(TEXT)
+                  HOLD = 1
+                  GOSUB EXCEPTION.MESSAGE
+               END
+            END
+         END
+*
+         IF NOT(HOLD) THEN               ; * Write to Authorised file
+*
+** GB9700339
+*
+            CALL EB.ACCOUNTING('FT','AUT','','')
+
+            CALL FT.DELIVERY
+
+* Delivery how checks which advices to print using parameters
+* 11.1.0
+*
+            R.NEW(FT.CURR.NO) = 1
+            R.NEW(FT.AUTHORISER) = TNO:"_":TAPE.NAME
+            CALL F.MATWRITE("F.FUNDS.TRANSFER",ID.NEW,MAT R.NEW,FT.AUDIT.DATE.TIME)
+            CALL F.RELEASE("F.FUNDS.TRANSFER$NAU", ID.NEW, F.FUNDS.TRANSFER$NAU)
+***!            CALL FT.UPDATE.CONCAT.FILES
+         END ELSE
+            R.NEW(FT.RECORD.STATUS) = "IHLD"
+            CALL F.MATWRITE("F.FUNDS.TRANSFER$NAU",ID.NEW,MAT R.NEW,FT.AUDIT.DATE.TIME)
+            CALL F.RELEASE("F.FUNDS.TRANSFER", ID.NEW, F.FUNDS.TRANSFER)
+            CALL F.RELEASE("F.ACCOUNT","",F.ACCOUNT)         ; * May be locked from Accounting
+            CALL F.RELEASE("F.LIMIT","",F.LIMIT)   ; * May be locked from Accounting
+         END
+*
+         IF TXN.CODE MATCHES "3N" THEN
+            GOSUB UPDATE.TAPE.JOURNAL
+         END
+*
+         LOCKING.COUNT = SEQ.NR * 1
+         CALL F.WRITE("F.LOCKING",TAPE.REC.ID,LOCKING.COUNT)
+         CALL JOURNAL.UPDATE(ID.NEW)
+*
+      END ELSE                           ; * Only update the tape report
+         IF TXN.CODE MATCHES "3N" THEN
+            GOSUB UPDATE.TAPE.JOURNAL
+         END
+      END
+*
+      RETURN
+*
+*-------------------------------------------------------------------------
+FT.REC.BASIC:
+*============
+** Generate the standard Funds Transfer details
+*
+      MAT R.NEW = ""
+      R.NEW(FT.CURRENCY.MKT.CR) = 1      ; * Always local local
+      R.NEW(FT.CURRENCY.MKT.DR) = 1
+      R.NEW(FT.CREDIT.CURRENCY) = LCCY   ; * Always CHF
+      R.NEW(FT.DEBIT.CURRENCY) = LCCY
+      R.NEW(FT.INPUTTER) = TNO:"_":TAPE.NAME
+      R.NEW(FT.DATE.TIME) = DATE.TIME
+      R.NEW(FT.CO.CODE) = ID.COMPANY
+      R.NEW(FT.DEPT.CODE) = R.USER<EB.USE.DEPARTMENT.CODE>
+      R.NEW(FT.RETURN.TO.DEPT) = "NO"
+*
+      RETURN
+*
+*-------------------------------------------------------------------------
+UPDATE.TAPE.JOURNAL:
+*==================
+*
+      IF YACCT.CCY = "" THEN YACCT.CCY = LCCY      ; * Report only
+      CONVERT VM TO "" IN YDETAILS
+      CALL PRINTER.ON("TELEKURS.TAPE.RPT","")
+      PRINT " ":TXN.CODE:" ":FMT(SEQ.NR,"5'0'R"):" ":FMT(DEBIT.BC.CODE,"5L"):" ":
+      PRINT FMT(CREDIT.BC.CODE,"5L"):" ":FMT(YPRINT.ACCT[1,16],"16L"):" ":
+      PRINT FMT(YPRINT.CARD,"12L"):" ":FMT(YPRINT.AMT,"15R2,"):" ":
+      IF FT.TYPE = "BD" THEN
+         IF R.NEW(FT.DEBIT.AMOUNT) THEN
+            PRINT FMT(YACCT.CCY,"3L"):" ":
+         END ELSE
+            PRINT FMT(LCCY,"3L"):" ":
+         END
+      END ELSE
+         IF R.NEW(FT.CREDIT.AMOUNT) THEN
+            PRINT FMT(YACCT.CCY,"3L"):" ":
+         END ELSE
+            PRINT FMT(LCCY,"3L"):" ":
+         END
+      END
+      IF NOT(PROCESSING.BATCH) THEN      ; * Update tape totals
+         IF YACCT.CCY MATCHES "":VM:LCCY THEN
+            TAPE.TOTAL += YPRINT.AMT
+         END ELSE
+            TAPE.TOTAL -= CUST.AMT
+         END
+         IF YPRINT.AMT LT 0 THEN
+            SNB.TOTAL -= SNB.AMOUNT
+         END ELSE
+            SNB.TOTAL += SNB.AMOUNT
+         END
+      END
+      IF YPRINT.AMT LT 0 THEN SNB.AMOUNT = -SNB.AMOUNT
+      PRINT FMT(SNB.AMOUNT,"15R2,"):" ":
+      PRINT FMT(YDETAILS[1,27],"27L"):" ":ID.NEW:R.NEW(FT.RECORD.STATUS)[2,3]
+      CALL PRINTER.OFF
+*
+      RETURN
+*
+*------------------------------------------------------------------------
+PRODUCE.SUMMARY:
+*===============
+** Print totals of tape for SNB and bank and the total EC PRFT, SNB
+** Commission and charge
+*
+      CALL PRINTER.ON("TELEKURS.TAPE.RPT","")
+      PRINT
+      PRINT FMT(YREP.TEXT(FT.TXT.NO.RECS),"40L"):" ":FMT(RECORD.COUNT,"15R,")
+      PRINT
+      PRINT FMT(YREP.TEXT(FT.TXT.FT.COUNT),"40L"):" ":FMT(FT.COUNT,"15R,")
+      PRINT
+      PRINT FMT(YREP.TEXT(FT.TXT.TOTAL.AMT),"40L"):" ":FMT(TAPE.TOTAL,"15R2,")
+      PRINT
+      PRINT FMT(YREP.TEXT(FT.TXT.SNB.TOTAL),"40L"):" ":FMT(SNB.TOTAL,"15R2,"):" ":LCCY
+*
+      PRINT
+      PRINT YREP.TEXT(FT.TXT.END.OF.REPORT)
+*
+      RETURN
+*
+*-------------------------------------------------------------------------
+EXCEPTION.MESSAGE:
+*=================
+*
+      R.NEW(FT.OVERRIDE)<1,-1> = TEXT
+      CALL EXCEPTION.LOG('S','FT','FT.TK.IN.MAPPING','','920','VALIDATION ERROR IN INWARD TK PROCESSING','F.FUNDS.TRANSFER',ID.NEW,1,TEXT,R.USER<EB.USE.DEPARTMENT.CODE>)
+*
+      RETURN
+*
+*-------------------------------------------------------------------------
+REPORT.HEADING:
+*=============
+*
+      HEADER = ""
+      STD.HDR = ""
+      STD.HDR<1> = "HEADER"
+      STD.HDR<2> = TAPE.NAME:"-TAPE ":YREP.TEXT(FT.TXT.TELEKURS.HDR):" ":YREP.TEXT(FT.TXT.TAPE.DATE):" ":TAPE.DATE[7,2]:"/":TAPE.DATE[5,2]:"/":TAPE.DATE[3,2]:"  ":YREP.TEXT(FT.TXT.TAPE.NO):" ":TAPE.NUMBER
+      CALL PST(STD.HDR)
+      HEADER = STD.HDR<1>:STD.HDR<2>:STD.HDR<3>
+      HEADER := "'L'"
+      HEADER := " ":FMT(YREP.TEXT(FT.TXT.TXN.CODE),"3L"):" ":FMT(YREP.TEXT(FT.TXT.SEQ.NR),"5L"):" "
+      HEADER := FMT(YREP.TEXT(FT.TXT.RECIPIENT),"5L"):" ":FMT(YREP.TEXT(FT.TXT.ISSUER),"5L"):" "
+      HEADER := FMT(YREP.TEXT(FT.TXT.ACCOUNT.NO),"16L"):" ":FMT(YREP.TEXT(FT.TXT.CARD.NO),"12L"):" "
+      HEADER := FMT(YREP.TEXT(FT.TXT.AMOUNT),"15L"):" ":FMT(YREP.TEXT(FT.TXT.CURRENCY),"3L"):" "
+      HEADER := FMT(YREP.TEXT(FT.TXT.SNB.AMT),"15L"):" ":FMT(YREP.TEXT(FT.TXT.ORDERING.CUST),"27L"):" "
+      HEADER := FMT(YREP.TEXT(FT.TXT.FT.TXN.NO),"12L"):"'L'"
+      HEADER := STR("=",132)
+      CALL PRINTER.ON("TELEKURS.TAPE.RPT","")
+      HEADING HEADER
+      PAGE
+      CALL PRINTER.OFF
+*
+      RETURN
+*
+*------------------------------------------------------------------------
+OBTAIN.ACCOUNT.NO:
+*=================
+** Strip out rubbish from BEN account no in field 59. Bancomat contains
+** the card number not the account number so we must extract this from
+** the CARD.ISSUE file.
+*
+      BEGIN CASE
+         CASE TXN.CODE = "EC.PRFT"       ; * PL Entry
+            R.NEW(FT.CREDIT.ACCT.NO) = EC.PRFT.CAT
+         CASE TXN.CODE = "BMAT.COMM"     ; * PL Credit
+            R.NEW(FT.CREDIT.ACCT.NO) = BMAT.COMM.CAT
+         CASE TXN.CODE = "BMAT.CHARGE"   ; * PL Debit
+            R.NEW(FT.DEBIT.ACCT.NO) = BMAT.CHARGE.CAT
+         CASE PROCESSING.BATCH           ; * Batched TXNS
+            IF BATCH.BI.TOT<3,YIND> THEN           ; * Non existent acct no
+               YACCT.NO = FIELD(BATCH.BI.TOT<3,YIND>,"-",1)
+            END ELSE
+               YACCT.NO = FIELD(BATCH.BI.TOT<1,YIND>,"-",1)
+            END
+            YACCT.ORIG = YACCT.NO
+         CASE TXN.CODE GE 880 AND FT.TYPE = "BI"   ; * Cheque suspense
+            YACCT.NO = LCCY:CHQSUSP:FMT(FTLC$LOCAL.CLEARING(FT.LC.ACCT.OFFICER)<1,BC.POS>,"4'0'R")
+            YACCT.ORIG = YACCT.NO
+            R.NEW(FT.CREDIT.THEIR.REF) = ORD.ACCT.NO
+            R.NEW(FT.DEBIT.THEIR.REF) = ISSUER.REF
+         CASE TXN.CODE GE 870 AND FT.TYPE = "BI"   ; * Field 25
+            YACCT.NO = ORD.ACCT.NO ; YACCT.ORIG = YACCT.NO
+            R.NEW(FT.DEBIT.THEIR.REF) = ISSUER.REF
+         CASE TXN.CODE LT 870 AND FT.TYPE = "BD"   ; * Field 25
+            YACCT.NO = ORD.ACCT.NO ; YACCT.ORIG = YACCT.NO
+            R.NEW(FT.DEBIT.THEIR.REF) = ISSUER.REF
+         CASE TXN.CODE = 871 AND FT.TYPE = "BD"    ; * Foreign withdrawal
+            R.NEW(FT.CREDIT.THEIR.REF) = ISSUER.REF          ; * SNB ref
+            CARD.NO = FIELD(BEN.ACCT.NO,"/",3)
+            GOSUB GET.ACCT.FROM.CARD
+         CASE TXN.CODE = 870 AND PAYMENT.CODE MATCHES "9":VM:"8"       ; * Card NO
+            R.NEW(FT.CREDIT.THEIR.REF) = ISSUER.REF          ; * SNB ref
+            CARD.NO = FIELD(BEN.ACCT.NO,"/",3)
+            GOSUB GET.ACCT.FROM.CARD
+         CASE TXN.CODE = 870 AND PAYMENT.CODE MATCHES "5":VM:"7"       ; * Acct no pres
+            R.NEW(FT.CREDIT.THEIR.REF) = ISSUER.REF
+            YACCT.NO = CARD.DETS<1,1>    ; * On the second line
+            YACCT.ORIG = YACCT.NO
+            CONVERT "., /" TO "" IN YACCT.NO
+            GOSUB GET.ACCT.FROM.CARD     ; * Check STOP status
+         CASE TXN.CODE MATCHES "880":VM:"881" AND FT.TYPE = "BD"       ; * Cheque
+            R.NEW(FT.DEBIT.THEIR.REF) = CHEQUE.DETAILS<1,1>  ; * Cheque No
+            R.NEW(FT.CREDIT.THEIR.REF) = ISSUER.REF
+            YACCT.NO = FIELD(BEN.ACCT.NO,"/",3)
+            YACCT.ORIG = BEN.ACCT.NO
+            IF YACCT.NO MATCHES "16N" THEN
+               YACCT.NO = YACCT.NO[1,11]
+            END
+         CASE TXN.CODE GE 870 AND FT.TYPE = "BD"   ; * Field 59
+            R.NEW(FT.CREDIT.THEIR.REF) = ISSUER.REF
+            YFLD = ORD.ACCT.NO ; GOSUB STRIP.NON.SWIFT
+            R.NEW(FT.DEBIT.THEIR.REF) = YFLD
+            YACCT.NO = FIELD(BEN.ACCT.NO,"/",3,2)
+            YACCT.ORIG = BEN.ACCT.NO
+            CONVERT "., /" TO "" IN YACCT.NO
+         CASE TXN.CODE = "827" AND FT.TYPE = "BI"  ; * May be OCR
+            R.NEW(FT.DEBIT.THEIR.REF) = ISSUER.REF
+            YACCT.ORIG = BEN.ACCT.NO
+            IF BEN.ACCT.NO MATCHES "27N" THEN
+               YACCT.NO = BEN.ACCT.NO[16,11]       ; * Last digit is check digit
+            END ELSE
+               YACCT.NO = FIELD(BEN.ACCT.NO,"/",3,2)
+               CONVERT "., /" TO "" IN YACCT.NO
+            END
+         CASE TXN.CODE LT 870 AND FT.TYPE = "BI"   ; * Field 59
+            R.NEW(FT.DEBIT.THEIR.REF) = ISSUER.REF
+            YACCT.ORIG = BEN.ACCT.NO
+            YACCT.NO = FIELD(BEN.ACCT.NO,"/",3,2)
+            CONVERT "., /" TO "" IN YACCT.NO
+      END CASE
+*
+** Now check the account number. Remove all non standard characters and
+** check that exists on the account file.
+*
+      IF TXN.CODE MATCHES "3N" THEN      ; * ie not PL
+*
+         CONVERT " " TO "" IN YACCT.NO
+         BEGIN CASE
+            CASE ETEXT                   ; * Missing card number
+            CASE YACCT.NO = ""
+               ETEXT ="FT.RTN.NO.AC.NO.PRESENT"
+            CASE 1
+               COMI = YACCT.NO
+               CALL IN2ANT("14.1","ANT")
+               IF ETEXT THEN
+                  ETEXT ="FT.RTN.INVALID.AC.NO.1":FM:YACCT.NO
+               END ELSE
+                  YACCT.NO = COMI        ; * Valid format
+                  YERR = ""
+                  READV YACCT.CCY FROM F.ACCOUNT, YACCT.NO, AC.CURRENCY ELSE
+                     ETEXT ="FT.RTN.MISS.AC":FM:YACCT.NO
+                  END
+               END
+         END CASE
+*
+*
+         IF NOT(ETEXT) THEN
+            IF FT.TYPE = "BI" THEN
+               R.NEW(FT.CREDIT.ACCT.NO) = YACCT.NO
+               IF YACCT.CCY NE LCCY THEN R.NEW(FT.CREDIT.CURRENCY) = YACCT.CCY
+            END ELSE
+               R.NEW(FT.DEBIT.ACCT.NO) = YACCT.NO
+               IF YACCT.CCY NE LCCY THEN R.NEW(FT.DEBIT.CURRENCY) = YACCT.CCY
+            END
+            YPRINT.ACCT = YACCT.NO
+         END ELSE
+            IF FT.TYPE = "BI" THEN
+               R.NEW(FT.IN.BEN.ACCT.NO) = YACCT.ORIG
+            END ELSE
+               IF YACCT.ORIG THEN
+                  R.NEW(FT.IN.DEBIT.ACCT.NO) = YACCT.ORIG
+               END
+            END
+            YPRINT.ACCT = YACCT.ORIG
+            TEXT = ETEXT ; CALL TXT(TEXT)
+            GOSUB EXCEPTION.MESSAGE
+            HOLD = 1
+         END
+*
+      END
+*
+      RETURN
+*
+*-------------------------------------------------------------------------
+GET.ACCT.FROM.CARD:
+*==================
+** Bancomat transactions contain the card number. We should extract the
+** account number for these.
+*
+      CARD.NO = CARD.NO                  ; * Last digit is check
+      YACCT.NO = ""                      ; * Reset
+*
+** Obtain the card type from line 2 positions 1,2 of the CARD.DETS
+*
+      CARD.ISSUE.ID = CARD.DETS<1,2>[1,2]:".":CARD.NO
+      CARD.ISSUE.REC = ""
+      READ CARD.ISSUE.REC FROM F.CARD.ISSUE,CARD.ISSUE.ID THEN
+         IF PAYMENT.CODE NE "5" AND PAYMENT.CODE NE "7" THEN
+            YACCT.NO = CARD.ISSUE.REC<CARD.IS.ACCOUNT>
+            YACCT.ORIG = YACCT.NO
+         END
+         IF CARD.ISSUE.REC<CARD.IS.CANCELLATION.DATE> THEN
+            CARD.STOPPED = CARD.ISSUE.REC<CARD.IS.CANCELLATION.DATE>
+            STOP.DESC = ""
+            IF CARD.ISSUE.REC<CARD.IS.CAN.REASON> THEN
+               READV STOP.DESC FROM F.PAYMENT.STOP.TYPE,CARD.ISSUE.REC<CARD.IS.CAN.REASON>,1 ELSE STOP.DESC = ""
+            END
+            CARD.STOPPED<2> = STOP.DESC<1,LNGG>
+         END
+      END ELSE
+         IF PAYMENT.CODE NE "5" AND PAYMENT.CODE NE "7" THEN
+            ETEXT ="FT.RTN.MISS.CARD.ISSUE":FM:CARD.ISSUE.ID
+            R.NEW(FT.IN.DEBIT.ACCT.NO) = "CARD.ISSUE ID ":CARD.ISSUE.ID
+         END
+      END
+*
+      RETURN
+*
+*-------------------------------------------------------------------------
+OBTAIN.AMOUNT:
+*=============
+** Extract the amount, and calculate the commission, if applicable,
+** from the exchamge rate difference. In the case of Bancomat withdrawals
+** Hypo must pay a fee to the other banks whose machines have been used.
+*
+      YAMT = SNB.AMOUNT ; YCCY = LCCY ; GOSUB CONVERT.AMT
+      SNB.AMOUNT = YAMT
+*
+      BEGIN CASE
+         CASE TXN.CODE = "EC.PRFT"
+            YAMT = EC.PRFT ; YCCY = LCCY ; GOSUB CONVERT.AMT
+            R.NEW(FT.CREDIT.AMOUNT) = YAMT
+*
+         CASE TXN.CODE = "BMAT.COMM"
+            YAMT = BMAT.COMM ; YCCY = LCCY ; GOSUB CONVERT.AMT
+            R.NEW(FT.CREDIT.AMOUNT) = YAMT
+*
+         CASE TXN.CODE = "BMAT.CHARGE"
+            YAMT = BMAT.CHARGE ; YCCY = LCCY ; GOSUB CONVERT.AMT
+            R.NEW(FT.DEBIT.AMOUNT) = YAMT
+*
+         CASE PROCESSING.BATCH           ; * Batched Dr and Cr
+            YAMT = BATCH.BI.TOT<2,YIND> ; YCCY = LCCY ; GOSUB CONVERT.AMT
+            IF FT.TYPE = "BI" THEN
+               R.NEW(FT.CREDIT.AMOUNT) = YAMT
+               YPRINT.AMT = YAMT
+            END ELSE
+               R.NEW(FT.DEBIT.AMOUNT) = YAMT
+               YPRINT.AMT = -YAMT
+            END
+            YAMT = BATCH.BI.TOT<5,YIND> ; YCCY = LCCY ; GOSUB CONVERT.AMT
+            SNB.AMOUNT = YPRINT.AMT - YAMT         ; * Deduct commission
+*
+         CASE FT.TYPE = "BI" AND TXN.CODE = 882    ; * Cheque Commission
+            R.NEW(FT.CREDIT.AMOUNT) = SNB.AMOUNT
+            R.NEW(FT.PAYMENT.DETAILS) = CHEQUE.DETAILS
+            R.NEW(FT.IN.PAYMENT.DETAILS) = CHEQUE.DETAILS
+            YPRINT.AMT = R.NEW(FT.CREDIT.AMOUNT)
+*
+         CASE FT.TYPE = "BI" AND TXN.CODE GE 870   ; * Bancomat credit
+            IF PAYMENT.CODE GE 5 THEN    ; * Bancomat payment
+               YAMT = TRANSACTION.DETS[7,11] ; YCCY = LCCY ; GOSUB CONVERT.AMT
+               CUST.AMT = YAMT
+               BMAT.COMM += (SNB.AMOUNT - CUST.AMT)          ; * Commission earned
+               R.NEW(FT.CREDIT.AMOUNT) = CUST.AMT
+            END ELSE                     ; * LSV transaction
+               R.NEW(FT.CREDIT.AMOUNT) = SNB.AMOUNT
+            END
+            YPRINT.AMT = R.NEW(FT.CREDIT.AMOUNT)
+*
+         CASE FT.TYPE = "BI" AND TXN.CODE LT 870   ; * DTA credit
+            R.NEW(FT.CREDIT.AMOUNT) = SNB.AMOUNT
+            YPRINT.AMT = R.NEW(FT.CREDIT.AMOUNT)
+*
+         CASE FT.TYPE = "BD" AND TXN.CODE = "881"  ; * Foreign Cheque amt
+            YCCY = CHEQUE.DETAILS<1,2>[3,3]
+            YAMT = CHEQUE.DETAILS<1,2>[6,11]
+            GOSUB CONVERT.AMT
+            FOR.AMT = YAMT ; YFCY = YCCY
+            YAMT = CHEQUE.DETAILS<1,2>[18,10]
+            GOSUB CONVERT.AMT
+            FOR.COM = YAMT               ; * Same ccy as YCCY
+            CONVERT "," TO "." IN CUST.RATE ; CUST.RATE = CUST.RATE * 1
+            IF BANK.RATE THEN
+               CONVERT "," TO "." IN BANK.RATE ; BANK.RATE = BANK.RATE * 1
+            END ELSE
+               BANK.RATE = CUST.RATE
+            END
+*
+** Store original details of amount in payment details also extract cust
+** rate
+*
+            R.NEW(FT.PAYMENT.DETAILS)<1,-1> = FOR.AMT:" ":YCCY
+            IF FOR.COM THEN
+               R.NEW(FT.PAYMENT.DETAILS) := " + ":FOR.COM
+            END
+            R.NEW(FT.PAYMENT.DETAILS) := " AT ":CUST.RATE
+            R.NEW(FT.IN.PAYMENT.DETAILS) = R.NEW(FT.PAYMENT.DETAILS)
+            R.NEW(FT.IN.PAYMENT.DETAILS)<1,-1> = "SNB AMT ":SNB.AMOUNT:" RATE ":BANK.RATE
+            YAMT = CHEQUE.DETAILS<1,2>[28,11]      ; * Local ccy
+            YCCY = LCCY ; GOSUB CONVERT.AMT
+            CUST.AMT = YAMT
+            IF R.NEW(FT.DEBIT.CURRENCY) = LCCY THEN
+               R.NEW(FT.DEBIT.AMOUNT) = CUST.AMT
+               YPRINT.AMT = -CUST.AMT
+            END ELSE
+               IF YACCT.CCY = YFCY THEN  ; * Use the foreign amt
+                  R.NEW(FT.DEBIT.AMOUNT) = FOR.AMT
+                  R.NEW(FT.PAYMENT.DETAILS) = ""   ; * Clear info regarding rates
+                  YPRINT.AMT = -FOR.AMT
+                  R.NEW(FT.TREASURY.RATE) = CUST.RATE        ; * Use Customer rate
+                  R.NEW(FT.RATE.INPUT.MKR) = "Y"
+               END ELSE
+                  R.NEW(FT.CREDIT.AMOUNT) = CUST.AMT
+                  YPRINT.AMT = -CUST.AMT
+               END
+            END
+            EC.PRFT += (CUST.AMT - SNB.AMOUNT)     ; * Profit on Rates
+*
+         CASE FT.TYPE = "BD" AND TXN.CODE = "870"  ; * Bancomat only
+            IF PAYMENT.CODE GE 5 THEN    ; * Bancomat payment
+               YAMT = TRANSACTION.DETS[7,11] ; YCCY = LCCY
+               GOSUB CONVERT.AMT
+               CUST.AMT = YAMT
+               BMAT.CHARGE += (SNB.AMOUNT - CUST.AMT)        ; * Charges to SNB
+               R.NEW(FT.DEBIT.AMOUNT) = CUST.AMT
+               YAMT = TRANSACTION.DETS<1,2>[1,11] ; YCCY = LCCY
+               GOSUB CONVERT.AMT
+               IF YAMT THEN              ; * Store amt for ref
+                  R.NEW(FT.IN.PAYMENT.DETAILS)<1,-1> = "COMMISSION TO SNB ":YAMT
+               END
+            END ELSE                     ; * LSV transaction
+               R.NEW(FT.DEBIT.AMOUNT) = SNB.AMOUNT
+            END
+            YPRINT.AMT = -R.NEW(FT.DEBIT.AMOUNT)
+*
+         CASE TXN.CODE = "871" AND FT.TYPE = "BD"  ; * Foreign withdrawal
+            YCCY = TRANSACTION.DETS<1,1>[4,3]
+            YAMT = TRANSACTION.DETS<1,1>[7,11]
+            GOSUB CONVERT.AMT
+            FOR.AMT = YAMT ; YFCY = YCCY
+            IF R.NEW(FT.DEBIT.CURRENCY) = LCCY THEN
+               R.NEW(FT.DEBIT.AMOUNT) = SNB.AMOUNT
+               YPRINT.AMT = -SNB.AMOUNT
+               R.NEW(FT.PAYMENT.DETAILS)<1,-1> = FOR.AMT:" ":YFCY
+            END ELSE
+               IF YACCT.CCY = YFCY THEN  ; * Withdrawal ccy same as AC
+                  R.NEW(FT.DEBIT.AMOUNT) = YAMT
+                  YPRINT.AMT = -FOR.AMT
+                  CUST.RATE = TRANSACTION.DETS<1,3>[13,12] ; CONVERT "," TO "." IN CUST.RATE
+                  CUST.RATE = CUST.RATE * 1
+                  R.NEW(FT.TREASURY.RATE) = CUST.RATE ; R.NEW(FT.RATE.INPUT.MKR) = "Y"
+               END ELSE
+                  R.NEW(FT.CREDIT.AMOUNT) = SNB.AMOUNT
+                  R.NEW(FT.PAYMENT.DETAILS)<1,-1> = FOR.AMT:" ":YFCY
+                  YPRINT.AMT = -SNB.AMOUNT
+               END
+            END
+*
+         CASE 1                          ; * Other transactions
+            R.NEW(FT.DEBIT.AMOUNT) = SNB.AMOUNT
+            YPRINT.AMT = -SNB.AMOUNT
+*
+      END CASE
+*
+      RETURN
+*
+*----------------------------------------------------------------------
+CONVERT.AMT:
+*==========
+*
+      CONVERT "," TO "." IN YAMT
+      CONVERT " " TO "" IN YAMT
+      YAMT = YAMT * 1                    ; * Ensure numeric
+      CALL SC.FORMAT.CCY.AMT(YCCY,YAMT)
+*
+      RETURN
+*
+*-----------------------------------------------------------------------
+PROCESS.BATCH.TXNS:
+*===================
+** Process all incoming bancomat machine credits in one entry per
+** machine account, per value date
+*
+      PROCESSING.BATCH = 1               ; * Batch flag
+      GOSUB INIT.ELEMENTS
+      CALL PRINTER.ON("TELEKURS.TAPE.RPT","")
+      PAGE                               ; * Throw to new page
+      CALL PRINTER.OFF
+      YIND = 1
+      LOOP
+      UNTIL BATCH.BI.TOT<1,YIND> = ""
+         FT.TYPE = FIELD(BATCH.BI.TOT<1,YIND>,"-",3)[1,2]
+         TXN.CODE = FIELD(BATCH.BI.TOT<1,YIND>,"-",3)[3,3]
+         GOSUB INIT.FT.DATA
+         YTEMP = BATCH.BI.TOT<4,YIND> ; CONVERT " " TO "" IN YTEMP
+         CREDIT.BC.CODE = YTEMP ; DEBIT.BC.CODE = YTEMP
+         YDETAILS = YREP.TEXT(FT.TXT.ACC.TXN.NO):" ":BATCH.BI.TOT<6,YIND>
+         LOCATE YTEMP IN HYPO.SORT.CODES<1,1> SETTING BC.POS ELSE BC.POS = 1
+         SNB.VALUE = FIELD(BATCH.BI.TOT<1,YIND>,"-",2)
+         SEQ.NR += 1
+         GOSUB BUILD.FT.RECORD
+*
+         YIND += 1
+      REPEAT
+*
+      RETURN
+*
+*------------------------------------------------------------------------
+GENERATE.PL.TRANSFER:
+*===================
+** There may be some profit from incoming foreign Euro Cheques or
+** Bancomat withdrawals from Hypo machines by non-Hypo clients which
+** should be booked by an AC Funds Transfer. Similarly any fees to be
+** paid to other banks for withdrawal by other customers is to be booked
+** Categories :-  BMAT.COMM PL52610 (Credit)
+**                BAMT.CHARGE PL52610 (Debit)
+**                EC.PRFT PL53015 (Credit)
+*
+      BC.POS = 1                         ; * May need to split per branch
+      STOP.CODE = ""
+      CREDIT.VALUE = TODAY ; SNB.VALUE = TODAY
+      IF EC.PRFT THEN
+         FT.TYPE = "BI"                  ; * Credit P&L
+         TXN.CODE = "EC.PRFT"
+         GOSUB INIT.FT.DATA
+         SEQ.NR += 1
+         GOSUB BUILD.FT.RECORD
+         CALL PRINTER.ON("TELEKURS.TAPE.RPT","")
+         PRINT
+         PRINT FMT(YREP.TEXT(FT.TXT.EC.PROFIT),"40L"):" ":FMT(EC.PRFT,"15R2,"):" ":LCCY
+         PRINT YREP.TEXT(FT.TXT.FT.TXN.NO):" ":ID.NEW:R.NEW(FT.RECORD.STATUS)
+         CALL PRINTER.OFF
+      END
+*
+      IF BMAT.COMM THEN
+         FT.TYPE = "BI"                  ; * Credit P&L
+         TXN.CODE = "BMAT.COMM"
+         GOSUB INIT.FT.DATA
+         SEQ.NR += 1
+         GOSUB BUILD.FT.RECORD
+         CALL PRINTER.ON("TELEKURS.TAPE.RPT","")
+         PRINT
+         PRINT FMT(YREP.TEXT(FT.TXT.SNB.COMM),"40L"):" ":FMT(BMAT.COMM,"15R2,"):" ":LCCY
+         PRINT YREP.TEXT(FT.TXT.FT.TXN.NO):" ":ID.NEW:R.NEW(FT.RECORD.STATUS)
+         CALL PRINTER.OFF
+      END
+*
+      IF BMAT.CHARGE THEN
+         FT.TYPE = "BD"                  ; * Credit P&L
+         TXN.CODE = "BMAT.CHARGE"
+         GOSUB INIT.FT.DATA
+         SEQ.NR += 1
+         GOSUB BUILD.FT.RECORD
+         CALL PRINTER.ON("TELEKURS.TAPE.RPT","")
+         PRINT
+         PRINT FMT(YREP.TEXT(FT.TXT.SNB.CHG),"40L"):" ":FMT(BMAT.CHARGE,"15R2,"):" ":LCCY
+         PRINT YREP.TEXT(FT.TXT.FT.TXN.NO):" ":ID.NEW:R.NEW(FT.RECORD.STATUS)
+         CALL PRINTER.OFF
+      END
+*
+      RETURN
+*-----------------------------------------------------------------------
+STRIP.NON.SWIFT:
+*===============
+** Remove all non swift characters so that the data can be validated
+** succesfully .
+*
+      CONVERT '&/\%@:;"' TO " " IN YFLD
+      YFLD = TRIM(YFLD)                  ; * Extra spaces
+      VMC = COUNT(YFLD,VM) + (YFLD NE "") ; YFLD2 = ""
+      FOR YI = 1 TO VMC                  ; * Strip null lines
+         IF YFLD<1,YI> = " " THEN YFLD<1,YI> = ""
+         IF YFLD<1,YI> THEN YFLD2<1,-1> = YFLD<1,YI>
+      NEXT YI
+      YFLD = YFLD2
+*
+      RETURN
+*
+*------------------------------------------------------------------------
+BUILD.BC.CODE:
+*===============
+** Construct the full MOD 10 sort code by calculating the check digit and
+** padding out with zeroes
+*
+      CONVERT " " TO "" IN YFLD
+      IN.FIELD = FMT(YFLD,"5'0'R") ; OUT.FIELD = ""
+      CALL MOD10.CHECK(IN.FIELD,"GEN",OUT.FIELD,"")
+      YFLD = OUT.FIELD
+*
+      RETURN
+*-------------------------------------------------------------------------
+FATAL.ERROR:
+*===========
+*
+      TEXT = ETEXT
+      CALL FATAL.ERROR("FT.DTA.IN.MAPPING")
+*
+      RETURN
+*
+
+   END

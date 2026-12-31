@@ -1,0 +1,577 @@
+* Version 9 22/05/01  GLOBUS Release No. G12.0.00 29/06/01
+*-----------------------------------------------------------------------------
+* <Rating>-122</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE EOD.SC.CONV.REF.CCY(CONTRACT.ID)
+*
+********************************************************************
+*
+* This routine will run in the end of day. The routine will look
+* for any SEC.ACC.MASTER records that need conversion and process
+* each one individually. The conversion for the reference currency
+* may be specified at two levels. The first level is from the
+* SEC.ACC.MASTER record itself where a new reference ccy has
+* been specified. The second level is at a group level specified
+* on the SC.ACC.MASTER.CONV record. Each SC.ACC.MASTER.CONV record
+* contains a list of ids pointing to the SEC.ACC.MASTER record on
+* which the reference currency needs to be changed.
+*
+* Once the program has determined the list of ids to be processed
+* it will try to convert each SEC.ACC.MASTER reference currency.
+* If the old reference currency field is already populated on the
+* SEC.ACC.MASTER record the program must assume that conversion
+* has already taken place for it and skip it.
+*
+* Once a valid SEC.ACC.MASTER record has been determined for
+* conversion the following steps need to be entailed in order to
+* achieve conversion :
+*
+* 1. Copy the historical figures on the SEC.ACC.MASTER record
+*    into the new fields provided.
+*
+* 2. Convert the SECURITY.TRANS record for the portfolio in view.
+*
+* 3. Rebuild the SECURITY.POSITION record from the newly updated
+*    SECURITY.TRANS record/s
+*
+* 4. Convert the SC.FUND.FLOW record/s for the portfolio in view
+*
+* 5. Call SC.REBUILD.FUNDS to rebuild the contributions, withdrawals
+*    figures on the SEC.ACC.MASTER record.
+*
+*******************************************************************
+*
+* CHANGE CONTROL
+* --------------
+*
+* 14/04/98 - GB9800358
+*            New program
+*
+* 11/06/98 - GB9800660
+*            Dimension the array R.NEW
+*            Program must only be run if securities is installed.
+*
+* 31/07/98 - GB9800989
+*            If the TRN.CON.DATE record has not been found the program
+*            must skip that record instead of fataling.
+*
+* 04/08/98 - GB9801012
+*            Must check for existence of the securities module
+*            before opening the files.
+*
+* 26/08/98 - GB9801084
+*            Re-populate the exchange rate on the SC.FUND.FLOW file
+*            when the reference currency has changed.
+*            Also convert the INVESTED.CAPL & COMPARE.VALUE
+*            fields in the SEC.ACC.MASTER file.
+*
+* 28/09/98 - GB9801190
+*            Changes and bug fixes from the euro beta tests
+*            First multi-value field on SAM not converted
+*
+* 15/12/98 - GB9801570
+*            The base currency exchange rate was not being
+*            correctly populated.
+*
+* 25/01/99 - GB9900087
+*            The historic COST.PRICE on SC.POS.ASSET was not being
+*            converted.
+*            Call new routine EU.CONV.SC.POS.ASSET to do the
+*            conversion and to populate the new field OLD.COST.PRICE.
+*
+* 27/09/2001 - GLOBUS_BG_100000094
+*              The SC.CASH.FLOW.TRANS and SC.PERF.DETAIL files data
+*              will be converted.
+*
+* 04/04/2002 - GLOBUS_EN_10000591
+*            Multicompany Back Office Enhancement.
+*            SAM is shared so selection is based on the sam which belongs
+*           to this company. (selection of SAM is based on the ID.COMPANY)
+* 22/07/02 - EN_10000851
+*            Multithreaded Job
+*            Select moved to EOD.SC.CONV.REF.CCY.SELECT
+*
+* 24/12/04 - EN_10002382
+*            SC Phase I Non stop Processing.
+*
+* 12/12/05 - EN_10002722
+*            EU account conversion
+*            Changing SAM fields SAFEKEEP.ACCR.ACCT and ADVISORY.ACCR.ACCT
+*            when reference ccy changes
+*
+* 26/01/05 - EN_10002792
+*            Recalculate value dated fields during euro conversion.
+*
+* 15/05/06 - CI_10040982
+*            GROSS.COST.REF.CCY not converted to new ref ccy.
+*
+* 22/09/06 - EN_10003076
+*            EURO CONVERSION SAR
+*
+* 12/03/07 - GLOBUS_EN_10003200
+*            Removal of POS.CON.SCAC
+*
+* 16/11/07 - BG_100015881
+*            Removed list files
+*
+* 01/08/08 - CI_10057093
+*            Problem with EURO conversion in SEC.ACC.MASTER appln
+*******************************************************************
+*
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.SEC.ACC.MASTER
+    $INSERT I_F.CURRENCY
+    $INSERT I_F.SC.ACC.MASTER.CONV
+    $INSERT I_F.SC.FUND.FLOW
+    $INSERT I_F.SECURITY.TRANS
+    $INSERT I_F.SECURITY.POSITION
+    $INSERT I_F.COMPANY
+    $INSERT I_EOD.SC.CONV.REF.CCY.COMMON
+    $INSERT I_DAS.COMMON
+    $INSERT I_DAS.SECURITY.POSITION
+
+    IF CONTRACT.ID THEN
+        GOSUB CONTRACT.PARA
+    END
+
+    RETURN
+*----------------------------------------------------------------
+*
+CONTRACT.PARA:
+*------------
+*
+    SAM.CONV.ID = FIELD(CONTRACT.ID,'$',2)
+    IF SAM.CONV.ID THEN
+        SEC.ACC.MASTER.ID = FIELD(CONTRACT.ID,"$",1)
+        R.SC.ACC.MASTER.CONV = "" ; READ.ERR = "" ; RETRY = ""
+
+        CALL F.READ("F.SC.ACC.MASTER.CONV",SAM.CONV.ID,R.SC.ACC.MASTER.CONV,F.SC.ACC.MASTER.CONV,READ.ERR)
+        NEW.REF.CCY = R.SC.ACC.MASTER.CONV<SC.SAM.CONV.NEW.REFERENCE.CCY>
+
+        GOSUB PROCESS.SINGLE.SEC.ACC.MASTER
+
+        IF NOT(CONVERSION.GO.AHEAD) THEN
+            WORKFILE.REC = "" ; WORKFILE.ID = ""
+            WORKFILE.ID = SEC.ACC.MASTER.ID:"*":SAM.CONV.ID:"*":WORKFILE.TEXT
+            CALL F.WRITE("F.EOD.SC.CONV.REF.CCY.WORK",WORKFILE.ID,WORKFILE.REC)
+        END
+    END ELSE
+        SEC.ACC.MASTER.ID = CONTRACT.ID
+        NEW.REF.CCY = ""
+        GOSUB PROCESS.SINGLE.SEC.ACC.MASTER
+    END
+
+*----------------------------------------------------------------
+*
+PROCESS.SINGLE.SEC.ACC.MASTER:
+*----------------------------
+
+    WORKFILE.TEXT = ""
+    CONVERSION.GO.AHEAD = 1
+
+    GOSUB READ.SEC.ACC.MASTER
+
+    IF READ.ERR THEN
+        TEXT = "CANNOT READ SEC ACC MASTER RECORD ":SEC.ACC.MASTER.ID
+        GOTO PROGRAM.ABORT
+    END
+
+    IF NOT(NEW.REF.CCY) THEN
+        NEW.REF.CCY = R.SEC.ACC.MASTER<SC.SAM.NEW.REFERENCE.CCY>
+    END
+
+    IF R.SEC.ACC.MASTER<SC.SAM.OLD.REFERENCE.CCY> = "" THEN ;* Need to process this account
+        WORKFILE.TEXT = 1
+        GOSUB START.THE.CONVERSION
+    END ELSE
+        CONVERSION.GO.AHEAD = 0
+        WORKFILE.TEXT = 2
+    END
+
+    RETURN
+*
+*---------------------------------------------------------------
+*
+START.THE.CONVERSION:
+*-------------------
+
+    GOSUB CHECK.FOR.FIXED.CCY
+
+    IF NOT(CONVERSION.GO.AHEAD) THEN
+        RETURN
+    END
+
+    AM.SAM.REF.CCY.WRK.REC = ''
+    IF INSTALLED.AM THEN
+        CALL F.WRITE(FN.AM.SAM.REF.CCY.WRK,SEC.ACC.MASTER.ID,AM.SAM.REF.CCY.WRK.REC)
+    END
+
+    GOSUB COPY.HIST.FIGS.ON.SAM
+
+    GOSUB CONVERT.SAM.FIGS
+
+    GOSUB CONV.SEC.TRANS.AND.POS
+
+    GOSUB CONV.SC.FUND.FLOW
+
+    FN.SC.CASH.FLOW.TRANS = 'F.SC.CASH.FLOW.TRANS'
+    FV.SC.CASH.FLOW.TRANS = ''
+    CALL OPF(FN.SC.CASH.FLOW.TRANS:FM:'NO.FATAL.ERROR',
+    FV.SC.CASH.FLOW.TRANS)
+    IF NOT(ETEXT) THEN
+        CALL CONV.SC.CASH.FLOW.TRANS(SEC.ACC.MASTER.ID, R.SEC.ACC.MASTER<SC.SAM.REFERENCE.CURRENCY>, NEW.REF.CCY)
+    END
+
+    FN.SC.PERF.DETAIL = 'F.SC.PERF.DETAIL'
+    FV.SC.PERF.DETAIL = ''
+    CALL OPF(FN.SC.PERF.DETAIL:FM:'NO.FATAL.ERROR',
+    FV.SC.PERF.DETAIL)
+    IF NOT(ETEXT) THEN
+        CALL CONV.SC.PERF.DETAIL(SEC.ACC.MASTER.ID, R.SEC.ACC.MASTER<SC.SAM.REFERENCE.CURRENCY>, NEW.REF.CCY)
+    END
+
+    GOSUB CHANGE.REF.CCY
+
+    GOSUB WRITE.SEC.ACC.MASTER
+
+    CALL EU.CONV.SC.POS.ASSET(SEC.ACC.MASTER.ID)  ;* GB9900087
+
+    RETURN
+*
+*----------------------------------------------------------------
+*
+CHECK.FOR.FIXED.CCY:
+*------------------
+
+    CALL DBR("CURRENCY":FM:EB.CUR.FIXED.CCY,R.SEC.ACC.MASTER<SC.SAM.REFERENCE.CURRENCY>,FIXED.CCY.LINK)
+
+    IF FIXED.CCY.LINK # NEW.REF.CCY THEN
+        CONVERSION.GO.AHEAD = 0
+        WORKFILE.TEXT = 3
+    END
+
+    RETURN
+*
+*----------------------------------------------------------------
+*
+COPY.HIST.FIGS.ON.SAM:
+*--------------------
+
+    R.SEC.ACC.MASTER<SC.SAM.OLD.CCY.DATE> = R.SEC.ACC.MASTER<SC.SAM.PERFORM.DATE>
+    R.SEC.ACC.MASTER<SC.SAM.OLD.CCY.CONTRIB> = R.SEC.ACC.MASTER<SC.SAM.CONTRIBUTIONS>
+    R.SEC.ACC.MASTER<SC.SAM.OLD.CCY.WITHDR> = R.SEC.ACC.MASTER<SC.SAM.WITHDRAWALS>
+    R.SEC.ACC.MASTER<SC.SAM.OLD.CCY.INV.CAP> = R.SEC.ACC.MASTER<SC.SAM.INVESTED.CAPL>
+    R.SEC.ACC.MASTER<SC.SAM.OLD.CCY.VALUE> = R.SEC.ACC.MASTER<SC.SAM.COMPARE.VALUE>
+
+    RETURN
+*
+*---------------------------------------------------------------------
+*
+CONVERT.SAM.FIGS:
+*---------------
+
+    NO.OF.PERF.DATES = DCOUNT(R.SEC.ACC.MASTER<SC.SAM.PERFORM.DATE>,VM)
+
+    FOR I = 1 TO NO.OF.PERF.DATES
+
+        CCY.1 = R.SEC.ACC.MASTER<SC.SAM.REFERENCE.CURRENCY>
+        AMT.1 = R.SEC.ACC.MASTER<SC.SAM.INVESTED.CAPL,I>
+        AMT.2 = ""
+        EXCH.RATE = ""
+        CCY.2 = NEW.REF.CCY
+        GOSUB CALL.EXCHRATE
+        R.SEC.ACC.MASTER<SC.SAM.INVESTED.CAPL,I> = AMT.2
+
+        CCY.1 = R.SEC.ACC.MASTER<SC.SAM.REFERENCE.CURRENCY>
+        AMT.1 = R.SEC.ACC.MASTER<SC.SAM.COMPARE.VALUE,I>
+        AMT.2 = ""
+        EXCH.RATE = ""
+        CCY.2 = NEW.REF.CCY
+        GOSUB CALL.EXCHRATE
+        R.SEC.ACC.MASTER<SC.SAM.COMPARE.VALUE,I> = AMT.2
+
+        CCY.1 = R.SEC.ACC.MASTER<SC.SAM.REFERENCE.CURRENCY>
+        AMT.1 = R.SEC.ACC.MASTER<SC.SAM.WITHDRAWALS,I>
+        AMT.2 = ""
+        EXCH.RATE = ""
+        CCY.2 = NEW.REF.CCY
+        GOSUB CALL.EXCHRATE
+        R.SEC.ACC.MASTER<SC.SAM.WITHDRAWALS,I> = AMT.2
+
+        CCY.1 = R.SEC.ACC.MASTER<SC.SAM.REFERENCE.CURRENCY>
+        AMT.1 = R.SEC.ACC.MASTER<SC.SAM.CONTRIBUTIONS,I>
+        AMT.2 = ""
+        EXCH.RATE = ""
+        CCY.2 = NEW.REF.CCY
+        GOSUB CALL.EXCHRATE
+        R.SEC.ACC.MASTER<SC.SAM.CONTRIBUTIONS,I> = AMT.2
+
+    NEXT I
+
+    RETURN
+*
+*----------------------------------------------------------------
+*
+CONV.SEC.TRANS.AND.POS:
+*---------------------
+*
+** Read POS.CONV.SCAC a concat file that is keyed by the
+** PORTFOLIO ID  and yields the SECURITY.POSITION ids for
+** the PORTFOLIO ID in view. Each SECURITY.POSITION ids
+** can then be used to read TRN.CON.DATE, which is another
+** concat file that will yield the SECURITY.TRANS record
+** ids that need to be processed for conversion.
+*
+
+    GOSUB GET.SEC.POS.LIST
+
+    LOOP
+        REMOVE TRN.CON.DATE.ID FROM R.POS.CON.SCAC SETTING MORE.SCAC
+    WHILE TRN.CON.DATE.ID:MORE.SCAC
+
+        GOSUB READ.TRN.CON.DATE
+
+        IF READ.ERR THEN
+            CONTINUE
+        END
+
+        GOSUB CREATE.SECURITY.TRANS.ID.LIST
+
+        LOOP
+
+            REMOVE SECURITY.TRANS.ID FROM SECURITY.TRANS.ID.LIST SETTING SECURITY.TRANS.ID.POSS
+
+        WHILE SECURITY.TRANS.ID:SECURITY.TRANS.ID.POSS
+
+            GOSUB READ.SECURITY.TRANS
+
+            GOSUB CONV.SECURITY.TRANS.AMTS
+
+            GOSUB WRITE.SECURITY.TRANS
+
+        REPEAT
+
+*
+** Rebuild the SECURITY.POSITION record
+*
+        MAT R.NEW = ""
+        V = 50
+        CALL SC.RECALC.SEC.POSN(TRN.CON.DATE.ID)
+
+        CALL SC.UPD.VALUE.DATE.POSN(TRN.CON.DATE.ID)
+
+    REPEAT
+
+    RETURN
+*
+*----------------------------------------------------------------
+*
+CREATE.SECURITY.TRANS.ID.LIST:
+*----------------------------
+
+    SECURITY.TRANS.ID.LIST = ""
+    R.TCD = ''
+
+    LOOP
+        REMOVE R.TCD FROM R.TRN.CON.DATE SETTING MORE.TCD
+    WHILE R.TCD:MORE.TCD
+        DOT.POS = COUNT(R.TCD,'.')
+        SECURITY.TRANS.ID = FIELD(R.TCD,'.',DOT.POS,2)
+        SECURITY.TRANS.ID.LIST<-1> = SECURITY.TRANS.ID
+    REPEAT
+
+    RETURN
+*
+*----------------------------------------------------------------
+*
+CONV.SECURITY.TRANS.AMTS:
+*-----------------------
+
+    CCY.1 = R.SECURITY.TRANS<SC.SCT.REF.CURRENCY>
+    AMT.1 = R.SECURITY.TRANS<SC.SCT.COST.INVST.REF.CCY>
+    AMT.2 = ""
+    EXCH.RATE = ""
+    CCY.2 = NEW.REF.CCY
+    GOSUB CALL.EXCHRATE
+*
+    CCY.1 = LCCY
+    AMT.1 = R.SECURITY.TRANS<SC.SCT.COST.INVS.BASE.CCY>
+    EXCH.RATE = ""
+    CCY.2 = NEW.REF.CCY
+    GOSUB CALL.EXCHRATE
+    R.SECURITY.TRANS<SC.SCT.REF.CURRENCY> = NEW.REF.CCY
+    R.SECURITY.TRANS<SC.SCT.EXCH.RATE.BASE.REF> = EXCH.RATE
+
+* Nullify fields to get it recalculated by SC.POS.UPDATE
+
+    R.SECURITY.TRANS<SC.SCT.GROSS.COST.REF.CCY> = ''
+    R.SECURITY.TRANS<SC.SCT.GROSS.COST.BSE.CCY> = ''
+    R.SECURITY.TRANS<SC.SCT.GROSS.COST.SEC.CCY> = ''
+
+
+    RETURN
+*
+*----------------------------------------------------------------
+*
+CONV.SC.FUND.FLOW:
+*----------------
+
+    GOSUB READ.SC.FUND.FLOW
+
+    NO.OF.YEAR.MONTHS = DCOUNT(R.SC.FUND.FLOW<SC.SFF.YEAR.MONTH>,VM)
+
+    FOR I = 1 TO NO.OF.YEAR.MONTHS
+
+        NO.OF.TRANS.CODES = DCOUNT(R.SC.FUND.FLOW<SC.SFF.TRANS.REF,I>,SM)
+
+        FOR J = 1 TO NO.OF.TRANS.CODES
+
+            AMT.1 = R.SC.FUND.FLOW<SC.SFF.AMT.REF.CCY,I,J>
+            AMT.2 = ""
+            CCY.1 = R.SEC.ACC.MASTER<SC.SAM.REFERENCE.CURRENCY>
+            CCY.2 = NEW.REF.CCY
+            EXCH.RATE = ""
+            GOSUB CALL.EXCHRATE
+
+            R.SC.FUND.FLOW<SC.SFF.AMT.REF.CCY,I,J> = AMT.2
+
+            AMT.1 = R.SC.FUND.FLOW<SC.SFF.AMT.ACC.CCY,I,J>
+            AMT.2 = R.SC.FUND.FLOW<SC.SFF.AMT.REF.CCY,I,J>
+            CCY.1 = R.SC.FUND.FLOW<SC.SFF.AMT.ACC.SCY,I,J>
+            CCY.2 = NEW.REF.CCY
+            EXCH.RATE = ""
+
+            GOSUB CALL.EXCHRATE
+
+            R.SC.FUND.FLOW<SC.SFF.EXCH.RATE,I,J> = EXCH.RATE
+
+        NEXT J
+
+    NEXT I
+
+    GOSUB WRITE.SC.FUND.FLOW
+
+    RETURN
+*
+*-----------------------------------------------------------------
+*
+CHANGE.REF.CCY:
+*-------------
+
+    R.SEC.ACC.MASTER<SC.SAM.OLD.REFERENCE.CCY> = R.SEC.ACC.MASTER<SC.SAM.REFERENCE.CURRENCY>
+    R.SEC.ACC.MASTER<SC.SAM.REFERENCE.CURRENCY> = NEW.REF.CCY
+    R.SEC.ACC.MASTER<SC.SAM.NEW.REFERENCE.CCY> = ""
+    IF R.SEC.ACC.MASTER<SC.SAM.SAFEKEEP.ACCR.ACCT> THEN
+        LENGTH = LEN(R.SEC.ACC.MASTER<SC.SAM.SAFEKEEP.ACCR.ACCT>)-3
+        R.SEC.ACC.MASTER<SC.SAM.SAFEKEEP.ACCR.ACCT> = NEW.REF.CCY:R.SEC.ACC.MASTER<SC.SAM.SAFEKEEP.ACCR.ACCT>[4,LENGTH]
+    END
+    IF R.SEC.ACC.MASTER<SC.SAM.ADVISORY.ACCR.ACCT> THEN
+        LENGTH = LEN(R.SEC.ACC.MASTER<SC.SAM.ADVISORY.ACCR.ACCT>)-3
+        R.SEC.ACC.MASTER<SC.SAM.ADVISORY.ACCR.ACCT> = NEW.REF.CCY:R.SEC.ACC.MASTER<SC.SAM.ADVISORY.ACCR.ACCT>[4,LENGTH]
+    END
+
+    RETURN
+*
+*----------------------------------------------------------------
+*
+READ.SEC.ACC.MASTER:
+*------------------
+
+    READ.ERR = ""
+    RETRY = ""
+    CALL F.READU("F.SEC.ACC.MASTER", SEC.ACC.MASTER.ID, R.SEC.ACC.MASTER, F.SEC.ACC.MASTER, READ.ERR, RETRY)
+
+    RETURN
+*
+*-----------------------------------------------------------------
+*
+GET.SEC.POS.LIST:
+*----------------
+
+    R.POS.CON.SCAC = dasSecurityPositionSecurityAccount
+    THE.ARGS = SEC.ACC.MASTER.ID
+    TABLE.SUFFIX = ''
+    CALL DAS('SECURITY.POSITION', R.POS.CON.SCAC, THE.ARGS, TABLE.SUFFIX)
+
+    RETURN
+*
+*-----------------------------------------------------------------
+*
+READ.TRN.CON.DATE:
+*----------------
+
+    CALL SC.READ.TRN.CON.DATE(TRN.CON.DATE.ID,R.TRN.CON.DATE,READ.ERR)
+
+    RETURN
+*
+*-----------------------------------------------------------------
+*
+READ.SECURITY.TRANS:
+*------------------
+
+    READ.ERR = ""
+    RETRY = ""
+    CALL F.READU("F.SECURITY.TRANS", SECURITY.TRANS.ID, R.SECURITY.TRANS, F.SECURITY.TRANS, READ.ERR, RETRY)
+
+    RETURN
+*
+*-------------------------------------------------------------------
+*
+READ.SC.FUND.FLOW:
+*----------------
+
+    READ.ERR = ""
+    RETRY = ""
+    CALL F.READU("F.SC.FUND.FLOW", SEC.ACC.MASTER.ID, R.SC.FUND.FLOW, F.SC.FUND.FLOW, READ.ERR, RETRY)
+
+    RETURN
+*
+*-----------------------------------------------------------------
+*
+WRITE.SEC.ACC.MASTER:
+*-------------------
+
+    CALL F.WRITE("F.SEC.ACC.MASTER", SEC.ACC.MASTER.ID, R.SEC.ACC.MASTER)
+
+    RETURN
+*
+*--------------------------------------------------------------------
+*
+WRITE.SECURITY.TRANS:
+*-------------------
+
+    CALL F.WRITE("F.SECURITY.TRANS", SECURITY.TRANS.ID, R.SECURITY.TRANS)
+
+    RETURN
+*
+*-------------------------------------------------------------------------
+*
+WRITE.SC.FUND.FLOW:
+*------------------
+
+    CALL F.WRITE("F.SC.FUND.FLOW", SEC.ACC.MASTER.ID, R.SC.FUND.FLOW)
+
+    RETURN
+*
+*--------------------------------------------------------------------------
+*
+CALL.EXCHRATE:
+*------------
+
+    ERR.RET.CODE = ""
+    EXCH.RATE = ""
+    CALL EXCHRATE("1", CCY.1, AMT.1, CCY.2, AMT.2, "", EXCH.RATE, "", "", ERR.RET.CODE)
+
+    RETURN
+*
+*------------------------------------------------------------------
+PROGRAM.ABORT:
+*------------
+
+    CALL FATAL.ERROR("EOD.SC.CONV.REF.CCY")
+*
+*--------------------------------------------------------------------------
+
+END
+

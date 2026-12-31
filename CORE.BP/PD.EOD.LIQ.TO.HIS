@@ -1,0 +1,393 @@
+* Version 10 15/05/01  GLOBUS Release No. G12.2.00 04/04/02
+*-----------------------------------------------------------------------------
+* <Rating>-163</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE PD.EOD.LIQ.TO.HIS(YID)
+*
+*************************************************************************
+*                                                                       *
+* Routine       :         PD.EOD.LIQ.TO.HIS  (10 October 1995)          *
+*                                                                       *
+*************************************************************************
+*                                                                       *
+* Description   :                                                       *
+*                                                                       *
+*      This routine selects all PD.PAYMENT.DUE records and checks the   *
+*      relevant underlying file for the underlying contract. If it is   *
+*      not present on the file then we assume that the PD.PAYMENT.DUE   *
+*      records can be written off to history.                           *
+*      Any selected PD.PAYMENT.DUE records will be deleted from the     *
+*      live file and written to the History file.                       *
+*      PD.BALANCES records will be deleted from PD.BALANCES and from    *
+*      PD.BALANCES.SAVE files and written to the PD.BALANCES.HIST file. *
+*************************************************************************
+*                                                                       *
+* Modifications :                                                       *
+* ==============                                                        *
+*
+* 28/07/97 - GB9700865                                                  *
+*            Add SWAP as a valid application                            *
+*                                                                       *
+* 25/02/99 - GB9900255                                                  *
+*            Add LC as a valid application.                             *
+*                                                                       *
+* 06/11/00 - GB0002505                                                  *
+*            Add MD as a valid application                              *
+*                                                                       *
+* 01/08/01 - GLOBUS_EN_10000032 (GB_EN_10000032)
+*            Add BL as a valid application.
+* 22/10/01 - BG_100000158
+*             Correct the Variable undefined error
+* 13/02/02 - EN_10000434
+*            Move to history for Accounts with Date of moving to history in ID.
+*
+* 15/10/02 - EN_10001413 - Multithreading
+*            This routine is modified to be the record routine for the
+*            mulit thread job PD.EOD.LIQ.TO.HIS. The selection and
+*            initialisation parts are moved to respective select and load
+*            routines.
+*            INCOMING:
+*            =========
+*            YID - PD.PAYMENT.DUE or PD.CAPTURE contract ID.
+* 09/05/03 - EN_10001735
+*            Enhancement for AZ-PD
+*
+* 09/09/03 - BG_100005126
+*            Fatal error called with wrong number of arguments.
+*
+* 11/01/04 - EN_10002146
+*            PD Provision and Debt movement mini version.
+*            Write FWOF contracts to history only when MOVE.TO.HIS
+*            is set to 'YES'.
+*
+* 13/02/04 - BG_100006222
+*            Removed GOSUBS SELECT.PD.RECORDS & SELECT.PD.CAPTURE.RECORDS
+*
+* 28/04/04 - EN_10002209
+*            Lending performance issues. This routine has been split to
+*            PD.EOD.LIQ.TO.HIS and PD.EOD.DEL.PD.CAP.
+*
+* 05/07/04 - BG_100006901
+*            Remove contract from PD.CUSTOMER when PD moves to history.
+*
+* 14/10/04 - BG_100007445
+*            Code restructured. Always load common variables.
+*            Get the balances ids from common variables.
+*
+* 25/02/05 - CI_10027747
+*            Variable READ.FAILED initialised.
+*
+* 24/08/05 - CI_10033850
+*            Check for AZ live record before moving the PD record to HISTORY.
+*
+* 09/11/05 - CI_10036257
+*            SPEC entries are not generated when PD is repaid fully, where PD
+*            creation and repayment done on a same day.
+*
+* 30/01/06 - CI_10036302
+*            Check whether AZ product is installed. Related to the cd: CI_10033849.
+*
+* 24/01/07 - CI_10046821
+*            PD is not moved to history even though the underlying contract has moved to history
+*
+* 29/04/09 - EN_10004064
+*            Moving Link file update from Application process to Core.
+*            Update STATIC.CHANGE.TODAY with txn.code as 'STA'
+*
+* 13/05/10 - Defect # 43504
+*            Task # 48703
+*            Performance improvement in PD jobs.
+*
+* 29/06/11 - Defect - 232699
+*            Task - 236060
+*            Incorrect records moving from PD.BALANCES table to PD.BALANCES.HIST
+***********************************************************************************************
+*
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_PD.EOD.CONTRACT.COMMON    ;* EN_10002209 S/E
+    $INSERT I_F.PD.PAYMENT.DUE
+    $INSERT I_F.STMT.ENTRY
+    $INSERT I_F.PD.BALANCES
+    $INSERT I_F.PD.PARAMETER
+    $INSERT I_PD.COMMON
+    $INSERT I_F.EB.CONTRACT.BALANCES
+    $INSERT I_F.STATIC.CHANGE.TODAY
+    $INSERT I_PD.CACHE.COMMON
+
+    GOSUB INITIALISATION
+*
+    PD.CONTRACT.ID = YID
+
+    MATPARSE PD.RECORD FROM R$PD.PAYMENT.DUE      ;* EN_10002209 S
+    PD.BAL.LIST = C$PD.BALANCES.IDS
+
+    GOSUB VALIDATE.LIQ.TO.HIS
+    IF LIQ.TO.HIS.CONFIRMED THEN
+        C$PD.LIQ.TO.HIS.CONFIRMED = 1   ;* Indicate confirmation of PD moving to history.
+        GOSUB UPDATE.LINK.FILE
+        GOSUB WRITE.TO.HISTORY
+    END
+*
+*
+    RETURN
+*
+*************************************************************************
+INITIALISATION:
+*************************************************************************
+*
+* Sub Function to open relevant files and initialise variables
+*
+
+    DIM PD.RECORD(PD.AUDIT.DATE.TIME)
+    DIM PD.BAL.RECORD(PD.BAL.CREATE.DATE)         ;* BG_100000158
+*
+* Load common variables for all processes, this is necessary
+* as balances may have been repaid during retry process and
+* C$PD.BALANCES.IDS like variables might have not been updated.
+*
+    R$PD.PAYMENT.DUE = ""
+    V$LOCK = ""
+    C$PD.ID = YID
+    CALL PD.LOAD.COMMON(V$LOCK)
+
+    PD.BAL.LIST = ''
+    PD.BAL.SAVE.LIST = ''
+*==========================================================================
+* Variable READ.FAILED is declared in COMMON and is used by other PD EOD
+* routines -PD.EOD.CONTRACT and PD.EOD.RETRY.PAYMENT- as a Local variable.
+* To prevent the variable from getting carried across the routines, the variable
+* is initialised here.
+*===========================================================================
+    READ.FAILED = ''          ;* CI_10027747
+
+*
+    RETURN
+*
+*************************************************************************
+VALIDATE.LIQ.TO.HIS:
+*************************************************************************
+*
+    GOSUB LOCATE.UNDERLYING.CONTRACT
+    IF NO.UNDERLYING.CONTRACT THEN
+        LIQ.TO.HIS.CONFIRMED = 1
+    END ELSE
+        LIQ.TO.HIS.CONFIRMED = 0
+    END
+*
+    RETURN
+*
+*************************************************************************
+LOCATE.UNDERLYING.CONTRACT:
+*************************************************************************
+*
+    MODULE.ID = PD.CONTRACT.ID[3,2]     ;* Third and fourth characters identify module
+    BEGIN CASE
+
+        CASE MODULE.ID = 'PD'     ;* From PD.CAPTURE
+            IF PD.RECORD(PD.STATUS) MATCHES 'CUR':VM:'WOF' THEN
+                READ.FAILED = 1
+            END
+            * Do not move to history unless MOVE.TO.HIS is set to 'YES'.
+            IF PD.RECORD(PD.STATUS) EQ "FWOF" THEN    ;* EN_10002146 S
+                IF PD.RECORD(PD.MOVE.TO.HIS) EQ "YES" THEN
+                    READ.FAILED = 1
+                END
+            END         ;* EN_10002146 E
+            *
+        CASE MODULE.ID MATCHES 'AC'         ;* CI_10036302 S
+            IF (PD.RECORD(PD.STATUS) MATCHES 'CUR':VM:'WOF') THEN
+                READ.FAILED = 1
+            END         ;* CI_10036302 E
+
+
+        CASE MODULE.ID MATCHES 'AZ'         ;* EN_10001735 S/E ;* CI_10036302 S
+            AZ.CONTRACT.ID = '' ; ERR1 = '' ; AZ.REC = ''
+            AZ.CONTRACT.ID = YID[5,LEN(YID)]
+            CALL F.READ(FN.AZ.ACCOUNT,AZ.CONTRACT.ID,AZ.REC,FV.AZ.ACCOUNT,ERR1)
+            IF ERR1 THEN
+                READ.FAILED = 1
+            END         ;* CI_10036302 E
+
+
+
+        CASE MODULE.ID MATCHES "LD":VM:"MD":VM:"MM":VM:"MG":VM:"SW":VM:"TF":VM:"BR"
+            IF NOT(UL.REC) THEN
+                READ.FAILED = 1
+            END
+
+    END CASE
+*
+    IF READ.FAILED THEN
+        NO.UNDERLYING.CONTRACT = 1      ;*CI_10046821-S/E  Move the PD to history when the underlying contract has moved to history.
+    END ELSE
+        NO.UNDERLYING.CONTRACT = 0
+    END
+*
+    RETURN
+*
+*************************************************************************
+UPDATE.LINK.FILE:
+*************************************************************************
+*
+* Routine to call routine to update CRF links for the PD contract
+*
+    CRF.KEY = R$EB.CONTRACT.BALANCES<ECB.CONSOL.KEY>
+    GOSUB UPDATE.STATIC.CHANGE.TODAY.FILE         ;*Updates the STATIC.CHANGE.TODAY to remove the contract from link file
+*
+    RETURN
+*
+*************************************************************************
+WRITE.TO.HISTORY:
+*************************************************************************
+*
+* Routine to control the change of the PD.PAYMENT.DUE and PD.BALANCES
+* records to be written to their respective history files and
+* Output the altered PD.PAYMENT.DUE & PD.BALANCES records to their
+* History files and delete the live records.
+*
+    SAVE.APPLICATION = APPLICATION
+    APPLICATION = 'PD.PAYMENT.DUE'
+    FULL.FNAME = F$PD.PAYMENT.DUE.FILE
+    F.FILE = F$PD.PAYMENT.DUE
+    ID.NEW = PD.CONTRACT.ID
+    MAT R.NEW = MAT PD.RECORD
+    F(1) = ''
+*
+    V = PD.AUDIT.DATE.TIME
+    CALL AUTH.AND.HIST.WRITE
+*
+    APPLICATION = SAVE.APPLICATION
+    MAT PD.RECORD = MAT R.NEW
+    IF PD.RECORD(PD.STATUS) NE 'WOF' THEN
+        PD.RECORD(PD.STATUS) = 'MAT'
+    END
+    PD.RECORD(PD.RECORD.STATUS) = 'MAT'
+    GOSUB GET.T.DATE
+    PD.RECORD(PD.DATE.TIME) = T.DATE
+    PD.RECORD(PD.INPUTTER) = 'SY_LIQ.TO.HIS'
+    PD.RECORD(PD.AUTHORISER) = 'SY_LIQ.TO.HIS'
+* GB0002099 S
+* EN_10000434 S
+    IF PD.CONTRACT.ID[3,2] NE 'AC' THEN
+        HIST.ID = PD.CONTRACT.ID:';':PD.RECORD(PD.CURR.NO)
+    END ELSE
+        HIST.ID = PD.CONTRACT.ID:'-':PD.RECORD(PD.START.DATE):';':PD.RECORD(PD.CURR.NO)
+    END
+* EN_10000434 E
+    CALL F.MATWRITE("F.PD.PAYMENT.DUE$HIS",HIST.ID,MAT PD.RECORD,PD.AUDIT.DATE.TIME)
+*
+* Delete PD contract from Live File
+*
+    CALL F.DELETE("F.PD.PAYMENT.DUE",PD.CONTRACT.ID)
+*
+* Delete Rates file as well
+*
+    CALL F.DELETE("F.PD.RATES",PD.CONTRACT.ID)
+*
+* Section to deal with the coressponding PD.BALANCES records
+*
+* Movement of PD.BAL to PD.BAL.HIST done in the routine PD.EOD.CONTRACT
+* C$PD.CACHE.LOAD is incremented to handle movement in PD.EOD.CONTRACT.
+    IF C$PD.LOAD.CACHE THEN
+        C$PD.LOAD.CACHE += 1  ;* To indicate we need to update PD.BAL finally
+    END
+*
+    GOSUB REMOVE.PD.CUSTOMER
+    GOSUB DELETE.PROV.BALANCES
+*
+    RETURN
+**************************************************************************
+REMOVE.PD.CUSTOMER:
+**************************************************************************
+
+    R.PD.CUSTOMER = ''
+    F.PD.CUSTOMER = ''
+    CUST.ID = R.NEW(PD.CUSTOMER)
+
+    CALL F.READU('F.PD.CUSTOMER',CUST.ID,R.PD.CUSTOMER,F.PD.CUSTOMER,IO.ERR,'')
+    IF IO.ERR THEN
+        CALL F.RELEASE('F.PD.CUSTOMER',CUST.ID,F.PD.CUSTOMER)
+    END
+
+    LOCATE PD.CONTRACT.ID IN R.PD.CUSTOMER<1> SETTING POSN THEN
+        DEL R.PD.CUSTOMER<POSN>
+        IF R.PD.CUSTOMER<1> NE '' THEN
+            CALL F.WRITE('F.PD.CUSTOMER',CUST.ID,R.PD.CUSTOMER)
+        END ELSE
+            CALL F.DELETE('F.PD.CUSTOMER',CUST.ID)
+        END
+    END
+
+    RETURN
+
+*************************************************************************
+DELETE.PROV.BALANCES:
+*************************************************************************
+
+    IF PD.RECORD(PD.ASSET.CLASS) THEN
+
+        V$FUNCTION = "R"
+        CALL LN.UPDATE.PROV.BALANCES
+        CALL F.DELETE('F.LN.PROV.BALANCES.DETAILS',PD.CONTRACT.ID)
+        V$FUNCTION = ""       ;*Reset as it may carryover to next processing record.
+    END
+
+    RETURN
+
+*************************************************************************
+GET.T.DATE:
+*************************************************************************
+*
+* Function to set the T.DATE variable
+*
+    TIME.STAMP = TIMEDATE()
+    X = OCONV(DATE(),"D-")
+    T.DATE = X[9,2]:X[1,2]:X[4,2]:TIME.STAMP[1,2]:TIME.STAMP[4,2]
+*
+    RETURN
+*
+*************************************************************************
+READ.PD.BAL.RECORD:
+*************************************************************************
+*
+* Function to read the relevant PD.BALANCES contract
+*
+    MAT PD.BAL.RECORD = ''
+    YERR = ''
+    CALL F.MATREAD(F$PD.BALANCES.FILE,PD.BAL.ID,MAT PD.BAL.RECORD,PD.BAL.CREATE.DATE,F$PD.BALANCES,YERR)      ;* BG_100000158
+    IF YERR THEN
+        TEXT = 'MISSING PD.BALANCES RECORD &':FM:PD.BAL.ID
+        GOSUB FATAL.ERROR
+    END
+*
+    RETURN
+*----------------------------------------------------------------
+*** <region name= UPDATE.STATIC.CHANGE.TODAY.FILE>
+UPDATE.STATIC.CHANGE.TODAY.FILE:
+*** <desc>Updates the STATIC.CHANGE.TODAY to remove the contract from link file </desc>
+    IF CRF.KEY THEN
+        NEW.CONSOL.KEY = ''
+        OLD.CONSOL.KEY = CRF.KEY        ;* consol.key
+        R.STATIC.CHANGE.TODAY=''
+        R.STATIC.CHANGE.TODAY<RE.SCT.SYSTEM.ID> = 'PD':'*':'STA'      ;*SYSTEM.ID
+        R.STATIC.CHANGE.TODAY<RE.SCT.TXN.REF> = PD.CONTRACT.ID        ;*trasaction reference
+        R.STATIC.CHANGE.TODAY<RE.SCT.PRODUCT> = 'PD'        ;*Product
+        R.STATIC.CHANGE.TODAY<RE.SCT.CRF.TXN.CODE> = 'STA'  ;*TXN.CODE for removing the key from link file
+        CALL UPDATE.STATIC.CHANGE.TODAY(PD.CONTRACT.ID,OLD.CONSOL.KEY,NEW.CONSOL.KEY,R.STATIC.CHANGE.TODAY)   ;*Updates the STATIC.CHANGE.TODAY
+    END
+    RETURN
+*** </region>
+*
+*************************************************************************
+FATAL.ERROR:
+*************************************************************************
+*
+    CALL FATAL.ERROR('PD.EOD.LIQ.TO.HIS')
+*
+    RETURN
+*
+*************************************************************************
+*
+    END
+

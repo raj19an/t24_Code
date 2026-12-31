@@ -1,0 +1,1236 @@
+* Version 19 31/05/01  GLOBUS Release No. G12.0.00 29/06/01
+*-----------------------------------------------------------------------------
+* <Rating>6312</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE LD.MAKE.AUTO.PAYMENT(PAYMENT.ENTRY,EOD,AUT.OR.MAN,ERROR.FLAG,DATE.OF.PAYMENT)
+*************************************************************************
+***                                                                   ***
+*** Given a payment record on the $nau file ,  this program will      ***
+*** formulate a payment in such a way as it can be passed to the      ***
+*** delivery handoff routine.                                         ***
+***                                                                   ***
+***  Key to TEMP.PAYMENT  1 = Componant type (PIC)                    ***
+***  2 = Amt due.  3 = Pay/deduct.  4 = Amt to pay.  5 = Acc no.      ***
+***  6 = Nostro (y/n).  7 = BB1.  8 = BB2.  9 = BBADD.  10 = Benef act **
+***  11/12 Dest ccy ( of nostro acct ).                               ***
+***                                                                   ***
+***                     M.YOXALL   16/4/85                            ***
+***                                                                   ***
+*************************************************************************
+*
+* 04/10/96 - GB9601248
+*            Remove check for Nostro account customer equals deal
+*            customer. This check is now performed as part of the
+*            validation for the SEND.PAYMENT and SEND.CONFIRMATION
+*
+* 02/11/96 - GB9601327
+*            Remove syndaicted disbursement fields
+*            Include fees and charges when merging payments if the
+*            disbursement account is the same.
+*
+* 25/02/97 - GB9700218 / GB9700091
+*            Remove the references to the now redundant MIS fields.
+*            This should have been done in GB9700091.
+*
+* 23/01/03 - EN_10001599
+*            Negative interest rates for LD: Nostro acct have to be
+*            taken for negative interest amount for Loan contract.
+*
+* 21/05/03 - EN_10001799
+*            MT100 changed to MT103.
+*
+* 16/02/04 - BG_100006191
+*            READ Changed to F.READ and Release changed to
+*            F.RELEASE
+* 22/09/04 - BG_100007279
+*            Replacement of READ statements with CACHE.READ
+*
+* 12/08/10 - Task 60363
+*            Change the reads to Customer to use the Customer
+*            Service api calls
+*
+*************************************************************************
+*
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.COMPANY
+    $INSERT I_F.ACCOUNT.CLASS
+    $INSERT I_F.LMM.HISTORY.LIST
+    $INSERT I_F.LMM.ACCOUNT.BALANCES
+    $INSERT I_F.LD.LOANS.AND.DEPOSITS
+    $INSERT I_F.LD.PAYMENT.ENTRY
+    $INSERT I_F.ACCOUNT
+    $INSERT I_F.DATES
+    $INSERT I_F.USER
+    $INSERT I_CustomerService_Profile    
+    GOSUB SET.UP.5000
+*************************************************************************
+*             Compile payment(s) from each payment entry passed         *
+*************************************************************************
+    LOOP
+        UPDATE.RECORD.STATUS = TRUE
+        INT.FOUND = ""
+        PRINC.FOUND = ""
+        INT.AMT.PAY = ""
+        PRINC.AMT.PAY = ""
+        PRINC.NOSTRO = ""
+        INT.NOSTRO = ""
+        HIST.DTLS = ""
+        HIST.COMPONANT = 1
+        TOTAL.TAX = 0
+        PAYMENT.TO.CUSTOMER=FALSE
+        PAYMENT.TO.PARTICIPANT=FALSE
+        NEXT.ENTRY += 1
+        NEXT.ENTRY.ID=PAYMENT.ENTRY<1,NEXT.ENTRY>
+        IF NEXT.ENTRY.ID = "" THEN
+            NO.MORE.PAYMENTS=TRUE
+        END
+    UNTIL NO.MORE.PAYMENTS DO
+        GOSUB UPDATE.PRIME.RECORD.700
+        IF V$ERROR THEN
+            GOTO GET.NEXT.ENTRY.10
+        END
+        GOSUB CONSOLIDATE.PAYMENT.ENTRY.100
+        IF V$ERROR THEN
+            GOTO GET.NEXT.ENTRY.10
+        END
+        GOSUB MERGE.PAYMENTS.200
+        IF V$ERROR THEN
+            GOTO GET.NEXT.ENTRY.10
+        END
+        GOSUB UPDATE.FILES.1300
+GET.NEXT.ENTRY.10:
+        IF V$ERROR THEN
+            ERROR.FLAG=TRUE   ;* PASSED BACK TO CALLING ROUTINE
+            GOSUB RELEASE.READU.2000
+        END ELSE
+            IF R.ACCBAL THEN
+                CALL F.WRITE('F.LMM.ACCOUNT.BALANCES', NEXT.ENTRY.ID, R.ACCBAL)
+            END
+        END
+
+*         IF DELIVERY.CALLED THEN
+        GOSUB UPDATE.HISTORY.LIST.800
+        IF V$ERROR THEN
+            RETURN
+        END
+*         END
+
+    REPEAT
+*************************************************************************
+*** Print payments sent message.                                      ***
+*************************************************************************
+    IF NOT(EOD) THEN
+        IF BANJO > 1 AND R.CONTRACT<LD.SEND.PAYMENT>[1,1] # 'N' THEN
+            PRINT EPOS:FMT("THERE WERE ":BANJO:" PAYMENTS MADE ","71R"):
+        END ELSE
+            IF BANJO=0 OR R.CONTRACT<LD.SEND.PAYMENT>[1,1] = 'N' THEN
+                BANJO = "NO"
+            END
+            PRINT EPOS:FMT("THERE WAS ":BANJO:" PAYMENT MADE ","71R"):
+        END
+    END
+    RETURN          ;* TO CALLING PROGRAM
+*************************************************************************
+*                       Consolidate payment entry                       *
+*************************************************************************
+CONSOLIDATE.PAYMENT.ENTRY.100:
+    V$ERROR=FALSE
+    TEMP.PAYMENT=""
+    SUFFIX=PAYMENT.ENTRY[13,2]          ;* PAY.ENTRY ID
+    CONTRACT.NUM=NEXT.ENTRY.ID[1,12]
+    R.CONTRACT = '' ; IO.ERR = ''
+    CALL F.READ('F.LD.LOANS.AND.DEPOSITS', CONTRACT.NUM,
+    R.CONTRACT, F.LOANS.AND.DEPOSITS, IO.ERR)
+    IF IO.ERR THEN
+        ERROR.MESSAGE="FATAL - cant read ":CONTRACT.NUM:" from ":F.LD.LOANS.AND.DEPOSITS
+        GOSUB FATAL.ERROR.99999
+        RETURN
+    END
+*************************************************************************
+*** Is it a load or deposit.                                          ***
+*************************************************************************
+    CAT.CODE=R.CONTRACT<LD.CATEGORY>
+    LOAN.OR.DEPOSIT="" ; LD.CON.TYPE=""
+    CALL LD.CONTYPE(CAT.CODE,LOAN.OR.DEPOSIT,LD.CON.TYPE,"","")
+    IF LOAN.OR.DEPOSIT="" OR LD.CON.TYPE="" THEN
+        ERROR.MESSAGE="FATAL - CAT CODE ":CAT.CODE:" NOT FOUND IN 'LMM.CONTYPE'"
+        GOSUB FATAL.ERROR.99999
+        RETURN
+    END
+*************************************************************************
+***    Compile temporary payment rec for all relavent permutations    ***
+*************************************************************************
+    IF SUFFIX="00" OR SUFFIX="99" THEN
+        PAYMENT.TO.CUSTOMER=TRUE
+    END ELSE
+        PAYMENT.TO.PARTICIPANT=TRUE
+    END
+    IF LOAN.OR.DEPOSIT = "DEPOSIT" THEN
+        IF R.CONTRACT<LD.VALUE.DATE> = R.CONTRACT<LD.V.DATE.FOR.P.FX> THEN
+            XRATE.NOT.USED = FALSE
+        END
+    END
+*
+** Cater for multi-values in the case of charges
+*
+    COMP.VMC = 1
+    BEGIN CASE
+    CASE PAYMENT.TO.CUSTOMER
+        IF LOAN.OR.DEPOSIT="LOAN" AND ( LD.CON.TYPE="LOAN" OR LD.CON.TYPE="ACC.REC" OR LD.CON.TYPE="SYND.LOAN" OR LD.CON.TYPE = "PLACEMENT") AND R.PAYMENT.ENTRY<LD32.PRINC.AMT.TO.PAY> THEN
+            COMPONANT.TYPE=LD32.SCH.TYPE.PRINCIPAL
+            COMPONANT.AMT.DUE=LD32.PRINCIPAL.AMT.DUE
+            COMPONANT.PAY.DEDUCT=LD32.PRINC.PAY.DEDUCT
+            COMPONANT.AMT.TO.PAY=LD32.PRINC.AMT.TO.PAY
+            COMPONANT.DISB.ACCT=LD32.PRINC.DISB.ACC
+            IF NOT(R.PAYMENT.ENTRY<LD32.PRINC.DISB.ACC>) THEN
+                R.PAYMENT.ENTRY<LD32.PRINC.DISB.ACC>=R.CONTRACT<LD.DRAWDOWN.ACCOUNT>
+            END
+            I.OR.P="P"
+            PRINCIPAL.USED=TRUE
+            GOSUB GET.NOSTRO.1100
+            IF V$ERROR THEN
+                RETURN
+            END
+            GOSUB UPDATE.TEMP.PAYMENT.1000
+        END
+        IF LOAN.OR.DEPOSIT="DEPOSIT" AND R.PAYMENT.ENTRY<LD32.PRINC.AMT.TO.PAY> THEN
+            COMPONANT.TYPE=LD32.SCH.TYPE.PRINCIPAL
+            COMPONANT.AMT.DUE=LD32.PRINCIPAL.AMT.DUE
+            COMPONANT.PAY.DEDUCT=LD32.PRINC.PAY.DEDUCT
+            COMPONANT.AMT.TO.PAY=LD32.PRINC.AMT.TO.PAY
+            COMPONANT.DISB.ACCT=LD32.PRINC.DISB.ACC
+            IF NOT(R.PAYMENT.ENTRY<LD32.PRINC.DISB.ACC>) THEN
+                R.PAYMENT.ENTRY<LD32.PRINC.DISB.ACC>=R.CONTRACT<LD.PRIN.LIQ.ACCT>
+            END
+            I.OR.P="P"
+            GOSUB GET.NOSTRO.1100
+            IF V$ERROR THEN
+                RETURN
+            END
+            GOSUB UPDATE.TEMP.PAYMENT.1000
+        END
+        IF R.PAYMENT.ENTRY<LD32.INT.AMT.TO.PAY> THEN
+            COMPONANT.TYPE=LD32.SCH.TYPE.INTEREST
+            COMPONANT.AMT.DUE=LD32.INTEREST.AMT.DUE
+            COMPONANT.PAY.DEDUCT=LD32.INT.PAY.DEDUCT
+            COMPONANT.AMT.TO.PAY=LD32.INT.AMT.TO.PAY
+            COMPONANT.DISB.ACCT=LD32.INT.DISB.ACC
+            IF NOT(R.PAYMENT.ENTRY<LD32.INT.DISB.ACC>) THEN
+                R.PAYMENT.ENTRY<LD32.INT.DISB.ACC>=R.CONTRACT<LD.INT.LIQ.ACCT>
+            END
+            I.OR.P="I"
+            GOSUB GET.NOSTRO.1100
+            IF V$ERROR THEN
+                RETURN
+            END
+            GOSUB UPDATE.TEMP.PAYMENT.1000
+        END
+        IF R.PAYMENT.ENTRY<LD32.COMM.AMT.TO.PAY> THEN
+            COMPONANT.TYPE=LD32.SCH.TYPE.COMM
+            COMPONANT.AMT.DUE=LD32.COMM.AMT.DUE
+            COMPONANT.PAY.DEDUCT=LD32.COMM.PAY.DEDUCT
+            COMPONANT.AMT.TO.PAY=LD32.COMM.AMT.TO.PAY
+            COMPONANT.DISB.ACCT=LD32.COMM.DISB.ACC
+            IF NOT(R.PAYMENT.ENTRY<LD32.COMM.DISB.ACC>) THEN
+                R.PAYMENT.ENTRY<LD32.COMM.DISB.ACC>=R.CONTRACT<LD.COM.LIQ.ACCT>
+            END
+            I.OR.P="I"
+            GOSUB GET.NOSTRO.1100
+            IF V$ERROR THEN
+                RETURN
+            END
+            GOSUB UPDATE.TEMP.PAYMENT.1000
+        END
+*
+        IF R.PAYMENT.ENTRY<LD32.CHRG.AMT.TO.PAY> THEN
+            VMC = DCOUNT(R.PAYMENT.ENTRY<LD32.CHRG.AMT.DUE>,VM)
+            FOR COMP.VMC = 1 TO VMC
+                COMPONANT.TYPE=LD32.SCH.TYPE.CHRG
+                COMPONANT.AMT.DUE=LD32.CHRG.AMT.DUE
+                COMPONANT.PAY.DEDUCT=LD32.CHRG.PAY.DEDUCT
+                COMPONANT.AMT.TO.PAY=LD32.CHRG.AMT.TO.PAY
+                COMPONANT.DISB.ACCT=LD32.CHRG.DISB.ACC
+                IF NOT(R.PAYMENT.ENTRY<LD32.CHRG.DISB.ACC, COMP.VMC>) THEN
+                    R.PAYMENT.ENTRY<LD32.CHRG.DISB.ACC, COMP.VMC>=R.CONTRACT<LD.CHRG.LIQ.ACCT>
+                END
+                I.OR.P="P"
+                GOSUB GET.NOSTRO.1100
+                IF V$ERROR THEN
+                    RETURN
+                END
+                GOSUB UPDATE.TEMP.PAYMENT.1000
+            NEXT COMP.VMC
+        END
+*
+        IF R.PAYMENT.ENTRY<LD32.FEES.AMT.TO.PAY> THEN
+            VMC = DCOUNT(R.PAYMENT.ENTRY<LD32.FEES.AMT.DUE>,VM)
+            FOR COMP.VMC = 1 TO VMC
+                COMPONANT.TYPE=LD32.SCH.TYPE.FEES
+                COMPONANT.AMT.DUE=LD32.FEES.AMT.DUE
+                COMPONANT.PAY.DEDUCT=LD32.FEES.PAY.DEDUCT
+                COMPONANT.AMT.TO.PAY=LD32.FEES.AMT.TO.PAY
+                COMPONANT.DISB.ACCT=LD32.FEES.DISB.ACC
+                IF NOT(R.PAYMENT.ENTRY<LD32.FEES.DISB.ACC, COMP.VMC>) THEN
+                    R.PAYMENT.ENTRY<LD32.FEES.DISB.ACC, COMP.VMC>=R.CONTRACT<LD.FEE.PAY.ACCOUNT>
+                END
+                I.OR.P="P"
+                GOSUB GET.NOSTRO.1100
+                IF V$ERROR THEN
+                    RETURN
+                END
+                GOSUB UPDATE.TEMP.PAYMENT.1000
+            NEXT COMP.VMC
+        END
+*
+        IF R.PAYMENT.ENTRY<LD32.GEN.CHG.AMT.TO.PAY> THEN
+            COMPONANT.TYPE=LD32.SCH.TYPE.GEN.CHG
+            COMPONANT.AMT.DUE=LD32.GEN.CHG.AMT.DUE
+            COMPONANT.PAY.DEDUCT=LD32.GEN.CHG.PAY.DEDUCT
+            COMPONANT.AMT.TO.PAY=LD32.GEN.CHG.AMT.TO.PAY
+            COMPONANT.DISB.ACCT=LD32.GEN.CHG.DISB.ACC
+            IF NOT(R.PAYMENT.ENTRY<LD32.GEN.CHG.DISB.ACC>) THEN
+                R.PAYMENT.ENTRY<LD32.GEN.CHG.DISB.ACC>=R.CONTRACT<LD.CHRG.LIQ.ACCT>
+            END
+            I.OR.P="I"
+            GOSUB GET.NOSTRO.1100
+            IF V$ERROR THEN
+                RETURN
+            END
+            GOSUB UPDATE.TEMP.PAYMENT.1000
+        END
+*
+    END CASE
+    RETURN
+*************************************************************************
+***                Merge duplicate payments together.                 ***
+***      Test att1 of inverse matrix against att2,3,4,5,6,7,8 to see  ***
+*** if any are the same,in which case merge.If a new payment is made  ***
+*** then validate and send to delivery.                               ***
+*** Then test att2 against 3,4,5,6,7,8 ; then 3 against 4,5,6,7,8 Etc ***
+***                                                                   ***
+*** First however, ensure that if a principal is to be paid, that any ***
+*** other componants with the same nostro but without any ben bank    ***
+*** fields that are also deduct are grouped together. This is done by ***
+*** copying the ben bank fields from the principal part of the payment **
+*************************************************************************
+MERGE.PAYMENTS.200:
+    INVERSE.MATRIX=""         ;* Each att contains atts 5-11 of temp.payment for merge testing
+    NUM.OF.PAYMENTS=COUNT(TEMP.PAYMENT<5>,VM) + (TEMP.PAYMENT<5> NE "")
+*
+    IF TEMP.PAYMENT<1,1>="P" THEN
+        FOR I = 2 TO NUM.OF.PAYMENTS
+            IF TEMP.PAYMENT<3,I>="D" THEN
+                VALUE.THERE=FALSE
+                FOR J = 7 TO 10 UNTIL VALUE.THERE
+                    IF TEMP.PAYMENT<J,I> THEN
+                        VALUE.THERE=TRUE
+                    END
+                NEXT J
+                IF NOT(VALUE.THERE) THEN
+                    IF TEMP.PAYMENT<5,1>=TEMP.PAYMENT<5,I> THEN
+                        IF TEMP.PAYMENT<6,1>=TEMP.PAYMENT<6,I> THEN
+                            IF TEMP.PAYMENT<11,1>=TEMP.PAYMENT<11,I> THEN
+                                FOR J = 7 TO 10
+                                    TEMP.PAYMENT<J,I>=TEMP.PAYMENT<J,1>
+                                NEXT J
+                            END
+                        END
+                    END
+                END
+            END
+        NEXT I
+    END
+**
+    FOR I = 1 TO NUM.OF.PAYMENTS
+        FOR J = 5 TO 11
+            INVERSE.MATRIX<I,J-4>=TEMP.PAYMENT<J,I>
+        NEXT J
+    NEXT I
+**
+    ALREADY.USED=""
+    FOR NEXT.COMPONANT = 1 TO 8
+        NEW.PAYMENT=""
+        GOSUB SET.MERGE.PARAMS.201
+        IF V$ERROR THEN
+            RETURN
+        END
+        GOSUB FILL.CCY.AMOUNTS
+    NEXT NEXT.COMPONANT
+**
+    RETURN
+*
+FILL.CCY.AMOUNTS:
+    LOCATE "I" IN NEW.PAYMENT<4,1> SETTING INT.FOUND ELSE
+        INT.FOUND = ""
+    END
+    IF INT.FOUND AND INT.NOSTRO THEN
+        INT.AMT.PAY = NEW.PAYMENT<5,INT.FOUND> - TAX.AMT
+    END
+    LOCATE "P" IN NEW.PAYMENT<4,1> SETTING PRINC.FOUND ELSE
+        PRINC.FOUND = ""
+    END
+    IF PRINC.FOUND AND PRINC.NOSTRO THEN
+        IF LOAN.OR.DEPOSIT = "LOAN" THEN
+            PRINC.AMT.PAY = NEW.PAYMENT<5,PRINC.FOUND> - TAX.AMT
+        END ELSE
+            IF LOAN.OR.DEPOSIT = "DEPOSIT" THEN
+                PRINC.AMT.PAY = NEW.PAYMENT<5,PRINC.FOUND>
+            END
+        END
+    END
+    RETURN
+*************************************************************************
+***                  Formulate merge parameters                       ***
+*************************************************************************
+SET.MERGE.PARAMS.201:
+    IF NEXT.COMPONANT=8 THEN
+        START=8
+    END ELSE
+        START=NEXT.COMPONANT+1
+    END
+    FOR CHECK.POS = START TO 8
+        GOSUB DO.A.MERGE.202
+    NEXT CHECK.POS
+    IF NEW.PAYMENT THEN
+        THERE.HAS.BEEN.A.PAYMENT=TRUE
+* Dont gosub unless nostro
+        IF TEMP.PAYMENT<6,NEXT.COMPONANT> THEN
+            GOSUB MAKE.XRATE.CALCS.1400
+            IF V$ERROR THEN
+                RETURN
+            END
+        END
+        GOSUB TEST.TAX.REQ.1200
+        GOSUB VAL.AND.PREPARE.PAYMENT.300
+        IF V$ERROR THEN
+            RETURN
+        END
+    END ELSE
+        NULL.PAYMENT=TRUE
+    END
+    RETURN
+*************************************************************************
+***                     Do the actual merge                           ***
+*************************************************************************
+DO.A.MERGE.202:
+    IF CHECK.POS=8 THEN
+        IF NOT(PAYMENT.TO.PARTICIPANT) THEN
+            RETURN
+        END
+    END
+*** We want to save all 10 atts of the tester whether there
+*** is to be a merge or not.
+    IF NOT(ALREADY.USED<NEXT.COMPONANT>) AND INVERSE.MATRIX<NEXT.COMPONANT> THEN
+        FOR I = 4 TO 7
+            NEW.PAYMENT<I>=TEMP.PAYMENT<I-3,NEXT.COMPONANT>
+        NEXT I
+        NEW.PAYMENT<10>=TEMP.PAYMENT<5,NEXT.COMPONANT>
+        FOR I = 11 TO 14
+            NEW.PAYMENT<I>=TEMP.PAYMENT<I-4,NEXT.COMPONANT>
+        NEXT I
+        ALREADY.USED<NEXT.COMPONANT>=TRUE
+    END
+*** If the testee = tester and has not been used before then merge
+*** the first 4 atts together
+    IF INVERSE.MATRIX<NEXT.COMPONANT> AND INVERSE.MATRIX<NEXT.COMPONANT>=INVERSE.MATRIX<CHECK.POS> THEN
+        IF NOT(ALREADY.USED<CHECK.POS>) THEN
+            IF NOT(NEXT.COMPONANT=8 AND CHECK.POS=8) THEN
+                FOR I =4 TO 7
+                    NEW.PAYMENT<I,-1>=TEMP.PAYMENT<I-3,CHECK.POS>
+                NEXT I
+                ALREADY.USED<CHECK.POS>=TRUE
+            END
+        END
+    END
+    RETURN
+*************************************************************************
+***     Validate New.payment rec and prepare for call to Delivery     ***
+***     1) If amt is -ve and there is only 1 entry then error         ***
+*************************************************************************
+VAL.AND.PREPARE.PAYMENT.300:
+* 1) Validate amount.
+    NUM.OF.PAYMENTS=COUNT(NEW.PAYMENT<4>,VM) + (NEW.PAYMENT<4> NE "")
+    TOTAL.AMT=0
+    FOR I = 1 TO NUM.OF.PAYMENTS
+        IF NEW.PAYMENT<6,I> = "P" THEN
+            TOTAL.AMT=TOTAL.AMT+NEW.PAYMENT<5,I>
+        END ELSE
+            TOTAL.AMT=TOTAL.AMT-NEW.PAYMENT<5,I>
+        END
+    NEXT I
+    IF TOTAL.AMT < 0 THEN
+*** Cant send payment for -ve amount such as commission
+        RETURN
+    END
+    NEW.PAYMENT<3> = TOTAL.AMT
+*  Value date
+    NEW.PAYMENT<2>=R.PAYMENT.ENTRY<LD32.VALUE.DATE>
+*  Currency
+    NEW.PAYMENT<1>=R.PAYMENT.ENTRY<LD32.CURRENCY.CODE>
+    IF TEMP.PAYMENT<6,NEXT.COMPONANT> THEN
+* Only send payment if nostro
+        GOSUB TEST.BEN.BANK.2100
+        IF V$ERROR THEN
+            RETURN
+        END
+
+* GB9601248
+*         IF NOT.SAME.CUSTOMER THEN
+*  MESSAGE.TYPE
+         R.SECTOR.CODE = ''
+         CONTRACT.CUST = R.CONTRACT<LD.CUSTOMER.ID>
+         customerKey = CONTRACT.CUST
+         customerProfile = ''
+         CALL CustomerService.getProfile(customerKey,customerProfile)
+         R.SECTOR.CODE = customerProfile<Profile.sector>
+         IF ETEXT THEN
+            ERROR.MESSAGE="FATAL - cant read F.CUSTOMER with ":CONTRACT.CUST
+            GOSUB FATAL.ERROR.99999
+            RETURN
+        END
+        R.CLASS.SECTOR = '' ; IO.ERR = ''
+        ACC.CLS.REC = ''      ;* BG_100007279 S
+        CALL CACHE.READ('F.ACCOUNT.CLASS', 'BANK', ACC.CLS.REC,IO.ERR)
+        R.CLASS.SECTOR = ACC.CLS.REC<AC.CLS.SECTOR>         ;* BG_100007279 E
+
+        IF IO.ERR THEN
+            ERROR.MESSAGE="FATAL - cant read ":F.ACCOUNT.CLASS:" with 'BANK'"
+            GOSUB FATAL.ERROR.99999
+            RETURN
+        END
+        LOCATE R.SECTOR.CODE IN R.CLASS.SECTOR<1,1> SETTING BANK ELSE
+            BANK=""
+        END
+        IF BANK THEN
+            MESSAGE.TYPE=202  ;* Payment to bank
+        END ELSE
+            MESSAGE.TYPE=103  ;* Payment to customer
+        END
+        GOSUB PASS.TO.DELIVERY.SYSTEM.500
+        IF V$ERROR THEN
+            RETURN
+        END
+        BANJO+=1
+* GB9601248
+*         END
+    END
+    RETURN
+*************************************************************************
+***                  Pass to delivery system                          ***
+*** If payment is made ok then update accbal with cummulative PIC amts **
+*** Note,accbal only updated if payment has been sent to a NOSTRO     ***
+*************************************************************************
+PASS.TO.DELIVERY.SYSTEM.500:
+
+    TIME.DATE="" ; ERR.MSG=""
+    DELIVERY.CALLED = TRUE
+    CALL LD.DETERMINE.ACTIVITY(EOD,MESSAGE.TYPE,"",
+    "",F.LD.PAYMENT.ENTRY$NAU,V$ERROR,
+    TIME.DATE,NEXT.ENTRY.ID,NEW.PAYMENT,ERR.MSG,
+    R.CONTRACT,R.PAYMENT.ENTRY,"",
+    "","",TEMP.PAYMENT<5,NEXT.COMPONANT>,"",SUFFIX)
+    IF ERR.MSG THEN
+        CALL F.WRITE('F.LD.PAYMENT.ENTRY$NAU', NEXT.ENTRY.ID, R.PAYMENT.ENTRY)
+** THE ABOVE WRITE IS TO UPDATE WITH THE ACTIVITY CODE
+        V$ERROR = TRUE
+    END ELSE
+        IF ACCBAL.READ.ALREADY THEN
+            NULL
+        END ELSE
+            R.ACCBAL = '' ; IO.ERR = ''
+            CALL F.READU('F.LMM.ACCOUNT.BALANCES', NEXT.ENTRY.ID,
+            R.ACCBAL, F.ACCBAL, IO.ERR, '')
+            IF IO.ERR THEN
+                ERROR.MESSAGE="FATAL - cant read ":F.LMM.ACCOUNT.BALANCES
+                ERROR.MESSAGE=ERROR.MESSAGE:" with ":NEXT.ENTRY.ID
+                GOSUB FATAL.ERROR.99999
+                RETURN
+            END
+            ACCBAL.READ.ALREADY=TRUE
+        END
+*** UPDATE CUMMULATIVE TOTALS
+*** IF LOAN THEN ENSURE TOTAL ARE -VE AND +VE FOR DEPOSITS
+        IF LOAN.OR.DEPOSIT="LOAN" THEN
+            ADJ=-1
+        END ELSE
+            ADJ=1
+        END
+        NUM.OF.COMPONANTS=COUNT(NEW.PAYMENT<4>,VM)+(NEW.PAYMENT<4> # "")
+        FOR I = 1 TO NUM.OF.COMPONANTS
+            BEGIN CASE
+*************************************************************************
+*** Principal.                                                        ***
+*************************************************************************
+            CASE NEW.PAYMENT<4,I>="P"
+                NUM.OF.PRIN.PAYMENTS=COUNT(R.ACCBAL<LD27.CUM.PRIN.REC>,VM) + (R.ACCBAL<LD27.CUM.PRIN.REC> NE "")
+                TOTAL.PRINCIPAL=R.ACCBAL<LD27.CUM.PRIN.REC,NUM.OF.PRIN.PAYMENTS>
+                IF LOAN.OR.DEPOSIT = "DEPOSIT" THEN         ;* CI_10046400 S
+                    TOTAL.PRINCIPAL = TOTAL.PRINCIPAL * (-1)
+                END ;* CI_10046400 E
+                R.ACCBAL<LD27.CUM.PRIN.REC,-1>=ABS(TOTAL.PRINCIPAL - OLD.PAYMENT<7,I>)*ADJ
+                R.ACCBAL<LD27.DATE.PRIN.REC,-1>=DATE.OF.PAYMENT
+*************************************************************************
+*** Interest.                                                         ***
+*************************************************************************
+            CASE NEW.PAYMENT<4,I>="I"
+                NUM.OF.INT.PAYMENTS=COUNT(R.ACCBAL<LD27.CUM.INT.AMT.REC>,VM) + (R.ACCBAL<LD27.CUM.INT.AMT.REC> NE "")
+                TOTAL.INTEREST=R.ACCBAL<LD27.CUM.INT.AMT.REC,NUM.OF.INT.PAYMENTS>
+                R.ACCBAL<LD27.CUM.INT.AMT.REC,-1>=ABS(TOTAL.INTEREST+OLD.PAYMENT<7,I>)*ADJ
+                R.ACCBAL<LD27.DATE.INT.REC,-1>=DATE.OF.PAYMENT
+*************************************************************************
+*** Commission.                                                       ***
+*************************************************************************
+            CASE NEW.PAYMENT<4,I>="C"
+                NUM.OF.COM.PAYMENTS=COUNT(R.ACCBAL<LD27.CUM.COM.AMT.REC>,VM) + (R.ACCBAL<LD27.CUM.COM.AMT.REC> NE "")
+                TOTAL.COMMISSION=R.ACCBAL<LD27.CUM.COM.AMT.REC,NUM.OF.COM.PAYMENTS>
+                R.ACCBAL<LD27.CUM.COM.AMT.REC,-1>=ABS(TOTAL.COMMISSION+OLD.PAYMENT<7,I>)*ADJ
+                R.ACCBAL<LD27.DATE.COM.REC,-1>=DATE.OF.PAYMENT
+*************************************************************************
+*** Charges.                                                          ***
+*************************************************************************
+            CASE NEW.PAYMENT<4,I>="H"
+                NUM.OF.CHRG.PAYMENTS=COUNT(R.ACCBAL<LD27.AMT.REC>,VM) + (R.ACCBAL<LD27.AMT.REC> NE "")
+                TOTAL.CHARGES=R.ACCBAL<LD27.AMT.REC,NUM.OF.CHRG.PAYMENTS>
+                R.ACCBAL<LD27.AMT.REC,-1>=ABS(TOTAL.CHARGES+OLD.PAYMENT<7,I>)*ADJ
+                R.ACCBAL<LD27.DATE.RECEIVED,-1>=DATE.OF.PAYMENT
+*************************************************************************
+*** Fees .                                                            ***
+*************************************************************************
+            CASE NEW.PAYMENT<4,I>="F"
+                NUM.OF.FEE.PAYMENTS=COUNT(R.ACCBAL<LD27.CUM.FEE.REC>,VM) + (R.ACCBAL<LD27.CUM.FEE.REC> NE "")
+                TOTAL.FEE=R.ACCBAL<LD27.CUM.FEE.REC,NUM.OF.FEE.PAYMENTS>
+                R.ACCBAL<LD27.CUM.FEE.REC,-1>=ABS(TOTAL.FEE+OLD.PAYMENT<7,I>)*ADJ
+                R.ACCBAL<LD27.DATE.RECEIVED,-1>=DATE.OF.PAYMENT
+            END CASE
+        NEXT I
+    END
+    RETURN
+*************************************************************************
+***                      Update prime record                          ***
+*** Update grand total of amt to pay even if there are subsequent errors
+*************************************************************************
+UPDATE.PRIME.RECORD.700:
+    GRAND.TOTAL=0
+    GRAND.TOTAL.DUE=0
+    R.PAYMENT.ENTRY = '' ; IO.ERR = ''
+    CALL F.READU('F.LD.PAYMENT.ENTRY$NAU', NEXT.ENTRY.ID,
+    R.PAYMENT.ENTRY, F.PAYMENT.ENTRY$NAU, IO.ERR, '')
+    IF IO.ERR THEN
+        ERROR.MESSAGE="FATAL - CANT READ ":NEXT.ENTRY.ID:" FROM "
+        ERROR.MESSAGE=ERROR.MESSAGE:F.LD.PAYMENT.ENTRY$NAU
+        UPDATE.RECORD.STATUS = FALSE    ;* What record ?
+        GOSUB FATAL.ERROR.99999
+        RETURN
+    END
+*
+    FOR AMT.PAY.ATT = LD32.PRINC.AMT.TO.PAY TO LD32.GEN.CHG.AMT.TO.PAY STEP 5
+        IF R.PAYMENT.ENTRY<AMT.PAY.ATT> THEN
+            IF R.PAYMENT.ENTRY<AMT.PAY.ATT-1>="P" THEN
+                GRAND.TOTAL=GRAND.TOTAL+R.PAYMENT.ENTRY<AMT.PAY.ATT>
+            END ELSE
+                GRAND.TOTAL=GRAND.TOTAL-R.PAYMENT.ENTRY<AMT.PAY.ATT>
+            END
+        END
+        IF R.PAYMENT.ENTRY<AMT.PAY.ATT-2> THEN
+            IF R.PAYMENT.ENTRY<AMT.PAY.ATT-1>="P" THEN
+                GRAND.TOTAL.DUE=GRAND.TOTAL.DUE+R.PAYMENT.ENTRY<AMT.PAY.ATT-2>
+            END ELSE
+                GRAND.TOTAL.DUE=GRAND.TOTAL.DUE-R.PAYMENT.ENTRY<AMT.PAY.ATT-2>
+            END
+        END
+    NEXT AMT.PAY.ATT
+    IF GRAND.TOTAL > 0 THEN
+        R.PAYMENT.ENTRY<LD32.GRAND.TOTAL.P.OR.D>="P"
+    END ELSE
+        R.PAYMENT.ENTRY<LD32.GRAND.TOTAL.P.OR.D>="D"
+        GRAND.TOTAL=GRAND.TOTAL*MINUS.ONE
+    END
+    R.PAYMENT.ENTRY<LD32.TOT.AMT.TO.PAY>=GRAND.TOTAL
+    R.PAYMENT.ENTRY<LD32.GRAND.TOTAL.TO.PAY>=GRAND.TOTAL
+    R.PAYMENT.ENTRY<LD32.GRAND.TOTAL.DUE>=GRAND.TOTAL.DUE
+    R.PAYMENT.ENTRY<LD32.MANUAL.AUTO> = AUT.OR.MAN[1,1]
+    CALL F.WRITE('F.LD.PAYMENT.ENTRY$NAU', NEXT.ENTRY.ID, R.PAYMENT.ENTRY)
+*** SET UP ACCBAL READ VARIABLE FOR EACH PAYMENT
+    ACCBAL.READ.ALREADY=FALSE
+    RETURN
+*************************************************************************
+***                      Update history list                          ***
+*************************************************************************
+UPDATE.HISTORY.LIST.800:
+    R.HISTORY = '' ; IO.ERR = ''
+    CALL F.READU('F.LMM.HISTORY.LIST',
+CONTRACT.NUM: R.DATES(EB.DAT.TODAY),
+    R.HISTORY, F.HISTORY.LIST, IO.ERR, '')
+
+    IF R.HISTORY = "" THEN
+        NEXT.HIST.MV = 1
+    END ELSE
+        NEXT.HIST.MV = COUNT(R.HISTORY<LD26.SEQUENCE.NO>,VM) + 1
+        NEXT.HIST.MV += 1
+    END
+*      FOR I = 1 TO HIST.COMPONANT
+*         HIST.DTLS<LD26.ADVICE.CODE,I> = MESSAGE.TYPE
+*      NEXT I
+    HIST.DTLS<LD26.ADVICE.CODE,NEXT.HIST.MV> = ''
+    R.HISTORY<LD26.SEQUENCE.NO,NEXT.HIST.MV>=HIST.DTLS<LD26.SEQUENCE.NO>
+    R.HISTORY<LD26.CUSTOMER.CODE,NEXT.HIST.MV>=HIST.DTLS<LD26.CUSTOMER.CODE>
+    R.HISTORY<LD26.VALUE.DATE,NEXT.HIST.MV>=HIST.DTLS<LD26.VALUE.DATE>
+    R.HISTORY<LD26.ACTION.CODE,NEXT.HIST.MV>=HIST.DTLS<LD26.ACTION.CODE>
+    R.HISTORY<LD26.CURRENCY.CODE,NEXT.HIST.MV>=HIST.DTLS<LD26.CURRENCY.CODE>
+    R.HISTORY<LD26.AMOUNT,NEXT.HIST.MV>=HIST.DTLS<LD26.AMOUNT>
+*      R.HISTORY<LD26.ADVICE.CODE,NEXT.HIST.MV>=HIST.DTLS<LD26.ADVICE.CODE>
+    R.HISTORY<LD26.ADVICE.CODE,NEXT.HIST.MV>= ''
+    R.HISTORY<LD26.ALONE.MERGE,NEXT.HIST.MV>=HIST.DTLS<LD26.ALONE.MERGE>
+    R.HISTORY<LD26.AUTHOR,NEXT.HIST.MV>=HIST.DTLS<LD26.AUTHOR>
+    R.HISTORY<LD26.CURRENT.NO,NEXT.HIST.MV>= R.PAYMENT.ENTRY<LD32.CURR.NO>
+    R.HISTORY<LD26.FILE.NAME,NEXT.HIST.MV>=HIST.DTLS<LD26.FILE.NAME>
+    R.HISTORY<LD26.FILE.KEY,NEXT.HIST.MV>= NEXT.ENTRY.ID
+
+    CALL F.WRITE('F.LMM.HISTORY.LIST',
+CONTRACT.NUM: R.DATES(EB.DAT.TODAY),
+    R.HISTORY)
+    RETURN
+*************************************************************************
+*** Save history list dtls for updating after delivery.               ***
+*** HIST.DTLS is built up for each payment made , then written to     ***
+*** LMM.HISTORY.LIST  at the end.                                     ***
+*************************************************************************
+SAVE.HIST.LIST.DTLS.801:
+    HIST.DTLS<LD26.SEQUENCE.NO,HIST.COMPONANT> = SUFFIX
+    HIST.DTLS<LD26.CUSTOMER.CODE,HIST.COMPONANT> = R.CONTRACT<LD.CUSTOMER.ID>
+    HIST.DTLS<LD26.VALUE.DATE,HIST.COMPONANT> = R.PAYMENT.ENTRY<LD32.VALUE.DATE>
+    IF ACTION = "T" THEN
+        NULL
+    END ELSE
+        ACTION = R.PAYMENT.ENTRY<COMPONANT.TYPE>
+    END
+    BEGIN CASE
+    CASE ACTION = "P" ; ACTION = 101
+    CASE ACTION = "I" ; ACTION = 103
+    CASE ACTION = "C" ; ACTION = 105
+    CASE ACTION = "H" ; ACTION = 111
+    CASE ACTION = "F" ; ACTION = 107
+    CASE ACTION = "T" ; ACTION = 109
+    END CASE
+    HIST.DTLS<LD26.ACTION.CODE,HIST.COMPONANT> = R.CONTRACT<LD.CATEGORY>[3,3]:ACTION
+    HIST.DTLS<LD26.CURRENCY.CODE,HIST.COMPONANT> = R.CONTRACT<LD.CURRENCY>
+    IF ACTION = 109 THEN
+        HIST.DTLS<LD26.AMOUNT,HIST.COMPONANT> = TOTAL.TAX
+    END ELSE
+        HIST.DTLS<LD26.AMOUNT,HIST.COMPONANT> = R.PAYMENT.ENTRY<COMPONANT.AMT.DUE>
+    END
+*      HIST.DTLS<LD26.ADVICE.CODE,HIST.COMPONANT> = "BANJO"  ;* CUST OR BANK PAYMENT NOT KNOWN YET, FILL IN AFTER CALL TO DELIVERY
+    HIST.DTLS<LD26.ADVICE.CODE,HIST.COMPONANT> = ''
+    HIST.DTLS<LD26.ALONE.MERGE,HIST.COMPONANT> = R.PAYMENT.ENTRY<LD32.ALONE.MERGE.IND>[1,1]
+    HIST.DTLS<LD26.AUTHOR,HIST.COMPONANT> = OPERATOR
+    HIST.DTLS<LD26.CURRENT.NO,HIST.COMPONANT> = R.PAYMENT.ENTRY<LD32.CURR.NO>
+    HIST.DTLS<LD26.FILE.NAME,HIST.COMPONANT> = F.PAY.LIVE.FILE
+    ACTION = ""
+    HIST.COMPONANT += 1
+    RETURN
+*************************************************************************
+*                          Update Temp.payment                          *
+*************************************************************************
+UPDATE.TEMP.PAYMENT.1000:
+    GOSUB SAVE.HIST.LIST.DTLS.801
+    NEXT.POS=COUNT(TEMP.PAYMENT<1>,VM)
+    BEGIN CASE
+    CASE NEXT.POS=0 AND TEMP.PAYMENT<1>
+        NEXT.POS=2
+    CASE NEXT.POS=0 AND NOT(TEMP.PAYMENT<1>)
+        NEXT.POS=1
+    CASE 1
+        NEXT.POS=NEXT.POS+2
+    END CASE
+    TEMP.PAYMENT<1,NEXT.POS>=R.PAYMENT.ENTRY<COMPONANT.TYPE>
+    TEMP.PAYMENT<2,NEXT.POS>=R.PAYMENT.ENTRY<COMPONANT.AMT.DUE, COMP.VMC>
+    TEMP.PAYMENT<3,NEXT.POS>=R.PAYMENT.ENTRY<COMPONANT.PAY.DEDUCT, COMP.VMC>
+    TEMP.PAYMENT<4,NEXT.POS>=R.PAYMENT.ENTRY<COMPONANT.AMT.TO.PAY, COMP.VMC>
+*** THE ABOVE WILL ENSURE ALL A/C'S TO BE THE SAME , WHICH WILL
+*** INTURN ENSURE ALL COMPONENT PAYMENTS FOR A LOAN ( I,C ETC ) GO
+*** OUT TOGETHER
+    TEMP.PAYMENT<5,NEXT.POS>=ACC.NO
+    TEMP.PAYMENT<6,NEXT.POS>=NOSTRO
+*** If benbank address is to be used by issue payment adv then
+*** we need to compress to sub values to pass across in array format
+    SAVE.PRIN.ADDRESS = R.CONTRACT<LD.PRIN.ADDRESS>
+    CONVERT VM TO SM IN SAVE.PRIN.ADDRESS
+    SAVE.INT.ADDRESS = R.CONTRACT<LD.INT.ADDRESS>
+    CONVERT VM TO SM IN SAVE.INT.ADDRESS
+    SAVE.BENEF.PRIN.ACCT = R.CONTRACT<LD.BENEF.PRIN.ACCT>
+    CONVERT VM TO SM IN SAVE.BENEF.PRIN.ACCT
+    SAVE.BEN.INT.ACCT = R.CONTRACT<LD.BEN.INT.ACCT>
+    CONVERT VM TO SM IN SAVE.BEN.INT.ACCT
+    IF NOSTRO THEN
+        IF I.OR.P="P" THEN
+            TEMP.PAYMENT<7,NEXT.POS>=R.CONTRACT<LD.PRIN.BEN.BANK.1>
+            TEMP.PAYMENT<8,NEXT.POS>=R.CONTRACT<LD.PRIN.BEN.BANK.2>
+            TEMP.PAYMENT<9,NEXT.POS>=SAVE.PRIN.ADDRESS
+            TEMP.PAYMENT<10,NEXT.POS>=SAVE.BENEF.PRIN.ACCT
+        END ELSE
+            TEMP.PAYMENT<7,NEXT.POS>=R.CONTRACT<LD.INT.BEN.BANK.1>
+            TEMP.PAYMENT<8,NEXT.POS>=R.CONTRACT<LD.INT.BEN.BANK.2>
+            TEMP.PAYMENT<9,NEXT.POS>=SAVE.INT.ADDRESS
+            TEMP.PAYMENT<10,NEXT.POS>=SAVE.BEN.INT.ACCT
+        END
+    END
+    TEMP.PAYMENT<11,NEXT.POS>=DEST.CCY
+    TEMP.PAYMENT<12,NEXT.POS>=DEST.CCY
+    RETURN
+*************************************************************************
+*              Are we dealing with a NOSTRO account or not              *
+*************************************************************************
+GET.NOSTRO.1100:
+    RETURN.CODE=""
+    IF LOAN.OR.DEPOSIT="LOAN" THEN
+        IF PRINCIPAL.USED THEN
+            ACC.NO=R.PAYMENT.ENTRY<COMPONANT.DISB.ACCT, COMP.VMC>
+        END ELSE
+            IF R.CONTRACT<LD.TOT.INTEREST.AMT> GE 0 THEN    ;* EN_10001599 S/E
+                ACC.NO=R.CONTRACT<LD.DRAWDOWN.ACCOUNT>
+            END ELSE          ;* EN_10001599 S
+* For negative interest loan contract take nostro acct for interest amt.
+                ACC.NO=R.PAYMENT.ENTRY<COMPONANT.DISB.ACCT, COMP.VMC>
+            END     ;* EN_10001599 E
+        END
+    END ELSE
+        ACC.NO=R.PAYMENT.ENTRY<COMPONANT.DISB.ACCT, COMP.VMC>
+    END
+*************************************************************************
+*** IF ACC NO IS NOT KNOWN (1 - 9) THEN TAKE THE DEFAULT FROM TEXT FILE *
+*************************************************************************
+    IF ACC.NO >=1 AND ACC.NO <=9 THEN
+        R.ACCOUNT.CATEGORY = '' ; IO.ERR = ''
+        ACC.CLS.REC = ''      ;* BG_100007279 S
+        CALL CACHE.READ('F.ACCOUNT.CLASS', 'SUSPLMMCR', ACC.CLS.REC,IO.ERR)
+        R.ACCOUNT.CATEGORY = ACC.CLS.REC<AC.CLS.CATEGORY>   ;* BG_100007279 E
+        IF IO.ERR THEN
+            ERROR.MESSAGE="FATAL - cant read ":F.ACCOUNT.CLASS:" with SUSPLMMCR"
+            GOSUB FATAL.ERROR.99999
+            RETURN
+        END
+        DEST.CCY=R.CONTRACT<LD.CURRENCY>
+        USER.DEPT=R.USER<EB.USE.DEPARTMENT.CODE>
+        USER.DEPT=STR("0",4-LEN(USER.DEPT)):USER.DEPT
+        ACC.NO=DEST.CCY:R.ACCOUNT.CATEGORY:USER.DEPT
+        OUT.CCY=""
+        GOSUB CALL.NOSTRO.1101
+    END ELSE
+        DEST.CCY="" ; OUT.CCY=""
+        GOSUB CALL.NOSTRO.1101
+        DEST.CCY=OUT.CCY
+    END
+    RETURN
+*************************************************************************
+*** Call nostro.                                                      ***
+*************************************************************************
+CALL.NOSTRO.1101:
+    CALL GET.NOSTRO(DEST.CCY,"LD",ACC.NO,"",OUT.CCY,
+    "","","","",RETURN.CODE,"")
+    IF RETURN.CODE=1 OR RETURN.CODE=0 THEN
+        NOSTRO="Y"
+    END ELSE
+        NOSTRO=""
+    END
+    IF I.OR.P = "P" THEN
+        IF NOSTRO THEN
+            PRINC.NOSTRO = "Y"
+        END
+    END
+    IF I.OR.P = "I" THEN
+        IF NOSTRO THEN
+            INT.NOSTRO = "Y"
+        END
+    END
+    RETURN
+*************************************************************************
+***                     Is tax payable.                               ***
+*************************************************************************
+TEST.TAX.REQ.1200:
+    NUM.OF.SCHD.TYPES=COUNT(NEW.PAYMENT<4>,VM) + (NEW.PAYMENT<4> NE "")
+    FOR J = 1 TO NUM.OF.SCHD.TYPES
+        TAX.TYPE=NEW.PAYMENT<4,J>
+        TAX.AMT=0
+        LOCATE TAX.TYPE IN R.PAYMENT.ENTRY<LD32.TAX.TYPE,1> SETTING POS ELSE
+            POS=""
+        END
+        IF POS THEN
+            TAX.AMT=R.PAYMENT.ENTRY<LD32.TAX.TYPE.DUE,POS>
+            IF XRATE THEN
+                CALL.CUSTRATE=FALSE
+                BEGIN CASE
+                CASE TAX.TYPE="P"
+                    IF R.PAYMENT.ENTRY<LD32.XRATE> THEN
+                        XRATE=R.PAYMENT.ENTRY<LD32.XRATE>
+                        CALL.CUSTRATE=TRUE
+                    END
+                CASE TAX.TYPE="I"
+                    IF R.PAYMENT.ENTRY<LD32.OTHER.XRATE,1> THEN
+                        XRATE=R.PAYMENT.ENTRY<LD32.OTHER.XRATE,1>
+                        CALL.CUSTRATE=TRUE
+                    END
+                CASE TAX.TYPE="C"
+                    IF R.PAYMENT.ENTRY<LD32.OTHER.XRATE,2> THEN
+                        XRATE=R.PAYMENT.ENTRY<LD32.OTHER.XRATE,2>
+                        CALL.CUSTRATE=TRUE
+                    END
+                END CASE
+                IF CALL.CUSTRATE THEN
+*                  SELL.AMT=TAX.AMT
+                    BUY.AMT = TAX.AMT
+                    IF CUSTRATE.ERROR THEN
+                        RETURN
+                    END
+*                  TAX.AMT=BUY.AMT
+                    TAX.AMT = SELL.AMT
+                END
+            END
+            TOTAL.TAX += TAX.AMT
+            TAX.POS=POS
+            LOCATE "T" IN NEW.PAYMENT<4,1> SETTING POS ELSE
+                POS="NOT FOUND"
+            END
+            IF POS="NOT FOUND" THEN
+                NEW.PAYMENT<4,-1>="T"
+                NEW.PAYMENT<5,-1>=TAX.AMT
+                NEW.PAYMENT<6,-1>="D"
+                NEW.PAYMENT<7,-1>=TAX.AMT
+            END ELSE
+                NEW.PAYMENT<5,POS>=NEW.PAYMENT<5,POS>+TAX.AMT
+                NEW.PAYMENT<7,POS>=NEW.PAYMENT<7,POS>+TAX.AMT
+            END
+        END
+    NEXT J
+    IF TOTAL.TAX THEN
+        ACTION = "T"
+        GOSUB SAVE.HIST.LIST.DTLS.801
+    END
+    RETURN
+*************************************************************************
+***               Update Live & History files                         ***
+*************************************************************************
+UPDATE.FILES.1300:
+    IF PRINC.AMT.PAY THEN
+        R.PAYMENT.ENTRY<LD32.PRINC.ACC.CCY.AMT> = PRINC.AMT.PAY
+    END
+    IF INT.AMT.PAY THEN
+        R.PAYMENT.ENTRY<LD32.INT.ACC.CCY.AMT> = INT.AMT.PAY
+    END
+    IF NULL.PAYMENT AND NOT(THERE.HAS.BEEN.A.PAYMENT) THEN
+*+
+        IF NOT(EOD) THEN
+            PRINT EPOS:FMT("This is a null payment - UNAU rec has been deleted","71R"):
+        END
+        CALL F.DELETE('F.LD.PAYMENT.ENTRY$NAU',NEXT.ENTRY.ID)
+    END ELSE
+        F.PAYETY.AUTH=""
+        F.PAYETY$HIS=""
+        F.PAY.HIS="F.LD.PAYMENT.ENTRY$HIS"
+        CALL OPF("F.LD.PAYMENT.ENTRY",F.PAYETY.AUTH)
+        CALL OPF(F.PAY.HIS,F.PAYETY$HIS)
+        IO.ERR = '' ; R.DUMMY.AUTH = ''
+        CALL F.READU('F.LD.PAYMENT.ENTRY', NEXT.ENTRY.ID,
+        R.DUMMY.AUTH, F.PAYETY.AUTH, IO.ERR, '')
+        IF NOT(IO.ERR) THEN
+            CURR.NO=R.DUMMY.AUTH<LD32.CURR.NO>
+            HIST.ID=NEXT.ENTRY.ID:";":CURR.NO
+            CALL F.WRITE('F.LD.PAYMENT.ENTRY$HIS',HIST.ID,R.DUMMY.AUTH)
+            CURR.NO=CURR.NO+1
+            R.PAYMENT.ENTRY<LD32.CURR.NO>=CURR.NO
+        END
+        R.PAYMENT.ENTRY<LD32.RECORD.STATUS>=""
+        R.PAYMENT.ENTRY<LD32.AUTHORISER>=TNO:"_":OPERATOR
+*
+        CALL F.WRITE('F.LD.PAYMENT.ENTRY', NEXT.ENTRY.ID, R.PAYMENT.ENTRY)
+        CALL F.DELETE('F.LD.PAYMENT.ENTRY$NAU',NEXT.ENTRY.ID)
+    END
+    RETURN
+*************************************************************************
+***             Make xrate calcs on this payment                      ***
+*************************************************************************
+MAKE.XRATE.CALCS.1400:
+*      IF SUFFIX="00" THEN
+    CCY.OF.PAYMENT=R.PAYMENT.ENTRY<LD32.CURRENCY.CODE>
+*      END ELSE
+*         CCY.OF.PAYMENT=R.CONTRACT<LD.SYNDICATE.CCY>
+*      END
+    DEST.CCY=TEMP.PAYMENT<12,NEXT.COMPONANT>
+    XRATE=""
+    CUSTRATE.ERROR=FALSE
+    XRATE.MV=99     ;*Dummy
+    OLD.PAYMENT=NEW.PAYMENT   ;* Save array to update accbal totals without xrate differences
+    IF CCY.OF.PAYMENT=DEST.CCY THEN
+        RETURN
+    END   ;* Xrate not req
+    NUM.OF.COMPONENTS=COUNT(NEW.PAYMENT<4>,VM)+(NEW.PAYMENT<4> NE "")
+    FOR I =1 TO NUM.OF.COMPONENTS
+        PRINCIPAL=FALSE
+        BEGIN CASE
+        CASE NEW.PAYMENT<4,I>="P"
+            PRINCIPAL=TRUE
+        CASE NEW.PAYMENT<4,I>="I"
+            XRATE.MV=1
+        CASE NEW.PAYMENT<4,I>="C"
+            XRATE.MV=2
+        CASE NEW.PAYMENT<4,I>="F"
+            XRATE.MV=3
+        CASE NEW.PAYMENT<4,I>="H"
+            GOTO NEXT.I.LOOP  ;* No xrate for charges
+        CASE 1
+            XRATE.MV=99
+        END CASE
+*************************************************************************
+*** If present then get xrate to be used from payment or contract.    ***
+*** If not then use custrate.                                         ***
+*** Note :- custrate used to return sell amt even if xrates are known. **
+*************************************************************************
+        BEGIN CASE
+* 1) Are xrates on payment
+        CASE PRINCIPAL AND R.PAYMENT.ENTRY<LD32.XRATE>
+            XRATE=R.PAYMENT.ENTRY<LD32.XRATE>
+        CASE NOT(PRINCIPAL) AND R.PAYMENT.ENTRY<LD32.OTHER.XRATE,XRATE.MV> AND OTHER.XRATE.NOT.USED
+            XRATE=R.PAYMENT.ENTRY<LD32.OTHER.XRATE,XRATE.MV>
+            OTHER.XRATE.NOT.USED=FALSE
+* 2) Are they on the contract ?
+        CASE PRINCIPAL AND R.CONTRACT<LD.PRINC.FX.RATE> AND XRATE.NOT.USED
+            XRATE=R.CONTRACT<LD.PRINC.FX.RATE>
+        CASE NOT(PRINCIPAL) AND R.CONTRACT<LD.OTHER.FX.RATE,XRATE.MV> AND OTHER.XRATE.NOT.USED
+            XRATE=R.CONTRACT<LD.OTHER.FX.RATE,XRATE.MV>
+            OTHER.XRATE.NOT.USED=FALSE
+        END CASE
+***
+*         SELL.AMT=NEW.PAYMENT<5,I>
+        BUY.AMT = NEW.PAYMENT<5,I>
+        GOSUB CALL.CUSTRATE.1401
+        IF CUSTRATE.ERROR THEN
+            RETURN
+        END
+*************************************************************************
+*** If no errors then update payment  entry with xrate used if not    ***
+*** already there, then assign new.payment with xrate & mis xrate.    ***
+*************************************************************************
+        IF PRINCIPAL THEN
+            IF NOT(R.PAYMENT.ENTRY<LD32.XRATE>) THEN
+                R.PAYMENT.ENTRY<LD32.XRATE>=XRATE
+            END
+            NEW.PAYMENT<8>=XRATE
+        END ELSE
+            IF NOT(R.PAYMENT.ENTRY<LD32.OTHER.XRATE,XRATE.MV>) THEN
+                R.PAYMENT.ENTRY<LD32.OTHER.XRATE,XRATE.MV>=XRATE
+            END
+            IF NOT(NEW.PAYMENT<8>) THEN
+                NEW.PAYMENT<8>=XRATE
+            END
+            IF NOT(NEW.PAYMENT<9>) THEN
+            END
+        END
+*************************************************************************
+*** Assign converted values to new.payment.                           ***
+*************************************************************************
+*         NEW.PAYMENT<5,I>=BUY.AMT
+*         NEW.PAYMENT<7,I>=BUY.AMT
+        NEW.PAYMENT<5,I> = SELL.AMT
+        NEW.PAYMENT<7,I> = SELL.AMT
+NEXT.I.LOOP: NEXT I
+    RETURN
+*************************************************************************
+*** Call custrate for xrate conversions.                              ***
+*************************************************************************
+CALL.CUSTRATE.1401:
+    CURR.MKT=R.CONTRACT<LD.CURRENCY.MARKET>
+*      SELL.CURRENCY=CCY.OF.PAYMENT
+*      BUY.CURRENCY=DEST.CCY
+    BUY.CURRENCY = CCY.OF.PAYMENT
+    SELL.CURRENCY = DEST.CCY
+*      BUY.AMT = ""
+    SELL.AMT = ""
+    RETURN.CODE="" ; ETEXT=""
+    CALL CUSTRATE(CURR.MKT,BUY.CURRENCY,BUY.AMT,SELL.CURRENCY,SELL.AMT,
+    "","",XRATE,"","","","",RETURN.CODE)
+*************************************************************************
+*** Are there any custrate errors.                                    ***
+*************************************************************************
+    IF EOD THEN
+        BEGIN CASE
+        CASE ETEXT
+            ERROR.MESSAGE="FATAL - ":ETEXT
+            GOSUB FATAL.ERROR.99999
+            CUSTRATE.ERROR=TRUE
+            RETURN
+        CASE RETURN.CODE<2>
+            ERROR.MESSAGE="WARNING - NEGOTIABLE AMT EXCEDED - ":RETURN.CODE<2>
+            ERROR.TYPE="U" ; ERROR.CODE="" ; ERROR.KEY=CONTRACT.NUM
+            ERROR.FILE=F.LD.LOANS.AND.DEPOSITS
+            ERROR.VALUE="ERROR RUTURNED BY CUSTRATE"
+            ERROR.CURR.NO=R.CONTRACT<LD.CURR.NO>
+            GOSUB FATAL.ERROR.99999
+            V$ERROR=FALSE     ;* Warning
+        CASE RETURN.CODE<3>
+            BEGIN CASE
+            CASE RETURN.CODE<3> = 1
+                FIX.ERROR="BUY"
+            CASE RETURN.CODE<3> = 2
+                FIX.ERROR="SELL"
+            CASE 1
+                FIX.ERROR="BOTH"
+            END CASE
+            ERROR.MESSAGE="WARNING - FIXING ERROR IN ":FIX.ERROR:" CURRENCY"
+            ERROR.TYPE="U" ; ERROR.CODE="" ; ERROR.KEY=CONTRACT.NUM
+            ERROR.FILE=F.LD.LOANS.AND.DEPOSITS
+            ERROR.VALUE="ERROR RUTURNED BY CUSTRATE"
+            ERROR.CURR.NO=R.CONTRACT<LD.CURR.NO>
+            GOSUB FATAL.ERROR.99999
+            V$ERROR=FALSE     ;* Warning
+        END CASE
+    END
+    RETURN
+*************************************************************************
+*** Release readu locks.                                              ***
+*************************************************************************
+RELEASE.READU.2000:
+    IF EOD THEN
+        CALL F.RELEASE('F.LMM.ACCOUNT.BALANCES', NEXT.ENTRY.ID, F.ACCBAL)       ;* BG_100006191 S
+        CALL F.RELEASE('F.LD.PAYMENT.ENTRY$NAU',NEXT.ENTRY.ID,F.PAYMENT.ENTRY$NAU)
+        CALL F.RELEASE('F.LMM.HISTORY.LIST',CONTRACT.NUM:"*":R.DATES(EB.DAT.TODAY),F.HISTORY.LIST)  ;* BG_100006191 E
+    END
+    RETURN
+*************************************************************************
+*** Test, even if nostro, that we are not sending a customer a payment **
+*** to himself.                                                       ***
+*** If either of the following are true then dont send payment.       ***
+***                                                                   ***
+*** 1) Check bb1,bb2 & bb add are null                                ***
+***                                                                   ***
+*** 2) If bb1 or bb2 = has same customer id as account of payment.    ***
+***                                                                   ***
+*** 3) If contract cust = cust of nostro acct                         ***
+*************************************************************************
+TEST.BEN.BANK.2100:
+    NOT.SAME.CUSTOMER=FALSE
+    BB1=NEW.PAYMENT<11>
+    BB2=NEW.PAYMENT<12>
+    BBADD=NEW.PAYMENT<13>
+    DISB.ACCT=NEW.PAYMENT<10>
+*
+    IF BB1="" AND BB2="" AND BBADD="" THEN
+        RETURN
+    END
+*
+    CUSTOMER.CODE=""
+    CALL GET.NOSTRO.CUST(DISB.ACCT,CUSTOMER.CODE)
+    IF CUSTOMER.CODE="ERROR" THEN
+        ERROR.MESSAGE=ETEXT
+        GOSUB FATAL.ERROR.99999
+        RETURN
+    END
+    IF CUSTOMER.CODE = R.CONTRACT<LD.CUSTOMER.ID> THEN
+        RETURN
+    END ELSE
+        NOT.SAME.CUSTOMER=TRUE
+    END
+    RETURN
+*************************************************************************
+*** GENERAL SETUP.                                                    ***
+*************************************************************************
+SET.UP.5000:
+    EPOS=@(8,22):@(-4):@(8,22)
+    IF NOT(EOD) THEN PRINT EPOS:FMT("FORMULATING PAYMENT ","71R"):
+    BANJO=0
+    TRUE=1 ; FALSE=NOT(TRUE)
+    NEXT.ENTRY=0
+    V$ERROR=""
+    TIME.DATE=""
+    NO.MORE.PAYMENTS=FALSE
+    DELIVERY.CALLED = FALSE
+    TOTAL.TAX = 0
+    MINUS.ONE=-1
+    NULL.PAYMENT=FALSE
+    XRATE=""
+    LOCAL.CCY=R.COMPANY(EB.COM.LOCAL.CURRENCY)
+    THERE.HAS.BEEN.A.PAYMENT=FALSE
+    OTHER.XRATE.NOT.USED=TRUE
+    XRATE.NOT.USED = TRUE
+    PRINCIPAL.USED=FALSE
+    ERROR.APPLICATION="LD"
+    ERROR.ROUTINE="LD.MAKE.AUTO.PAYMENT"
+    ERROR.MODULE=ERROR.ROUTINE
+    R.ACCBAL=""
+    CONTRACT.NUM=""
+    IF AUT.OR.MAN="AUT" THEN
+        TRANS.CODE=420
+    END ELSE
+        TRANS.CODE=421
+    END
+    ACTION = ""
+    IF DATE.OF.PAYMENT THEN
+        NULL        ;* S.SCHED DATE USED PASSED OVER FROM EOD ROUTINE
+    END ELSE
+        DATE.OF.PAYMENT=R.DATES(EB.DAT.TODAY)
+    END
+***
+    F.HISTORY.LIST=""
+    HISTORY.LIST="F.LMM.HISTORY.LIST"
+    CALL OPF(HISTORY.LIST,F.HISTORY.LIST)
+    F.MSG=""
+    CALL OPF("F.MESSAGE.CONTROL",F.MSG)
+    F.PAYMENT.ENTRY$NAU=""
+    F.LD.PAYMENT.ENTRY$NAU="F.LD.PAYMENT.ENTRY$NAU"
+    CALL OPF(F.LD.PAYMENT.ENTRY$NAU,F.PAYMENT.ENTRY$NAU)
+    F.PAY.LIVE=""
+    F.PAY.LIVE.FILE="F.LD.PAYMENT.ENTRY"
+    CALL OPF(F.PAY.LIVE.FILE,F.PAY.LIVE)
+    F.LOANS.AND.DEPOSITS=""
+    F.LD.LOANS.AND.DEPOSITS="F.LD.LOANS.AND.DEPOSITS"
+    CALL OPF(F.LD.LOANS.AND.DEPOSITS,F.LOANS.AND.DEPOSITS)
+    F.ACCOUNT=""
+    F.ACCOUNT.FILE="F.ACCOUNT"
+    CALL OPF(F.ACCOUNT.FILE,F.ACCOUNT)
+    F.ACCBAL=""
+    F.LMM.ACCOUNT.BALANCES="F.LMM.ACCOUNT.BALANCES"
+    CALL OPF(F.LMM.ACCOUNT.BALANCES,F.ACCBAL)
+    F.ACCOUNT.CLASS="F.ACCOUNT.CLASS"
+    RETURN
+*************************************************************************
+*** Log all errors to file.                                           ***
+*************************************************************************
+FATAL.ERROR.99999:
+    IF NOT(EOD) THEN
+        SAVE.TEXT = TEXT
+        TEXT = ERROR.MESSAGE
+        CALL REM
+        TEXT = SAVE.TEXT
+    END ELSE
+        IF ERROR.MESSAGE[1,7] = "WARNING" THEN
+            ERROR.OFFICER.DEPT=""
+            CALL LD.GET.OFFICER.DEPT(CONTRACT.NUM,ERROR.OFFICER.DEPT)
+            CALL EXCEPTION.LOG(ERROR.TYPE,
+            ERROR.APPLICATION,
+            ERROR.ROUTINE,
+            ERROR.MODULE,
+            ERROR.CODE,
+            ERROR.VALUE,
+            ERROR.FILE,
+            ERROR.KEY,
+            ERROR.CURR.NO,
+            ERROR.MESSAGE,
+            ERROR.OFFICER.DEPT)
+            ERROR.VALUE=""
+        END ELSE
+            TEXT = ERROR.MESSAGE
+            CALL FATAL.ERROR("LD.MAKE.AUTO.PAYMENT")
+        END
+    END
+    V$ERROR=TRUE
+*** If there is some sort of error then write IHLD to the $NAU
+*** payment rec status in order to keep parity with
+*** the requirements of EOD.1 and the ACCBAL.SAVE rec.
+    IF UPDATE.RECORD.STATUS THEN
+        DUMMY.PAYMENT = ""
+        CALL F.READ('F.LD.PAYMENT.ENTRY$NAU' , NEXT.ENTRY.ID ,
+        DUMMY.PAYMENT , F.PAYMENT.ENTRY$NAU , "")
+        DUMMY.PAYMENT<LD32.RECORD.STATUS>="IHLD"
+        CALL F.WRITE('F.LD.PAYMENT.ENTRY$NAU' , NEXT.ENTRY.ID , DUMMY.PAYMENT)
+    END
+    RETURN
+END

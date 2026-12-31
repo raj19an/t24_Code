@@ -1,0 +1,1057 @@
+* Version n dd/mm/yy  GLOBUS Release No. G12.2.02 27/05/02
+*-----------------------------------------------------------------------------
+* <Rating>860</Rating>
+*-----------------------------------------------------------------------
+    SUBROUTINE LC.MATURE.ACCOUNTING(OLD.DR.TYPE,DR.TYPE,EVENT.DATE,MAT.DATE,VAL.DATE,APP)
+*------------------------------------------------------------------------
+* Modifications
+
+* 02/02/02  - EN_10000330
+*             This is new pgm introduced as a part of LC-Restructuring
+*             Which takes care of ACCOUNTING & LIMITS common to LC.MATURE
+*             LC.MATURE.SOD pgms.
+*
+* 01/07/02 - EN_10000792
+*            Multi-threading of job LC.MATURE
+*
+*
+* 14/09/02 - BG_100001906
+*           DIS.AMORT.TO.DTE field was not updated in LC.DISCOUNT.
+*            BALANCES when disc freq was set to monthly in LC.PARAMETERS.
+
+* 03/09/03 - CI_10012146
+*            Charges not belonging to the LC were being amortised and
+*            LCAC was being updated with incorrect information.
+*
+* 15/12/03 - CI_10015796
+*            Mismatch when static change done and LC matures on the same
+*            day.
+*
+* 12/01/04 - BG_100005997
+*            Multiple Debits in Drawings
+*            During EOD, a discounted Usance Import Drawing
+*            that gets matured, should be go through LC.ASSIGN.ENTRIES,
+*            to facilitate multiple debit(TPRECV) processing.
+*
+* 11/06/05 - CI_10031033
+*            LC MATURE generate WRONG activity CODE
+*            Common varible IS.IMPORT.EXPORT is unknown to LC.MATURE.ACCOUNTING.
+*            Need to include I_LC.DEFINE.INCLUDE and I_F.LC.TYPES.
+*
+* 14/07/05 - CI_10032320
+*            While a LC contract is expiring, the MAT entries are raised for
+*            a CAL key with a zero inserted in the end before the asset type.
+*
+* 11/08/05 - CI_10033351
+*            LC-Wrong entries raised while expiring Preadvised LCs leading to mismatch
+*
+* 19/10/05 - CI_10035787
+*            Liability amount apears double at GL reports. An advice gets
+*            generated with 0 amount when an LC is fully utilised by giving
+*            the full amount in CONFIRMATION.AMT.
+*
+* 23/05/06 - CI_10041300
+*            1) Revert back the changes done in CD CI_10035787
+*            2) CODE REVIEW CHANGES
+*
+* 02/03/07 - BG_100013043
+*            CODE.REVIEW changes.
+*
+* 05/09/07 - CI_10051163
+*            Charge amortisation doesnt happen for fully utilised LC
+*
+* 26/09/07 - EN_10003508/Ref: SAR-2007-02-08-0002
+*            LC to Update EB.CONTRACT.BALANCES. Take consol.key from ECB.
+*
+* 26/11/07 - BG_100016033
+*            When a DRAWINGS matures,the F entries are deleted after the
+*            live entries are raised.Due to this,OPEN.ACTUAL.BALANCE and
+*            AVAILABLE.BAL fields are wrongly updated for the account of
+*            PAYMENT.ACCOUNT field of DRAINGS.Fix done to delete the F entries
+*            before raising the live entries.
+*
+* 01/07/09 - CI_10064144
+*            AMORT.AMT.TO.DT is getting updated wrong when expiry date and advice expiry date is changed
+*            after completion of 1 amortisation.
+*            REF : HD0921398
+*
+* 29/09/09 - CI_10066511
+*            While prematuring the LC with pending amort charges,
+*            during END.OF.DAY final amortisation entries will be called EB.ACCOUNTING with 'VAL' and 'SAO' mode.
+*            After the COB, ENTRY.HOLD and Position updated twice in unauth mode.
+*            REF : HD0929295
+*
+* 06/11/09 - CI_10067347
+*            LIMIT.TXNS not updated for the customer after maturity of Acceptance DRAWINGS
+*            REF : HD0938476
+*
+* 30/12/09 - CI_10068523
+*            For non revolving Limits, MAXIMUM.TOTAL, ONLINE.LIMIT updated
+*            wrongly when the DRAWINGS matures automatically.
+*            REF : HD0947431
+*
+* 06/09/10 - 41842: Amend Lending routines to use the Customer Service API's
+*
+* 01/09/11 - 246343
+*            Limit updation for Syndicated LC.
+*            SI Ref - 120563
+*
+* 14/09/11 - 180994
+*            COB level changes for Syndicated LC enhancement
+*            Ref : 120563
+*
+*-----------------------------------------------------------------------------
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.LETTER.OF.CREDIT
+    $INSERT I_F.DRAWINGS
+    $INSERT I_F.FACILITY
+    $INSERT I_LC.COMMON
+    $INSERT I_F.LC.PARAMETERS
+    $INSERT I_F.ACCOUNT
+    $INSERT I_F.ACCOUNT.CLASS
+    $INSERT I_F.USER
+    $INSERT I_LC.MATURE.COMMON
+    $INSERT I_F.LC.ACCOUNT.BALANCES
+    $INSERT I_F.LC.DISCOUNT.BALANCES
+    $INSERT I_F.COMPANY
+    $INSERT I_F.LC.TYPES      ;* CI_10031033 S/E
+    $INSERT I_LC.DEFINE.INCLUDE         ;* CI_10031033 S/E
+    $INSERT I_CustomerService_Parent
+    $INSERT I_CustomerService_Language
+*-----------------------------------------------------------------------
+    GOSUB INITIALISE
+
+    IF APP = 'DR' THEN
+        GOSUB PROCESS.ACCOUNTING
+        GOSUB PROC.DR.LIMITS
+    END
+
+    IF APP = 'LC' THEN        ;*EN_792 +
+        GOSUB CHECK.AMORT.CHARGES
+
+        IF WRITE.LCAC THEN    ;*EN_10000405 +
+            CALL F.MATWRITE('F.LC.ACCOUNT.BALANCES', ACCBALID, MAT R$ACCOUNT.BALANCES, LCAC.AUDIT.DATE.TIME )
+            WRITE.LCAC = ''
+            MAT R$ACCOUNT.BALANCES = '' ;*BG_100000712
+        END         ;*EN_10000405 -
+
+        GOSUB PROC.LC.ACCOUNTING
+    END   ;*EN_792 -
+
+    RETURN
+*-----------------------------------------------------------------------
+*==========
+INITIALISE:
+*==========
+
+    CONSOL.REC = ""
+    ENTRIES.ARRAY = ""
+    FWD.ARRAY = ""
+    DO.PAY = 0 ; FCY.BALANCE.ENTRY = ''
+    DO.TPRECV = ''  ;* BG_5997
+    MARGIN.EXCH.PRFT = 0 ; TOT.REIMB.LCY = 0
+    TOT.CREDIT.LCY = 0 ; PAY.LCY = 0 ; TOT.ASSN.LCY = 0
+    DRAWING.TYPE = DR.TYPE
+    LC.CCY = LC.REC(TF.LC.LC.CURRENCY)
+    CCY.MKT = LC.REC(TF.LC.CURRENCY.MARKET)
+    DRAW.CCY = R.NEW(TF.DR.DRAW.CURRENCY)
+    DISCOUNT.AMT = R.NEW(TF.DR.DISCOUNT.AMT)
+    DISCOUNT.RATE = R.NEW(TF.DR.DISCOUNT.RATE)
+    DIS.CHARGES = R.NEW(TF.DR.DIS.PARTY.CHRD)
+    IF DRAWING.TYPE[1,1] EQ 'M' THEN
+        MATURED.DRAWING = 1
+    END ELSE
+        MATURED.DRAWING = 0
+    END
+    IF DRAWING.TYPE MATCHES "AC":VM:"DP" THEN
+        USANCE.DRAWING = 1
+    END ELSE
+        USANCE.DRAWING = 0
+    END
+    IF USANCE.DRAWING AND (DISCOUNT.RATE OR DISCOUNT.AMT) THEN
+        DISCOUNTED.DRAWING = 1
+    END ELSE
+        DISCOUNTED.DRAWING = 0
+    END
+    IF DRAWING.TYPE EQ 'SP' THEN
+        SIGHT.DRAWING = 1
+    END ELSE
+        SIGHT.DRAWING = 0
+    END
+
+    F.LC.DISCOUNT.BALANCES = ''
+    CALL F.READ('F.LC.DISCOUNT.BALANCES',ID.NEW,DISCBALREC,F.LC.DISCOUNT.BALANCES,ERR)    ;*BG_100001906
+    WRITE.LCAC = ''
+    CONSOL.LC.REC = ''
+* Initialise variables for limit processing when Drawings under Syndicate LC matures
+    FACI.LIMIT.ACTION = ''
+    LIMIT.AMOUNT = ''
+    LIMIT.CCY = ''
+    NEW.LIAB.NO = ''
+
+    RETURN
+*-----------------------------------------------------------------------
+*==================
+PROCESS.ACCOUNTING:
+*==================
+
+* Handle statement entries first
+
+
+    GOSUB GET.DO.PAY          ;* BG_100013043 - S / E
+
+    IF EVENT.DATE EQ MAT.DATE THEN
+
+        GOSUB SET.DO.TPRECV   ;* BG_100013043 - S / E
+
+        IF R.NEW(TF.DR.PROV.AMT.REL) THEN
+            IF OLD.DR.TYPE THEN         ;*GB9901566 +
+                YLOCATE.SET=OLD.DR.TYPE:R.NEW(TF.DR.ACPT.TM.BAND)
+            END ELSE
+                YLOCATE.SET=R.NEW(TF.DR.DRAWING.TYPE):R.NEW(TF.DR.ACPT.TM.BAND)
+            END
+            YPORT.SET=CATS(LC.REC(TF.LC.DRAW.TYPE),LC.REC(TF.LC.ACPT.TM.BAND))
+            LOCATE YLOCATE.SET IN YPORT.SET<1,1> SETTING YPOS ELSE
+                YPOS=''       ;* BG_100013043 - S
+            END     ;* BG_100013043 - E
+            IF LC.REC(TF.LC.PRO.OUT.AMOUNT) > 0 THEN
+                LC.REC(TF.LC.PRO.OUT.AMOUNT) -= R.NEW(TF.DR.PROV.AMT.REL)
+                LC.REC(TF.LC.PRO.OS.AMT)<1,YPOS>-=R.NEW(TF.DR.PROV.AMT.REL)
+            END     ;*GB9901566 -
+
+            LC.REC(TF.LC.PRO.AWAIT.REL) -= R.NEW(TF.DR.PROV.AMT.REL)
+            LC.REC(TF.LC.PRO.AWAIT.AMT)<1,YPOS> -= R.NEW(TF.DR.PROV.AMT.REL)
+            CALL LC.MARGIN.ENTRIES('R', '', ENTRIES.ARRAY, CONSOL.REC,FWD.ARRAY, MARGIN.EXCH.PRFT)
+        END
+    END
+
+    IF DO.PAY OR DO.TPRECV THEN         ;* BG_5997 +
+        IF NOT(DO.TPRECV) THEN          ;* BG_5997 -
+            CALL LC.BROKER.ENTRIES("",RETURN.CODE,ENTRIES.ARRAY,CONSOL.REC,FWD.ARRAY)
+            CALL LC.PAY.ENTRIES("",RETURN.CODE,ENTRIES.ARRAY,CONSOL.REC,FWD.ARRAY,PAY.LCY)
+        END         ;* BG_5997
+        CALL LC.ASSIGN.ENTRIES("",RETURN.CODE,ENTRIES.ARRAY,CONSOL.REC,FWD.ARRAY,TOT.ASSN.LCY)
+        TOT.CREDIT.LCY = ABS(TOT.ASSN.LCY) + ABS(PAY.LCY)
+    END
+
+    IF NOT(DRAWING.TYPE MATCHES 'AC':VM:'DP' AND EVENT.DATE EQ VAL.DATE) THEN
+        IF NOT(DRAWING.TYPE MATCHES 'CO':VM:'DC') THEN
+            CALL LC.REIMB.ENTRIES("",RETURN.CODE,ENTRIES.ARRAY,CONSOL.REC,FWD.ARRAY,TOT.REIMB.LCY)
+        END
+    END ELSE
+        IF DRAWING.TYPE MATCHES 'MA':VM:'MD' THEN
+            CALL LC.REIMB.ENTRIES("", RETURN.CODE, ENTRIES.ARRAY,CONSOL.REC,FWD.ARRAY,TOT.REIMB.LCY)
+        END
+    END
+
+    PROFIT.LCY = TOT.REIMB.LCY - ABS(TOT.CREDIT.LCY) + MARGIN.EXCH.PRFT
+
+    LD.AMT = '' ; DIS.AMT = '' ; LD.LCY = '' ; DIS.LCY = ''
+
+    IF R.NEW(TF.DR.DISCOUNT.AMT) AND (EVENT.DATE EQ MAT.DATE) THEN
+        IF R.NEW(TF.DR.DISCOUNT.AMT) NE R.NEW(TF.DR.DIS.AMORT.TO.DTE) THEN
+            IF LC.REC(TF.LC.SL.REF.TRANCHE) THEN
+                IF OWN.BANK.POS THEN
+                    DIS.AMT = R.NEW(TF.DR.PART.DISC.AMT)<1,OWN.BANK.POS> - R.NEW(TF.DR.DIS.AMORT.TO.DTE)
+                    CALL EXCHRATE(LC.REC(TF.LC.CURRENCY.MARKET),R.NEW(TF.DR.DRAW.CURRENCY),R.NEW(TF.DR.PART.DISC.AMT)<1,OWN.BANK.POS>,LCCY,DISC.LCY.AMT,"",XRATE,"","",RET)
+                    CALL EB.ROUND.AMOUNT(LCCY,DISC.LCY.AMT,'1','')
+                    DIS.LCY = DISC.LCY.AMT - R.NEW(TF.DR.DIS.AMRT.DTE.LCY)
+                END
+            END ELSE
+
+                DIS.AMT = R.NEW(TF.DR.DISCOUNT.AMT) -R.NEW(TF.DR.DIS.AMORT.TO.DTE)
+                DIS.LCY = R.NEW(TF.DR.DISC.AMT.LOCAL) -R.NEW(TF.DR.DIS.AMRT.DTE.LCY)
+            END
+
+            * Update internal fields in drawing record
+
+
+            GOSUB UPDATE.INTERNAL.FIELDS          ;* BG_100013043 - S / E
+
+        END
+    END
+
+    IF R.NEW(TF.DR.LOAD.AMOUNT) AND (EVENT.DATE EQ MAT.DATE) THEN
+        IF R.NEW(TF.DR.LOAD.AMOUNT) NE R.NEW(TF.DR.LD.AMORT.TO.DTE) THEN
+            IF LC.REC(TF.LC.SL.REF.TRANCHE) THEN
+                IF OWN.BANK.POS THEN
+                    LD.AMT = R.NEW(TF.DR.PART.LOAD.AMT)<1,OWN.BANK.POS> -R.NEW(TF.DR.LD.AMORT.TO.DTE)
+                    CALL EXCHRATE(LC.REC(TF.LC.CURRENCY.MARKET),R.NEW(TF.DR.DRAW.CURRENCY),R.NEW(TF.DR.PART.LOAD.AMT)<1,OWN.BANK.POS>,LCCY,LOAD.LCY.AMT,"",XRATE,"","",RET)
+                    CALL EB.ROUND.AMOUNT(LCCY,LOAD.LCY.AMT,'1','')
+                    LD.LCY = LOAD.LCY.AMT -R.NEW(TF.DR.LD.AMRT.DTE.LCY)
+                END
+            END ELSE
+                LD.AMT = R.NEW(TF.DR.LOAD.AMOUNT) -R.NEW(TF.DR.LD.AMORT.TO.DTE)
+                LD.LCY = R.NEW(TF.DR.LOAD.AMT.LOCAL) -R.NEW(TF.DR.LD.AMRT.DTE.LCY)
+            END
+            * Update internal fields in drawing record
+
+            IF R.NEW(TF.DR.DRAW.CURRENCY) NE LCCY THEN
+                PAY.AMT = LD.AMT
+                GOSUB CALC.LOCAL
+                LD.LCY = PAYAMT.LCY
+            END ELSE
+                LD.LCY = LD.AMT
+                LD.AMT = ''
+            END
+            IF LD.LCY OR LD.AMT THEN
+                CALL LC.GEN.ENTRIES("G",RETURN.CODE,"",R$PARAMETER(LC.PARA.LOAD.CAT.CODE),R$PARAMETER(LC.PARA.LOAD.TRAN.CODE.CR),R.NEW(TF.DR.DRAW.CURRENCY),LD.LCY,LD.AMT,"",LC.REC(TF.LC.CATEGORY.CODE),MAT.DATE,"","",'C',ENTRIES.ARRAY,CONSOL.REC,FWD.ARRAY)
+
+                FCY.BALANCE.ENTRY += LD.LCY
+
+                IF R.NEW(TF.DR.DRAW.CURRENCY) = LCCY THEN       ;*GB9601437 +
+                    LD.AMT = LD.LCY
+                END     ;*GB9601437 -
+            END
+        END
+    END
+    MAT R.OLD = ''
+
+* If the payment was made under reserve then setup R.OLD so that
+* the call to LC.CREATE.DRAW.MVMT.CRF will call the program
+* LC.REVERSE.DRAW.CRF to back out the UNDER RESERVE crf entry.
+
+    GOSUB CALL.EB.ACCOUNTING  ;* BG_100013043 - S / E
+
+    RETURN
+*-----------------------------------------------------------------------
+*==========
+CALC.LOCAL:
+*==========
+
+    IF R.NEW(TF.DR.DRAW.CURRENCY) NE LCCY THEN
+        RETURN.CODE = ''
+        PAYAMT.LCY = '' ; XRATE = ''
+        CALL EXCHRATE(LC.REC(TF.LC.CURRENCY.MARKET), R.NEW(TF.DR.DRAW.CURRENCY), PAY.AMT,LCCY, '', "", XRATE, "",PAYAMT.LCY,RETURN.CODE)
+
+    END
+    RETURN
+*-----------------------------------------------------------------------
+*==============
+PROC.DR.LIMITS:
+*==============
+
+    IF R.NEW(TF.DR.REDUCE.LIMIT.BAL)[1,1] = 'N' THEN
+        RETURN
+    END
+    LIAB = LC.REC(TF.LC.CON.CUS.LINK)
+    IF LIAB THEN
+        * Call the new routine to update limit for Drawings under Facility
+        IF R.NEW(TF.DR.OWN.DOCUMENT.AMT) THEN
+            GOSUB UPDATE.FACI.LIMIT
+        END ELSE
+            GOSUB CALL.LIMIT.CHECK      ;* BG_100013043 - S / E
+        END
+    END
+    RETURN
+*-----------------------------------------------------------------------
+PROC.LC.ACCOUNTING:
+
+    FCY.BALANCE.ENTRY = ''
+    TOLERANCE = R.OLD(TF.LC.PERCENTAGE.CR.AMT)    ;* CI_10033351 S/E
+    IF NOT(R.NEW(TF.LC.CONFIRMATION.AMT)) THEN    ;*GB0100124+/GB0101040
+
+        GOSUB PROCESS.PREADVISE.NEW.LC  ;*  BG_100013043 - S / E
+
+    END   ;*GB0101040
+
+*If confirmation amt exists create mat entries.
+
+    IF R.NEW(TF.LC.CONFIRMATION.AMT) THEN         ;*GB0101040 +
+        IF R.OLD(TF.LC.CONF.LIAB.AMT) GT 0 THEN
+            CRF.TYPE = ''
+            CALL LC.GET.CRF.INFO("","","",CRF.TYPE)
+            CRF.TYPE = CRF.TYPE<2>
+            CRF.CR.MVMT = 0
+            CRF.CR.MVMT.LCY = 0
+            CRF.DR.MVMT = R.OLD(TF.LC.CONF.LIAB.AMT)
+            CRF.DR.MVMT.LCY = 0
+            CONSOL.REC = ''
+            CONSOL.REC.CTR = 0
+            CRF.TXN.CODE = "MAT"
+            EXCH.RATE = ''
+            CRF.DATE = 'E'
+            GOSUB BUILD.CONSOL.REC
+            IF R.NEW(TF.LC.SL.REF.TRANCHE) AND R$FACI.REC<FAC.REVOL.TYPE> EQ 'REVOLVING' THEN
+                LC.AMT = R.OLD(TF.LC.OWN.PART.AMOUNT)
+                GOSUB BUILD.SL.ENTRIES
+                CRF.DR.MVMT = 0
+                CRF.DR.MVMT.LCY = 0
+                CRF.CR.MVMT = SL.AMT
+                CRF.CR.MVMT.LCY = LOC.AMT
+                GOSUB BUILD.CONSOL.REC
+            END
+        END
+
+        IF R.OLD(TF.LC.UNCONF.LIAB.AMT) GT 0 THEN
+            CRF.TYPE = ''
+            CALL LC.GET.CRF.INFO("","","",CRF.TYPE)
+            CRF.TYPE = CRF.TYPE<1>
+            CRF.CR.MVMT = 0
+            CRF.CR.MVMT.LCY = 0
+            CRF.DR.MVMT = R.OLD(TF.LC.UNCONF.LIAB.AMT)
+            CRF.DR.MVMT.LCY = 0
+            CONSOL.REC.CTR = 0
+            CRF.TXN.CODE = "MAT"
+            EXCH.RATE = ''
+            CRF.DATE = 'E'
+            GOSUB BUILD.CONSOL.REC
+        END
+    END   ;*GB0101040 -
+
+    IF R.OLD(TF.LC.PRO.OUT.AMOUNT) > 0 THEN
+        *// reverse margin/provision entries
+        CALL LC.MARGIN.ENTRIES('', '', ENTRIES.ARRAY,
+        CONSOL.REC, FWD.ARRAY, MARGIN.EXCH.PRFT)
+        IF R$PARAMETER(LC.PARA.BACKWARD.DELIVERY)[1,1] # 'N' THEN
+            MAT LC.REC = MAT R.NEW
+            GOSUB SETUP.MT910
+            IF R.NEW(TF.LC.CREDIT.PROVIS.ACC) THEN
+                GOSUB SETUP.MT900
+            END
+            MAT R.NEW = MAT LC.REC
+            MAT LC.REC = ''
+        END
+    END
+    IF CONSOL.REC AND ENTRIES.ARRAY THEN
+        CONSOL.REC<-1> = ENTRIES.ARRAY
+        ENTRIES.ARRAY = ''
+    END
+
+*EN_10000405 +
+    IF CONSOL.LC.REC THEN
+        CONSOL.REC<-1> = CONSOL.LC.REC
+        CONSOL.LC.REC = ''
+    END
+*EN_10000405 -
+
+    IF CONSOL.REC THEN
+        CALL EB.ACCOUNTING("LC", "SAO", CONSOL.REC, "" )
+        CONSOL.REC = ''
+    END
+
+    GOSUB PRODUCE.EOD.ACTIVITY
+    R.NEW(TF.LC.PRO.OUT.AMOUNT) = R.NEW(TF.LC.PRO.AWAIT.REL)
+
+    RETURN
+***********************************************************************************
+BUILD.CONSOL.REC:
+
+    CALL LC.BUILD.CONSOL.REC(CRF.TYPE,CONSOL.REC.CTR,TODAY,
+    R.NEW(TF.LC.LC.CURRENCY),R.NEW(TF.LC.CURRENCY.MARKET),
+    CRF.DR.MVMT,CRF.CR.MVMT,CRF.TXN.CODE,CRF.DR.MVMT.LCY,
+    CRF.CR.MVMT.LCY,EXCH.RATE,CONSOL.REC, "" , FWD.ARRAY, CRF.DATE)
+
+    CRF.DATE = ''
+    RETURN
+************************************************************************
+SETUP.MT900:        * GB9801070 +
+
+* Audit advice to be produced on provision debit to the customer.
+*
+* See if Import or Export LC
+
+    CALL LC.IMP.EXP(LC.REC(TF.LC.LC.TYPE), IMPORT.LC, EXPORT.LC, '')
+*
+    IF LC.REC(TF.LC.EXTERNAL.REFERENCE) THEN
+        PRESENTOR.REF = LC.REC(TF.LC.EXTERNAL.REFERENCE)
+    END ELSE
+        PRESENTOR.REF = "NONREF"
+    END
+*
+    REC1 = ''
+    PAY.ACCOUNT = LC.REC(TF.LC.CREDIT.PROVIS.ACC)
+    PAY.AMOUNT = LC.REC(TF.LC.PRO.OUT.AMOUNT)
+    VALUE.DATE = LC.REC(TF.LC.EXPIRY.DATE)
+
+    IF VALUE.DATE EQ '' THEN
+        VALUE.DATE = TODAY
+    END
+
+    FCY.CCY = LC.REC(TF.LC.LC.CURRENCY)
+    RATE.BOOKED = LC.REC(TF.LC.PROVISION.RATE)
+
+    IF RATE.BOOKED THEN
+        DOC.AMOUNT = ''
+        CCY.MKT = LC.REC(TF.LC.CURRENCY.MARKET)
+        PROV.CCY = ''
+        CALL DBR ('ACCOUNT' : FM : AC.CURRENCY, LC.REC(TF.LC.PROVIS.ACC), PROV.CCY)
+        CALL EXCHRATE(CCY.MKT,PROV.CCY,DOC.AMOUNT,FCY.CCY,PAY.AMOUNT,PROV.CCY,RATE.BOOKED,"","","")
+    END ELSE
+        DOC.AMOUNT = PAY.AMOUNT
+    END
+*
+* If account is a nostro then dont produce advice
+*
+    CALL DBR('ACCOUNT':FM:AC.CUSTOMER,PAY.ACCOUNT,CUSTOMER.NO)
+    CALL DBR("ACCOUNT":FM:AC.CURRENCY,PAY.ACCOUNT,ACC.CCY)
+
+    IF CUSTOMER.NO ELSE
+        RETURN
+    END
+    RET.CODE = ''
+    CALL GET.NOSTRO("","LC",PAY.ACCOUNT,'',"","","","","",RET.CODE,"")
+    IF RET.CODE EQ 1 OR RET.CODE EQ 0 THEN
+        ETEXT = ''
+        RETURN      ;* Do not produce if NOSTRO
+    END
+*
+* Setup customer no and get ccy
+*
+    IF LC.REC(TF.LC.OLD.LC.NUMBER) THEN
+        TRANS.REFERENCE = LC.REC(TF.LC.OLD.LC.NUMBER)
+    END ELSE
+        TRANS.REFERENCE = ID.NEW
+    END
+
+    REC1<1> = TRANS.REFERENCE ;* Senders Trans Ref
+    REC1<2> = PRESENTOR.REF   ;* Related Ref
+    REC1<3> = PAY.ACCOUNT     ;* Account ID
+    REC1<4> = VALUE.DATE      ;* Value Date
+    REC1<5> = ACC.CCY         ;* Value Ccy
+    REC1<6> = DOC.AMOUNT      ;* Value Amt
+
+    IF IMPORT.LC THEN
+        REC1<7> = ''          ;* Ordering Inst
+    END ELSE
+        REC1<7> = LC.REC(TF.LC.ISSUING.BANK.NO)
+    END
+    REC1<9> = 'LC05'
+
+    REC1<11> = LC.REC(TF.LC.CATEGORY.CODE)
+    REC1<14> = CUSTOMER.NO
+    REC1<15> = ID.COMPANY
+    REC1<16> = R.USER<EB.USE.DEPARTMENT.CODE>
+    REC1<17> = R.COMPANY(EB.COM.CUSTOMER.COMPANY)
+
+    GOSUB GetCustomerLanguage ;* via service API
+
+    REC1<18> = LANGUAGE
+    REC1<19> = PAY.AMOUNT
+    REC1<20> = FCY.CCY
+    REC1<33> = RATE.BOOKED
+
+    REC1<60> = LC.REC(TF.LC.LC.AMOUNT)
+    REC1<61> = LC.REC(TF.LC.LC.CURRENCY)
+
+    MAPPING.KEY = "900.LC.1"
+
+    IF REC1<6> THEN
+        GOSUB DRAW.DELIVERY
+    END
+
+    RETURN
+
+***********************************************************************
+* GB9801070 - (fix to ensure LC.REC is used instead of R.NEW)
+*
+SETUP.MT910:
+* Audit advice to be produced on provision credit to the customer.
+*
+* See if Import or Export LC
+
+    CALL LC.IMP.EXP(LC.REC(TF.LC.LC.TYPE), IMPORT.LC, EXPORT.LC, '')
+*
+    IF LC.REC(TF.LC.EXTERNAL.REFERENCE) THEN
+        PRESENTOR.REF = LC.REC(TF.LC.EXTERNAL.REFERENCE)
+    END ELSE
+        PRESENTOR.REF = "NONREF"
+    END
+
+    REC1 = ''
+    PAY.ACCOUNT = LC.REC(TF.LC.PROVIS.ACC)
+    PAY.AMOUNT = LC.REC(TF.LC.PRO.OUT.AMOUNT)
+    VAL.DATE = LC.REC(TF.LC.EXPIRY.DATE)
+    IF VAL.DATE EQ '' THEN
+        VAL.DATE = TODAY
+    END
+    FCY.CCY = LC.REC(TF.LC.LC.CURRENCY)
+    RATE.BOOKED = LC.REC(TF.LC.PROVISION.RATE)
+    IF RATE.BOOKED THEN
+        DOC.AMOUNT = ""
+        CCY.MKT = LC.REC(TF.LC.CURRENCY.MARKET)   ;* Take the currency market from the underlying LC
+        CALL DBR ('ACCOUNT' : FM : AC.CURRENCY, LC.REC(TF.LC.PROVIS.ACC), PROV.CCY)
+        CALL EXCHRATE(CCY.MKT,PROV.CCY,DOC.AMOUNT,FCY.CCY,PAY.AMOUNT,PROV.CCY,RATE.BOOKED,"","","")
+    END ELSE
+        DOC.AMOUNT = PAY.AMOUNT
+    END
+    REC1<75> = 'LC01'
+    REC1<21> = RATE.BOOKED
+*
+* If account is a nostro then dont produce advice
+*
+    CALL DBR("ACCOUNT":FM:AC.CUSTOMER,PAY.ACCOUNT,
+    CUSTOMER.NO)
+
+    CALL DBR("ACCOUNT":FM:AC.CURRENCY,PAY.ACCOUNT,
+    ACC.CCY)
+
+    IF CUSTOMER.NO THEN
+        RET.CODE = ''
+        CALL GET.NOSTRO("","LC",PAY.ACCOUNT,'',"","","","","",RET.CODE,"")
+        IF RET.CODE EQ 1 OR RET.CODE EQ 0 THEN
+            ETEXT = ''
+            RETURN  ;* Do not produce if NOSTRO
+        END
+        *
+        * Setup customer no and get ccy
+        *
+        IF LC.REC(TF.LC.OLD.LC.NUMBER) THEN
+            TRANS.REFERENCE = LC.REC(TF.LC.OLD.LC.NUMBER)
+        END ELSE
+            TRANS.REFERENCE = ID.NEW
+        END
+        REC1<1> = TRANS.REFERENCE       ;* Senders Trans Ref
+        REC1<2> = PRESENTOR.REF         ;* Related Ref
+        REC1<3> = PAY.ACCOUNT ;* Account ID
+        REC1<4> = VAL.DATE    ;* Value Date
+
+        IF REC1<4> = '' THEN
+            REC1<4> = TODAY
+        END
+        REC1<5> = ACC.CCY     ;* Value Ccy
+        REC1<6> = DOC.AMOUNT  ;* Value Amt
+
+        IF IMPORT.LC THEN
+            REC1<7> = ''      ;* Ordering Inst
+        END ELSE
+            REC1<7> = LC.REC(TF.LC.ISSUING.BANK.NO)
+        END
+
+        REC1<14> = CUSTOMER.NO
+        REC1<15> = ID.COMPANY
+        REC1<16> = R.USER<EB.USE.DEPARTMENT.CODE>
+        REC1<17> = R.COMPANY(EB.COM.CUSTOMER.COMPANY)
+
+        GOSUB GetCustomerLanguage       ;* via service API
+
+        REC1<18> = LANGUAGE
+
+        REC1<35> = PAY.AMOUNT
+        REC1<19> = PAY.AMOUNT
+        REC1<20> = FCY.CCY
+
+        MAPPING.KEY = "910.LC.1"
+
+        IF REC1<6> THEN
+            GOSUB DRAW.DELIVERY
+        END
+    END
+
+    RETURN
+*
+************************************************************************
+*
+DRAW.DELIVERY:
+
+    CALL EB.STORE.HANDOFF(REC1,"","","","","","","","",MAPPING.KEY)
+
+    RETURN          ;* GB9801070 -
+************************************************************************
+PRODUCE.EOD.ACTIVITY:
+
+    R.NEW(TF.LC.ACTIVITY.CODE) = ''
+    R.NEW(TF.LC.MESSAGE.TYPE) = ''
+    R.NEW(TF.LC.MSG.CLASS.NO) = ''
+    R.NEW(TF.LC.OVR.CARRIER) = ''
+    R.NEW(TF.LC.ADDRESSEE) = ''
+    R.NEW(TF.LC.SEND.MESSAGE) = ''
+    IMPORT.LC = '' ; EXPORT.LC = ''
+    LC.TYPE = R.NEW(TF.LC.LC.TYPE)
+    CALL LC.IMP.EXP(LC.TYPE, IMPORT.LC, EXPORT.LC, "")
+    FUNC.ACT = 'EOD'
+    LC.OPERATION = R.NEW(TF.LC.OPERATION)[1,1]
+    ACT.CODE = 1000
+    IE.FLG = IS.IMPORT.EXPORT
+    CO.FLG = IS.COLLECTION
+* 1 - Outward, 2 - Inward, 4 - Export, 8 - Import
+
+* BIT.FLG = BITSET(0,BITRESET(2,CO.FLG)+IE.FLG)
+* The BITSET is replaced by BEGIN CASE.
+
+    BEGIN CASE      ;*GB0001257 +
+        CASE NOT(IE.FLG) AND NOT(CO.FLG)
+            BIT.FLG = 4
+        CASE NOT(IE.FLG) AND CO.FLG
+            BIT.FLG = 1
+        CASE IE.FLG AND NOT(CO.FLG)
+            BIT.FLG = 8
+        CASE IE.FLG AND CO.FLG
+            BIT.FLG = 2
+    END CASE        ;*GB0001257 -
+
+    LC.FLG = BIT.FLG * 100
+    ACT.CODE += LC.FLG
+    BEGIN CASE
+        CASE LC.OPERATION = 'P'
+            ACT.CODE += 12
+        CASE LC.OPERATION = 'O'
+            ACT.CODE += 11
+    END CASE
+    R.NEW(TF.LC.ACTIVITY.CODE) = 'LC-':ACT.CODE
+    CALL LC.DELIVERY(FUNC.ACT)
+    RETURN
+*
+************************************************************************
+    CHECK.AMORT.CHARGES:*EN_10000405+
+*-------------------
+    ACCBALID = ID.NEW
+    ACCT.DATA = ""
+    CALL F.READ("F.LC.ACCOUNT.BALANCES",ACCBALID,ACCT.DATA,F.LC.ACCOUNT.BALANCES,ER)
+    IF ER = "" THEN
+        LAST.CHG = DCOUNT(ACCT.DATA<LCAC.CHRG.CODE>,VM)
+        FOR CHG = 1 TO LAST.CHG
+            IF ACCT.DATA<LCAC.TF.REFERENCE><1,CHG> NE ID.NEW THEN
+                CONTINUE      ;*CI_12146;*BG_100013043 - S
+            END     ;*BG_100013043 - E
+            NO.OF.MTHS.LEFT = ACCT.DATA<LCAC.NO.OF.MTHS.LEFT,CHG>
+            IF NO.OF.MTHS.LEFT GT 0 THEN
+                GOSUB RAISE.FINAL.AMORT
+                EXIT
+            END
+        NEXT CHG
+    END
+    RETURN
+
+**************************************************************************************
+RAISE.FINAL.AMORT:  *EN_10000405
+    BOOK.CHARGES = 2
+    PARTY.CHARGED = 'O'
+    ENTRIES.ARRAY = ''
+    CONSOL.REC = ''
+    FWD.ARRAY = ''
+    CALL LC.PROCESS.CHARGES(BOOK.CHARGES,TOTAL.CHARGES,STATUS.CHANGE ,'',PARTY.CHARGED,ENTRIES.ARRAY,CONSOL.REC,FWD.ARRAY,WRITE.LCAC)
+    IF ENTRIES.ARRAY THEN
+        CONSOL.LC.REC<-1> = ENTRIES.ARRAY
+    END
+    ENTRIES.ARRAY = "" ; FWD.ARRAY = ''
+
+    RETURN
+**************************************************************************************
+* BG_100013043 - S
+*==============
+SET.DO.TPRECV:
+*=============
+    IF DRAWING.TYPE MATCHES 'MA':VM:'MD' THEN
+        IF LC.REC(TF.LC.SL.REF.TRANCHE) AND R.NEW(TF.DR.DISCOUNT.AMT) THEN
+            BEGIN CASE
+                CASE NOT(R.NEW(TF.DR.CONFIRMED.AMT)) AND R.NEW(TF.DR.UNCONFIRMED.AMT)
+                    DO.PAY = ''
+                CASE R.NEW(TF.DR.CONFIRMED.AMT) AND R.NEW(TF.DR.UNCONFIRMED.AMT)
+                    DO.PAY = 1
+                CASE OTHERWISE
+                    LOCATE 'NO' IN R.NEW(TF.DR.PART.DISC.AGREE)<1,1> SETTING DIS.AGREE THEN
+                        DO.PAY = 1
+                    END
+            END CASE
+        END
+        IF R.NEW(TF.DR.DISCOUNT.AMT) EQ '' THEN
+            DO.PAY = 1
+        END ELSE    ;* BG_5997 +
+            IF R.NEW(TF.DR.ASSIGNMENT.REF) THEN
+                DO.TPRECV = 1
+            END
+        END         ;* BG_5997 -
+    END
+    RETURN
+*************************************************************************************************************
+*=======================
+UPDATE.INTERNAL.FIELDS:
+*=======================
+    IF R.NEW(TF.DR.DRAW.CURRENCY) NE LCCY THEN
+        PAY.AMT = DIS.AMT
+        XRATE = ''
+        DEBIT.ACCT = R.NEW(TF.DR.DRAWDOWN.ACCOUNT)
+        CREDIT.ACCT = R.NEW(TF.DR.PAYMENT.ACCOUNT)
+        DEBIT.CCY = ''
+        CREDIT.CCY = ''
+        CALL DBR('ACCOUNT':FM:AC.CURRENCY,DEBIT.ACCT,DEBIT.CCY)
+        CALL DBR('ACCOUNT':FM:AC.CURRENCY,CREDIT.ACCT,CREDIT.CCY)
+        DRAW.CCY = R.NEW(TF.DR.DRAW.CURRENCY)
+        IF DRAW.CCY NE LCCY THEN
+            IF DEBIT.CCY EQ LCCY THEN
+                XRATE = R.NEW(TF.DR.RATE.BOOKED)
+            END
+            IF CREDIT.CCY EQ LCCY THEN
+                XRATE = R.NEW(TF.DR.TREASURY.RATE)
+            END
+        END
+        GOSUB CALC.LOCAL
+        DIS.LCY = PAYAMT.LCY
+    END ELSE
+        DIS.LCY = DIS.AMT
+        DIS.AMT = ''
+    END
+    IF DIS.LCY OR DIS.AMT THEN
+        CALL LC.GEN.ENTRIES("G",RETURN.CODE,"",R$PARAMETER(LC.PARA.DISC.CAT.CODE),R$PARAMETER(LC.PARA.DISC.TRAN.CODE.CR),R.NEW(TF.DR.DRAW.CURRENCY),DIS.LCY,DIS.AMT,"",LC.REC(TF.LC.CATEGORY.CODE),MAT.DATE,"","",'C', ENTRIES.ARRAY,CONSOL.REC,FWD.ARRAY)
+
+        FCY.BALANCE.ENTRY += DIS.LCY
+
+        IF R.NEW(TF.DR.DRAW.CURRENCY) = LCCY THEN     ;*GB9601437 +
+            DIS.AMT = DIS.LCY
+        END   ;*GB9601437 -
+    END
+    RETURN
+*************************************************************************************************************
+*================
+CALL.LIMIT.CHECK:
+*================
+
+    customerKey = LIAB
+    customerParent = ''
+    CALL CustomerService.getParent(customerKey,customerParent)
+    IF ETEXT = '' THEN
+        LIAB.NO = customerParent<Parent.customerLiability>
+    END ELSE
+        ETEXT = ''
+        LIAB.NO = ''
+    END
+
+    RETURN.CODE = ""
+    IF R.NEW(TF.DR.LIMIT.REFERENCE) THEN
+        POS = INDEX(R.NEW(TF.DR.LIMIT.REFERENCE),".",1)
+        REF.NO = R.NEW(TF.DR.LIMIT.REFERENCE)[1,POS-1]
+        SERIAL.NO = R.NEW(TF.DR.LIMIT.REFERENCE)[POS+1,9]
+        PROVISION.AMT = R.NEW(TF.DR.PROV.REL.DOC.CCY)
+        IF LC.REC(TF.LC.LIMIT.WITH.PROV) EQ "YES" THEN
+            LIMIT.AMT = R.NEW(TF.DR.DOCUMENT.AMOUNT) - PROVISION.AMT
+        END ELSE
+            LIMIT.AMT = R.NEW(TF.DR.DOCUMENT.AMOUNT)
+        END
+        IF LIMIT.AMT GT 0 THEN
+            LIMIT.KEY = ID.NEW
+            LIM.DATES = R.NEW(TF.DR.MATURITY.REVIEW)
+            IF NOT(LIM.DATES) THEN
+                LIM.DATES = R.NEW(TF.DR.VALUE.DATE)
+            END
+
+            * To update MAXIMUM.TOTAL,ONLINE.LIMIT correctly for non-revolving limits,
+            * change the sign and call LIMIT.CHECK with VAL mode.
+
+            CALL LIMIT.CHECK(LIAB.NO,LIAB,REF.NO,SERIAL.NO,LIMIT.KEY,LIM.DATES,R.NEW(TF.DR.DRAW.CURRENCY),LIMIT.AMT,"","","","","","",LC.YCURR.NO,"","U","VAL",RETURN.CODE)
+        END
+    END
+    RETURN
+*************************************************************************************************************
+*========================
+PROCESS.PREADVISE.NEW.LC:
+*=========================
+    IF R.NEW(TF.LC.OPERATION) = "P" THEN
+        * CI_10033351 S
+        IF R.OLD(TF.LC.LC.CURRENCY) EQ LCCY THEN
+            IF TOLERANCE THEN
+                CRF.DR.MVMT = R.OLD(TF.LC.LIABILITY.AMT)
+                CRF.DR.MVMT.LCY = R.OLD(TF.LC.LC.AMOUNT.LOCAL)
+            END ELSE
+                CRF.DR.MVMT = R.OLD(TF.LC.LC.AMOUNT)
+                CRF.DR.MVMT.LCY = R.OLD(TF.LC.LC.AMOUNT.LOCAL)
+            END
+        END ELSE
+            IF TOLERANCE THEN ;* CI_10031447 -s
+                CRF.DR.MVMT = R.OLD(TF.LC.LIABILITY.AMT)
+            END ELSE          ;* CI_10031447 -e
+                CRF.DR.MVMT = R.OLD(TF.LC.LC.AMOUNT)
+            END
+            CRF.DR.MVMT.LCY = R.OLD(TF.LC.LC.AMOUNT.LOCAL)
+        END
+        * CI_10033351 E
+    END ELSE
+        CRF.DR.MVMT = R.OLD(TF.LC.LIABILITY.AMT)
+        CRF.DR.MVMT.LCY = R.OLD(TF.LC.LC.AMOUNT.LOCAL)
+    END   ;*GB0101124 -
+    IF R.NEW(TF.LC.SL.REF.TRANCHE) THEN
+        CRF.DR.MVMT = R.OLD(TF.LC.OWN.PART.AMOUNT)
+        EXCH.RATE = R.OLD(TF.LC.LC.ORIG.RATE)
+        CRF.DR.MVMT.LCY = ''
+        IF CRF.CCY NE LCCY THEN
+            CALL EXCHRATE(CCY.MARKET,LCCY,CRF.DR.MVMT.LCCY,CRF.CCY,CRF.DR.MVMT,CRF.CCY,EXCH.RATE,"","",RETURN.CODE)
+        END
+    END
+    IF CRF.DR.MVMT THEN       ;* CI_10051163
+        CRF.CR.MVMT = 0
+        CRF.CR.MVMT.LCY = 0
+        CONSOL.REC = ''
+        CONSOL.REC.CTR = 0
+        CRF.TXN.CODE = "MAT"
+        EXCH.RATE = ''
+        CRF.TYPE = ''
+        CRF.DATE = 'E'
+        MARGIN.EXCH.PRFT = 0
+        MAT LC.REC = ''
+        CALL LC.GET.CRF.INFO("","","",CRF.TYPE)
+        GOSUB BUILD.CONSOL.REC
+        IF R.NEW(TF.LC.SL.REF.TRANCHE) AND R$FACI.REC<FAC.REVOL.TYPE> EQ 'REVOLVING' THEN
+            LC.AMT = R.OLD(TF.LC.OWN.PART.AMOUNT)
+            GOSUB BUILD.SL.ENTRIES
+            CRF.DR.MVMT = 0
+            CRF.DR.MVMT.LCY = 0
+            CRF.CR.MVMT = SL.AMT
+            CRF.CR.MVMT.LCY = LOC.AMT
+            GOSUB BUILD.CONSOL.REC
+        END
+    END   ;* CI_10051163
+    RETURN
+*************************************************************************************************************
+*==========
+GET.DO.PAY:
+*==========
+    IF EVENT.DATE EQ VAL.DATE THEN
+        IF DRAWING.TYPE MATCHES 'AC':VM:'DP' THEN
+            IF R.NEW(TF.DR.DISCOUNT.AMT) THEN
+                DO.PAY = 1
+            END
+        END
+        IF DRAWING.TYPE EQ 'SP' AND R.NEW(TF.DR.UNDER.RESERVE) NE 'YES' THEN
+            DO.PAY = 1
+        END
+        IF DRAWING.TYPE EQ 'CO' AND R.NEW(TF.DR.UNDER.RESERVE) EQ 'YES' THEN
+            DO.PAY = 1
+        END
+    END
+    RETURN
+*************************************************************************************************************
+*==================
+CALL.EB.ACCOUNTING:
+*==================
+    IF DRAWING.TYPE EQ 'SP' THEN
+        IF R.NEW(TF.DR.UNDER.RESERVE) EQ 'YES' THEN
+            MAT R.OLD = MAT R.NEW
+            PRODUCT.ID = 'LCD'
+            FOR.CRF.TYPE = 'PAYRES'
+            GOSUB GET.CRF.MAT.DATE
+            R.OLD(TF.DR.MATURITY.REVIEW) = CRF.MAT.DATE
+            R.OLD(TF.DR.DRAWING.TYPE) = 'CO'
+        END
+    END
+
+    CALL LC.CREATE.DRAW.MVMT.CRF(CONSOL.REC, FWD.ARRAY)
+
+    IF DIS.AMT THEN ;*GB9601437 +
+        R.NEW(TF.DR.DIS.AMORT.TO.DTE) = R.NEW(TF.DR.DIS.AMORT.TO.DTE) + DIS.AMT
+        DISCBALREC<DISC.BAL.DIS.AMORT.TO.DTE> += DIS.AMT    ;*BG_100001906
+    END
+
+    IF DIS.LCY THEN
+        R.NEW(TF.DR.DIS.AMRT.DTE.LCY) = R.NEW(TF.DR.DIS.AMRT.DTE.LCY) + DIS.LCY
+    END
+    IF LD.AMT THEN
+        R.NEW(TF.DR.LD.AMORT.TO.DTE) = R.NEW(TF.DR.LD.AMORT.TO.DTE) + LD.AMT
+        DISCBALREC<DISC.BAL.LD.AMORT.TO.DTE> += LD.AMT      ;*BG_100001906
+    END
+    IF LD.LCY THEN
+        R.NEW(TF.DR.LD.AMRT.DTE.LCY) = R.NEW(TF.DR.LD.AMRT.DTE.LCY) + LD.LCY
+    END   ;*GB9601437 -
+
+    MAT R.OLD = ''
+
+    CALL LC.CREATE.ROUNDING.DIFF(ENTRIES.ARRAY,CONSOL.REC,FWD.ARRAY)
+    IF ENTRIES.ARRAY THEN
+        IF CONSOL.REC THEN
+            ENTRIES.ARRAY<-1> = CONSOL.REC
+            CONSOL.REC = ''
+        END
+        * Delete the Forward entries before raising Live entries.
+        CALL EB.ACCOUNTING("LC","REV.AUT","","1") ;* BG_100016033 - S / E
+        CALL EB.ACCOUNTING("LC","SAO",ENTRIES.ARRAY,"")
+    END
+
+    IF FWD.ARRAY THEN
+        CALL EB.ACCOUNTING("LC","ADD.AUT",FWD.ARRAY,'1')
+    END
+
+
+    IF DISCBALREC THEN        ;*BG_100001906+
+        CALL F.WRITE('F.LC.DISCOUNT.BALANCES',ID.NEW,DISCBALREC)
+    END   ;*BG_100001906-
+    RETURN          ;* BG_100013043 - E
+*---------------------------------------------------------------------------------------------------------------
+BUILD.SL.ENTRIES:
+*================
+    CRF.TYPE = 'LIVECMT'
+    GOSUB SL.CONVERSION
+    RETURN
+**********************************************************************************************************************************
+SL.CONVERSION:
+*=============
+    SL.CCY = R$FACI.REC<FAC.SL.CURRENCY>
+    SL.AMT = LC.AMT
+    IF SL.CCY NE R.NEW(TF.LC.LC.CURRENCY) THEN
+        SL.AMT = ''
+        XRATE = R.NEW(TF.LC.BASE.CCY.RATE)
+        CALL EXCHRATE(R.NEW(TF.LC.CURRENCY.MARKET),R.NEW(TF.LC.LC.CURRENCY),LC.AMT,SL.CCY,SL.AMT,"",XRATE,"","",RET)
+    END
+    GOSUB CALC.LOCAL.EQUIV
+    RETURN
+*----------------
+CALC.LOCAL.EQUIV:
+*----------------
+*
+    EXCH.RATE = XRATE
+    LOC.AMT = ""
+    IF SL.CCY NE LCCY THEN
+        IF R.NEW(TF.LC.LC.CURRENCY) NE LCCY THEN
+            EXCH.RATE =  ''
+            CALL MIDDLE.RATE.CONV.CHECK(CRF.AMT, CRF.CCY, EXCH.RATE, CRF.MKT, LOC.AMT, "", "")
+        END ELSE
+            LOC.AMT = LC.AMT
+        END
+    END
+*
+    RETURN
+GET.CRF.MAT.DATE:
+*----------------
+    FN.EB.CONTRACT.BALANCES = 'F.EB.CONTRACT.BALANCES'
+    F.EB.CONTRACT.BALANCES = ''
+    CALL OPF(FN.EB.CONTRACT.BALANCES,F.EB.CONTRACT.BALANCES)
+
+    CRF.MAT.DATE = ""
+    R.CONTRACT.BALANCES = ''
+    YERR = ''
+    CALL F.READ(FN.EB.CONTRACT.BALANCES,CONTRACT$ID,R.CONTRACT.BALANCES,F.EB.CONTRACT.BALANCES,YERR)
+    MAT.DATE = ''
+    CALL EB.DETERMINE.MAT.DATE(PRODUCT.ID,CONTRACT$ID,R.CONTRACT.BALANCES,FOR.CRF.TYPE, CRF.MAT.DATE)
+*
+    RETURN
+
+*-----------------------------------------------------------------------------
+*** <region name= GetCustomerLanguage>
+GetCustomerLanguage:
+*** <desc>via service API</desc>
+
+    customerKey = CUSTOMER.NO
+    customerLanguage = ''
+    CALL CustomerService.getLanguage(customerKey,customerLanguage)
+    IF ETEXT = '' THEN
+        LANGUAGE = customerLanguage<Language.language>
+    END ELSE        ;* Don't fatal on language retrieval
+        LANGUAGE = ''
+        ETEXT = ''
+    END
+
+    RETURN
+
+*** </region>
+
+*----------------------------------------------------------------------------------------------------------------
+FATAL.ERROR:
+*----------
+    CALL FATAL.ERROR("LC.MATURE.ACCOUNTING")
+    RETURN
+*----------------------------------------------------------------------------------------------------------------
+*=================
+UPDATE.FACI.LIMIT:
+*=================
+* Update limit for cob maturity of DRAWINGS Contract
+    IF R.NEW(TF.DR.DRAWING.TYPE) MATCHES 'SP':VM:'MA':VM:'MD' THEN
+        LIMIT.AMOUNT = R.NEW(TF.DR.OWN.DOCUMENT.AMT)
+        LIMIT.AMOUNT = LIMIT.AMOUNT * (-1)
+        LIMIT.CCY = R.NEW(TF.DR.DRAW.CURRENCY)
+        FACI.LIMIT.ACTION = 'DRAWINGS-MATURE'
+        CALL LC.FACI.UPDATE.LIMIT(FACI.LIMIT.ACTION,LIMIT.AMOUNT,LIMIT.CCY,NEW.LIAB.NO)
+    END
+
+    RETURN
+*----------------------------------------------------------------------------------------------------------------
+    END
+

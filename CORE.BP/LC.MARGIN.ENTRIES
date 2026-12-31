@@ -1,0 +1,473 @@
+*-----------------------------------------------------------------------------
+* <Rating>-215</Rating>
+*-----------------------------------------------------------------------------
+* Version 14 06/06/01  GLOBUS Release No. G12.1.00 30/10/01
+*
+*-----------------------------------------------------------------------
+
+    SUBROUTINE LC.MARGIN.ENTRIES (ACTION, RETURN.CODE, ENTRIES.ARRAY,
+    CONSOL.REC, FWD.ARRAY, MARGIN.EXCH.PRFT)
+
+*-----------------------------------------------------------------------
+*
+* Generates A/C entries required for L/C payments.
+*
+* LC.REC has the contract details which are passed thru here
+* RETURN.CODE is returned by this routine assigned as follows:
+*
+*             1 - Normal A/C entries generated.
+*             N - NO entered to an override condition, resulting in
+*                 all entries being deleted.
+*             Y - YES entered in reponse to an override condition.
+*
+* When doing a Drawing the Action code code is set to "r"
+*
+* 14/11/96 - GB9601596
+*            The expected value date rules should be as
+*            follows:-
+*            1. For LC input the authorise date.
+*            2. For LC maturity removal of the balance unused
+*            the Expiry date.
+*            3. For SP drawings the input/debit value.
+*            4. For AC drawings the Maturity review value.
+*            5. If no date is set then default to TODAY.
+*
+* 25/08/98 - GB9801070
+*            Allow the provision against a Letter of Credit to be
+*            credited to a customer account and produce accounting
+*            entries accordingly
+*
+* 20/08/99 - GB9901570
+*            Enhance exchange position for cross rate currency. The
+*            PROV.EXCH.RATE will be used to indicate cross rate between
+*            Debit and Credit Provsion account.And the exisiting field
+*            PROVISION.RATE will be used to indicate the exchange rate
+*            between L/C Currency and Credit Provision currency.
+*
+*            Hence, DRAWINGS also allow net posting, if DRAWDOWN account
+*            is a Credit Provision account. Due to those two facts, this
+*            program is restructured and the obsolte comment is removed.
+*
+*            It is worth to note that PROVISION only deal in SPOT market.
+*            Therefore, the program will pickup the MID.RATE for the EOD
+*            process.
+*
+* 30/03/00 - GB0000603
+*            Jbase Compatibility
+*            The use of EQU LIT & EQU TO "" must be limited to
+*            only literals and not variables. In Universe even
+*            if variables have been included into the literals
+*            they are acted upon by the pre-processor and hence
+*            replaced if equated. In jBase this does not happen
+*            and the variable is left alone
+*
+* 06/04/01 - GB0100591
+*            During drawings cash margin credit customer account is creat
+*            ed with zero amt stmt.entry record.
+*-----------------------------------------------------------------------
+
+* 04/09/02 - EN_10001035
+*            Converting error messages to error codes.
+*
+* 11/12/02 - BG_100002970
+*            QA fixes for Single limit in Revolving LCs enhancement.
+*
+* 01/04/03 - CI_10007840
+*            Provision release entries not generated for usance drawings.
+*
+* 14/10/03 - CI_10013594
+*            Provision is not reversed correctly since DB.PROV.AMOUNT
+*            is not recalculated.
+*
+* 30/09/05 - BG_100009493
+*            When the system date crosses the intermediary
+*            frequency expiry date of a revolving type of LC, wrong
+*            amount of provision is being released.
+*
+* 08/10/06 - BG_100012395
+*            LC Margin . Single entry Posted. Credit entry not posted
+*
+* 22/02/07 - BG_100013043
+*            CODE.REVIEW changes.
+*
+*
+* 07/08/07 - CI_10050738
+*            GL imbalance comes from DRAWINGS of LC between two different
+*            currencies.The Market Exchange PL entry is not raised for
+*            DRAWINGS.
+*
+* 22/02/07 - BG_100017246
+*            REF: TTS0800584
+*            Unassigned variable in the batch BNK/LC.END.OF.DAY.
+*            PROV.CCY is unassigned before calling EB.ROUND.AMOUNT under
+*            UPD.AMEND.PROVISION.
+*
+* 05/03/07 - BG_100017478
+*            The Fwd entry array updated wrongly because of the
+*            variable SUPPRESS.POSTION is not set to FWD.
+*
+* 02/12/09 - CI_10067966
+*            When a back dated LC is inputted with provision, system taking the value date
+*            as today’s date instead of issue date in the margin entries.
+*            REF : HD0945352
+*
+* 19/04/10 - TASK : 41343
+*            CO.BATCH.STATUS field from DATES record is used along with RUNNING.UNDER.BATCH to check whether its COB or not
+*            REF : 40836
+*
+* 18/01/11 - TASK : 131465
+*            When the provision debit account is closed though it is been used by LC.
+*            system crashes on the day of maturity of LC in LC.MARGIN.ENTRIES.
+*            REF : HD1027892/65745
+*
+*********************************************************************
+    EQU TRUE TO 1   ;* CI_13594
+    EQU FALSE TO 0  ;* CI_13594
+*********************************************************************
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.LETTER.OF.CREDIT
+    $INSERT I_F.LC.PARAMETERS
+    $INSERT I_F.DATES
+    $INSERT I_F.DRAWINGS
+    $INSERT I_LC.COMMON
+    $INSERT I_F.ACCOUNT
+*
+*-----------------------------------------------------------------------
+*
+    EQU DEBIT.FROM.CREDIT.PROVISION TO R.NEW(TF.DR.DRAWDOWN.ACCOUNT) = LC.REC(TF.LC.CREDIT.PROVIS.ACC)        ;* GB0000603
+    IF LC.REC(1) THEN
+        GOSUB INIT.DRAWINGS
+    END ELSE
+        GOSUB INIT.LETTER.OF.CREDIT
+    END
+    IF PROVISION.AMT THEN
+        GOSUB DO.ENTRIES
+    END
+    RETURN
+*-----------------------------------------------------------------------
+*=====================
+INIT.LETTER.OF.CREDIT:
+*=====================
+
+    IF R.OLD(1) EQ '' THEN    ;*New contract
+        VALUE.DATE = R.NEW(TF.LC.ISSUE.DATE)
+    END ELSE
+        IF R.NEW(TF.LC.AMENDMENT.DTE) NE '' THEN
+            VALUE.DATE = R.NEW(TF.LC.AMENDMENT.DTE)
+        END ELSE
+            VALUE.DATE = TODAY
+        END
+    END
+
+*// When calling from EOD.UTILISE program
+    IF (RUNNING.UNDER.BATCH AND R.DATES(EB.DAT.CO.BATCH.STATUS) EQ 'B') THEN
+        CONV.FLG = FALSE      ;* CI_13594 +
+        DIFF.AMT = R.NEW(TF.LC.PROVIS.AMOUNT)
+        GOSUB UPD.AMEND.PROVISION       ;* CI_13594 -
+        PROVISION.AMT = R.NEW(TF.LC.PROVIS.AMOUNT)
+        IF NOT(R.NEW(TF.LC.REVOLVING.TYPE) EQ 'NC') THEN    ;*BG_2970+
+            VALUE.DATE = R.NEW(TF.LC.EXPIRY.DATE)
+        END ELSE
+            GOSUB GET.VALUE.DATE        ;* BG_100013043 - S / E
+        END         ;*BG_2970-
+        IF VALUE.DATE = "" THEN
+            VALUE.DATE = TODAY
+        END
+    END ELSE
+        IF ACTION = 'R' THEN
+            PROVISION.AMT = -R.NEW(TF.LC.PROVIS.AMOUNT)
+        END ELSE
+            PROVISION.AMT = R.NEW(TF.LC.PROVIS.AMOUNT)
+        END
+    END
+
+    PROVISION.ACC = R.NEW(TF.LC.PROVIS.ACC)
+    DB.PROVIS.AMT = ABS(R.NEW(TF.LC.DB.PROV.AMOUNT))
+    CREDIT.PROV.ACC = R.NEW(TF.LC.CREDIT.PROVIS.ACC)
+    CAT.CODE = R.NEW(TF.LC.CATEGORY.CODE)
+    CCY.MKT = R.NEW(TF.LC.CURRENCY.MARKET)
+    DRAWING.TYPE = ''
+
+    SUPPRESS.POSITION = ''    ;*CI_7840
+    RETURN
+*
+*-----------------------------------------------------------------------
+*=============
+INIT.DRAWINGS:
+*=============
+
+    MD.REF = R.NEW(TF.DR.GTEE.REFERENCE)
+    IF DEBIT.FROM.CREDIT.PROVISION OR MD.REF THEN
+        PROVISION.AMT = ''
+        RETURN
+    END
+    VALUE.DATE = "" ;* Nulling VALUE.DATE first
+
+    CCY.MKT = LC.REC(TF.LC.CURRENCY.MARKET)
+    PROVISION.AMT = R.NEW(TF.DR.PROV.AMT.REL)
+    DB.PROVIS.AMT = R.NEW(TF.DR.COVERED.AMOUNT)
+    IF R.NEW(TF.DR.PROV.COVER.ACCT) THEN
+        PROVISION.ACC = R.NEW(TF.DR.PROV.COVER.ACCT)
+    END ELSE
+        PROVISION.ACC = LC.REC(TF.LC.PROVIS.ACC)
+    END
+
+    CREDIT.PROV.ACC = LC.REC(TF.LC.CREDIT.PROVIS.ACC)
+    CAT.CODE = LC.REC(TF.LC.CATEGORY.CODE)
+    DRAWING.TYPE = R.NEW(TF.DR.DRAWING.TYPE)
+    SUPPRESS.POSITION = ''    ;*CI_7840
+
+    BEGIN CASE
+
+
+    CASE DRAWING.TYPE MATCHES "AC":VM:"DP"
+
+        VALUE.DATE = R.NEW(TF.DR.MATURITY.REVIEW)
+        SUPPRESS.POSITION = 'FWD'
+
+    CASE DRAWING.TYPE MATCHES "MA":VM:"MD"
+        VALUE.DATE = R.NEW(TF.DR.MATURITY.REVIEW)
+
+    CASE DRAWING.TYPE EQ 'SP'
+        IF R.NEW(TF.DR.DEBIT.VALUE) THEN
+            VALUE.DATE = R.NEW(TF.DR.DEBIT.VALUE)
+        END ELSE
+            VALUE.DATE = R.NEW(TF.DR.VALUE.DATE)
+        END
+
+    END CASE
+
+    IF VALUE.DATE = "" THEN
+        VALUE.DATE = TODAY
+    END
+
+    RETURN
+*
+*-----------------------------------------------------------------------
+*==========
+DO.ENTRIES:
+*==========
+
+    PROV.CCY = ''   ;* GB9901570
+    EXCH.PL.AMT = ''
+    CATGRY = ''
+    USER.RATE = ''
+    ACCOUNT = CREDIT.PROV.ACC
+    ENT.CTRL = SUPPRESS.POSITION        ;*CI_7840
+
+    IF R.NEW(TF.DR.GTEE.REFERENCE) AND LC.REC(1) THEN
+        ACCOUNT = R.NEW(TF.DR.DRAWDOWN.ACCOUNT)
+    END
+
+    IF PROVISION.ACC THEN
+        F.ACCOUNT = ''
+        R.ACCOUNT.PROVISION = ''
+        CALL F.READ('F.ACCOUNT',PROVISION.ACC,R.ACCOUNT.PROVISION,F.ACCOUNT,'') 
+***************To get the provision ccy from the provision debit account.
+        MARGIN.CCY = R.ACCOUNT.PROVISION<AC.CURRENCY>
+    END
+
+    IF CREDIT.PROV.ACC EQ '' THEN
+        ACCOUNT = MARGIN.CCY:R$PARAMETER(LC.PARA.PRO.CATEGORY):'0001'
+        PROV.CCY = MARGIN.CCY
+    END ELSE
+        CALL DBR("ACCOUNT":FM:AC.CURRENCY, CREDIT.PROV.ACC,PROV.CCY)
+    END
+
+    IF PROV.CCY = LCCY OR MARGIN.CCY = LCCY THEN
+        IF LC.REC(1) THEN
+            USER.RATE = R.NEW(TF.DR.PROV.EXCH.RATE)
+        END ELSE
+            USER.RATE = R.NEW(TF.LC.PROV.EXCH.RATE)
+        END
+    END
+
+    IF DRAWING.TYPE EQ 'CR' OR ACTION EQ 'R' THEN
+        PROVISION.AMT = -PROVISION.AMT
+    END
+
+    GOSUB DO.POSTING
+    EXCH.PL.AMT += PROVISION.LCY
+*  BG_100013043 - S
+    IF PROVISION.AMT > 0 THEN
+        SIGN.FLIP =  -1
+    END ELSE
+        SIGN.FLIP = 1
+    END
+*  BG_100013043 - E
+    ACCOUNT = PROVISION.ACC
+
+    PROVISION.AMT = DB.PROVIS.AMT * SIGN.FLIP
+    IF LC.REC(1) THEN
+        CALL EB.ROUND.AMOUNT(PROV.CCY, PROVISION.AMT, '1', '')
+        R.NEW(TF.DR.COVERED.AMOUNT) = PROVISION.AMT
+    END ELSE
+        CALL EB.ROUND.AMOUNT(MARGIN.CCY, PROVISION.AMT, '1', '')
+        R.NEW(TF.LC.DB.PROV.AMOUNT) = PROVISION.AMT
+    END
+
+    PROV.CCY = MARGIN.CCY
+
+    SUPPRESS.POSITION = ENT.CTRL        ;*CI_7840
+***If provision account is closed before expiry of LC record we need to read the account from history file.
+    IF NOT(PROV.CCY) THEN
+        HIS.ERR = ''          ;*To dispaly the error from EB.READ.HISTORY.REC
+        YFN.ACCOUNT$HIS = "F.ACCOUNT$HIS"
+        F.ACCOUNT$HIS = ""
+        CALL OPF(YFN.ACCOUNT$HIS,F.ACCOUNT$HIS)
+        CALL EB.READ.HISTORY.REC(F.ACCOUNT$HIS, PROVISION.ACC, R.PROV.ACC,HIS.ERR)        ;*Reading the history file
+        PROV.CCY = R.PROV.ACC<AC.CURRENCY>
+    END
+    GOSUB DO.POSTING
+
+    EXCH.PL.AMT += PROVISION.LCY
+    IF EXCH.PL.AMT THEN
+*        IF LC.REC(1) THEN;*CI_10050738 - S / E
+        MARGIN.EXCH.PRFT = -EXCH.PL.AMT
+*       END ELSE;* CI_10050738 - S / E
+        PROVISION.AMT = -EXCH.PL.AMT
+        PROV.CCY = LCCY
+        ACCOUNT = ''
+        IF R$PARAMETER(LC.PARA.EXCH.PRFT.CAT) THEN
+            CATGRY = R$PARAMETER(LC.PARA.EXCH.PRFT.CAT)
+        END ELSE
+            CATGRY = '53006'
+        END
+        SUPPRESS.POSITION = ENT.CTRL
+        GOSUB DO.POSTING
+*      END;* CI_10050738 - S / E
+    END
+
+    RETURN
+*----------------------------------------------------------------------
+*==========
+DO.POSTING:
+*==========
+
+    IF NOT (RUNNING.UNDER.BATCH AND R.DATES(EB.DAT.CO.BATCH.STATUS) EQ 'B') THEN   ;*GB0100591s
+        IF PROVISION.AMT EQ '' OR PROVISION.AMT EQ 0 THEN
+            AF = TF.LC.PROVIS.AMOUNT
+            ETEXT ='LC.RTN.INVALID.COMBINATION'
+            CALL STORE.END.ERROR
+        END
+    END   ;*GB0100591e
+
+* Generate A/C entries
+
+    IF PROV.CCY NE LCCY THEN  ;*GB9901570+
+        XRATE = USER.RATE
+        PAY.AMT = ''
+        PAY.LCY = '' ; RETURN.CODE = ''
+        CALL EXCHRATE(CCY.MKT, PROV.CCY, PROVISION.AMT, LCCY, '',
+        "", XRATE, "", PAY.LCY, RETURN.CODE)
+****If account is is closed we need to get the data from history file.
+        PROVISION.FCY = PROVISION.AMT
+        PROVISION.LCY = PAY.LCY
+    END ELSE
+        PROVISION.LCY = PROVISION.AMT
+        PROVISION.FCY = ''
+    END   ;*GB9901570 -
+
+    RETURN.CODE = ""
+    IF PROVISION.AMT LT 0 THEN
+        TRANS.CODE = R$PARAMETER(LC.PARA.PROVISION.DR)
+    END ELSE
+        TRANS.CODE = R$PARAMETER(LC.PARA.PROVISION.CR)
+    END
+*
+* If we are at Maturity or the drawing is a Sight or
+* the Drawing is a Discount , then raise statement entries.
+*
+    CALL LC.GEN.ENTRIES("G", RETURN.CODE, ACCOUNT, CATGRY, TRANS.CODE,
+    PROV.CCY, PROVISION.LCY, PROVISION.FCY, XRATE, CAT.CODE,
+    VALUE.DATE, '', "", SUPPRESS.POSITION,ENTRIES.ARRAY, CONSOL.REC , FWD.ARRAY)          ;*CI_7840
+*
+    RETURN
+*=================== ; * CI_13594 +
+UPD.AMEND.PROVISION:
+*===================
+    PROVISION.ACC = R.NEW(TF.LC.PROVIS.ACC)
+    R.PROV.ACC = ''
+    CALL CACHE.READ('F.ACCOUNT',PROVISION.ACC, R.PROV.ACC,ERR)
+    PROV.CCY = R.PROV.ACC<AC.CURRENCY>
+    PRO.OUT.AMT = R.OLD(TF.LC.PRO.OUT.AMOUNT)
+    IF DIFF.AMT THEN
+        CALL LC.CALC.EQU.MARGIN(DIFF.AMT, CONV.FLG)
+        R.NEW(TF.LC.PROVIS.AMOUNT) = DIFF.AMT
+    END
+    GOSUB SPLIT.AMEND.PROVISION
+    CALL EB.ROUND.AMOUNT(PROV.CCY, PRO.OUT.AMT,'1', '')
+    R.NEW(TF.LC.PRO.OUT.AMOUNT) = PRO.OUT.AMT
+    RETURN
+*-----------------------------------------------------------------------
+*=====================
+SPLIT.AMEND.PROVISION:
+*=====================
+
+    ETEXT = ''
+    CTR.NEW = DCOUNT(R.NEW(TF.LC.DRAW.TYPE),VM)
+    CCY.MKT = R.NEW(TF.LC.CURRENCY.MARKET)
+    PROVISION.AMT = R.NEW(TF.LC.PROVIS.AMOUNT)
+    LC.CCY = R.NEW(TF.LC.LC.CURRENCY)
+    CR.PRO.AC = R.NEW(TF.LC.CREDIT.PROVIS.ACC)
+    OLD.PORTION.NO = R.OLD(TF.LC.PORTION.NO)
+    PRO.CCY = ''
+    CALL DBR("ACCOUNT":FM:AC.CURRENCY, CR.PRO.AC, PRO.CCY)
+
+*// Take out awaiting amount
+    FOR ICNT = 1 TO CTR.NEW
+        IF R.NEW(TF.LC.REL.PROVIS)[1,1] = 'Y' THEN
+            IF R.NEW(TF.LC.PRO.AWAIT.AMT)<1,ICNT> THEN
+                R.NEW(TF.LC.PRO.OS.AMT)<1,ICNT> = R.NEW(TF.LC.PRO.AWAIT.AMT)<1,ICNT>
+            END ELSE
+                R.NEW(TF.LC.PRO.OS.AMT)<1,ICNT> = 0
+            END
+        END ELSE
+            NEW.PORTION.NO = R.NEW(TF.LC.PORTION.NO)<1,ICNT>
+            GOSUB CALC.OLD.PROVISION
+            PORT.PCT = R.NEW(TF.LC.PAYMENT.PCT)<1,ICNT>
+            PRO.PORT = OLD.PROVISION
+            IF  R.NEW( TF.LC.REVOLVING.TYPE) NE 'NC' THEN   ;*BG_100009493 +
+                PRO.PORT += ((PROVISION.AMT * PORT.PCT)/100)
+            END     ;*BG_100009493 -
+            IF PRO.PORT < 0 THEN
+                ETEXT ="LC.RTN.AWAIT.AMT.NOT.COVERED"
+            END ELSE
+                CALL EB.ROUND.AMOUNT(PRO.CCY, PRO.PORT, '1', '')
+                R.NEW(TF.LC.PRO.OS.AMT)<1,ICNT> = PRO.PORT
+            END
+        END
+    UNTIL ETEXT
+    NEXT ICNT
+    RETURN
+*==================
+CALC.OLD.PROVISION:
+*==================
+
+    LOCATE NEW.PORTION.NO IN OLD.PORTION.NO<1,1> SETTING YPOS THEN
+        OLD.PROVISION = R.OLD(TF.LC.PRO.OS.AMT)<1,YPOS>
+    END ELSE
+        OLD.PROVISION = 0
+    END
+    RETURN          ;* CI_13594 -
+*
+*----------------------------------------------------------------------
+*==============
+GET.VALUE.DATE:
+*=============
+    ALREADY.SET = 0
+    LIAB.CTR = DCOUNT(R.NEW(TF.LC.DRAW.TYPE),VM)
+    FOR I = 1 TO LIAB.CTR
+        IF R.NEW(TF.LC.LIAB.PORT.AMT)<1,I> LE 0 THEN
+            CONTINUE          ;* BG_100013043 - S
+        END         ;* BG_100013043 - E
+        IF NOT(ALREADY.SET) THEN
+            VALUE.DATE = R.NEW(TF.LC.ACPT.TM.BAND)<1,I-1>
+            ALREADY.SET = 1
+        END
+    NEXT I
+    RETURN
+*----------------------------------------------------------------------
+END
+

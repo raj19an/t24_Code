@@ -1,0 +1,888 @@
+* Version 7 31/05/01  GLOBUS Release No. G12.0.00 29/06/01
+*-----------------------------------------------------------------------------
+* <Rating>341</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE LD.ISSUE.REIMB.ACCRUAL(LD.ID, LD.REC, OLD.LD.REC, R.ECB, ACCBAL.REC, ACCR.TO.DATE, REV.IND, INSTALL.CONDS, ACCR.ENTRIES, ISSUE.OR.REIMB, ISSUE.REIMB.AMT)
+*
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.LD.LOANS.AND.DEPOSITS
+    $INSERT I_F.LMM.ACCOUNT.BALANCES
+    $INSERT I_F.EB.ACCRUAL.DATA
+    $INSERT I_F.LMM.INSTALL.CONDS
+    $INSERT I_F.STMT.ENTRY
+    $INSERT I_F.COMPANY
+    $INSERT I_LD.TXN.CODES    ;*EN_10000389 S/E
+    $INSERT I_F.SPF ;* CI_10058278 S/E
+    $INSERT I_TSA.COMMON
+    $INSERT I_F.TSA.STATUS
+
+************************************************************************************
+*
+* 02/10/97 - GB9701120
+*            Add actuarial processing
+*
+* 18/01/02 - EN_10000389
+*            Soft Coding of Transaction Codes
+*
+* 20/01/05 - CI_10026548
+*            While building accounting entries use dealer.desk from deal.
+*
+*
+* 09/09/05 - CI_10034484
+*            Mismatch when ISSUE.ACCRUAL is ACTUARIAL.IRR rate
+*            updated incorrectly.
+*
+* 15/12/05 - CI_10037344
+*            System picks up wrong category codes while raising the accounting
+*            entries for issue price premium/discount and its accrual.
+*
+* 07/02/06 - CI_10038607
+*            System picks up wrong category codes while raising the accrual
+*            entries for deposit type reimburse price premium/discount contracts.
+*
+* 20/02/06 - EN_10002822
+*            Interest/Commission calculations are rounded off based on ROUNDING.RULE
+*            defined in LD
+*
+* 08/09/10 - EN_10003056
+*            Changes done to get CRF.MAT.DATE from EB.CONTRACT.BALANCES
+*
+* 26/05/08 - BG_100018477
+*            To improve the compiler Rating.
+*
+* 19/10/08 - CI_10058278
+*             LD amortization didnt happen if ISSUE.ACCRUAL = ACTUARIAL
+*
+* 30/10/08 - BG_100020627
+*            When REIMBURSE.PRICE is set to 90% in LD contract then, in LMM.ACCOUNT.BALANCES
+*            the field RMB.ACCR.ACT.AMT has corrupted value (0.00nan).
+*
+* 17/07/09 - EN_10004213
+*            SAR ref: SAR-2008-10-07-0010
+*            New functionality for S-basis
+*
+* 14/09/09 - CI_10066118
+*            COB phase is determined by checking R.SPF.SYSTEM< SPF.OP.MODE> eq .B  AND
+*            R.TSA.STATUS<TS.TSS.CURRENT.SERVICE>[1,3] EQ 'COB'.
+*
+* 04/01/10 - BG_100026435
+*            In the CPL key of a LD contract, the AL components are missing.
+*
+*-----------------------------------------------------------------------------------------
+** This subroutine will accrue the Issue Price and Reimbursement Price discount or Premium
+** to a specified ACCR.TO.DATE. The REV.IND should be set when there is a change in the
+** accrual conditions, the previous accrual will be reversed.
+*
+** Arguments:
+**  LD.ID           - Id of comtract
+**  LD.REC          - LD record
+**  OLD.LD.REC      - Old record
+**  R.ECB           - EB.CONTRACT.BALANCES record
+**  ACCBAL.REC      - Account Balances record
+**  ACCR.TO.DATE    - Date to accrue to
+**  REV.IND         - Reversal Indicator
+**  INSTALL.CONDSS    - LMM.INSTALL.CONDS rec
+**  ACCR.ENTRIES    -  Accrual entries array
+**  ISSUE.OR.REIMB  - Indicates whether ISSUE or REIMBURSE amount is accrued
+**  ISSUE.REIMB.AMT - Discount / Premium for Issue / Reibursement latest
+*
+    GOSUB INITIALISE
+    GOSUB CALC.REVERSE.AMOUNTS
+    GOSUB ACCRUE.TO.DATE
+    GOSUB FINAL.ACCR.ADJUST   ;* CI_10058278 S/E
+    GOSUB UPDATE.ACCBAL
+    GOSUB RAISE.ACCRUAL.ENTRIES
+    GOSUB RAISE.REV.ISSUE.PL
+*
+    RETURN
+*
+*---------------------------------------------------------------------------
+INITIALISE:
+    CALL LD.LOAD.TXN.COMMON   ;* EN_10000389 S/E
+*=========
+*
+    ACCR.AMT = ''
+    REV.AMT = ''
+    REV.PY = ''     ;* Previous year
+    REV.PM = ''     ;* Previous Month
+    REV.CM = ''     ;* Current Month
+    ACC.PY = ''     ;* Previous Year
+    ACC.PM = ''     ;* Previous Month
+    ACC.CM = ''     ;* Current Month
+    TOT.ACC.TO.DATE = ''
+    ACCRUAL.DATA = ''
+    PRIN.DATA = ''
+    INT.DATA = ''
+    CONTRACT.DATA = ''
+    ACCR.ENTRIES = ''
+    FINAL.ACCRUAL = ''        ;* CI_10058278-S
+    DIFF.ACCR.AMT  = ''       ;* CI_10058278-E
+    DUR.COB = (R.SPF.SYSTEM<SPF.OP.MODE> EQ 'B' AND R.TSA.STATUS<TS.TSS.CURRENT.SERVICE>[1,3] EQ 'COB')
+*
+    LOAN.OR.DEPOSIT = ''
+    CALL LD.CONTYPE(LD.REC<LD.CATEGORY>, LOAN.OR.DEPOSIT, '', '', '')
+*
+** Build up the 4 arrays required to call EB.PERFORM.ACCRUAL
+** - Principal Data
+** - Interest Data
+** - Accrual Data
+** - Interest Data
+*
+    CRF.TXN.CODE = 'ACC'
+
+    IF LD.REC<LD.SPECIAL.INT.BASIS> THEN
+        INT.BASIS = LD.REC<LD.SPECIAL.INT.BASIS>  ;* Calculations based on SPECIAL.INT.BASIS for 'S' basis contracts
+    END ELSE
+        INT.BASIS = LD.REC<LD.INTEREST.BASIS>
+    END
+
+    GOSUB ISSUE.OR.REIMB.PROCESS        ;* BG_100018477 - S/E
+
+
+*
+    CRF.TYPE = INSTALL.CONDS<CM.FIELD, CAT.FLD>
+    IF CRF.TYPE = '' THEN
+        CRF.TYPE = INSTALL.CONDS<CM.FIELD, 1>
+    END   ;* 1st is the default
+    ASSET.TYPE = CRF.TYPE
+    GOSUB GET.CRF.MAT.DATE
+    REV.CRF.TYPE = INSTALL.CONDS<CM.FIELD, REV.CAT.FLD>
+    IF REV.CRF.TYPE = '' THEN
+        REV.CRF.TYPE = INSTALL.CONDS<CM.FIELD, 1>
+    END   ;* 1st is the default
+*
+    PY.CAT = INSTALL.CONDS<PY.FIELD, CAT.FLD>
+    IF PY.CAT = '' THEN
+        PY.CAT = INSTALL.CONDS<PY.FIELD, 1>
+    END
+    REV.PY.CAT = INSTALL.CONDS<PY.FIELD, REV.CAT.FLD>
+    IF REV.PY.CAT = '' THEN
+        REV.PY.CAT = INSTALL.CONDS<PY.FIELD, 1>
+    END
+*
+    PM.CAT = INSTALL.CONDS<PM.FIELD, CAT.FLD>
+    IF PM.CAT = '' THEN
+        PM.CAT = INSTALL.CONDS<PM.FIELD, 1>
+    END
+    REV.PM.CAT = INSTALL.CONDS<PM.FIELD, REV.CAT.FLD>
+    IF REV.PM.CAT = '' THEN
+        REV.PM.CAT = INSTALL.CONDS<PM.FIELD, 1>
+    END
+*
+    ACCR.TRANS.CODE = INSTALL.CONDS<TRANS.FIELD, CAT.FLD>
+    IF ACCR.TRANS.CODE = '' THEN
+        ACCR.TRANS.CODE = INSTALL.CONDS<TRANS.FIELD, 1>
+    END
+    REV.ACCR.TRANS.CODE = INSTALL.CONDS<TRANS.FIELD, REV.CAT.FLD>
+    IF REV.ACCR.TRANS.CODE = '' THEN
+        REV.ACCR.TRANS.CODE = INSTALL.CONDS<TRANS.FIELD, 1>
+    END
+*
+    FOR YI = EB.AC.FROM.DATE TO EB.AC.ACCR.ACT.AMT
+        BEGIN CASE
+        CASE YI = EB.AC.RATE  ;* Ignore
+            ACCRUAL.DATA<YI> = '1'      ;* Dummy rate
+        CASE YI GT EB.AC.RATE
+            YAC.FLD = ACCR.FLD.START+YI-2         ;* We don't need the rate as we are amortising an amont
+            ACCRUAL.DATA<YI> = ACCBAL.REC<YAC.FLD>
+        CASE 1
+            YAC.FLD = ACCR.FLD.START + YI - 1
+            ACCRUAL.DATA<YI> = ACCBAL.REC<YAC.FLD>
+        END CASE
+    NEXT YI
+*
+    CALL EB.UPDATE.INT.BALANCES(INT.DATA, START.DATE, '1', '', PRIN.AMT)        ;* Rate is not inportant
+*
+    IF ISSUE.OR.REIMB = 'ISSUE' OR ISSUE.OR.REIMB = 'REIMB' THEN
+        IF LD.REC<METHOD.FIELD> = 'ACTUARIAL' THEN
+            GOSUB CALC.IRR
+        END         ;* Work out rate for accrual
+    END
+*
+
+    GOSUB UPDATE.CONTRACT.DATA          ;*BG_100018477 - S/E
+*
+    GOSUB UPDATE.BASE.ENTRY   ;*BG_100018477 - S/E
+
+*
+    RETURN
+
+*---------------------------------------------------------------------------
+*BG_100018477 - S
+
+ISSUE.OR.REIMB.PROCESS:
+
+    BEGIN CASE
+    CASE ISSUE.OR.REIMB = 'ISSUE'
+        START.DATE = LD.REC<LD.VALUE.DATE>        ;* Accrual always from contract value date
+        ACCR.FLD.START = LD27.ISS.ACCR.FROM
+        PRIN.AMT = ACCBAL.REC<LD27.ISSUE.AMOUNT>  ;* Previous amt
+        REV.PRIN.AMT = PRIN.AMT         ;* Required for backout of initial CAP entry
+*
+        IF LOAN.OR.DEPOSIT = 'LOAN' THEN
+            ISSUE.REIMB.AMT = ISSUE.REIMB.AMT * -1          ;* Should be the opposite for correct accrual
+            REV.PRIN.AMT = REV.PRIN.AMT * -1
+        END
+*
+        GOSUB DETERMINE.CATEG
+        REV.CAT.FLD = CAT.FLD ;* Position for previuos amt
+*
+** Having decide the categories etc for the previous amt we
+** can now update the amount field with the latest
+*
+        ACCBAL.REC<LD27.ISSUE.AMOUNT> = ISSUE.REIMB.AMT
+        PRIN.AMT = ISSUE.REIMB.AMT
+        GOSUB DETERMINE.CATEG
+        METHOD.FIELD = LD.ISSUE.ACCRUAL
+        ACCR.TO.DATE.FLD = LD27.ISS.AMT.ACCR.TO.DT
+        CM.FIELD = LD30.PL.ISSUE.SETCAT ;* Current month accr and CRF
+        PY.FIELD = LD30.PL.ISSUE.CAT.PY ;* Previuos Year accr
+        PM.FIELD = LD30.PL.ISSUE.CAT.PM ;* Previous Month accr
+        TRANS.FIELD = LD30.PL.ISSUE.TRANS
+*
+        CRF.MAT.DATE = ''
+*
+        PREV.START.DATE = ACCBAL.REC<LD27.START.DATE.IR>    ;* Set up Interest array and Principal
+        CALL EB.UPDATE.PRIN.BALANCES(PRIN.DATA, START.DATE, PRIN.AMT)
+*
+    CASE ISSUE.OR.REIMB = 'REIMB'
+        START.DATE = LD.REC<LD.VALUE.DATE>        ;* Accrual always from contract value date
+        ACCR.FLD.START = LD27.RMB.ACCR.FROM
+        PRIN.AMT = ACCBAL.REC<LD27.REIMBURSE.AMOUNT>        ;* Previous amt
+        REV.PRIN.AMT = PRIN.AMT
+        PREV.START.DATE = START.DATE
+*
+        IF LOAN.OR.DEPOSIT = 'DEPOSIT' THEN
+            ISSUE.REIMB.AMT = ISSUE.REIMB.AMT * -1          ;* Should be the opposite for correct accrual
+            REV.PRIN.AMT = REV.PRIN.AMT * -1
+        END
+*
+        GOSUB DETERMINE.CATEG
+        REV.CAT.FLD = CAT.FLD ;* Previous cat fld
+*
+** Having decide the categories etc for the previous amt we
+** can now update the amount field with the latest
+*
+        ACCBAL.REC<LD27.REIMBURSE.AMOUNT> = ISSUE.REIMB.AMT
+        PRIN.AMT = ISSUE.REIMB.AMT
+        GOSUB DETERMINE.CATEG
+        METHOD.FIELD = LD.REIMBURSE.ACCRUAL
+        ACCR.TO.DATE.FLD = LD27.RMB.AMT.ACCR.TO.DT
+        CM.FIELD = LD30.PL.REIMB.SETCAT ;* Current month accr and CRF
+        PY.FIELD = LD30.PL.REIMB.CAT.PY ;* Previuos Year accr
+        PM.FIELD = LD30.PL.REIMB.CAT.PM ;* Previous Month accr
+        TRANS.FIELD = LD30.PL.REIMB.TRANS
+*
+        CRF.MAT.DATE = ''
+*
+        PREV.START.DATE = ACCBAL.REC<LD27.START.DATE.IR>    ;* Set up Interest array and Principal
+        CALL EB.UPDATE.PRIN.BALANCES(PRIN.DATA, START.DATE, PRIN.AMT)
+*
+    CASE ISSUE.OR.REIMB = 'LEASE'
+        CRF.TXN.CODE = 'CAC'
+        START.DATE = ACCBAL.REC<LD27.CAP.START.DATE>        ;* from start of current annuity period
+        PREV.START.DATE = START.DATE
+        ACCR.FLD.START = LD27.CAP.ACCR.FROM
+        PRIN.AMT = -ACCBAL.REC<LD27.CAPITAL.AMOUNT>         ;* Previous amt
+        REV.PRIN.AMT = PRIN.AMT         ;* Required for backout of initial CAP entry
+*
+        PRIN.DATA = ''
+        PRIN.DATA<EB.ACP.PRIN.AMOUNT> = -ISSUE.REIMB.AMT
+        PRIN.DATA<EB.ACP.PRIN.EFF.DATE> = START.DATE
+*
+*
+        CRF.MAT.DATE = ACCBAL.REC<LD27.CAP.END.DATE>
+        IF CRF.MAT.DATE = '' THEN
+            CRF.MAT.DATE = LD.REC<LD.FIN.MAT.DATE>
+        END
+*
+*
+        METHOD.FIELD = LD.ISSUE.ACCRUAL
+        GOSUB DETERMINE.CATEG
+        REV.CAT.FLD = CAT.FLD ;* Position for previuos amt
+*
+** Having decide the categories etc for the previous amt we
+** can now update the amount field with the latest
+*
+        PRIN.AMT = -ISSUE.REIMB.AMT
+        GOSUB DETERMINE.CATEG
+        ACCR.TO.DATE.FLD = LD27.CAP.ACCR.TO.DT
+        IF LOAN.OR.DEPOSIT = 'LOAN' THEN
+            CM.FIELD = LD30.PL.CI.CUR.M ;* Current month accr and CRF
+            PY.FIELD = LD30.PL.CI.PRV.Y ;* Previuos Year accr
+            PM.FIELD = LD30.PL.CI.PRV.M ;* Previous Month accr
+            TRANS.FIELD = LD30.PL.CI.TRANS.CODE
+        END ELSE
+            CM.FIELD = LD30.PL.CP.CUR.M ;* Current month accr and CRF
+            PY.FIELD = LD30.PL.CP.PRV.Y ;* Previuos Year accr
+            PM.FIELD = LD30.PL.CP.PRV.M ;* Previous Month accr
+            TRANS.FIELD = LD30.PL.CP.TRANS.CODE
+        END
+        CAT.FLD = 1
+        REV.CAT.FLD = 1
+    CASE ISSUE.OR.REIMB = 'DEPR'
+        CRF.TXN.CODE = 'FAC'
+        START.DATE = ACCBAL.REC<LD27.DEP.START.DATE>        ;* from start of current annuity period
+        PREV.START.DATE = START.DATE
+        ACCR.FLD.START = LD27.DEP.ACCR.FROM
+        PRIN.AMT = -ACCBAL.REC<LD27.DEP.AMOUNT>   ;* Previous amt
+        REV.PRIN.AMT = PRIN.AMT         ;* Required for backout of initial CAP entry
+*
+        PRIN.DATA = ''
+        PRIN.DATA<EB.ACP.PRIN.AMOUNT> = -ISSUE.REIMB.AMT
+        PRIN.DATA<EB.ACP.PRIN.EFF.DATE> = START.DATE
+*
+*
+        CRF.MAT.DATE = ACCBAL.REC<LD27.DEP.END.DATE>
+        IF CRF.MAT.DATE = '' THEN
+            CRF.MAT.DATE = LD.REC<LD.FIN.MAT.DATE>
+        END
+*
+        METHOD.FIELD = LD.ISSUE.ACCRUAL
+        GOSUB DETERMINE.CATEG
+        REV.CAT.FLD = CAT.FLD ;* Position for previuos amt
+*
+** Having decide the categories etc for the previous amt we
+** can now update the amount field with the latest
+*
+        PRIN.AMT = -ISSUE.REIMB.AMT
+        GOSUB DETERMINE.CATEG
+        ACCR.TO.DATE.FLD = LD27.DEP.ACCR.TO.DT
+        IF LOAN.OR.DEPOSIT = 'LOAN' THEN
+            CM.FIELD = LD30.PL.FC.CUR.M ;* Current month accr and CRF
+            PY.FIELD = LD30.PL.FC.PRV.Y ;* Previuos Year accr
+            PM.FIELD = LD30.PL.FC.PRV.M ;* Previous Month accr
+            TRANS.FIELD = LD30.PL.FC.TRANS.CODE
+        END ELSE
+            CM.FIELD = LD30.PL.PO.CUR.M ;* Current month accr and CRF
+            PY.FIELD = LD30.PL.PO.PRV.Y ;* Previuos Year accr
+            PM.FIELD = LD30.PL.PO.PRV.M ;* Previous Month accr
+            TRANS.FIELD = LD30.PL.PO.TRANS.CODE
+        END
+        CAT.FLD = 1
+        REV.CAT.FLD = 1
+    END CASE
+
+    RETURN
+
+
+
+*---------------------------------------------------------------------------
+
+UPDATE.BASE.ENTRY:
+    BASE.ENTRY = ''
+    BASE.ENTRY<AC.STE.COMPANY.CODE> = ID.COMPANY
+    BASE.ENTRY<AC.STE.OUR.REFERENCE> = LD.ID
+    BASE.ENTRY<AC.STE.POSITION.TYPE> = 'TR'
+    BASE.ENTRY<AC.STE.PRODUCT.CATEGORY> = LD.REC<LD.CATEGORY>
+    BASE.ENTRY<AC.STE.CUSTOMER.ID> = LD.REC<LD.CUSTOMER.ID>
+    BASE.ENTRY<AC.STE.TRANS.REFERENCE> = LD.ID
+    BASE.ENTRY<AC.STE.SYSTEM.ID> = 'LD'
+    BASE.ENTRY<AC.STE.ACCOUNT.OFFICER> = LD.REC<LD.MIS.ACCT.OFFICER>
+    BASE.ENTRY<AC.STE.BOOKING.DATE> = TODAY
+    BASE.ENTRY<AC.STE.DEALER.DESK> = LD.REC<LD.DEALER.DESK> ;* CI_10026548 S/E ; * Get the dealer desk from LD
+    BASE.ENTRY<AC.STE.CURRENCY.MARKET> = LD.REC<LD.CURRENCY.MARKET>
+    BASE.ENTRY<AC.STE.CURRENCY> = LD.REC<LD.CURRENCY>
+    BASE.ENTRY<AC.STE.CRF.PROD.CAT> = LD.REC<LD.CATEGORY>
+    BASE.ENTRY<AC.STE.CRF.MAT.DATE> = CRF.MAT.DATE
+    BASE.ENTRY<AC.STE.CONTRACT.BAL.ID> = LD.ID
+    RETURN
+
+*---------------------------------------------------------------------------
+UPDATE.CONTRACT.DATA:
+    BEGIN CASE
+    CASE ISSUE.OR.REIMB = 'LEASE'
+        CONTRACT.DATA<EB.ACD.RECORD.START> = ACCBAL.REC<LD27.CAP.START.DATE>
+        CONTRACT.DATA<EB.ACD.ACCR.START> = ACCBAL.REC<LD27.CAP.START.DATE>
+        CONTRACT.DATA<EB.ACD.ACCR.END> = ACCBAL.REC<LD27.CAP.END.DATE>
+    CASE ISSUE.OR.REIMB = 'DEPR'
+        CONTRACT.DATA<EB.ACD.RECORD.START> = ACCBAL.REC<LD27.DEP.START.DATE>
+        CONTRACT.DATA<EB.ACD.ACCR.START> = ACCBAL.REC<LD27.DEP.START.DATE>
+        CONTRACT.DATA<EB.ACD.ACCR.END> = ACCBAL.REC<LD27.DEP.END.DATE>
+    CASE OTHERWISE
+        CONTRACT.DATA<EB.ACD.RECORD.START> = START.DATE
+        CONTRACT.DATA<EB.ACD.ACCR.START> = START.DATE
+        CONTRACT.DATA<EB.ACD.ACCR.END> = LD.REC<LD.FIN.MAT.DATE>
+    END CASE
+    CONTRACT.DATA<EB.ACD.CONTRACT.ID> = LD.ID
+    CONTRACT.DATA<EB.ACD.ROUNDING.RULE> = LD.REC<LD.ROUNDING.RULE>    ;* EN_10002822 S/E
+    RETURN
+
+*BG_100018477 - E
+
+*--------------------------------------------------------------------------------
+
+CALC.REVERSE.AMOUNTS:
+*====================
+** If requried the previous accrual amount is to be completely backed out
+** then will be re-done
+*
+    IF REV.IND THEN ;* Only return data if adjustment requested.
+        CALL EB.ACCRUAL.ADJUST(PREV.START.DATE, PREV.START.DATE, ACCRUAL.DATA, REV.PY, REV.PM, REV.CM)
+        FOR YI = EB.AC.FROM.DATE TO EB.AC.ACCR.ACT.AMT
+            ACCRUAL.DATA<YI> = ''       ;* No accruals done when reversal requested
+        NEXT YI
+        IF ISSUE.OR.REIMB MATCHES 'ISSUE':VM:'REIMB' THEN
+            REV.PY = -REV.PY
+            REV.PM = -REV.PM
+            REV.CM = -REV.CM
+        END
+    END
+*
+    RETURN
+*
+*---------------------------------------------------------------------------
+ACCRUE.TO.DATE:
+*==============
+** Accrue the specified type to the date passed.
+*
+    IF ACCR.TO.DATE AND PRIN.DATA<EB.ACP.PRIN.AMOUNT> THEN  ;* Check that a date and amount is present
+*
+        IF LD.REC<METHOD.FIELD> MATCHES 'LINEAR':VM:'ACTUARIAL' OR ISSUE.OR.REIMB MATCHES 'LEASE':VM:'DEPR' THEN        ;* Standard interest accrual
+*
+            IF ACCR.TO.DATE GT ACCRUAL.DATA<EB.AC.TO.DATE,1> THEN     ;* May already be done
+*
+                CALL EB.PERFORM.ACCRUAL(ACCRUAL.DATA, PRIN.DATA, INT.DATA, CONTRACT.DATA, LD.REC<LD.CURRENCY>, LD.REC<LD.CUSTOMER.ID>, INT.BASIS, ACCR.TO.DATE, ACC.CM, ACC.PM, ACC.PY, TOT.ACC.TO.DATE)
+                IF ISSUE.OR.REIMB MATCHES 'LEASE':VM:'DEPR' THEN
+                    ACC.CM = -ACC.CM
+                    ACC.PM = -ACC.PM
+                    ACC.PY = -ACC.PY
+                END
+            END ELSE
+                TOT.ACC.TO.DATE = ACCBAL.REC<ACCR.TO.DATE.FLD>        ;* Leave as before
+
+            END
+        END
+    END
+
+    RETURN
+*----------------------------------------------------------------------------------
+FINAL.ACCR.ADJUST:
+*==================
+
+    IF ISSUE.OR.REIMB MATCHES 'ISSUE':VM:'REIMB' AND LD.REC<METHOD.FIELD> EQ 'ACTUARIAL' THEN
+
+        IF ACCBAL.REC<LD27.END.PERIOD.INT> EQ ACCBAL.REC<LD27.END.DATE.IR> THEN ;* Check if we are in the final accrual period
+            FIN.ACC.DATE = ACCBAL.REC<LD27.END.DATE.IR>
+            CALL CDT("", FIN.ACC.DATE, "-1C")
+            IF (ACCR.TO.DATE EQ FIN.ACC.DATE) AND DUR.COB THEN
+                FINAL.ACCRUAL = 1       ;* Final accrual processing has to be done, like adjustment
+            END
+        END
+
+        IF FINAL.ACCRUAL THEN
+            DIFF.ACCR.AMT = PRIN.AMT - TOT.ACC.TO.DATE      ;* Difference between actual and accrued amount
+            ACC.CM + = DIFF.ACCR.AMT    ;* Adjust accrual amount with current month
+            TOT.ACC.TO.DATE + = DIFF.ACCR.AMT
+        END
+    END
+
+    RETURN
+*-------------------------------------------------------------------------
+RAISE.ACCRUAL.ENTRIES:
+*====================
+** Raise the accounting entries to be passed back to the calling LD application
+** which will actually call accounting.
+*
+** First the accrual reversal entries
+*
+    IF REV.PY THEN
+        GOSUB ENTRY.REC.FOR.REV.PY      ;* BG_100018477 - S/E
+        ACCR.ENTRIES<-1> = LOWER(ENTRY.REC)
+    END
+*
+    IF REV.PM THEN
+        GOSUB ENTRY.REC.FOR.REV.PM      ;* BG_100018477 - S/E
+        ACCR.ENTRIES<-1> = LOWER(ENTRY.REC)
+    END
+*
+    IF REV.CM THEN
+        GOSUB ENTRY.REC.FOR.REV.CM      ;* BG_100018477 - S/E
+        ACCR.ENTRIES<-1> = LOWER(ENTRY.REC)
+    END
+*
+** Now add the latest accruals
+*
+    IF ACC.PY THEN
+        GOSUB ENTRY.REC.FOR.ACC.PY      ;* BG_100018477 - S/E
+        ACCR.ENTRIES<-1> = LOWER(ENTRY.REC)
+    END
+*
+    IF ACC.PM THEN
+        GOSUB ENTRY.REC.FOR.ACC.PM      ;* BG_100018477 - S/E
+        ACCR.ENTRIES<-1> = LOWER(ENTRY.REC)
+    END
+*
+    IF ACC.CM THEN
+        GOSUB ENTRY.REC.FOR.ACC.CM      ;* BG_100018477 - S/E
+        ACCR.ENTRIES<-1> = LOWER(ENTRY.REC)
+    END
+*
+    RETURN
+*-------------------------------------------------------------------------
+* BG_100018477 - S
+
+ENTRY.REC.FOR.REV.PY:
+    ENTRY.REC = BASE.ENTRY    ;* Add common details
+    ENTRY.REC<AC.STE.CRF.TYPE> = REV.CRF.TYPE
+    ENTRY.REC<AC.STE.CRF.TXN.CODE> = 'REV'
+    IF LD.REC<LD.CURRENCY> = LCCY THEN
+        ENTRY.REC<AC.STE.AMOUNT.LCY> = -REV.PY
+    END ELSE
+        ENTRY.REC<AC.STE.AMOUNT.FCY> = -REV.PY
+        GOSUB CALC.LOCAL.EQUIV
+    END
+    ACCR.ENTRIES<-1> = LOWER(ENTRY.REC)
+*
+    ENTRY.REC = BASE.ENTRY    ;* Add common details
+    ENTRY.REC<AC.STE.PL.CATEGORY> = REV.PY.CAT
+    ENTRY.REC<AC.STE.TRANSACTION.CODE> = ACCR.TRANS.CODE
+    IF LD.REC<LD.CURRENCY> = LCCY THEN
+        ENTRY.REC<AC.STE.AMOUNT.LCY> = REV.PY
+    END ELSE
+        ENTRY.REC<AC.STE.AMOUNT.FCY> = REV.PY
+        GOSUB CALC.LOCAL.EQUIV
+    END
+    RETURN
+
+*------------------------------------------------------------------------
+ENTRY.REC.FOR.REV.PM:
+
+    ENTRY.REC = BASE.ENTRY    ;* Add common details
+    ENTRY.REC<AC.STE.CRF.TYPE> = REV.CRF.TYPE
+    ENTRY.REC<AC.STE.CRF.TXN.CODE> = 'REV'
+    IF LD.REC<LD.CURRENCY> = LCCY THEN
+        ENTRY.REC<AC.STE.AMOUNT.LCY> = -REV.PM
+    END ELSE
+        ENTRY.REC<AC.STE.AMOUNT.FCY> = -REV.PM
+        GOSUB CALC.LOCAL.EQUIV
+    END
+    ACCR.ENTRIES<-1> = LOWER(ENTRY.REC)
+*
+    ENTRY.REC = BASE.ENTRY    ;* Add common details
+    ENTRY.REC<AC.STE.PL.CATEGORY> = REV.PM.CAT
+    ENTRY.REC<AC.STE.TRANSACTION.CODE> = ACCR.TRANS.CODE
+    IF LD.REC<LD.CURRENCY> = LCCY THEN
+        ENTRY.REC<AC.STE.AMOUNT.LCY> = REV.PM
+    END ELSE
+        ENTRY.REC<AC.STE.AMOUNT.FCY> = REV.PM
+        GOSUB CALC.LOCAL.EQUIV
+    END
+
+    RETURN
+
+
+*------------------------------------------------------------------------
+
+ENTRY.REC.FOR.REV.CM:
+
+    ENTRY.REC = BASE.ENTRY    ;* Add common details
+    ENTRY.REC<AC.STE.CRF.TYPE> = REV.CRF.TYPE
+    ENTRY.REC<AC.STE.CRF.TXN.CODE> = 'REV'
+    IF LD.REC<LD.CURRENCY> = LCCY THEN
+        ENTRY.REC<AC.STE.AMOUNT.LCY> = -REV.CM
+    END ELSE
+        ENTRY.REC<AC.STE.AMOUNT.FCY> = -REV.CM
+        GOSUB CALC.LOCAL.EQUIV
+    END
+    ACCR.ENTRIES<-1> = LOWER(ENTRY.REC)
+*
+    ENTRY.REC = BASE.ENTRY    ;* Add common details
+    ENTRY.REC<AC.STE.PL.CATEGORY> = REV.CRF.TYPE
+    ENTRY.REC<AC.STE.TRANSACTION.CODE> = ACCR.TRANS.CODE
+    IF LD.REC<LD.CURRENCY> = LCCY THEN
+        ENTRY.REC<AC.STE.AMOUNT.LCY> = REV.CM
+    END ELSE
+        ENTRY.REC<AC.STE.AMOUNT.FCY> = REV.CM
+        GOSUB CALC.LOCAL.EQUIV
+    END
+
+    RETURN
+*------------------------------------------------------------------------
+ENTRY.REC.FOR.ACC.PY:
+    ENTRY.REC = BASE.ENTRY    ;* Add common details
+    ENTRY.REC<AC.STE.CRF.TYPE> = CRF.TYPE
+    ENTRY.REC<AC.STE.CRF.TXN.CODE> = CRF.TXN.CODE
+    IF LD.REC<LD.CURRENCY> = LCCY THEN
+        ENTRY.REC<AC.STE.AMOUNT.LCY> = -ACC.PY
+    END ELSE
+        ENTRY.REC<AC.STE.AMOUNT.FCY> = -ACC.PY
+        GOSUB CALC.LOCAL.EQUIV
+    END
+    ACCR.ENTRIES<-1> = LOWER(ENTRY.REC)
+*
+    ENTRY.REC = BASE.ENTRY    ;* Add common details
+    ENTRY.REC<AC.STE.PL.CATEGORY> = PY.CAT
+    ENTRY.REC<AC.STE.TRANSACTION.CODE> = ACCR.TRANS.CODE
+    IF LD.REC<LD.CURRENCY> = LCCY THEN
+        ENTRY.REC<AC.STE.AMOUNT.LCY> = ACC.PY
+    END ELSE
+        ENTRY.REC<AC.STE.AMOUNT.FCY> = ACC.PY
+        GOSUB CALC.LOCAL.EQUIV
+    END
+    RETURN
+*-----------------------------------------------------------------------
+
+ENTRY.REC.FOR.ACC.PM:
+
+    ENTRY.REC = BASE.ENTRY    ;* Add common details
+    ENTRY.REC<AC.STE.CRF.TYPE> = CRF.TYPE
+    ENTRY.REC<AC.STE.CRF.TXN.CODE> = CRF.TXN.CODE
+    IF LD.REC<LD.CURRENCY> = LCCY THEN
+        ENTRY.REC<AC.STE.AMOUNT.LCY> = -ACC.PM
+    END ELSE
+        ENTRY.REC<AC.STE.AMOUNT.FCY> = -ACC.PM
+        GOSUB CALC.LOCAL.EQUIV
+    END
+    ACCR.ENTRIES<-1> = LOWER(ENTRY.REC)
+*
+    ENTRY.REC = BASE.ENTRY    ;* Add common details
+    ENTRY.REC<AC.STE.PL.CATEGORY> = PM.CAT
+    ENTRY.REC<AC.STE.TRANSACTION.CODE> = ACCR.TRANS.CODE
+    IF LD.REC<LD.CURRENCY> = LCCY THEN
+        ENTRY.REC<AC.STE.AMOUNT.LCY> = ACC.PM
+    END ELSE
+        ENTRY.REC<AC.STE.AMOUNT.FCY> = ACC.PM
+        GOSUB CALC.LOCAL.EQUIV
+    END
+
+    RETURN
+
+*------------------------------------------------------------------------
+
+ENTRY.REC.FOR.ACC.CM:
+    ENTRY.REC = BASE.ENTRY    ;* Add common details
+    ENTRY.REC<AC.STE.CRF.TYPE> = CRF.TYPE
+    ENTRY.REC<AC.STE.CRF.TXN.CODE> = CRF.TXN.CODE
+    IF LD.REC<LD.CURRENCY> = LCCY THEN
+        ENTRY.REC<AC.STE.AMOUNT.LCY> = -ACC.CM
+    END ELSE
+        ENTRY.REC<AC.STE.AMOUNT.FCY> = -ACC.CM
+        GOSUB CALC.LOCAL.EQUIV
+    END
+    ACCR.ENTRIES<-1> = LOWER(ENTRY.REC)
+*
+    ENTRY.REC = BASE.ENTRY    ;* Add common details
+    ENTRY.REC<AC.STE.PL.CATEGORY> = CRF.TYPE
+    ENTRY.REC<AC.STE.TRANSACTION.CODE> = ACCR.TRANS.CODE
+    IF LD.REC<LD.CURRENCY> = LCCY THEN
+        ENTRY.REC<AC.STE.AMOUNT.LCY> = ACC.CM
+    END ELSE
+        ENTRY.REC<AC.STE.AMOUNT.FCY> = ACC.CM
+        GOSUB CALC.LOCAL.EQUIV
+    END
+
+    RETURN
+* BG_100018477 - E
+*------------------------------------------------------------------------
+RAISE.REV.ISSUE.PL:
+*==================
+** If ISSUE.PRICE accrual is turned off we need to cred/debit back to
+** crf for the amount to amortised, and debit/credit p&L directly
+*
+    IF ISSUE.OR.REIMB = 'ISSUE' AND REV.IND THEN
+*
+        IF LD.REC<LD.ISSUE.ACCRUAL> = 'NO' THEN   ;* Turn off
+*
+            IF REV.PRIN.AMT THEN
+                GOSUB ENTRY.REC.FOR.REV.PRIN.AMT  ;* BG_100018477 -S/E
+                ACCR.ENTRIES<-1> = LOWER(ENTRY.REC)
+            END
+*
+        END ELSE    ;* Turn on
+*
+            IF LD.REC<LD.ISSUE.ACCRUAL> MATCHES 'LINEAR':VM:'ACTUARIAL' AND OLD.LD.REC<LD.ISSUE.ACCRUAL> = 'NO' THEN
+                GOSUB ENTRY.REC.FOR.ACCRUAL       ;*BG_100018477 - S/E
+                ACCR.ENTRIES<-1> = LOWER(ENTRY.REC)
+            END
+*
+        END
+*
+    END
+*
+    RETURN
+*
+*------------------------------------------------------------------------
+
+*BG_100018477 - S
+
+ENTRY.REC.FOR.REV.PRIN.AMT:
+    ENTRY.REC = BASE.ENTRY    ;* Add common details
+    ENTRY.REC<AC.STE.CRF.TYPE> = REV.CRF.TYPE
+    ENTRY.REC<AC.STE.CRF.TXN.CODE> = 'REV'
+    IF LD.REC<LD.CURRENCY> = LCCY THEN
+        ENTRY.REC<AC.STE.AMOUNT.LCY> = -REV.PRIN.AMT
+    END ELSE
+        ENTRY.REC<AC.STE.AMOUNT.FCY> = -REV.PRIN.AMT
+        GOSUB CALC.LOCAL.EQUIV
+    END
+    ACCR.ENTRIES<-1> = LOWER(ENTRY.REC)
+*
+    ENTRY.REC = BASE.ENTRY    ;* Add common details
+    BEGIN CASE
+    CASE LD.REC<LD.VALUE.DATE> LE R.COMPANY(EB.COM.LAST.YEAR.END)
+        ENTRY.REC<AC.STE.PL.CATEGORY> = REV.PY.CAT
+    CASE LD.REC<LD.VALUE.DATE>[5,2] NE TODAY[5,2]
+        ENTRY.REC<AC.STE.PL.CATEGORY> = REV.PM.CAT
+    CASE 1
+        ENTRY.REC<AC.STE.PL.CATEGORY> = REV.CRF.TYPE
+    END CASE
+    ENTRY.REC<AC.STE.TRANSACTION.CODE> = ACCR.TRANS.CODE
+    IF LD.REC<LD.CURRENCY> = LCCY THEN
+        ENTRY.REC<AC.STE.AMOUNT.LCY> = REV.PRIN.AMT
+    END ELSE
+        ENTRY.REC<AC.STE.AMOUNT.FCY> = REV.PRIN.AMT
+        GOSUB CALC.LOCAL.EQUIV
+    END
+
+    RETURN
+*---------------------------------------------------------------------------
+
+ENTRY.REC.FOR.ACCRUAL:
+    ENTRY.REC = BASE.ENTRY    ;* Add common details
+    ENTRY.REC<AC.STE.CRF.TYPE> = REV.CRF.TYPE
+    ENTRY.REC<AC.STE.CRF.TXN.CODE> = 'CAP'
+    IF LD.REC<LD.CURRENCY> = LCCY THEN
+        ENTRY.REC<AC.STE.AMOUNT.LCY> = PRIN.AMT
+    END ELSE
+        ENTRY.REC<AC.STE.AMOUNT.FCY> = PRIN.AMT
+        GOSUB CALC.LOCAL.EQUIV
+    END
+    ACCR.ENTRIES<-1> = LOWER(ENTRY.REC)
+*
+    ENTRY.REC = BASE.ENTRY    ;* Add common details
+    BEGIN CASE
+    CASE LD.REC<LD.VALUE.DATE> LE R.COMPANY(EB.COM.LAST.YEAR.END)
+        ENTRY.REC<AC.STE.PL.CATEGORY> = PY.CAT
+    CASE LD.REC<LD.VALUE.DATE>[5,2] NE TODAY[5,2]
+        ENTRY.REC<AC.STE.PL.CATEGORY> = PM.CAT
+    CASE 1
+        ENTRY.REC<AC.STE.PL.CATEGORY> = CRF.TYPE
+    END CASE
+    ENTRY.REC<AC.STE.TRANSACTION.CODE> = ACCR.TRANS.CODE
+    IF LD.REC<LD.CURRENCY> = LCCY THEN
+        ENTRY.REC<AC.STE.AMOUNT.LCY> = -PRIN.AMT
+    END ELSE
+        ENTRY.REC<AC.STE.AMOUNT.FCY> = -PRIN.AMT
+        GOSUB CALC.LOCAL.EQUIV
+    END
+
+    RETURN
+
+*BG_100018477 - E
+
+*--------------------------------------------------------------------------
+UPDATE.ACCBAL:
+*=============
+** Add the results of the accrual call to the ACCBAL record.
+*
+    FOR YI = EB.AC.FROM.DATE TO EB.AC.ACCR.ACT.AMT
+        BEGIN CASE
+        CASE YI = EB.AC.RATE  ;* Ignore
+        CASE YI GT EB.AC.RATE
+            YAC.FLD = ACCR.FLD.START+YI-2         ;* We don't need the rate as we are amortising an amont
+            ACCBAL.REC<YAC.FLD> = ACCRUAL.DATA<YI>
+        CASE 1
+            YAC.FLD = ACCR.FLD.START + YI - 1
+            ACCBAL.REC<YAC.FLD> = ACCRUAL.DATA<YI>
+        END CASE
+    NEXT YI
+*
+    IF ISSUE.OR.REIMB MATCHES "ISSUE":VM:"REIMB":VM:"LEASE":VM:"DEPR" THEN
+        ACCBAL.REC<ACCR.TO.DATE.FLD> = TOT.ACC.TO.DATE
+    END
+*
+    IF DIFF.ACCR.AMT THEN     ;* CI_10058278-S
+        LAST.MV = DCOUNT(ACCBAL.REC<ACCR.FLD.START>,VM)
+        IF ISSUE.OR.REIMB = 'ISSUE' THEN
+            ACCBAL.REC<LD27.ISS.ACCR.AMT,LAST.MV> + = DIFF.ACCR.AMT
+            ACCBAL.REC<LD27.ISS.ACCR.ACTAMT,LAST.MV> + = DIFF.ACCR.AMT
+        END
+        IF ISSUE.OR.REIMB = 'REIMB' THEN
+            ACCBAL.REC<LD27.RMB.ACCR.AMT,LAST.MV> + = DIFF.ACCR.AMT
+            ACCBAL.REC<LD27.RMB.ACCR.ACTAMT,LAST.MV> + = DIFF.ACCR.AMT
+        END
+    END   ;* CI_10058278-E
+
+    RETURN
+*
+*-----------------------------------------------------------------------
+DETERMINE.CATEG:
+*===============
+** The category fieldwill be determined as a multi value in the following
+** range in the install conds record.
+** LOAN AMT > 0 = 1
+** LOAN AMT < 0 = 2
+** DEPT AMT > 0 = 3
+** DEPT AMT < 0 = 4
+*
+    CHECK.AMT = PRIN.AMT      ;* CI_10037344 S
+    IF (ISSUE.OR.REIMB = 'ISSUE' AND LOAN.OR.DEPOSIT = 'LOAN') OR (ISSUE.OR.REIMB = 'REIMB' AND LOAN.OR.DEPOSIT = 'DEPOSIT') THEN ;* CI_10038607 S/E
+        CHECK.AMT = CHECK.AMT * (-1)    ;* Should be the opposite in order to pick up correct category field.
+    END   ;* CI_10037344 E
+
+    IF CHECK.AMT LT 0 THEN    ;* discount
+        IF LOAN.OR.DEPOSIT = 'LOAN' THEN
+            CAT.FLD = 2
+        END ELSE
+            CAT.FLD = 4
+        END
+    END ELSE
+        IF LOAN.OR.DEPOSIT = 'LOAN' THEN
+            CAT.FLD = 1
+        END ELSE
+            CAT.FLD = 3
+        END
+    END
+*
+    RETURN
+*
+*-----------------------------------------------------------------------
+CALC.LOCAL.EQUIV:
+*===============
+** Add the local equivalent to the entry
+*
+    AMT.FCY = ENTRY.REC<AC.STE.AMOUNT.FCY>
+    CCY = ENTRY.REC<AC.STE.CURRENCY>
+    MKT = ENTRY.REC<AC.STE.CURRENCY.MARKET>
+    ERATE = ''
+    AMT.LCY = ''
+    CALL MIDDLE.RATE.CONV.CHECK(AMT.FCY, CCY, ERATE, MKT, AMT.LCY, '', '')
+    ENTRY.REC<AC.STE.AMOUNT.LCY> = AMT.LCY
+    ENTRY.REC<AC.STE.EXCHANGE.RATE> = ERATE
+*
+    RETURN
+*
+*----------------------------------------------------------------------
+CALC.IRR:
+*========
+** Calculate the Internal Return Rate for use in EB.PERFORM.ACCRUAL
+* For ISSUE pass Drawdown issue price and for REIMB pass reimbursement amount
+
+    IF ISSUE.OR.REIMB = 'ISSUE' THEN    ;* BG_100020627-S
+        COST = LD.REC<LD.DRAWDOWN.ISSUE.PRC>
+    END ELSE
+        COST = LD.REC<LD.REIMBURSE.AMOUNT>
+    END   ;* BG_100020627 -E
+    IRR = ''
+    CALL EB.CALC.YTM.IRR(ABS(COST),LD.REC<LD.AMOUNT>,ABS(LD.REC<LD.REIMBURSE.AMOUNT>),LD.REC<LD.INTEREST.RATE>,LD.REC<LD.VALUE.DATE>,LD.REC<LD.FIN.MAT.DATE>,ACCBAL.REC<LD27.END.PERIOD.INT>,ACCBAL.REC<LD27.START.PERIOD.INT>,'',INT.BASIS,'',IRR)
+*
+    INT.DATA<EB.ACI.IRR> = IRR
+*
+    RETURN
+*
+*----------------------------------------------------------------------
+GET.CRF.MAT.DATE:
+*================
+*--   Get the CRF.MAT.DATE from EB.CONTRACT.BALANCES
+    IF CRF.MAT.DATE EQ '' THEN
+        CALL EB.DETERMINE.MAT.DATE(LD.ID[1,2], LD.ID, R.ECB, ASSET.TYPE, CRF.MAT.DATE)
+        IF CRF.MAT.DATE = '' THEN
+            CRF.MAT.DATE = LD.REC<LD.FIN.MAT.DATE>
+        END
+    END
+
+    RETURN
+*
+END

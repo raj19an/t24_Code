@@ -1,0 +1,474 @@
+*-----------------------------------------------------------------------------
+* <Rating>-215</Rating>
+*-----------------------------------------------------------------------------
+*********************************************************************
+    SUBROUTINE MF.EOD.NAV.CALC(SAM.ID)
+*********************************************************************
+* Routine that handles NAV calculation and updation.
+*********************************************************************
+* Modification History:
+*
+* 21/07/06 - EN_10003019
+*            Creation
+*
+* 08/04/10 - Defect:21931, Task:37679
+*            NAV of fund of funds is not arrived based on latest  price.
+*
+* 13/09/10 - Defect - 62623
+*            DATE.LAST.PRICE field is getting updated after Cob with
+*            TODAY's date , even though there is no change in Last.Price.
+*
+*********************************************************************
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.SECURITY.MASTER
+    $INSERT I_F.MF.FUND.MASTER
+    $INSERT I_F.SEC.ACC.MASTER
+    $INSERT I_F.STMT.ENTRY
+    $INSERT I_F.ACCOUNT
+    $INSERT I_F.COMPANY
+    $INSERT I_F.USER
+    $INSERT I_F.DATES
+    $INSERT I_MF.EOD.NAV.CALC.COMMON
+    $INSERT I_F.SC.PRICE.CHANGE
+    $INSERT I_F.MF.PARAMETER
+    $INSERT I_BATCH.FILES
+*********************************************************************
+
+    GOSUB INITIALISE
+    GOSUB PROCESS
+
+    RETURN
+*********************************************************************
+INITIALISE:
+
+    IF NOT(RUNNING.UNDER.BATCH) THEN
+        CALL MF.EOD.NAV.CALC.LOAD
+    END
+    LAST.WORK.DAY = R.DATES(EB.DAT.LAST.WORKING.DAY)
+    FOF = ''
+    GOSUB READ.FILES
+* Net Asset Value(NAV) calculation for both Direct funds and Fund of Funds are
+* separately handled by MF.EOD.NAV.CALC AND MF.EOD.FOF.NAV.CALC jobs respectively.
+    DIRECT.FOF = R.MF.FUND.MASTER<MF.FM.DFUND.OR.FOF>
+    IF DIRECT.FOF = 'FOF' THEN
+        FOF = '1'
+    END ELSE
+        FOF = ''
+    END
+    IF FOF AND BATCH.INFO<3> EQ 'MF.EOD.NAV.CALC' THEN
+        RETURN
+    END
+    IF NOT(FOF) AND BATCH.INFO<3> EQ 'MF.EOD.FOF.NAV.CALC' THEN
+        RETURN
+    END
+    GOSUB CALC.TOT.UNITS
+    ENTRY.ARRAY = ''
+    ENTRY.REC = ''
+
+    RETURN
+*********************************************************************
+PROCESS:
+
+    IF FOF AND BATCH.INFO<3> EQ 'MF.EOD.NAV.CALC' THEN
+        RETURN
+    END
+    IF NOT(FOF) AND BATCH.INFO<3> EQ 'MF.EOD.FOF.NAV.CALC' THEN
+        RETURN
+    END
+    IF SAM.READ.ERR THEN
+        RETURN
+    END
+    IF R.SECURITY.MASTER<SC.SCM.DATE.LAST.PRICE> GE TODAY THEN
+        RETURN
+    END
+    IF TODAY LT R.MF.FUND.MASTER<MF.FM.NAV.CALC.START.DT> THEN
+        RETURN
+    END
+    IF NOT(MF.NAV.ROUTINE) THEN
+        IF BATCH.INFO<1> EQ 'MF.NAV.CALC' OR BATCH.INFO<3> EQ 'MF.EOD.FOF.NAV.CALC' THEN
+            CALL SC.OL.VAL.SEC(SAM.ID)
+        END
+        V = MF.FM.AUDIT.DATE.TIME
+        ID.NEW = FUND.ID
+
+        CALL MF.NAV.CALCULATE(NET.ASSET.VALUE,SAM.ID)
+
+        GOSUB GET.PREV.NET.ASSETS
+        GOSUB CALC.FEE.CHARGE
+        GOSUB PROCESS.NAV.UPD
+        GOSUB CALL.EB.ACCOUNTING
+        GOSUB UPDATE.SEC.ACC.MASTER
+
+    END
+    IF MF.NAV.ROUTINE THEN
+        CALL @MF.NAV.ROUTINE(SAM.ID, FUND.ID, T.UNIT.VALUE, OFFER.PRICE, BID.PRICE, NET.ASSET.VALUE,T.TOT.UNITS)
+    END
+    GOSUB UPDATE.SEC.MASTER
+    GOSUB UPDATE.SC.PRICE.CHANGE
+
+    RETURN
+*********************************************************************
+CALC.TOT.UNITS:
+
+    T.TOT.UNITS = R.SECURITY.MASTER<SC.SCM.TOTAL.UNITS>
+
+    RETURN
+*********************************************************************
+PROCESS.NAV.UPD:
+
+    T.UNIT.VALUE = 0
+    NET.ASSET.VALUE -= T.TOTAL.FEE
+    IF NET.ASSET.VALUE NE 0 THEN
+        T.RND.NET.ASSET.VALUE = ''
+        CALL MF.ROUNDING(FUND.ID,'NAV','PRICE',NET.ASSET.VALUE,T.RND.NET.ASSET.VALUE)
+        NET.ASSET.VALUE = T.RND.NET.ASSET.VALUE
+    END
+
+    IF NOT(T.TOT.UNITS) THEN
+        T.UNIT.VALUE=0
+    END ELSE
+        T.UNIT.VALUE=NET.ASSET.VALUE/T.TOT.UNITS
+    END
+    IF T.UNIT.VALUE NE 0 THEN
+        CALL MF.ROUNDING(FUND.ID,'NAV','PRICE',T.UNIT.VALUE,T.RND.UNIT.VALUE)
+        T.UNIT.VALUE = T.RND.UNIT.VALUE
+    END
+
+    T.FEE.RT = 0
+    T.PORTFOLIO.CHG = 0
+    T.FEE.TYP = R.MF.FUND.MASTER<MF.FM.PORTFOLIO.CHG>
+    IF T.FEE.TYP NE '' THEN
+        GOSUB CALC.CHRG
+        T.PORTFOLIO.CHG = T.FEE.RT
+    END
+
+    T.FEE.RT = 0
+    T.SALES.LOAD = 0
+
+    T.FEE.TYP = R.MF.FUND.MASTER<MF.FM.SALES.LOAD>
+    IF T.FEE.TYP NE '' THEN
+        GOSUB CALC.CHRG
+        T.SALES.LOAD = T.FEE.RT
+    END
+
+    BID.PRICE = T.UNIT.VALUE - T.PORTFOLIO.CHG - T.SALES.LOAD
+    OFFER.PRICE = T.UNIT.VALUE + T.PORTFOLIO.CHG + T.SALES.LOAD
+
+    RETURN
+*********************************************************************
+GET.PREV.NET.ASSETS:
+
+    PREV.NAV = R.SECURITY.MASTER<SC.SCM.TOTAL.ASSET.VALUE>
+    PREV.UNITS = R.SECURITY.MASTER<SC.SCM.TOTAL.UNITS>
+
+    RETURN
+*********************************************************************
+CALC.FEE.CHARGE:
+
+    T.TOTAL.FEE = 0
+
+    OTHER.FEE.CNT = DCOUNT(R.SEC.ACC.MASTER<SC.SAM.FUND.FEE.DESC>,VM)
+    FOR I = 1 TO OTHER.FEE.CNT
+
+        GOSUB GET.OTHER.FEE.DATAS
+
+        IF R.ACCOUNT EQ '' THEN
+            RETURN
+        END
+
+        *   Check if date is less than or equal to next.work.date
+        GOSUB CHECK.OTHER.FEE.DATE
+
+        AMT = R.SEC.ACC.MASTER<SC.SAM.F.FEE.ACCR.AMT,I>
+        IF (T.POST.NEXT.DATE GE LAST.WORK.DAY) AND (T.POST.NEXT.DATE LE TODAY) THEN
+            IF R.SEC.ACC.MASTER<SC.SAM.F.FEE.ACCR.AMT,I> THEN
+                MF.NARRATIVE = R.SEC.ACC.MASTER<SC.SAM.FUND.FEE.DESC,I>
+                CR.ACC.NO = T.M.FEE.ACCOUNT
+                CALL F.READ(FN.ACCOUNT,T.M.FEE.ACCOUNT,R.CR.ACC.REC,FV.ACCOUNT,READ.CR.ACC.ERR)
+                CR.ACC.CCY = R.CR.ACC.REC<AC.CURRENCY>
+                CR.TXN.CODE = T.DATA<7,1>
+                CR.ACC.OFFICER = R.CR.ACC.REC<AC.ACCOUNT.OFFICER>
+                CR.CUSTOMER = R.CR.ACC.REC<AC.CUSTOMER>
+
+                DR.ACC.NO = R.MF.FUND.MASTER<MF.FM.PAYABLE.ACCOUNT>
+                CALL F.READ(FN.ACCOUNT,DR.ACC.NO,R.DR.ACC.REC,FV.ACCOUNT,READ.DR.ACC.ERR)
+                DR.ACC.CCY = R.DR.ACC.REC<AC.CURRENCY>
+                DR.TXN.CODE = T.DATA<8,1>
+                DR.ACC.OFFICER = R.DR.ACC.REC<AC.ACCOUNT.OFFICER>
+                DR.CUSTOMER = R.DR.ACC.REC<AC.CUSTOMER>
+                GOSUB BUILD.ENTRIES
+            END
+            T.COMI = R.SEC.ACC.MASTER<SC.SAM.F.FEE.PAY.DT,I>
+            GOSUB FIND.NEXT.DATE
+            R.SEC.ACC.MASTER<SC.SAM.F.FEE.PAY.DT,I> = T.NEXT.FQU
+            R.SEC.ACC.MASTER<SC.SAM.F.FEE.ACCR.AMT,I> = ''
+        END
+        T.TOTAL.FEE += AMT
+    NEXT I
+
+    RETURN
+*********************************************************************
+GET.OTHER.FEE.DATAS:
+
+    T.CHRG.FEE = 0
+    T.FREQ = ''
+    T.NEXT.DATE = ''
+    T.NO.DAYS = 0
+    AMT = ''
+    T.M.FEE.CODE = R.SEC.ACC.MASTER<SC.SAM.F.FEE.CODE,I>
+    T.M.FEE.ACCOUNT = R.SEC.ACC.MASTER<SC.SAM.F.FEE.ACCR.ACC,I>
+    T.FREQ = R.SEC.ACC.MASTER<SC.SAM.F.FEE.ACCR.DT,I>
+    T.POST.FREQ = R.SEC.ACC.MASTER<SC.SAM.F.FEE.PAY.DT,I>
+    T.NEXT.DATE = T.FREQ[1,8]
+    T.POST.NEXT.DATE = T.POST.FREQ[1,8]
+    T.LAST.DATE = R.SEC.ACC.MASTER<SC.SAM.F.FEE.LST.PY.DT,I>
+    IF T.LAST.DATE EQ '' THEN
+        T.LAST.DATE = TODAY
+    END
+
+    R.ACCOUNT = '' ; FERR = ''
+    CALL F.READ(FN.ACCOUNT,T.M.FEE.ACCOUNT,R.ACCOUNT,FV.ACCOUNT,FERR)
+
+    RETURN
+*********************************************************************
+CHECK.OTHER.FEE.DATE:
+
+    IF (T.NEXT.DATE GE LAST.WORK.DAY) AND (T.NEXT.DATE LE TODAY) THEN
+        IF PREV.NAV THEN
+            T.CURR = R.SEC.ACC.MASTER<SC.SAM.VALUATION.CURRENCY>
+            T.CUST.ID = R.ACCOUNT<AC.CUSTOMER>
+            T.DATA = " "
+            T.DATA<1,1> = T.M.FEE.CODE
+            CALL CALCULATE.CHARGE(T.CUST.ID,PREV.NAV,T.CURR,CCY.MKT,"","","",
+            T.DATA,"",T.CHRG.LOCAL,T.CHRG.FRG)
+
+            IF T.CURR EQ LCCY THEN
+                T.DATA<5,1> = T.DATA<4,1>
+            END
+            T.CHRG.FEE = T.DATA<5,1>
+        END
+        T.COMI = R.SEC.ACC.MASTER<SC.SAM.F.FEE.ACCR.DT,I>
+        GOSUB FIND.NEXT.DATE
+        GOSUB FIND.WORKING.DAYS
+        T.CHRG.FEE = T.CHRG.FEE * T.NO.DAYS / 365
+        IF T.CHRG.FEE NE 0 THEN
+            T.RND.CHRG.FEE = ''
+            CALL MF.ROUNDING(FUND.ID,'NAV','PRICE',T.CHRG.FEE,T.RND.CHRG.FEE)
+            T.CHRG.FEE = T.RND.CHRG.FEE
+        END
+
+        R.SEC.ACC.MASTER<SC.SAM.F.FEE.ACCR.DT,I> = T.NEXT.FQU
+        R.SEC.ACC.MASTER<SC.SAM.F.FEE.LST.PY.DT,I> = T.NEXT.DATE
+        R.SEC.ACC.MASTER<SC.SAM.F.FEE.ACCR.AMT,I> += T.CHRG.FEE
+    END
+    RETURN
+*********************************************************************
+FIND.NEXT.DATE:
+
+    T.FQU = ''
+    T.RET.DATE = ''
+    T.NEXT.FQU = ''
+    T.PASS.FREQ = ''
+    T.FREQ = T.COMI
+    T.DATE =T.COMI[1,8]
+    COMI = T.COMI[9,5]
+    T.FQU = COMI
+
+    CALL IN2FQU (16, 'FQU')
+    T.DATE = COMI[1,8]
+    T.NEXT.FQU = COMI
+
+    RETURN
+*********************************************************************
+FIND.WORKING.DAYS:
+
+    COUNTRY.CODE = ""
+    COUNTRY.CODE = R.COMPANY(EB.COM.LOCAL.COUNTRY)
+    YREGION = COUNTRY.CODE:"00"
+    YDAYS = 'C'
+    YDATE = T.LAST.DATE
+    YDATE2 = T.NEXT.DATE
+
+    CALL CDD(YREGION,YDATE,YDATE2,YDAYS)
+    T.NO.DAYS = YDAYS
+
+    RETURN
+*********************************************************************
+CALL.EXCHRATE:
+
+    E = '' ;  ETEXT = '' ; RET.CODE = ''
+    BASE.CCY = '' ; EXCH.RATE = '' ; DIFF = '' ; LCY.AMT = ''
+    CALL EXCHRATE(CCY.MKT,BUY.CCY,BUY.AMT,SELL.CCY,SELL.AMT,BASE.CCY,EXCH.RATE,DIFF,LCY.AMT,RET.CODE)
+
+    IF ETEXT THEN
+        T.MES = 'MF.EOD.NAV.CALC'
+        T.ERR.MES=T.MES :' EXCHRATE RETURNED CODE " ':RET.CODE:'"-':ETEXT
+        CALL FATAL.ERROR(T.ERR.MES)
+    END
+
+    RETURN
+*********************************************************************
+CALC.CHRG:
+
+    T.CUSTOMER = R.SEC.ACC.MASTER<SC.SAM.CUSTOMER.NUMBER>
+    T.NAV = T.UNIT.VALUE
+    T.CURRENCY = R.SEC.ACC.MASTER<SC.SAM.VALUATION.CURRENCY>
+    T.DATA = ''
+    T.CHG.LCY = ''
+    T.CHG = ''
+    T.DATA<1,1> = T.FEE.TYP
+    CALL CALCULATE.CHARGE(T.CUSTOMER,T.NAV,T.CURRENCY,CCY.MKT,'','','',T.DATA,'',T.CHG.LCY,T.CHG)
+    IF T.CURRENCY EQ LCCY THEN
+        T.DATA<5,1>=T.DATA<4,1>
+    END
+    T.FEE.RT = T.DATA<5,1>
+    IF T.FEE.RT NE '' THEN
+        T.RND.FEE.RT = ''
+        CALL MF.ROUNDING(FUND.ID,'NAV','PRICE',T.FEE.RT,T.RND.FEE.RT)
+        T.FEE.RT = T.RND.FEE.RT
+    END
+
+    RETURN
+*********************************************************************
+UPDATE.SEC.MASTER:
+
+    R.SECURITY.MASTER<SC.SCM.LAST.PRICE> = T.UNIT.VALUE
+    IF LAST.PRICE NE T.UNIT.VALUE THEN
+        R.SECURITY.MASTER<SC.SCM.DATE.LAST.PRICE> = TODAY
+    END
+    R.SECURITY.MASTER<SC.SCM.OFFER.PRICE> = OFFER.PRICE
+    R.SECURITY.MASTER<SC.SCM.BID.PRICE> = BID.PRICE
+    R.SECURITY.MASTER<SC.SCM.TOTAL.ASSET.VALUE> = NET.ASSET.VALUE
+    CALL F.WRITE(FN.SECURITY.MASTER, FUND.ID, R.SECURITY.MASTER)
+
+    RETURN
+*********************************************************************
+UPDATE.SEC.ACC.MASTER:
+
+    CALL F.WRITE(FN.SEC.ACC.MASTER,SAM.ID, R.SEC.ACC.MASTER)
+
+    RETURN
+*********************************************************************
+UPDATE.SC.PRICE.CHANGE:
+
+    IF NOT(R.SC.PRICE.CHANGE) THEN
+        R.SC.PRICE.CHANGE<SC.PCH.SECURITY.NO> = FUND.ID
+        R.SC.PRICE.CHANGE<SC.PCH.DATE.CHANGE> = TODAY
+    END
+
+* R.SC.PRICE.CHANGE<SC.PCH.TIME.CHANGE> =
+    R.SC.PRICE.CHANGE<SC.PCH.NEW.PRICE,-1> = T.UNIT.VALUE
+    R.SC.PRICE.CHANGE<SC.PCH.OLD.PRICE,-1> =  LAST.PRICE
+    R.SC.PRICE.CHANGE<SC.PCH.BID.PRICE,-1> = BID.PRICE
+    R.SC.PRICE.CHANGE<SC.PCH.OFFER.PRICE,-1> = OFFER.PRICE
+
+    CALL F.WRITE(FN.SC.PRICE.CHANGE,FUND.ID:'.':TODAY, R.SC.PRICE.CHANGE)
+
+    RETURN
+*********************************************************************
+BUILD.ENTRIES:
+
+    IF NOT(AMT) THEN
+        RETURN
+    END
+    FOR J = 1 TO 2
+
+        GOSUB GET.CR.DR.AC.DETAILS
+        GOSUB ENTRY.CCY.NE.LCCY
+
+        ENTRY.REC<AC.STE.CURRENCY> = ENTRY.CCY
+        ENTRY.REC<AC.STE.ACCOUNT.NUMBER> = ACCOUNT.NUMBER   ;* 1
+        ENTRY.REC<AC.STE.COMPANY.CODE> = ID.COMPANY         ;* 2
+        ENTRY.REC<AC.STE.TRANSACTION.CODE> = ENTRY.TXN.CODE ;* 4
+        ENTRY.REC<AC.STE.NARRATIVE> = MF.NARRATIVE          ;* 6
+        ENTRY.REC<AC.STE.CUSTOMER.ID> = CUSTOMER.NO         ;* 8
+        ENTRY.REC<AC.STE.ACCOUNT.OFFICER> = ACCOUNT.OFFICER ;* 9
+        IF ACCOUNT.NUMBER THEN
+            IF ACCOUNT.NUMBER[1,3] = '3A' THEN
+                ACCOUNT.CATEG = ACCOUNT.NUMBER[4,5]
+            END ELSE
+                R.ACCOUNT = '' ; ACC.ERR = ''
+                CALL F.READ(FN.ACCOUNT, ACCOUNT.NUMBER, R.ACCOUNT, FV.ACCOUNT, ACC.ERR)
+                ACCOUNT.CATEG = R.ACCOUNT<AC.CATEGORY>
+            END
+            ENTRY.REC<AC.STE.PRODUCT.CATEGORY> = ACCOUNT.CATEG        ;* 10
+        END ELSE
+            ENTRY.REC<AC.STE.PL.CATEGORY> = ACCOUNT.CATEG   ;* 7
+            ENTRY.REC<AC.STE.PRODUCT.CATEGORY> = DEFAULT.PRODUCT      ;* 10
+        END
+        ENTRY.REC<AC.STE.VALUE.DATE> = TODAY      ;* 11
+        ENTRY.REC<AC.STE.OUR.REFERENCE> = SAM.ID  ;* 17
+        ENTRY.REC<AC.STE.CURRENCY.MARKET> = CCY.MKT         ;* 20
+        ENTRY.REC<AC.STE.DEPARTMENT.CODE> = R.USER<EB.USE.DEPARTMENT.CODE>      ;* 22
+        ENTRY.REC<AC.STE.TRANS.REFERENCE > = SAM.ID         ;* 23
+        ENTRY.REC<AC.STE.SYSTEM.ID> = 'MF'        ;* 24
+        ENTRY.REC<AC.STE.BOOKING.DATE> = TODAY    ;* 25
+        ENTRY.REC<AC.STE.CRF.TYPE> = '' ;* 36
+
+        ENTRY.REC = LOWER(ENTRY.REC)
+        ENTRY.ARRAY<-1> = ENTRY.REC
+
+    NEXT J
+    RETURN
+*************************************************************
+GET.CR.DR.AC.DETAILS:
+
+    IF J = 1 THEN
+        ACCOUNT.NUMBER = CR.ACC.NO
+        MY.SIGN = '1'
+        ENTRY.TXN.CODE = CR.TXN.CODE
+        ENTRY.CCY = CR.ACC.CCY
+        ACCOUNT.OFFICER = CR.ACC.OFFICER
+        CUSTOMER.NO = CR.CUSTOMER
+    END ELSE
+        ACCOUNT.NUMBER = DR.ACC.NO
+        MY.SIGN = '-1'
+        ENTRY.TXN.CODE = DR.TXN.CODE
+        ENTRY.CCY = DR.ACC.CCY
+        ACCOUNT.OFFICER = DR.ACC.OFFICER
+        CUSTOMER.NO = DR.CUSTOMER
+    END
+
+    RETURN
+*************************************************************
+ENTRY.CCY.NE.LCCY:
+
+    IF ENTRY.CCY NE LCCY THEN
+        ENTRY.REC<AC.STE.AMOUNT.FCY> = MY.SIGN * AMT
+        BUY.CCY = ENTRY.CCY ; SELL.CCY = LCCY
+        BUY.AMT = AMT ; SELL.AMT = ''
+        GOSUB CALL.EXCHRATE
+        ENTRY.REC<AC.STE.AMOUNT.LCY> = MY.SIGN * SELL.AMT
+        ENTRY.REC<AC.STE.EXCHANGE.RATE> = EXCH.RATE         ;* 14
+        ENTRY.REC<AC.STE.POSITION.TYPE> = 'TR'    ;* 16
+    END ELSE
+        ENTRY.REC<AC.STE.AMOUNT.LCY> = MY.SIGN * AMT
+    END
+
+    RETURN
+*************************************************************
+CALL.EB.ACCOUNTING:
+
+    IF ENTRY.ARRAY THEN
+        CALL EB.ACCOUNTING('MF','SAO',ENTRY.ARRAY,'')
+    END
+
+    RETURN
+*********************************************************************
+READ.FILES:
+
+    R.SC.PRICE.CHANGE = '' ; SCP.READ.ERR = ''
+    R.SEC.ACC.MASTER = '' ; SAM.READ.ERR = ''
+    R.SECURITY.MASTER = '' ; SM.READ.ERR = ''
+    R.MF.FUND.MASTER = '' ; MF.FUND.READ.ERR =''
+    CALL F.READ(FN.SEC.ACC.MASTER,SAM.ID, R.SEC.ACC.MASTER, FV.SEC.ACC.MASTER, SAM.READ.ERR)
+    FUND.ID = R.SEC.ACC.MASTER<SC.SAM.LINK.FUND>
+    CALL F.READ(FN.SECURITY.MASTER, FUND.ID, R.SECURITY.MASTER,FV.SECURITY.MASTER,SM.READ.ERR)
+    CALL F.READ(FN.MF.FUND.MASTER, FUND.ID,R.MF.FUND.MASTER,FV.MF.FUND.MASTER,MF.FUND.READ.ERR)
+    CALL F.READ(FN.SC.PRICE.CHANGE, FUND.ID:'.':TODAY, R.SC.PRICE.CHANGE, FV.SC.PRICE.CHANGE, SCP.READ.ERR)
+    LAST.PRICE = R.SECURITY.MASTER<SC.SCM.LAST.PRICE>
+
+    RETURN
+*********************************************************************
+    END       ;* final end

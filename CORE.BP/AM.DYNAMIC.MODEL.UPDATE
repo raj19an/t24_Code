@@ -1,0 +1,568 @@
+*-----------------------------------------------------------------------------
+* <Rating>-15</Rating>
+*-----------------------------------------------------------------------------
+      SUBROUTINE AM.DYNAMIC.MODEL.UPDATE(R.AM.DYNAMIC.MODEL.IN, NEW.NODE.NAME, TO.DATE, OVERWRITE, UPDATE.PRICES, FIX.DEPENDENCIES, LOCAL.API.NAME.IN, MESSAGES)
+*-----------------------------------------------------------------------------
+* This routine is used for copying model records.
+*-----------------------------------------------------------------------------
+* I/O Parameters
+* Param                   Dir    Desc
+* R.AM.DYN.MODEL.IN      - IN   - The template record for the new AM.DYNAMIC.MODEL.
+*                                 the record contains the existing node name and
+*                                 validity date so we have the existing ID.
+* NEW.NODE.NAME          - IN   - The name of the new AM.DYNAMIC.MODEL.
+* TO.DATE                - IN   - Validity Date of the new model.
+* OVERWRITE              - IN   - Specifies whether to OVERWRITE if the record is already present.
+*                                 Either YES NO. defaults to NO.
+*                                 YES - will overwrite existing record.
+*                                 NO  - will not overwrite the existing record with the new record.
+* UPDATE.PRICES          - IN   - Specifies whether to update the existing ref prices and rates
+*                                 Either YES or NO. defaults to YES.
+*                                 YES - will update the  record.
+*                                 NO - will leave the details as is.
+* FIX.DEPENDENCIES       - IN   - Specifies whether the program should try to fix dependancies
+*                                 such as parent / child links and update the portfolio on the
+*                                 current record from AM.DYNAMIC.PORT.NODE. defaults to YES
+*                                 YES - will fix dependencies.
+*                                 NO - will not fix dependencies.
+* LOCAL.API.NAME.IN<1>   - IN   - Specifies the name of the subroutine to be called before committing
+*                                 the new model record.
+* LOCAL.API.NAME.IN<2>   - IN   - If set to 'OverrideAPICheck' we will just try to call the program
+*                                 Without checking whether it exits or not first.
+* MESSAGES               - OUT  - Messages generated during the copy operation
+*                                 Multi-valued list where
+*                                 MESSAGES<1> is a list of error types either:
+*                                             ERROR WARNING or INFORMATION depending on the message.
+*                                 MESSAGES<2> is the table name of the source of the message
+*                                 MESSAGES<3> is the field name of the source of the message
+*                                 MESSAGES<4> is the message.
+*-----------------------------------------------------------------------------
+* MODIFICATION HISTORY
+*
+* 20/07/2007 - EN_10003454
+*              Created.
+*
+* 03/09/2007 - BG_100015094
+*              RATE was set to SELL.AMT instead of EXCHANGE.RATE.
+*
+* 11/09/2007 - BG_100015149
+*              Set ROOT.NODE correctly.
+*
+* 27/09/2007 - EN_10003513
+*              Update new AMEND.PRICE and AMEND.RATE fields.
+*              Use model status from I_AM.DYNAMIC.MODEL.COMMON
+*
+* 16/04/2008 - CI_10054763
+*              Use spare incoming parameter for API hook.
+*
+* 21/04/2008 - BG_100018185
+*              Pass CCY.MKT to EXCHRATE.
+*
+* 24/12/2008 - CI_10059682
+*              Update the Dynamic Model Price in Online if the Price changed
+*              in Security Master.
+*
+* 16/01/09 - CI_10060091
+*            Hook Routine to update Price only during Online.
+*
+* 03/08/09 - BG_100024738
+*            Uninitialised variable REF.CURRENCY
+*-----------------------------------------------------------------------------
+$INSERT I_COMMON
+$INSERT I_EQUATE
+$INSERT I_AM.COB.DYNAMIC.MODEL.REGEN.COMMON
+$INSERT I_F.AM.DYNAMIC.MODEL
+$INSERT I_F.AM.DYNAMIC.NODE.NAME
+$INSERT I_F.SECURITY.MASTER
+$INSERT I_AM.DYNAMIC.MODEL.COMMON
+
+
+      GOSUB INITIALISE
+
+      IF UPDATE.PRICES NE 'Online' THEN
+         GOSUB GET.TARGET.NODE.RECORD
+         GOSUB GET.NODE.NAME.RECORD
+         GOSUB UPDATE.RECORDS
+         GOSUB COMMIT.CHANGES
+      END ELSE
+         GOSUB UPDATE.ONLINE.PRICE
+      END
+
+      RETURN
+
+
+*** <region name= INITIALISE>
+INITIALISE:
+***
+
+*... Open the files if necessary
+      CALL AM.COB.DYNAMIC.MODEL.REGEN.LOAD
+
+*... Have we got a new node name
+      IF UNASSIGNED(NEW.NODE.NAME) THEN
+         NEW.NODE.NAME = ''
+      END
+      EXISTING.NODE.NAME = R.AM.DYNAMIC.MODEL.IN<AM.DYN.NODE.NAME>
+      IF NEW.NODE.NAME EQ '' THEN
+         NEW.NODE.NAME = EXISTING.NODE.NAME
+      END
+      USE.EXISTING.NODE.NAME = NEW.NODE.NAME EQ EXISTING.NODE.NAME
+
+*... Do we overwrite if the target record already exists.
+      IF UNASSIGNED(OVERWRITE) THEN
+         OVERWRITE = ''
+      END
+      OVERWRITE.TARGET = UPCASE(OVERWRITE) EQ 'YES'
+
+*... Do we update the reference prices.
+      IF UNASSIGNED(UPDATE.PRICES) THEN
+         UPDATE.PRICES = ''
+      END
+      UPDATE.REF.PRICES = UPCASE(UPDATE.PRICES) NE 'NO'
+
+*... Do we try to fix any dependancies on other records.
+*... This will only work for records that are already present.
+      IF UNASSIGNED(FIX.DEPENDENCIES) THEN
+         FIX.DEPENDENCIES = ''
+      END
+      FIX.DEPENDENTS = UPCASE(FIX.DEPENDENCIES) NE 'NO'
+
+*... Should we call a local API before commiting the record?
+      IF UNASSIGNED(LOCAL.API.NAME.IN) THEN
+         LOCAL.API.NAME.IN = ''
+      END
+      API.ROUTINE.TO.CALL = LOCAL.API.NAME.IN<1>
+      OVERRIDE.API.CHECK = LOCAL.API.NAME.IN<2> EQ 'OverrideAPICheck'
+
+*... This is the key to the new record.
+      AM.DYNAMIC.MODEL.ID = NEW.NODE.NAME:'*':TO.DATE
+
+      YERR = ''
+
+      CONTINUE.PROCESSING = @TRUE
+
+      MESSAGES = ''
+
+      REF.CURRENCY = ''         ;*BG_100024738 S/E
+
+      RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+*** <region name=UPDATE.ONLINE.PRICE>
+UPDATE.ONLINE.PRICE:
+***</desc>to Update the Price in the Dynamic Model during Online</desc>
+
+      CHILD.NODES = ''
+      CALL AM.DYN.GET.NODE.LIST(AM.DYNAMIC.MODEL.ID, 'DOWN', CHILD.NODES)         ;* to get the list Of nodes used in this Model.
+
+      NO.OF.CHILD = DCOUNT(CHILD.NODES, FM)
+
+* For all the Nodes in the List, if there exists a Security Asset then the Price gets Updated from the Security Master Record.
+
+      FOR CHILD = 1 TO NO.OF.CHILD
+         CALL F.READ(FN.AM.DYNAMIC.MODEL, CHILD.NODES<CHILD>, R.AM.DYNAMIC.MODEL, F.AM.DYNAMIC.MODEL, ERR)
+ 
+         GOSUB UPDATE.PRICES
+         GOSUB CALL.API.ROUTINE   ;* to call the local routine which will perform the online Price Update
+
+         CALL F.WRITE(FN.AM.DYNAMIC.MODEL, CHILD.NODES<CHILD>,R.AM.DYNAMIC.MODEL)
+      NEXT CHILD
+
+      RETURN
+*-----------------------------------------------------------------------------
+
+*** <region name= GET.TARGET.NODE.RECORD>
+GET.TARGET.NODE.RECORD:
+***
+      R.AM.DYNAMIC.MODEL.TARGET = ""
+      YERR = ''
+      RETRY = "" ; * prompt the user after a lock
+      CALL F.READU(FN.AM.DYNAMIC.MODEL, AM.DYNAMIC.MODEL.ID, R.AM.DYNAMIC.MODEL.TARGET,F.AM.DYNAMIC.MODEL,YERR,RETRY)
+
+      TARGET.NODE.EXISTS = YERR EQ ''
+      YERR = ''
+
+      IF TARGET.NODE.EXISTS THEN
+
+         IF OVERWRITE.TARGET THEN
+            MESSAGES<1,1> = 'INFORMATION'
+         END ELSE
+            IF FIX.DEPENDENTS OR UPDATE.REF.PRICES THEN
+               MESSAGES<1,1> = 'INFORMATION'
+            END ELSE
+               MESSAGES<1,1> = 'WARNING'
+            END
+         END
+         MESSAGES<2,1> = 'AM.DYNAMIC.MODEL'
+         MESSAGES<3,1> = AM.DYNAMIC.MODEL.ID
+         MESSAGES<4,1> = 'Target record already exists'
+
+         IF OVERWRITE.TARGET THEN
+            R.AM.DYNAMIC.MODEL = R.AM.DYNAMIC.MODEL.IN
+         END ELSE
+*... The target node exists; if we don't want to overwrite or update it we stop.
+            R.AM.DYNAMIC.MODEL = R.AM.DYNAMIC.MODEL.TARGET
+            CONTINUE.PROCESSING = UPDATE.REF.PRICES OR FIX.DEPENDENTS
+         END
+      END ELSE
+         R.AM.DYNAMIC.MODEL = R.AM.DYNAMIC.MODEL.IN
+      END
+
+
+      RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= GET.NODE.NAME.RECORD>
+GET.NODE.NAME.RECORD:
+***
+      IF CONTINUE.PROCESSING THEN
+         AM.DYNAMIC.NODE.NAME.ID = NEW.NODE.NAME
+         R.AM.DYNAMIC.NODE.NAME = ''
+         YERR = ''
+         CALL F.READ(FN.AM.DYNAMIC.NODE.NAME,AM.DYNAMIC.NODE.NAME.ID,R.AM.DYNAMIC.NODE.NAME,F.AM.DYNAMIC.NODE.NAME,YERR)
+         YERR = ''
+      END
+      RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= UPDATE.RECORDS>
+UPDATE.RECORDS:
+***
+      IF CONTINUE.PROCESSING THEN
+         REF.CURRENCY = R.AM.DYNAMIC.MODEL<AM.DYN.REFERENCE.CCY>
+         GOSUB GET.START.DATE
+         R.AM.DYNAMIC.MODEL<AM.DYN.START.DATE> = START.DATE
+         R.AM.DYNAMIC.MODEL<AM.DYN.VALIDITY.DATE> = TO.DATE
+         R.AM.DYNAMIC.MODEL<AM.DYN.NODE.NAME> = NEW.NODE.NAME
+
+         IF USE.EXISTING.NODE.NAME THEN
+*... nothing to see here
+         END ELSE
+*... inherit description from the existing node.
+            R.AM.DYNAMIC.MODEL<AM.DYN.DESCRIPTION> = R.AM.DYNAMIC.NODE.NAME<AM.DYNNAM.DESCRIPTION>
+            R.AM.DYNAMIC.MODEL<AM.DYN.LAST.CHANGE.DATE> = TO.DATE
+*... This is a new node name so we need to remove the portfolio as a portfolio can only
+*... appear once in the structure so to maintain integrity it can no longer be a root node.
+*... The user can go in and edit the copy
+            TARGET.ROOT.NODE = R.AM.DYNAMIC.MODEL.TARGET<AM.DYN.ROOT.NODE>
+            IF TARGET.ROOT.NODE NE 'Yes' THEN
+               TARGET.ROOT.NODE = 'No'
+            END
+            R.AM.DYNAMIC.MODEL<AM.DYN.ROOT.NODE> = TARGET.ROOT.NODE
+            R.AM.DYNAMIC.MODEL<AM.DYN.PORTFOLIO.ID> = R.AM.DYNAMIC.MODEL.TARGET<AM.DYN.PORTFOLIO.ID>
+         END
+         IF R.AM.DYNAMIC.MODEL<AM.DYN.ROOT.NODE> EQ 'Yes' OR NOT(RUNNING.UNDER.BATCH) THEN
+            R.AM.DYNAMIC.MODEL<AM.DYN.MODEL.STATUS> = amDynamicModelStatusToBeValidated
+         END
+         IF FIX.DEPENDENTS THEN
+            GOSUB FIX.PARENT.NODES
+            GOSUB FIX.CHILD.NODES
+         END
+
+         IF UPDATE.REF.PRICES THEN
+            GOSUB UPDATE.PRICES
+         END
+
+*... default in AMEND.PRICE if missing
+         IF R.AM.DYNAMIC.MODEL<AM.DYN.AMEND.PRICE> EQ '' THEN
+            R.AM.DYNAMIC.MODEL<AM.DYN.AMEND.PRICE> = R.AM.DYNAMIC.MODEL<AM.DYN.REF.PRICE>
+         END
+
+*... default in AMEND.RATE if missing
+         IF R.AM.DYNAMIC.MODEL<AM.DYN.AMEND.RATE> EQ '' THEN
+            R.AM.DYNAMIC.MODEL<AM.DYN.AMEND.RATE> = R.AM.DYNAMIC.MODEL<AM.DYN.REF.RATE>
+         END
+
+*... update the dynamic node name record
+         IF R.AM.DYNAMIC.NODE.NAME<AM.DYNNAM.DESCRIPTION> EQ '' THEN
+*... there might be a description on the node.
+            R.AM.DYNAMIC.NODE.NAME<AM.DYNNAM.DESCRIPTION> = R.AM.DYNAMIC.MODEL<AM.DYN.DESCRIPTION>
+         END
+         IF R.AM.DYNAMIC.NODE.NAME<AM.DYNNAM.VALIDITY.DATE> LT TO.DATE THEN
+            R.AM.DYNAMIC.NODE.NAME<AM.DYNNAM.VALIDITY.DATE> = TO.DATE
+         END
+         R.AM.DYNAMIC.NODE.NAME<AM.DYNNAM.START.DATE> = START.DATE
+
+         GOSUB UPDATE.AUDIT.FIELDS
+
+         GOSUB CALL.API.ROUTINE
+
+      END
+
+      RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= GET.START.DATE>
+GET.START.DATE:
+***
+      IF R.AM.DYNAMIC.NODE.NAME<AM.DYNNAM.START.DATE> EQ '' THEN
+         IF R.AM.DYNAMIC.MODEL<AM.DYN.START.DATE> NE '' THEN
+            START.DATE = R.AM.DYNAMIC.MODEL<AM.DYN.START.DATE>
+         END ELSE
+            START.DATE = TO.DATE
+         END
+      END ELSE
+         START.DATE = R.AM.DYNAMIC.NODE.NAME<AM.DYNNAM.START.DATE>
+      END
+      RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= FIX.PARENT.NODES>
+FIX.PARENT.NODES:
+***
+*... Check that this node only contains parent nodes that actually point to this
+*... node.
+      PARENT.KEY.LIST = ''
+      CALL AM.GET.KEY.LIST(R.AM.DYNAMIC.MODEL, 'UP', PARENT.KEY.LIST)
+      NEW.PARENT.NODE.LIST = ''
+      LOOP
+         REMOVE PARENT.KEY FROM PARENT.KEY.LIST SETTING PARENT.KEY.MARK
+      WHILE PARENT.KEY : PARENT.KEY.MARK
+         IF PARENT.KEY NE '' THEN
+            GOSUB CHECK.PARENT.INTEGRITY
+         END
+      REPEAT
+      R.AM.DYNAMIC.MODEL<AM.DYN.PARENT.NODES> = NEW.PARENT.NODE.LIST
+      RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= CHECK.PARENT.INTEGRITY>
+CHECK.PARENT.INTEGRITY:
+***
+*... if the parent record exists then this node should only contain the
+*... parent node reference if that parent still holds a reference to this
+*... node as a child node.
+      R.AM.DYNAMIC.MODEL.PARENT = ''
+      YERR = ''
+      CALL F.READ(FN.AM.DYNAMIC.MODEL,PARENT.KEY,R.AM.DYNAMIC.MODEL.PARENT,F.AM.DYNAMIC.MODEL,YERR)
+      IF YERR EQ '' THEN
+         PARENTS.CHILD.NODES = ''
+         CALL AM.GET.KEY.LIST(R.AM.DYNAMIC.MODEL.PARENT, 'DOWN', PARENTS.CHILD.NODES)
+         LOCATE AM.DYNAMIC.MODEL.ID IN PARENTS.CHILD.NODES<1> SETTING POS THEN
+            NEW.PARENT.NODE.LIST<1,-1> = FIELD(PARENT.KEY,'*',1)
+         END ELSE
+*... do not add the parent node reference back into this node as the parent node no longer
+*... points to this as a child.
+            MESSAGES<1,-1> = 'INFORMATION'
+            MESSAGES<2,-1> = 'AM.DYNAMIC.MODEL'
+            MESSAGES<3,-1> = AM.DYNAMIC.MODEL.ID
+            MESSAGES<4,-1> = 'Removed parent ':FIELD(PARENT.KEY,'*',1):' from target node ':AM.DYNAMIC.MODEL.ID
+            R.AM.DYNAMIC.MODEL.CHILD<AM.DYN.PARENT.NODES,-1> = NEW.NODE.NAME
+         END
+      END ELSE
+         NEW.PARENT.NODE.LIST<1,-1> = FIELD(PARENT.KEY,'*',1)
+      END
+      YERR = ''
+      RETURN
+
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= FIX.CHILD.NODES>
+FIX.CHILD.NODES:
+***
+*... Check that all the child nodes that this points to have this node as a parent.
+      CHILD.KEY.LIST = ''
+      CALL AM.GET.KEY.LIST(R.AM.DYNAMIC.MODEL, 'DOWN', CHILD.KEY.LIST)
+      LOOP
+         REMOVE CHILD.KEY FROM CHILD.KEY.LIST SETTING CHILD.KEY.MARK
+      WHILE CHILD.KEY : CHILD.KEY.MARK
+         GOSUB CHECK.CHILD.INTEGRITY
+      REPEAT
+      RETURN
+
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= CHECK.CHILD.INTEGRITY>
+CHECK.CHILD.INTEGRITY:
+***
+      R.AM.DYNAMIC.MODEL.CHILD = ''
+      YERR = ''
+      CALL F.READ(FN.AM.DYNAMIC.MODEL,CHILD.KEY,R.AM.DYNAMIC.MODEL.CHILD,F.AM.DYNAMIC.MODEL,YERR)
+      IF YERR EQ '' THEN
+         CHILDS.PARENT.NODES = ''
+         CALL AM.GET.KEY.LIST(R.AM.DYNAMIC.MODEL.CHILD, 'UP', CHILDS.PARENT.NODES)
+         LOCATE AM.DYNAMIC.MODEL.ID IN CHILDS.PARENT.NODES<1> SETTING POS THEN
+*... It is all good, it is there and it is supposed to be.
+         END ELSE
+*... The child node does not point to this as a parent so fix it.
+            MESSAGES<1,-1> = 'INFORMATION'
+            MESSAGES<2,-1> = 'AM.DYNAMIC.MODEL'
+            MESSAGES<3,-1> = CHILD.KEY
+            MESSAGES<4,-1> = 'Added parent ':NEW.NODE.NAME:' to child ':CHILD.KEY
+            R.AM.DYNAMIC.MODEL.CHILD<AM.DYN.PARENT.NODES,-1> = NEW.NODE.NAME
+            CALL F.WRITE(FN.AM.DYNAMIC.MODEL,CHILD.KEY,R.AM.DYNAMIC.MODEL.CHILD)
+         END
+      END
+      YERR = ''
+      RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= UPDATE.PRICES>
+UPDATE.PRICES:
+***
+
+      SEGMENT.LIST = R.AM.DYNAMIC.MODEL<AM.DYN.SEGMENT.LABEL>
+
+      NUM.SEGMENTS = DCOUNT(SEGMENT.LIST,VM)
+
+      FOR SEGMENT.NUM = 1 TO NUM.SEGMENTS
+         ASSET.LIST = R.AM.DYNAMIC.MODEL<AM.DYN.ASSET.TYPE,SEGMENT.NUM>
+         NUM.ASSETS = DCOUNT(ASSET.LIST,SM)
+         FOR ASSET.NUM = 1 TO NUM.ASSETS
+            ASSET.TYPE = ASSET.LIST<1,1,ASSET.NUM>
+            IF ASSET.TYPE = 'Security' THEN
+               GOSUB SET.SECURITY.PRICES
+            END
+            IF ASSET.TYPE = 'Currency' THEN
+               GOSUB SET.CURRENCY.RATE
+            END
+         NEXT ASSET.NUM
+      NEXT SEGMENT.NUM
+      RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= SET.SECURITY.PRICES>
+SET.SECURITY.PRICES:
+***
+      SECURITY.MASTER.ID = R.AM.DYNAMIC.MODEL<AM.DYN.SECURITY,SEGMENT.NUM,ASSET.NUM>
+
+      R.SECURITY.MASTER = ''
+      YERR = ''
+      CALL F.READ(FN.SECURITY.MASTER,SECURITY.MASTER.ID,R.SECURITY.MASTER,F.SECURITY.MASTER,YERR)
+
+      PRICE = R.SECURITY.MASTER<SC.SCM.LAST.PRICE>
+
+      ASSET.CURRENCY = R.SECURITY.MASTER<SC.SCM.SECURITY.CURRENCY>
+
+      GOSUB GET.EXCHANGE.RATE
+
+      CURRENT.MODEL.PRICE = R.AM.DYNAMIC.MODEL<AM.DYN.MODEL.PRICE,SEGMENT.NUM,ASSET.NUM>
+      IF CURRENT.MODEL.PRICE EQ '' OR R.AM.DYNAMIC.MODEL<AM.DYN.START.DATE> EQ TO.DATE THEN
+         R.AM.DYNAMIC.MODEL<AM.DYN.MODEL.PRICE,SEGMENT.NUM,ASSET.NUM> = PRICE
+         R.AM.DYNAMIC.MODEL<AM.DYN.MODEL.RATE,SEGMENT.NUM,ASSET.NUM> = RATE
+      END
+
+*... ref prices are always current.
+      R.AM.DYNAMIC.MODEL<AM.DYN.REF.PRICE,SEGMENT.NUM,ASSET.NUM> = PRICE
+      R.AM.DYNAMIC.MODEL<AM.DYN.REF.RATE,SEGMENT.NUM,ASSET.NUM> = RATE
+
+*... we always override the amend price and rate with the ref price and rate
+*... when we update the prices.
+      R.AM.DYNAMIC.MODEL<AM.DYN.AMEND.PRICE,SEGMENT.NUM,ASSET.NUM> = PRICE
+      R.AM.DYNAMIC.MODEL<AM.DYN.AMEND.RATE,SEGMENT.NUM,ASSET.NUM> = RATE
+
+      RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= SET.CURRENCY.RATE>
+SET.CURRENCY.RATE:
+***
+      ASSET.CURRENCY = R.AM.DYNAMIC.MODEL<AM.DYN.CCY,SEGMENT.NUM,ASSET.NUM>
+      GOSUB GET.EXCHANGE.RATE
+
+*... only update model rate details if not initialised or on the start date
+      CURRENT.MODEL.RATE = R.AM.DYNAMIC.MODEL<AM.DYN.MODEL.RATE,SEGMENT.NUM,ASSET.NUM>
+      IF CURRENT.MODEL.RATE EQ '' OR R.AM.DYNAMIC.MODEL<AM.DYN.START.DATE> EQ TO.DATE THEN
+         R.AM.DYNAMIC.MODEL<AM.DYN.MODEL.RATE,SEGMENT.NUM,ASSET.NUM> = RATE
+      END
+      R.AM.DYNAMIC.MODEL<AM.DYN.REF.RATE,SEGMENT.NUM,ASSET.NUM> = RATE
+
+      RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= GET.EXCHANGE.RATE>
+GET.EXCHANGE.RATE:
+***
+      RATE = 1
+      IF ASSET.CURRENCY NE REF.CURRENCY THEN
+         BASE.CCY = ''
+         DIFFERENCE = ''
+         LCY.AMT = ''
+         RET.CODE = ''
+         EXCHANGE.RATE = ''
+         BUY.CCY = ASSET.CURRENCY
+         BUY.AMT = 1
+         SELL.CCY = REF.CURRENCY
+         SELL.AMT = ''
+         CCY.MKT = 1
+         CALL EXCHRATE(CCY.MKT,BUY.CCY,BUY.AMT,SELL.CCY,SELL.AMT,BASE.CCY,EXCHANGE.RATE,DIFFERENCE,LCY.AMT,RET.CODE)
+         IF NOT(ETEXT) THEN
+            RATE = EXCHANGE.RATE
+         END
+      END
+
+      RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= COMMIT.CHANGES>
+COMMIT.CHANGES:
+***
+      IF CONTINUE.PROCESSING THEN
+         AM.DYNAMIC.NODE.NAME.ID = NEW.NODE.NAME
+         CALL F.WRITE(FN.AM.DYNAMIC.NODE.NAME, AM.DYNAMIC.NODE.NAME.ID, R.AM.DYNAMIC.NODE.NAME)
+         CALL F.WRITE(FN.AM.DYNAMIC.MODEL,AM.DYNAMIC.MODEL.ID,R.AM.DYNAMIC.MODEL)
+      END
+      RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= UPDATE.AUDIT.FIELDS>
+UPDATE.AUDIT.FIELDS:
+***
+      AUDIT.TIME = TIMEDATE()
+      AUDIT.DATE = OCONV(DATE(),"D-")
+      AUDIT.DATE.TIME = AUDIT.DATE[9,2]:AUDIT.DATE[1,2]:AUDIT.DATE[4,2]
+      AUDIT.DATE.TIME := AUDIT.TIME[1,2]:AUDIT.TIME[4,2]
+      R.AM.DYNAMIC.MODEL<AM.DYN.INPUTTER> = TNO:"_":OPERATOR
+      R.AM.DYNAMIC.MODEL<AM.DYN.DATE.TIME> = AUDIT.DATE.TIME
+
+      RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= CALL.API.ROUTINE>
+CALL.API.ROUTINE:
+***
+
+      IF API.ROUTINE.TO.CALL NE '' THEN
+         THIS.API.EXIST = OVERRIDE.API.CHECK
+         IF NOT(THIS.API.EXIST) THEN
+            RETURN.INFO = ''
+            CALL CHECK.ROUTINE.EXIST(API.ROUTINE.TO.CALL,THIS.API.EXIST,RETURN.INFO)
+         END
+         IF THIS.API.EXIST THEN
+            CALL @API.ROUTINE.TO.CALL(R.AM.DYNAMIC.MODEL)
+         END
+      END
+      RETURN
+*** </region>
+
+
+   END

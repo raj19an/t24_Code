@@ -1,0 +1,946 @@
+*-----------------------------------------------------------------------------
+* <Rating>-527</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE AA.PROCESS.OVERDUE.STATS(PROCESS.TYPE, CALL.MODE, ARRANGEMENT.ID, OD.PROPERTY.ID, BILL.TYPE, ARR.PROD.ID, OLD.OD.STATUS, NEW.OD.STATUS, OD.AMOUNT, EFFECTIVE.DATE, ACTIVITY.NAME, R.OVERDUE.STATS, RET.ERROR)
+
+*** <region name= Program Description>
+*** <desc>Purpose of the sub-routine</desc>
+* Program Description
+* This is a central routine used to update/get the overdue statistics for a given arrangement and overdue property.
+* Basically, this routine, relies on the arrangement's current and previous overdue statuses for it's processing.
+* Overdue statistics would be updated in a seperate table, AA.OVERDUE.STATS, for various overdue statuses that
+* the arrangement has moved during it's life. An arrangement's delinquent status is maintained centrally in AA.ACCOUNT.DETAILS
+* table. This is being updated from the central routine, AA.PROCESS.ACCOUNT.DETAILS. From here, a call will be made to this
+* routine during WRITE mode alone to update the various statistics.
+* The ID of the statistics table is the arrangemnentID-overduePropertyID, which would cater to the need for maintaining
+* multiple overdue properties for arrangement.
+*
+*-----------------------------------------------------------------------------
+* @uses I_AA.APP.COMMON R.NEW
+* @class AA.Core
+* @package retaillending.AA
+* @stereotype subroutine
+* @link AA.OVERDUE.STATS
+* @author kkb@temenos.com
+*-----------------------------------------------------------------------------
+*
+*** </region>
+*-----------------------------------------------------------------------------
+*
+*** <region name= Arguments>
+*** <desc>Input and output arguments required for the sub-routine</desc>
+* Arguments
+*
+* Input
+*
+* @param  ProcessType    Options - UPDATE / REVERSE
+* @param  callMode       Options - GET / WRITE
+* @param  ArrangementId  Arrangement ID
+* @param  odPropertyID   Overdue property ID
+* @param  billType       Optional - if null all billtypes in overdue would be processed
+* @param  arrProductID   arrangement product ID
+* @param  oldODStatus    Old overdue status of the arrangement
+* @param  newODStatus    New overdue status of the arrangement
+* @param  ODAmount       Overdue amount for the new OD status
+* @param  effDate        Effective date of the current activity
+* @param  activityName   Current activity ID (AA.ACTIVITY ID - User activity ID)
+*
+* Output
+*
+* @return rOverdueStats  Overdue statistics record
+* @return RetError       Return Error while processing
+*
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= Modification History>
+*** <desc>Changes done in the sub-routine</desc>
+* Modification History
+*
+* 01/04/10 - 22907: Overdue Statistics - Coding1
+*            New support routine to update Overdue statistics
+*            Ref : 19307: Overdue Statistics enhancement
+*
+* 01/11/11 - Task 22911
+*            Ref : Enhancement 19308
+*            Overdue stats would have BillType as part of the Id
+*            Write out separate records for each of BillType
+* </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= Inserts>
+*** <desc>File inserts and common variables used in the sub-routine</desc>
+* Inserts
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_AA.APP.COMMON
+    $INSERT I_AA.ACTION.CONTEXT
+    $INSERT I_F.AA.DEBUG.LOG.DETAILS
+    $INSERT I_F.AA.OVERDUE.STATS
+    $INSERT I_F.AA.OVERDUE
+    $INSERT I_F.AA.ARRANGEMENT
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= Main control>
+*** <desc>Main control logic in the sub-routine</desc>
+
+    GOSUB INITIALISE
+
+    GOSUB CHECK.REQD.INFO
+
+    IF NOT(RET.ERROR) THEN    ;* proceed only if are no errors
+        GOSUB DO.PROCESS      ;* Do required process
+    END
+
+    GOSUB UPDATE.LOG          ;* Update log information
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= Initialise>
+*** <desc>Initialise local variables and file variables</desc>
+INITIALISE:
+
+    IF NOT(ARRANGEMENT.ID) THEN
+        ARRANGEMENT.ID = AA$ARR.ID
+    END
+
+    IF NOT(EFFECTIVE.DATE) THEN
+        EFFECTIVE.DATE = AA$ACTIVITY.EFF.DATE     ;* Activity Effective Date, take it from common
+
+        IF NOT(EFFECTIVE.DATE) THEN
+            EFFECTIVE.DATE = TODAY
+        END
+    END
+
+    IF NOT(PROCESS.TYPE) THEN
+        GOSUB GET.PROCESS.TYPE
+    END
+
+    IF NOT(OD.PROPERTY.ID) THEN         ;* overdue property not passed, get it from the product record
+        GOSUB GET.OVERDUE.PROPERTY.ID
+    END
+
+    GOSUB GET.OVERDUE.RECORD
+
+    IF NOT(CALL.MODE) THEN
+        CALL.MODE = "GET"     ;* DEFAULT it to "GET"
+    END
+
+    IF NOT(ACTIVITY.NAME) THEN
+        ACTIVITY.NAME = AA$ACTIVITY.ID
+    END
+    CURRENT.ACTIVITY = ACTIVITY.NAME<AA$ACT.ACTIVITY>
+
+* Get the overdue status from the current activity ID - this is applicable only if current activity is AGE.
+    CUR.OD.STATUS = FIELD(AA$CURR.ACTIVITY, AA$SEP, 3)
+    CUR.OD.STATUS = FIELD(CUR.OD.STATUS, '*', 2)
+
+* get the TOTAL outstanding overdue amounts from bill details
+    GOSUB GET.TOTAL.OD.AMOUNT
+
+    OLD.STATUS.CLOSING.BALANCE = ""
+
+* Get the primary activity class ID
+    PRIMARY.ACT.ID = AA$MASTER.ACTIVITY<1,2>      ;* Activity name is stored in 2nd position
+    CALL AA.GET.ACTIVITY.CLASS(PRIMARY.ACT.ID, PRIMARY.ACTIVITY.CLASS, ACT.CLASS.RECORD)  ;* get the activity class ID
+    CHECK.ACTIVITY.CLASSES = ''
+    CHECK.ACTIVITY.CLASSES<1,1> = AA$ACTIVITY.ID<AA$ACT.PRODUCT.LINE>:AA$SEP:"CAPTURE.BILL":AA$SEP:"BALANCE.MAINTENANCE"
+    CHECK.ACTIVITY.CLASSES<1,2> = AA$ACTIVITY.ID<AA$ACT.PRODUCT.LINE>:AA$SEP:"ADJUST.BILL":AA$SEP:"BALANCE.MAINTENANCE"
+
+* Get arrangement currency
+    R.ARRANGEMENT = ""
+    IF AA$R.ARRANGEMENT THEN  ;* Already loaded, use it from common
+        R.ARRANGEMENT = AA$R.ARRANGEMENT
+    END ELSE
+        CALL AA.GET.ARRANGEMENT(ARRANGEMENT.ID, R.ARRANGEMENT, ARR.ERROR)       ;* Load Arrangement record
+    END
+    ARR.CCY = R.ARRANGEMENT<AA.ARR.CURRENCY>      ;* Arrangement currency, used for rounding amounts
+    IF NOT(ARR.CCY) THEN      ;* arrangement Currency not found, take the local currency
+        ARR.CCY = LCCY
+    END
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= GET.TOTAL.OS.AMOUNT>
+*** <desc>Get the total outstanding overdue amounts from AA.BILL.DETAILS</desc>
+GET.TOTAL.OD.AMOUNT:
+
+    IF NOT(BILL.TYPE) THEN
+        BILL.TYPE = R.OVERDUE<AA.OD.BILL.TYPE> ;* Update for all BillTypes defined in Overdue property
+        CONVERT SM TO VM IN BILL.TYPE
+    END
+
+    BILL.STATUS = "AGING"
+    CALL AA.GET.BILL(ARRANGEMENT.ID, "", "", "", BILL.TYPE, "", BILL.STATUS, "", "", "", "", BILL.REFERENCES, "")
+
+    BILL.POS = 0
+    TOTAL.OD.AMOUNT = 0
+    LOOP
+        BILL.POS += 1
+        BILL.ID = BILL.REFERENCES<1,BILL.POS>
+    WHILE BILL.ID
+        GOSUB GET.BILL.RECORD ;* Get bill details for each bill.id
+
+        BILL.PROCESS.TYPE = 'DUE'
+        CALL AA.GET.BILL.PROPERTY.AMOUNT(BILL.PROCESS.TYPE, "", "", EFFECTIVE.DATE, R.BILL.DETAILS, PAYMENT.PROPERTIES.AMT, "", "")
+        CONVERT VM TO SM IN PAYMENT.PROPERTIES.AMT
+        BILL.DUE.AMTS = SUM(PAYMENT.PROPERTIES.AMT)
+
+        TOTAL.OD.AMOUNT += BILL.DUE.AMTS
+    REPEAT
+
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= GET.BILL.RECORD>
+*** <desc>Get the Bill record</desc>
+GET.BILL.RECORD:
+
+    R.BILL.DETAILS = ''
+    CALL AA.GET.BILL.DETAILS(ARRANGEMENT.ID, BILL.ID, R.BILL.DETAILS, RET.ERROR)
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= READ.OVERDUE.STATS.RECORD>
+*** <desc>Read the overdue statistics record from disk </desc>
+READ.OVERDUE.STATS.RECORD:
+
+    R.OVERDUE.STATS = ""
+    OD.STATS.ID = ARRANGEMENT.ID:AA$SEP:BILL.TYPE:AA$SEP:OD.PROPERTY.ID
+    CALL F.READ(FN.AA.OVERDUE.STATS, OD.STATS.ID, R.OVERDUE.STATS, F.AA.OVERDUE.STATS, "")
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name=GET.PROCESS.TYPE>
+*** <desc>Get the process type</desc>
+GET.PROCESS.TYPE:
+
+    BEGIN CASE
+        CASE c_arrActivityStatus["-",1,1] MATCHES "UNAUTH" OR c_arrActivityStatus MATCHES "DELETE-REV"
+            PROCESS.TYPE = "UPDATE"
+        CASE c_arrActivityStatus["-",1,1] MATCHES "DELETE":VM:"REVERSE"
+            PROCESS.TYPE = "REVERSE"
+    END CASE
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= GET.OVERDUE.PROPERTY.ID>
+*** <desc>Get the overdue property record </desc>
+GET.OVERDUE.PROPERTY.ID:
+
+    R.PRODUCT.RECORD = AA$PRODUCT.RECORD          ;* take the product record from common
+
+    IF NOT(R.PRODUCT.RECORD) AND ARR.PROD.ID THEN ;* if product record is null, and product ID passed, go ahead and get the record
+        DATE.TXN = EFFECTIVE.DATE
+        CALL AA.GET.PRODUCT.PROPERTY.RECORD("PRODUCT", '', ARR.PROD.ID, '', '', '', '', DATE.TXN, R.PRODUCT.RECORD, "")
+    END
+
+    IF R.PRODUCT.RECORD THEN  ;* proceed only if product record is there
+        * <ToDo> When multiple overdue properties are allowed, need to change the logic here such that it takes the correct overdue property ID> </ToDo>
+        CALL AA.GET.PROPERTY.NAME(R.PRODUCT.RECORD, "OVERDUE", OD.PROPERTIES)   ;* get all the overdue properies for the product
+        OD.PROPERTY.ID = OD.PROPERTIES<1>         ;* assume always the first property as the overdue proeprty that we need
+    END
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= Required Info>
+*** <desc>Check required info</desc>
+CHECK.REQD.INFO:
+
+** Ensure that the incoming arguments are valid and
+** all mandatory variables are available for processing
+
+    BEGIN CASE
+        CASE ARRANGEMENT.ID = ""
+            RET.ERROR = "AA.RTN.MISSING.ARRANGEMENT.ID"
+
+        CASE CALL.MODE EQ "WRITE" AND (NEW.OD.STATUS = "" OR OLD.OD.STATUS = "")
+            RET.ERROR = "AA.OD.STATUS.MISSING"
+
+        CASE ARR.PROD.ID = "" AND OD.PROPERTY.ID = ""
+            RET.ERROR = "AA.OD.PROP.ID.OR.PROD.ID.MAND"
+    END CASE
+
+    FN.AA.OVERDUE.STATS = "F.AA.OVERDUE.STATS"
+    F.AA.OVERDUE.STATS = ""
+    CALL OPF(FN.AA.OVERDUE.STATS, F.AA.OVERDUE.STATS)
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= Control logic>
+*** <desc>Main control logic</desc>
+DO.PROCESS:
+
+** Check activity to decide new record or amendments
+
+    IF NOT(BILL.TYPE) THEN
+        GOSUB GET.BILL.TYPE
+    END
+
+    BILL.TYPE.REQD = ""
+
+    LOOP
+        REMOVE BILL.TYPE.REQD FROM BILL.TYPE SETTING POS
+    WHILE BILL.TYPE.REQD:POS
+
+        * Get the overdue stats record
+        GOSUB READ.OVERDUE.STATS.RECORD
+
+        BEGIN CASE
+            CASE CALL.MODE = "WRITE"
+                GOSUB DO.STATS.UPDATE
+            CASE 1
+        END CASE
+    REPEAT
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= Find BillType>
+*** <desc>Locate BillType definition</desc>
+GET.BILL.TYPE:
+
+    BILL.TYPE = R.OVERDUE<AA.OD.BILL.TYPE>
+    CONVERT SM TO VM IN BILL.TYPE
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= GET.OVERDUE.RECORD>
+*** <desc>Get Overdue Record</desc>
+GET.OVERDUE.RECORD:
+
+* Get the overdue property record for the arrangement
+    PROPERTY.CLASS = "OVERDUE"
+    OD.PROPERTY = OD.PROPERTY.ID
+    R.OVERDUE = ""
+
+    CALL AA.GET.PROPERTY.RECORD("", ARRANGEMENT.ID, OD.PROPERTY, EFFECTIVE.DATE, PROPERTY.CLASS, "", R.OVERDUE, RET.ERROR)
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+** <region name= DO.STATS.UPDATE>
+*** <desc>Do overdue statistics update here </desc>
+DO.STATS.UPDATE:
+
+    BEGIN CASE
+        CASE CURRENT.ACTIVITY EQ "AGE"
+            GOSUB PROCESS.AGE.UPDATES
+
+        CASE 1
+            GOSUB PROCESS.OTHER.ACTIVITY.UPDATES
+    END CASE
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= PROCESS.AGE.UPDATES>
+*** <desc>Process age related updates</desc>
+PROCESS.AGE.UPDATES:
+
+    BEGIN CASE
+        CASE PROCESS.TYPE EQ "UPDATE"
+            GOSUB PROCESS.AGE.INPUT.UPDATES
+
+        CASE PROCESS.TYPE EQ "REVERSE"
+            GOSUB PROCESS.AGE.REVERSE.UPDATES
+    END CASE
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= PROCESS.OTHER.ACTIVITY.UPDATES>
+*** <desc>Process repayment related / overdue recalculation related updates</desc>
+PROCESS.OTHER.ACTIVITY.UPDATES:
+
+    BEGIN CASE
+        CASE PROCESS.TYPE EQ "UPDATE"
+            GOSUB PROCESS.OTHER.INPUT.UPDATES
+
+        CASE PROCESS.TYPE EQ "REVERSE"
+            GOSUB PROCESS.OTHER.REVERSE.UPDATES
+    END CASE
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= PROCESS.AGE.INPUT.UPDATES>
+*** <desc>Process ageing input updates</desc>
+PROCESS.AGE.INPUT.UPDATES:
+
+    BEGIN CASE
+        CASE OLD.OD.STATUS NE NEW.OD.STATUS ;* arrangement status has changed, calculate stats for the statuses
+            GOSUB PROCESS.AGEING.MOVEMENT.UPDATE
+
+        CASE 1          ;* status remains the same
+            GOSUB OD.AMOUNT.UPDATE.PROCESSING
+
+    END CASE
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= PROCESS.AGEING.MOVEMENT.UPDATE>
+*** <desc>When arrangement status changes after AGE activity, Logic to update stats goes here </desc>
+PROCESS.AGEING.MOVEMENT.UPDATE:
+
+* Old status processing
+    IF OLD.OD.STATUS EQ "CUR" ELSE
+        GOSUB OLD.STATUS.INPUT.PROCESSING
+    END
+
+* New status processing
+    IF NEW.OD.STATUS EQ "CUR" ELSE
+        GOSUB NEW.STATUS.INPUT.PROCESSING
+    END
+
+    GOSUB UPDATE.OVERDUE.STATS          ;* Write the overdue stats record
+
+    RETURN
+
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= OD.AMOUNT.UPDATE.PROCESSING>
+*** <desc>When AGE activity moves bills to the current arrangement status, update the od amount in stats table for the od status</desc>
+OD.AMOUNT.UPDATE.PROCESSING:
+
+    LOCATE NEW.OD.STATUS IN R.OVERDUE.STATS<AA.OD.ST.OD.STATUS, 1> SETTING CUR.OD.POS THEN          ;* We should get it
+
+        OVERDUE.POS = CUR.OD.POS
+        OD.START.DATE = R.OVERDUE.STATS<AA.OD.ST.START.DATE, CUR.OD.POS, 1>     ;* take the current period start date
+        OD.END.DATE = ""
+        GOSUB CALCULATE.STATUS.CLOSING.BALANCE
+
+        BAL.AMT = TOTAL.OD.AMOUNT - OLD.STATUS.CLOSING.BALANCE
+
+        CREDIT.MVMT = ""
+        DEBIT.MVMT = ""
+
+        BEGIN CASE
+            CASE BAL.AMT GT 0
+                DEBIT.MVMT = ABS(BAL.AMT)
+            CASE BAL.AMT LT 0
+                CREDIT.MVMT = ABS(BAL.AMT)
+            CASE 1
+
+        END CASE
+
+        IF DEBIT.MVMT OR CREDIT.MVMT THEN
+            LOCATE EFFECTIVE.DATE IN R.OVERDUE.STATS<AA.OD.ST.MVMT.DATE, CUR.OD.POS, 1> BY "DR" SETTING CUR.MVMT.ST.DATE.POS THEN ;* Get the Movement date, if found increment the debit movement
+                R.OVERDUE.STATS<AA.OD.ST.MVMT.DEBIT, CUR.OD.POS, CUR.MVMT.ST.DATE.POS> += DEBIT.MVMT
+                R.OVERDUE.STATS<AA.OD.ST.MVMT.CREDIT, CUR.OD.POS, CUR.MVMT.ST.DATE.POS> += CREDIT.MVMT
+            END ELSE
+                INS EFFECTIVE.DATE BEFORE R.OVERDUE.STATS<AA.OD.ST.MVMT.DATE, CUR.OD.POS, CUR.MVMT.ST.DATE.POS>
+                INS DEBIT.MVMT BEFORE R.OVERDUE.STATS<AA.OD.ST.MVMT.DEBIT, CUR.OD.POS, CUR.MVMT.ST.DATE.POS>
+                INS CREDIT.MVMT BEFORE R.OVERDUE.STATS<AA.OD.ST.MVMT.CREDIT, CUR.OD.POS, CUR.MVMT.ST.DATE.POS>
+                INS "" BEFORE R.OVERDUE.STATS<AA.OD.ST.RESERVED.3, CUR.OD.POS, CUR.MVMT.ST.DATE.POS>
+            END
+
+            GOSUB UPDATE.OVERDUE.STATS  ;* Write the overdue stats record
+
+        END
+    END
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= OLD.STATUS.INPUT.PROCESSING>
+*** <Desc>When arrangement status moves out to a new status as result of AGE/REPAY related activity, update the statistics for the old od status</desc>
+OLD.STATUS.INPUT.PROCESSING:
+
+    OLD.STATUS.CLOSING.BALANCE = ""
+
+    LOCATE OLD.OD.STATUS IN R.OVERDUE.STATS<AA.OD.ST.OD.STATUS, 1> SETTING OLD.OD.POS THEN
+
+        * Get current start.date, total.count for old status
+        OD.START.DATE = R.OVERDUE.STATS<AA.OD.ST.START.DATE, OLD.OD.POS, 1>
+        OD.END.DATE = EFFECTIVE.DATE
+        OD.TOTAL.COUNT = R.OVERDUE.STATS<AA.OD.ST.STATUS.COUNT, OLD.OD.POS>
+
+        * Set end date as current activity effective date
+        R.OVERDUE.STATS<AA.OD.ST.END.DATE, OLD.OD.POS, 1> = EFFECTIVE.DATE
+
+        * Calculate no. of days arrangement statyed in this status
+        CUR.PERIOD.TOTAL.DAYS = 'C'
+        CALL CDD("", OD.START.DATE, EFFECTIVE.DATE, CUR.PERIOD.TOTAL.DAYS)
+
+        * If the arrangement has already hit this status before, increment the total days by the above calculated days
+        IF R.OVERDUE.STATS<AA.OD.ST.TOT.DAYS, OLD.OD.POS> THEN
+            R.OVERDUE.STATS<AA.OD.ST.TOT.DAYS, OLD.OD.POS> += CUR.PERIOD.TOTAL.DAYS
+        END ELSE
+            R.OVERDUE.STATS<AA.OD.ST.TOT.DAYS, OLD.OD.POS> = CUR.PERIOD.TOTAL.DAYS
+        END
+
+        GOSUB OLD.STATUS.AMOUNT.INPUT.PROCESSING
+
+        IF CURRENT.ACTIVITY EQ "AGE" AND OD.START.DATE AND OD.END.DATE AND OD.START.DATE EQ OD.END.DATE THEN
+
+            BEGIN CASE
+                CASE PRIMARY.ACTIVITY.CLASS MATCHES CHECK.ACTIVITY.CLASSES          ;* if primary activity is capture/adjust bill activities, skip tidy up processing
+
+                CASE 1  ;* for other activties, to the tidy up processing
+                    * Overdue status is recalculated either after repayment of bills when arrangement is in AGE.ALL.BILL status OR
+                    * after lending-update-overdue activity. The arrangement status moves temporaliy to a overdue status.
+                    * Overdue amount is parked in this status and would be moved to actual overdue status of the arrangement.
+                    * This amount should be removed when the arrangement moves to the actual overdue status so that these amounts are not
+                    * considered for average amount calculation.
+                    GOSUB OLD.STATUS.TIDY.UP
+            END CASE
+        END
+    END
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name=OLD.STATUS.AMOUNT.INPUT.PROCESSING>
+OLD.STATUS.AMOUNT.INPUT.PROCESSING:
+
+    LOCATE EFFECTIVE.DATE IN R.OVERDUE.STATS<AA.OD.ST.MVMT.DATE, OLD.OD.POS, 1> BY "DR" SETTING OLD.MVMT.ST.DATE.POS ELSE
+
+        * first movement for this status and for this date, so, insert the date and amounts
+
+        INS EFFECTIVE.DATE BEFORE R.OVERDUE.STATS<AA.OD.ST.MVMT.DATE, OLD.OD.POS, OLD.MVMT.ST.DATE.POS>
+        INS "" BEFORE R.OVERDUE.STATS<AA.OD.ST.MVMT.CREDIT, OLD.OD.POS, OLD.MVMT.ST.DATE.POS>
+        INS "" BEFORE R.OVERDUE.STATS<AA.OD.ST.MVMT.DEBIT, OLD.OD.POS, OLD.MVMT.ST.DATE.POS>
+        INS "" BEFORE R.OVERDUE.STATS<AA.OD.ST.RESERVED.3, OLD.OD.POS, OLD.MVMT.ST.DATE.POS>
+    END
+
+    OVERDUE.POS = OLD.OD.POS
+    GOSUB CALCULATE.STATUS.CLOSING.BALANCE        ;* calculate status closing balance
+    BAL.AMT = TOTAL.OD.AMOUNT - OLD.STATUS.CLOSING.BALANCE
+
+    CREDIT.MVMT = ""
+    DEBIT.MVMT  = ""
+
+    BEGIN CASE
+        CASE BAL.AMT LT 0
+            CREDIT.MVMT = ABS(BAL.AMT) + TOTAL.OD.AMOUNT
+
+        CASE BAL.AMT GT 0
+            CREDIT.MVMT = OLD.STATUS.CLOSING.BALANCE
+
+        CASE BAL.AMT EQ 0
+            CREDIT.MVMT = TOTAL.OD.AMOUNT
+    END CASE
+
+    R.OVERDUE.STATS<AA.OD.ST.MVMT.CREDIT, OLD.OD.POS, OLD.MVMT.ST.DATE.POS> += CREDIT.MVMT
+    R.OVERDUE.STATS<AA.OD.ST.MVMT.DEBIT, OLD.OD.POS, OLD.MVMT.ST.DATE.POS> += DEBIT.MVMT
+
+    GOSUB GET.STATUS.AVERAGE.AMOUNTS    ;* calculate the average amounts for this status and period
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= OLD.STATUS.TIDY.UP>
+*** <desc>Old status tidy up processing</desc>
+OLD.STATUS.TIDY.UP:
+
+* When an arrangement which is in AGE.ALL.BILLS status is repaid, system recalculates the overdue statuses for other unpaid bills
+* In this process, the remaining overdue amount is parked into an overdue status which just holds amount temporarily before that is moved to
+* the actual overdue status balance. So, during this movement the amount movement into this status has to be removed.
+
+    BAL.AMT = R.OVERDUE.STATS<AA.OD.ST.MVMT.DEBIT, OLD.OD.POS, OLD.MVMT.ST.DATE.POS> - R.OVERDUE.STATS<AA.OD.ST.MVMT.CREDIT, OLD.OD.POS, OLD.MVMT.ST.DATE.POS>
+
+    IF BAL.AMT ELSE
+        R.OVERDUE.STATS<AA.OD.ST.STATUS.COUNT, OLD.OD.POS> -= 1       ;* decrement the counter by 1
+
+        FOR FLD.CNT = AA.OD.ST.MVMT.DATE TO AA.OD.ST.MVMT.DEBIT       ;* remove the movement fields
+            DEL R.OVERDUE.STATS<FLD.CNT, OLD.OD.POS, OLD.MVMT.ST.DATE.POS>
+        NEXT FLD.CNT
+
+        FOR FLD.CNT = AA.OD.ST.START.DATE TO AA.OD.ST.PRD.AVG.AMT     ;* remove the start-end dated fields
+            DEL R.OVERDUE.STATS<FLD.CNT, OLD.OD.POS, OLD.MVMT.ST.DATE.POS>
+        NEXT FLD.CNT
+    END
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name=CALCULATE.STATUS.CLOSING.BALANCE>
+*** <desc>Calculate the closing balance for a status</desc>
+CALCULATE.STATUS.CLOSING.BALANCE:
+
+* Locate the Start date in the movement dates.
+* Get the bal.amount for this date and will be opening balance for this period
+* Loop through each movements from next date date upto end date
+* calculate the total no. of days between previous and current movement date
+* calculate total.amount += bal.amount * no.of.days, this would be used during average calculation
+* calculate bal.amount = bal.amount + debit.movement - credit.movement
+
+    LOCATE OD.START.DATE IN R.OVERDUE.STATS<AA.OD.ST.MVMT.DATE, OVERDUE.POS, 1> BY "DR" SETTING OD.MVMT.ST.DATE.POS THEN          ;* Get the Movement date
+    END
+
+* Calculate the opening balance for the period
+    BAL.AMT = R.OVERDUE.STATS<AA.OD.ST.MVMT.DEBIT, OVERDUE.POS, OD.MVMT.ST.DATE.POS> - R.OVERDUE.STATS<AA.OD.ST.MVMT.CREDIT, OVERDUE.POS, OD.MVMT.ST.DATE.POS>
+    TOT.PERIOD.AMT = ""
+
+    LOOP
+        OD.MVMT.ST.DATE.POS -= 1        ;* go to next movement date, movement dates are stored in descending order of dates
+    UNTIL OD.MVMT.ST.DATE.POS LE 0 OR (OD.END.DATE AND R.OVERDUE.STATS<AA.OD.ST.MVMT.DATE, OVERDUE.POS, OD.MVMT.ST.DATE.POS> GT OD.END.DATE)          ;* move till period end date is reached
+
+        * Calculate no. of days for the balance amount
+        PREV.MVMT.DATE = R.OVERDUE.STATS<AA.OD.ST.MVMT.DATE, OVERDUE.POS, OD.MVMT.ST.DATE.POS+1>
+        MVMT.DATE = R.OVERDUE.STATS<AA.OD.ST.MVMT.DATE, OVERDUE.POS, OD.MVMT.ST.DATE.POS>
+        NO.OF.DAYS = 'C'
+        CALL CDD("", PREV.MVMT.DATE, MVMT.DATE, NO.OF.DAYS)
+
+        * Calculate the total balance for the period
+        TOT.PERIOD.AMT += BAL.AMT * NO.OF.DAYS
+
+        * Calculate the balance amount
+        BAL.AMT += R.OVERDUE.STATS<AA.OD.ST.MVMT.DEBIT, OVERDUE.POS, OD.MVMT.ST.DATE.POS> - R.OVERDUE.STATS<AA.OD.ST.MVMT.CREDIT, OVERDUE.POS, OD.MVMT.ST.DATE.POS>
+    REPEAT
+
+    OLD.STATUS.CLOSING.BALANCE = ABS(BAL.AMT)
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name=GET.STATUS.AVERAGE.AMOUNTS>
+*** <Get the status average amounts </desc>
+GET.STATUS.AVERAGE.AMOUNTS:
+
+* Calculate the average amount for this status in this period and overall average for the status
+
+    IF CUR.PERIOD.TOTAL.DAYS THEN
+        PRD.AVG.AMT = TOT.PERIOD.AMT / CUR.PERIOD.TOTAL.DAYS          ;* total overdue amount for the period / no. of days in the period
+        CALL EB.ROUND.AMOUNT(ARR.CCY, PRD.AVG.AMT, "", "")
+        R.OVERDUE.STATS<AA.OD.ST.PRD.AVG.AMT, OLD.OD.POS, 1> = PRD.AVG.AMT
+    END
+
+    IF OD.TOTAL.COUNT AND CUR.PERIOD.TOTAL.DAYS THEN        ;* do not calculate status average if arrangement has not hit the status or if the arrangement has stayed in current period for zero days
+        STATUS.AVG.AMT = SUM(R.OVERDUE.STATS<AA.OD.ST.PRD.AVG.AMT, OLD.OD.POS>) / OD.TOTAL.COUNT    ;* sum the period averages and divide by the total count
+        CALL EB.ROUND.AMOUNT(ARR.CCY, STATUS.AVG.AMT, "", "")
+        R.OVERDUE.STATS<AA.OD.ST.AVG.AMT, OLD.OD.POS> = STATUS.AVG.AMT
+    END
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name=NEW.STATUS.INPUT.PROCESSING>
+*** <desc>When AGE activity moves the arrangement status to new status<desc>
+NEW.STATUS.INPUT.PROCESSING:
+
+    LOCATE NEW.OD.STATUS IN R.OVERDUE.STATS<AA.OD.ST.OD.STATUS, 1> SETTING NEW.OD.POS ELSE          ;* is arrangement re-visiting an already overdue status OR hits the status for the first time
+        R.OVERDUE.STATS<AA.OD.ST.OD.STATUS, NEW.OD.POS> = NEW.OD.STATUS
+    END
+
+    LOCATE EFFECTIVE.DATE IN R.OVERDUE.STATS<AA.OD.ST.START.DATE, NEW.OD.POS, 1> BY "DR" SETTING NEW.OD.ST.DATE.POS ELSE
+        INS EFFECTIVE.DATE BEFORE R.OVERDUE.STATS<AA.OD.ST.START.DATE, NEW.OD.POS, NEW.OD.ST.DATE.POS>
+        INS "" BEFORE R.OVERDUE.STATS<AA.OD.ST.END.DATE, NEW.OD.POS, NEW.OD.ST.DATE.POS>
+        INS "" BEFORE R.OVERDUE.STATS<AA.OD.ST.PRD.AVG.AMT, NEW.OD.POS, NEW.OD.ST.DATE.POS>
+        INS "" BEFORE R.OVERDUE.STATS<AA.OD.ST.RESERVED.4, NEW.OD.POS, NEW.OD.ST.DATE.POS>
+    END
+
+    GOSUB NEW.STATUS.AMOUNT.INPUT.PROCESSING
+
+    R.OVERDUE.STATS<AA.OD.ST.STATUS.COUNT, NEW.OD.POS> += 1 ;* increment the counter by 1
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= NEW.STATUS.AMOUNT.INPUT.PROCESSING>
+*** <desc>New status amount processing logic here </desc>
+NEW.STATUS.AMOUNT.INPUT.PROCESSING:
+
+    LOCATE EFFECTIVE.DATE IN R.OVERDUE.STATS<AA.OD.ST.MVMT.DATE, NEW.OD.POS, 1> BY "DR" SETTING NEW.MVMT.ST.DATE.POS THEN         ;* Get the Movement date, if found increment the debit movement
+        R.OVERDUE.STATS<AA.OD.ST.MVMT.DEBIT, NEW.OD.POS, NEW.MVMT.ST.DATE.POS> += TOTAL.OD.AMOUNT
+
+        IF R.OVERDUE.STATS<AA.OD.ST.START.DATE, NEW.OD.POS, NEW.OD.ST.DATE.POS> EQ R.OVERDUE.STATS<AA.OD.ST.END.DATE, NEW.OD.POS, NEW.OD.ST.DATE.POS+1> THEN
+            R.OVERDUE.STATS<AA.OD.ST.MVMT.CREDIT, NEW.OD.POS, NEW.MVMT.ST.DATE.POS> -= TOTAL.OD.AMOUNT
+        END
+    END ELSE
+        INS EFFECTIVE.DATE BEFORE R.OVERDUE.STATS<AA.OD.ST.MVMT.DATE, NEW.OD.POS, NEW.MVMT.ST.DATE.POS>
+        INS TOTAL.OD.AMOUNT BEFORE R.OVERDUE.STATS<AA.OD.ST.MVMT.DEBIT, NEW.OD.POS, NEW.MVMT.ST.DATE.POS>
+        INS "" BEFORE R.OVERDUE.STATS<AA.OD.ST.MVMT.CREDIT, NEW.OD.POS, NEW.MVMT.ST.DATE.POS>
+        INS "" BEFORE R.OVERDUE.STATS<AA.OD.ST.RESERVED.3, NEW.OD.POS, NEW.MVMT.ST.DATE.POS>
+    END
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= PROCESS.AGE.REVERSE.UPDATES>
+*** <desc>Process ageing reversal updates</desc>
+PROCESS.AGE.REVERSE.UPDATES:
+
+    BEGIN CASE
+        CASE NEW.OD.STATUS NE OLD.OD.STATUS ;*after reversing AGE activity, arrangement status changes
+            GOSUB PROCESS.AGEING.MOVEMENT.REVERSE
+
+        CASE 1          ;* status remains the same and a bill with overdue status less than current arrangement status is reversed and which has move balance set
+            GOSUB OD.AMOUNT.UPDATE.PROCESSING
+
+    END CASE
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name = PROCESS.AGEING.MOVEMENT.REVERSE>
+*** <desc>Processing logic for ageing movement reversal is done here</desc>
+PROCESS.AGEING.MOVEMENT.REVERSE:
+
+    OLD.STATUS.CLOSING.BALANCE = ""
+    GOSUB OLD.STATUS.REVERSE.PROCESSING
+    IF NEW.OD.STATUS NE "CUR" THEN      ;* No processing if the new status after reversal is "CUR"
+        GOSUB NEW.STATUS.REVERSE.PROCESSING
+    END
+
+* Write the overdue stats record
+    GOSUB UPDATE.OVERDUE.STATS
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name=OLD.STATUS.REVERSE.PROCESSING>
+*** <desc>When activity is reversed, stats update processing is handled here</desc>
+OLD.STATUS.REVERSE.PROCESSING:
+
+*old status reverse processing
+
+    LOCATE OLD.OD.STATUS IN R.OVERDUE.STATS<AA.OD.ST.OD.STATUS, 1> SETTING OLD.OD.POS THEN
+
+        LOCATE EFFECTIVE.DATE IN R.OVERDUE.STATS<AA.OD.ST.START.DATE, OLD.OD.POS, 1> BY "DR" SETTING OLD.OD.ST.DATE.POS ELSE
+        END
+
+        OD.START.DATE = R.OVERDUE.STATS<AA.OD.ST.START.DATE, OLD.OD.POS, OLD.OD.ST.DATE.POS>
+        OD.END.DATE = R.OVERDUE.STATS<AA.OD.ST.END.DATE, OLD.OD.POS, OLD.OD.ST.DATE.POS>
+
+        GOSUB OLD.STATUS.AMOUNT.REVERSE.PROCESSING
+
+        * reversing the old status should remove the relevent period fields
+        FOR FLD.CNT = AA.OD.ST.START.DATE TO AA.OD.ST.PRD.AVG.AMT
+            DEL R.OVERDUE.STATS<FLD.CNT, OLD.OD.POS, OLD.OD.ST.DATE.POS>
+        NEXT FLD.CNT
+
+        R.OVERDUE.STATS<AA.OD.ST.STATUS.COUNT, OLD.OD.POS> -= 1       ;* decrement the counter by 1
+
+        IF R.OVERDUE.STATS<AA.OD.ST.STATUS.COUNT, OLD.OD.POS> EQ 0 THEN         ;* No more bills are there in this status, so remove the status MV from stats table
+            FOR FLD.CNT = AA.OD.ST.OD.STATUS TO AA.OD.ST.AVG.AMT
+                DEL R.OVERDUE.STATS<FLD.CNT, OLD.OD.POS>
+            NEXT FLD.CNT
+        END
+    END
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= OLD.STATUS.AMOUNT.REVERSE.PROCESSING>
+*** <desc>Old status amount reversal logic goes here </desc>
+OLD.STATUS.AMOUNT.REVERSE.PROCESSING:
+
+    LOCATE EFFECTIVE.DATE IN R.OVERDUE.STATS<AA.OD.ST.MVMT.DATE, OLD.OD.POS, 1> BY "DR" SETTING OLD.MVMT.ST.DATE.POS THEN
+
+        OVERDUE.POS = OLD.OD.POS
+        GOSUB CALCULATE.STATUS.CLOSING.BALANCE
+        BAL.AMT = TOTAL.OD.AMOUNT - OLD.STATUS.CLOSING.BALANCE
+
+        CREDIT.MVMT = ""
+        DEBIT.MVMT  = ""
+        BEGIN CASE
+            CASE BAL.AMT LT 0
+                CREDIT.MVMT = ABS(BAL.AMT) + TOTAL.OD.AMOUNT
+
+            CASE BAL.AMT GT 0
+                CREDIT.MVMT = ABS(BAL.AMT)
+
+            CASE BAL.AMT EQ 0
+                CREDIT.MVMT = TOTAL.OD.AMOUNT
+        END CASE
+
+        R.OVERDUE.STATS<AA.OD.ST.MVMT.DEBIT, OLD.OD.POS, OLD.MVMT.ST.DATE.POS> += DEBIT.MVMT
+        R.OVERDUE.STATS<AA.OD.ST.MVMT.CREDIT, OLD.OD.POS, OLD.MVMT.ST.DATE.POS> += CREDIT.MVMT
+
+        IF R.OVERDUE.STATS<AA.OD.ST.START.DATE, OLD.OD.POS, OLD.OD.ST.DATE.POS> EQ R.OVERDUE.STATS<AA.OD.ST.END.DATE, OLD.OD.POS, OLD.OD.ST.DATE.POS+1> THEN
+            R.OVERDUE.STATS<AA.OD.ST.MVMT.DEBIT, OLD.OD.POS, OLD.OD.ST.DATE.POS> -= TOTAL.OD.AMOUNT
+        END
+
+        BAL.AMT = R.OVERDUE.STATS<AA.OD.ST.MVMT.DEBIT, OLD.OD.POS, OLD.MVMT.ST.DATE.POS> - R.OVERDUE.STATS<AA.OD.ST.MVMT.CREDIT, OLD.OD.POS, OLD.MVMT.ST.DATE.POS>
+        IF BAL.AMT ELSE
+            FOR FLD.CNT = AA.OD.ST.MVMT.DATE TO AA.OD.ST.MVMT.DEBIT
+                DEL R.OVERDUE.STATS<FLD.CNT, OLD.OD.POS, OLD.MVMT.ST.DATE.POS>
+            NEXT FLD.CNT
+        END
+        * <todo>recalculate the average amount for the status</todo>
+    END
+
+    RETURN
+
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name=NEW.STATUS.REVERSE.PROCESSING</region>
+*** <desc>When AGE activity is reversed, new status stats processing is done here</desc>
+NEW.STATUS.REVERSE.PROCESSING:
+
+* New status processing
+* After reversing a ageing activity, the overall arrangement status moves to a new (lower) overdue status. So, this status
+* should already be there in stats table. If found, remove the END.DT - meaning, we are entering this status again and hence
+* remove all statistics, we will recalculate if the ageing activity is replayed
+
+    LOCATE NEW.OD.STATUS IN R.OVERDUE.STATS<AA.OD.ST.OD.STATUS, 1> SETTING NEW.OD.POS THEN
+
+        LOCATE EFFECTIVE.DATE IN R.OVERDUE.STATS<AA.OD.ST.END.DATE, NEW.OD.POS, 1> BY "DR" SETTING NEW.OD.ST.DATE.POS ELSE        ;* When reversing a AGE activity, locate the effective date in END.DATE
+        END
+
+        OD.START.DATE = R.OVERDUE.STATS<AA.OD.ST.START.DATE, NEW.OD.POS, NEW.OD.ST.DATE.POS>
+        OD.END.DATE = R.OVERDUE.STATS<AA.OD.ST.END.DATE, NEW.OD.POS, NEW.OD.ST.DATE.POS>
+
+        IF OD.END.DATE AND OD.START.DATE THEN
+            OD.TOTAL.DAYS = 'C'
+            CALL CDD("", OD.START.DATE, OD.END.DATE, OD.TOTAL.DAYS)
+            R.OVERDUE.STATS<AA.OD.ST.TOT.DAYS, NEW.OD.POS> -= OD.TOTAL.DAYS
+        END
+
+        R.OVERDUE.STATS<AA.OD.ST.END.DATE, NEW.OD.POS, NEW.OD.ST.DATE.POS> = ""
+        R.OVERDUE.STATS<AA.OD.ST.PRD.AVG.AMT, NEW.OD.POS, NEW.OD.ST.DATE.POS> = ""
+
+        * <todo> Recalculate the status average amount </todo>
+        GOSUB NEW.STATUS.AMOUNT.REVERSE.PROCESSING
+    END
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= NEW.STATUS.AMOUNT.REVERSE.PROCESSING>
+*** <desc>New status amount reversing logic here </desc>
+NEW.STATUS.AMOUNT.REVERSE.PROCESSING:
+
+    LOCATE EFFECTIVE.DATE IN R.OVERDUE.STATS<AA.OD.ST.MVMT.DATE, NEW.OD.POS, 1> BY "DR" SETTING NEW.MVMT.ST.DATE.POS THEN         ;* Get the Movement date, if found decrement the credit movement
+
+        R.OVERDUE.STATS<AA.OD.ST.MVMT.DEBIT, NEW.OD.POS, NEW.MVMT.ST.DATE.POS> += TOTAL.OD.AMOUNT
+        BAL.AMT = R.OVERDUE.STATS<AA.OD.ST.MVMT.DEBIT, NEW.OD.POS, NEW.MVMT.ST.DATE.POS> - R.OVERDUE.STATS<AA.OD.ST.MVMT.CREDIT, NEW.OD.POS, NEW.MVMT.ST.DATE.POS>
+
+        IF BAL.AMT ELSE       ;* no movement exists for the date, delete the movement.date values
+            FOR FLD.CNT = AA.OD.ST.MVMT.DATE TO AA.OD.ST.MVMT.DEBIT
+                DEL R.OVERDUE.STATS<FLD.CNT, NEW.OD.POS, NEW.MVMT.ST.DATE.POS>
+            NEXT FLD.CNT
+        END
+    END
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= PROCESS.OTHER.INPUT.UPDATES>
+*** <desc>Process repayment input updates</desc>
+PROCESS.OTHER.INPUT.UPDATES:
+
+    BEGIN CASE
+        CASE NEW.OD.STATUS EQ OLD.OD.STATUS ;* Arrangement has moved to the same status after a repayment related activity, check if amount movements are there and update the movement fields
+
+            * Meaning, it could be that the bills settled were not sufficent enough to bring down the delinquent status of the arrangement OR
+            * there are unsettled bills which are in the same status as that of settled bills
+            GOSUB OD.AMOUNT.UPDATE.PROCESSING
+
+        CASE 1          ;* Repayment related activity has moved the overall arrangement status (to a better position now) so, go ahead and do the statistics calculation
+            GOSUB PROCESS.AGEING.MOVEMENT.UPDATE
+    END CASE
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= PROCESS.OTHER.REVERSE.UPDATES>
+*** <desc>Process repayment related reversal updates</desc>
+PROCESS.OTHER.REVERSE.UPDATES:
+
+    BEGIN CASE
+        CASE OLD.OD.STATUS EQ NEW.OD.STATUS
+            GOSUB OD.AMOUNT.UPDATE.PROCESSING
+        CASE 1
+            GOSUB PROCESS.AGEING.MOVEMENT.REVERSE
+
+    END CASE
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= WRITE.STATS>
+*** <desc>Updat stats to disk</desc>
+UPDATE.OVERDUE.STATS:
+
+    CALL F.READU(FN.AA.OVERDUE.STATS, OD.STATS.ID, R.OVERDUE.STATS.REC, F.AA.OVERDUE.STATS, "", "") ;* Lock the record, if we are IN with
+
+    OD.STATUS.COUNT = DCOUNT(R.OVERDUE.STATS<AA.OD.ST.OD.STATUS>, VM)
+    IF R.OVERDUE.STATS AND OD.STATUS.COUNT THEN
+        CALL F.WRITE(FN.AA.OVERDUE.STATS, OD.STATS.ID, R.OVERDUE.STATS)
+    END ELSE
+        CALL F.DELETE(FN.AA.OVERDUE.STATS, OD.STATS.ID)
+    END
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= Update log>
+*** <desc>Update debug information</desc>
+UPDATE.LOG:
+
+** Update debug log with incoming arguments and error messages
+
+    LOG.INFO = ""
+
+    LOG.INFO<AA.DL.ROUTINE> = "AA.PROCESS.OVERDUE.STATS"
+    LOG.INFO<AA.DL.KEY.NAME,-1> = "ARRANGEMENT.ID"
+    LOG.INFO<AA.DL.KEY.VALUE,-1> = ARRANGEMENT.ID
+
+    LOG.INFO<AA.DL.KEY.NAME,-1> = "PROCESS.TYPE"
+    LOG.INFO<AA.DL.KEY.VALUE,-1> = PROCESS.TYPE
+
+    LOG.INFO<AA.DL.KEY.NAME,-1> = "CURRENT.ACTIVITY"
+    LOG.INFO<AA.DL.KEY.VALUE,-1> = CURRENT.ACTIVITY
+
+    LOG.INFO<AA.DL.KEY.NAME,-1> = "OLD.OVERDUE.STATUS"
+    LOG.INFO<AA.DL.KEY.VALUE,-1> = OLD.OD.STATUS
+
+    LOG.INFO<AA.DL.KEY.NAME,-1> = "NEW.OVERDUE.STATUS"
+    LOG.INFO<AA.DL.KEY.VALUE,-1> = NEW.OD.STATUS
+
+    LOG.INFO<AA.DL.KEY.NAME,-1> = "OVERDUE.AMOUNT"
+    LOG.INFO<AA.DL.KEY.VALUE,-1> = TOTAL.OD.AMOUNT
+
+    IF RET.ERROR THEN
+        LOG.INFO<AA.DL.KEY.NAME,-1> = "ERROR.DETECTED"
+        LOG.INFO<AA.DL.KEY.VALUE,-1> = RET.ERROR
+    END
+
+    CALL AA.LOG.MANAGER("UPDATE", "DEBUG", LOG.INFO, "")
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+    END
+

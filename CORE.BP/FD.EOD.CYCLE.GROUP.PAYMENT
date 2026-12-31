@@ -1,0 +1,279 @@
+* Version 7 29/05/01  GLOBUS Release No. G12.0.00 29/06/01
+*-----------------------------------------------------------------------------
+* <Rating>394</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE FD.EOD.CYCLE.GROUP.PAYMENT(ID.LIST)
+*
+** This routine runs at end of day in a separate CUS level batch,
+** after the main FD.END.OF.DAY. It will cycle the FD.GROUP.PAYMENT
+** records after an interest settlement date. The relevant rates
+** are carried forwards from the current record, the interest
+** settlement date is cycled forwards if appropriate.
+** A record of the applicable rates for the interest period is kept
+** by maintaining the file FD.GROUP.PAYMENT.HIST, keyed on
+** BANK.CCY.NOTICE.SETTLEMENT DATE
+** Any NEW.INTEREST.RATES will be added to the INTEREST.RATE and
+** Effective dates if the NEW.RATE.EFF is less than the NWD. The
+** CURRENT.INT.RATE will also be updated to ensure that new contracts
+** pick up the correct rate
+** This will also clear the FD.COMM.CHANGE file as this is FTD and not
+** FIN level
+* 03/06/93 - GB9300995
+*            Update the History of FD.GROUP.PAYMENT when cycling the
+*            rates
+*
+* 22/09/93 - GB9301365
+*            Use the day before the next working day to update the current
+*            rate rather than TODAY
+*
+* 13/10/93 - GB9301799
+*            Locate by "AR" to obtain the correct position for the
+*            settlement date in the list of interest dates and rates
+*
+* 27/07/94 - GB9400917
+**           Ensure that rates and dates prior to the settlement date
+**           are deleted
+*
+* 20/10/00 - GB0002713
+*            Interest payment dates for call fiduciary didn't take care of holidays
+*
+* 28/03/02 - EN_10000569
+*            thr job is multithreaded
+*
+* 11/02/09 - BG_100022064
+*            Unitialised variables during day02 cob
+*
+*--------------------------------------------------------------------------
+
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.FD.GROUP.PAYMENT
+    $INSERT I_F.FD.GROUP.PAYMENT.HIST
+    $INSERT I_F.DATES
+    $INSERT I_F.CURRENCY
+    $INSERT I_F.COMPANY
+    $INSERT I_FD.EOD.CYCLE.GROUP.PAYMENT.COMMON
+
+    GOSUB READ.GROUP.PAYMENT.REC
+    IF R.FLAG THEN
+        RETURN
+    END
+    GOSUB UPDATE.GROUP.PAYMENT.REC
+
+    RETURN
+READ.GROUP.PAYMENT.REC:
+*---------------------
+*
+** Select the whole file and only use those with a date less than today
+*
+
+** Read the GROUP.PAYMENT record and update the record
+*
+    READ GROUP.PAYMENT.REC FROM F.FD.GROUP.PAYMENT, ID.LIST ELSE
+        TEXT = "MISSING FD.GROUP.PAYMENT &":FM:ID.LIST
+        CALL FATAL.ERROR("FD.EOD.CYCLE.GROUP.PAYMENT")
+    END
+    GROUP.PAYMENT.ORIG = GROUP.PAYMENT.REC        ;* Store for History
+*
+    R.FLAG = 0
+    IF GROUP.PAYMENT.REC<FD.GP.INT.SETTLE.DATE>[1,8] GE R.DATES(EB.DAT.NEXT.WORKING.DAY) OR GROUP.PAYMENT.REC<FD.GP.INT.SETTLE.DATE> = "" THEN
+        IF GROUP.PAYMENT.REC<FD.GP.NEW.RATE.EFF,1> GE R.DATES(EB.DAT.NEXT.WORKING.DAY) OR GROUP.PAYMENT.REC<FD.GP.NEW.RATE.EFF> = "" THEN
+            R.FLAG = 1
+            RETURN  ;* EN_10000569
+        END
+    END
+*
+    CURRENCY.CODE = FIELD(ID.LIST,".",2)
+    SETTLEMENT.DATE = GROUP.PAYMENT.REC<FD.GP.INT.SETTLE.DATE>
+    FORWARD.BACKWARD = GROUP.PAYMENT.REC<FD.GP.FORWARD.BACKWARD>
+    INTEREST.RATES = GROUP.PAYMENT.REC<FD.GP.INTEREST.RATE>
+    RATE.EFF.DATES = GROUP.PAYMENT.REC<FD.GP.RATE.EFF.DATE>
+    NEW.INT.RATES = GROUP.PAYMENT.REC<FD.GP.NEW.INT.RATE>
+    NEW.RATE.DATES = GROUP.PAYMENT.REC<FD.GP.NEW.RATE.EFF>
+
+
+    RETURN
+*-----------------------------------------------------------
+UPDATE.GROUP.PAYMENT.REC:
+*
+** As the settlement date may have a frequency and be back valued such
+** that cycling frequency results in another back valued settlement, we
+** should also record these as separate records.
+*
+    LOOP
+        GOSUB MERGE.INTEREST.RATES
+*
+*
+** Tidy up the interest rates and dates now, ie if the same rate applies
+** for 2 dates consecutively, only take the first.
+*
+        YI = 1
+        LOOP
+        UNTIL RATE.EFF.DATES<1,YI> = ""
+            IF YI GT 1 THEN
+                IF INTEREST.RATES<1,YI> = INTEREST.RATES<1,YI-1> THEN
+                    DEL INTEREST.RATES<1,YI>
+                    DEL RATE.EFF.DATES<1,YI>
+                END ELSE
+                    YI += 1
+                END
+            END ELSE
+                YI +=1
+            END
+        REPEAT
+*
+        GOSUB UPDATE.INTEREST.RATES.AND.DATES
+*
+    WHILE SETTLEMENT.DATE[1,8] LT R.DATES(EB.DAT.NEXT.WORKING.DAY) AND SETTLEMENT.DATE
+*
+        GROUP.HIST.ID = ID.LIST:".":SETTLEMENT.DATE[1,8]
+        READ GROUP.HIST.REC FROM F.FD.GROUP.PAYMENT.HIST, GROUP.HIST.ID ELSE
+            GROUP.HIST.REC = ""
+        END
+*
+** Update the History record with the relevant interest rates and the
+** date on which the record was updated
+*
+        GROUP.HIST.REC<FD.GPH.INTEREST.RATE> = GROUP.PAYMENT.REC<FD.GP.INTEREST.RATE>
+        GROUP.HIST.REC<FD.GPH.RATE.EFF.DATE> = GROUP.PAYMENT.REC<FD.GP.RATE.EFF.DATE>
+        GROUP.HIST.REC<FD.GPH.DATE.UPDATED> = TODAY
+        GROUP.HIST.REC<FD.GPH.PREV.SETTLE.DATE> = GROUP.PAYMENT.REC<FD.GP.LAST.INT.SET.DATE>
+        WRITE GROUP.HIST.REC TO F.FD.GROUP.PAYMENT.HIST, GROUP.HIST.ID
+*
+** Now take out all rates prior to the current period start, and set the
+** first rate eff date to the last settlement date.
+*
+        LOCATE SETTLEMENT.DATE[1,8] IN RATE.EFF.DATES<1,1> BY "AR" SETTING YPOS ELSE
+            IF YPOS GT 1 THEN
+                YPOS -= 1     ;* Take the previous date
+            END
+        END
+*
+        RATE.EFF.DATES<1,YPOS> = SETTLEMENT.DATE[1,8]       ;* Set to last settlement
+        YPOS -= 1   ;* Delete the earlier rates
+        FOR YI = 1 TO YPOS
+            DEL RATE.EFF.DATES<1,1>
+            DEL INTEREST.RATES<1,1>
+        NEXT YI
+*
+        GROUP.PAYMENT.REC<FD.GP.INTEREST.RATE> = INTEREST.RATES
+        GROUP.PAYMENT.REC<FD.GP.RATE.EFF.DATE> = RATE.EFF.DATES
+        GROUP.PAYMENT.REC<FD.GP.LAST.RATE.APPLIED> = GROUP.PAYMENT.REC<FD.GP.CURRENT.INT.RATE>
+        GROUP.PAYMENT.REC<FD.GP.LAST.INT.SET.DATE> = GROUP.PAYMENT.REC<FD.GP.INT.SETTLE.DATE>[1,8]
+*
+** Cycle the settlement date now
+*
+        IF SETTLEMENT.DATE MATCHES "8N5X" THEN
+            COMI = SETTLEMENT.DATE
+            W.INTEREST.PAY.DATE = COMI[1,8]
+            LOOP
+                GOSUB NEXT.INT.PAYMENT.DATE
+            UNTIL W.CYCLE = "" DO
+            REPEAT
+            SETTLEMENT.DATE = COMI
+        END ELSE
+            SETTLEMENT.DATE = ""
+        END
+        GROUP.PAYMENT.REC<FD.GP.INT.SETTLE.DATE> = SETTLEMENT.DATE
+
+    REPEAT
+*
+** Write the FD.GROUP.PAYMENT record back with the updated data
+*
+    WRITE GROUP.PAYMENT.ORIG TO F.FD.GROUP.PAYMENT$HIS, ID.LIST:";":GROUP.PAYMENT.ORIG<FD.GP.CURR.NO>
+    GROUP.PAYMENT.REC<FD.GP.CURR.NO> = GROUP.PAYMENT.REC<FD.GP.CURR.NO> + 1
+    GROUP.PAYMENT.REC<FD.GP.AUTHORISER> = "SY_CYCLE.DATA"
+    TIME.STAMP = TIMEDATE()
+    X = OCONV(DATE(),"D-")
+    X = X[9,2]:X[1,2]:X[4,2]:TIME.STAMP[1,2]:TIME.STAMP[4,2]
+    GROUP.PAYMENT.REC<FD.GP.DATE.TIME> = X
+    WRITE GROUP.PAYMENT.REC TO F.FD.GROUP.PAYMENT, ID.LIST
+*
+    RETURN
+*--------------------------------------------------------
+UPDATE.INTEREST.RATES.AND.DATES:
+*--------------------------------------------------------
+    LOCATE END.PERIOD IN RATE.EFF.DATES<1,1> BY "AR" SETTING YPOS THEN
+        GROUP.PAYMENT.REC<FD.GP.CURRENT.INT.RATE> = INTEREST.RATES<1,YPOS>
+    END ELSE
+        IF YPOS GT 1 THEN
+            GROUP.PAYMENT.REC<FD.GP.CURRENT.INT.RATE> = INTEREST.RATES<1,YPOS-1>
+        END ELSE
+            GROUP.PAYMENT.REC<FD.GP.CURRENT.INT.RATE> = INTEREST.RATES<1,1>
+        END
+    END
+*
+    GROUP.PAYMENT.REC<FD.GP.NEW.INT.RATE> = NEW.INT.RATES
+    GROUP.PAYMENT.REC<FD.GP.NEW.RATE.EFF> = NEW.RATE.DATES
+*
+** Keep all interest rates applicable after the settlement date and the
+** last before the date
+*
+    GROUP.PAYMENT.REC<FD.GP.INTEREST.RATE> = INTEREST.RATES
+    GROUP.PAYMENT.REC<FD.GP.RATE.EFF.DATE> = RATE.EFF.DATES
+    RETURN
+
+*-------------------------------------------------------
+MERGE.INTEREST.RATES:
+*------------------------------------------------------
+** Merge any new rates into the current rates, and reset the current
+** rate if applicable
+*
+    END.LOOP.DATE = R.DATES(EB.DAT.NEXT.WORKING.DAY)
+    IF SETTLEMENT.DATE AND SETTLEMENT.DATE[1,8] LT END.LOOP.DATE THEN
+        END.LOOP.DATE = SETTLEMENT.DATE[1,8]
+    END
+*
+    LOOP WHILE NEW.RATE.DATES<1,1> LT END.LOOP.DATE AND NEW.RATE.DATES
+        LOCATE NEW.RATE.DATES<1,1> IN RATE.EFF.DATES<1,1> BY "AR" SETTING YPOS THEN
+            IF INTEREST.RATES<1,YPOS> NE NEW.INT.RATES<1,1> THEN      ;* Same rate ignore
+                INTEREST.RATES<1,YPOS> = NEW.INT.RATES<1,1>
+            END
+        END ELSE    ;* New rate
+            INS NEW.INT.RATES<1,1> BEFORE INTEREST.RATES<1,YPOS>
+            INS NEW.RATE.DATES<1,1> BEFORE RATE.EFF.DATES<1,YPOS>
+        END
+*
+        DEL NEW.INT.RATES<1,1>
+        DEL NEW.RATE.DATES<1,1>
+    REPEAT
+    RETURN
+*----------------------------------------------------------------------
+NEXT.INT.PAYMENT.DATE:
+*----------------------------------------------------------------------
+*
+    W.CYCLE = ""
+    CALL CFQ
+    IF FORWARD.BACKWARD <> '' THEN
+        COUNTRY.CODE = ""
+        CALL DBR('CURRENCY':FM:EB.CUR.COUNTRY.CODE:FM:'L.A.S',CURRENCY.CODE,COUNTRY.CODE)
+*         LOCAL.COUNTRY = R.COMPANY(EB.COM.LOCAL.COUNTRY)
+*         IF LOCAL.COUNTRY = "" THEN LOCAL.COUNTRY = R.COMPANY(EB.COM.LOCAL.REGION)[1,2]
+*         IF COUNTRY.CODE#LOCAL.COUNTRY THEN COUNTRY.CODE<2>=LOCAL.COUNTRY
+        IF FORWARD.BACKWARD = 2 THEN
+            W.SIGN = "-"
+        END ELSE
+            W.SIGN = '+'
+        END
+        W.RTN.CODE = '' ; W.RTN.DATE = ''
+        CALL WORKING.DAY('',COMI[1,8],W.SIGN,'0W','',COUNTRY.CODE,'00',
+        W.RTN.DATE, W.RTN.CODE, '')
+        IF W.RTN.CODE NE 'ERR' THEN
+            IF W.RTN.DATE[5,2] <> COMI[5,2] AND FORWARD.BACKWARD = 3 THEN
+                W.RTN.CODE = '' ; W.RTN.DATE = ''
+                CALL WORKING.DAY('',COMI[1,8],'-','0W','',COUNTRY.CODE,'00',
+                W.RTN.DATE, W.RTN.CODE, '')
+            END
+            IF W.RTN.CODE NE 'ERR' THEN
+                IF W.RTN.DATE LE W.INTEREST.PAY.DATE THEN
+                    W.CYCLE = "Y"
+                END ELSE
+                    COMI = W.RTN.DATE:COMI[9,5]
+                END
+            END
+        END
+    END
+    RETURN
+
+*******
+END

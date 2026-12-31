@@ -1,0 +1,740 @@
+* Version 10 31/05/01  GLOBUS Release No. G12.0.00 29/06/01
+*-----------------------------------------------------------------------------
+* <Rating>-14</Rating>
+*-----------------------------------------------------------------------------
+      SUBROUTINE RP.DELIVERY
+*----------------------------------------------------------------------
+* This program replaces the need to produce delivery from either the
+* MONEY.MARKET or SECURITY.TRANSFER applications. But MT54x are produced
+* from SECURITY.TRANSFER now.
+* This routine is invoked at the authorisation stage in the REPO
+* application and will itself invoke EB.HANDOFF with the following
+* handoff records:
+*
+* REC1 = current REPO contract
+* REC2 = disk copy of the current REPO contract
+* REC3 = the MM child contract
+* REC4 = Near leg SECURITY.TRANSFER child contracts
+* REC5 = additional info of the near leg securities
+* REC6 = Far leg SECURITY.TRANSFER child contracts
+* REC7 = additional info of the far leg securities
+* REC8 = header record
+* REC9 = special record if user routine specified on EB.ADVICES
+*-----------------------------------------------------------------------
+* M O D I F I C A T I O N S
+*----------------------------------------------------------------------
+* 28/01/99 - GB9900116
+*            Initial Version
+*
+* 01/03/99 - GB9900302
+*            1. Introduce new activity 'RP-0140' for SECURITY.TRANSFER.
+*            2. Ensure ETEXT is set properly eg.when a msg is not
+*               produced.
+*            3. Change program to pass activity.date.info and send.notice
+*               to EB.HANDOFF.
+*            4. Move the determine.activity logic to a new program
+*               RP.DETERMINE.ACTIVITY which will be called at input stage
+*            5. Handoff: - MM contract as REC3.
+*
+* 05/03/99 - GB9900427
+*            Handoff:
+*            - REC4 = Current Securities
+*            - REC5 = Additional info for Current Securities
+*            - REC6 = Reversed Securities
+*            - REC7 = Additional info for Reversed Securities
+*
+* 07/04/99 - GB9900570
+*            1. Remove extra reserved field in REC5 & 7
+*            2. Remove redundant '/' in SWIFT code words
+*            3. Use LAST.PRICE on SM as deal price.
+*            4. Don't use unau security transfer id fields if EOD.
+*
+* 20/04/99 - GB9900614
+*            Call F.READ.HISTORY to get the child contracts if not found
+*            on live file.
+*
+* 29/03/00 - GB0000612
+*            jBASE compatibility code changes, Dynamic arrays must always
+*            be accessed with <>
+*
+* 06/08/01 - GLOBUS_CI_101988
+*            Bug in SWIFT 580 message, produced for Repo contract.
+*
+* 17/09/02 - BG_100002053
+*            Multiple 580s get generated but go into REPAIR queue
+*
+* 11/11/02 - GLOBUS_EN_10001499 - REPO Delivery Vs Payment
+*            "TRO" was hardcoded into the program when the program should
+*            read parameters.
+*
+* 10/01/03 - BG_100003130
+*            Non generation of MT540 messages
+*            The ISO15022 standards now active is MT540-543
+*            supperseed the MT520-523 messages.The MT580 message
+*            as from 15th November is also an extinct spiece.
+*            Currently the REPO module produces MT580 messages,
+*            whereas the new messages 540-543 should be generated
+*            when MT540-MT543 set on DEPO.INSTR.TYPE in
+*            CUSTOMER.SECURITY
+*
+* 20/01/02 - GLOBUS_BG_100003224
+*            Far leg SCTR to generate immediately for backalued contracts
+*            and based on settlement and based on settlement days
+*
+* 12/05/03 - CI_10009048
+*            Multiple delivery messages were not written into the REPO
+*            record, though they were produced. The delivery messages
+*            were not written into the record, as MAPPING.KEY
+*            and MSG.REF are associated multi-value fields, and when
+*            there's no value in MAPPING.KEY, the delivery message
+*            will not be written into the field MSG.REF. This is
+*            rectified by appending the MAPPING.KEY, so that the messages
+*            produced are written into the record.
+*
+* 12/05/03 - CI_10009049
+*            When SEND.NOTICE of Send Payment (i.e.) the third
+*            multi-value of SEND.NOTICE is set to NO, the delivery
+*            message related to it should be suppressed. Right now, the
+*            delivery message is raised even when it is set to NO. So,
+*            the delivery message is suppressed and a new message,
+*            'MESSAGE SUPPRESSED' will be produced hereafter.
+*
+* 08/10/03 - CI_10013273
+*            Insufficient details in 518 SWIFT message. Informations
+*            like NOMINAL, AMOUNT and SECURITY details were not available
+*
+* 16/12/03 - CI_10015856
+*            Including new tag 92A in MT518 to populate REPO RATE.
+*
+* 19/08/04 - GLOBUS_BG_100007113
+*            Re-organisation of the code as the MT518 does not support multiple
+*            securities, therefore for each contract we must call handoff once.
+*            When this program is run security transfer has already created the
+*            MT54x messages and written the delivery keys to the REPO contract,
+*            we've got to allow for this.
+*            19A (SETTLE AMOUNT) is wrong for any contract where the
+*            PRINCIPAL.AMOUNT.1 doesn't match TOTAL.SETTLEMENT, and also
+*            wrong for far leg security transfers as it should be the
+*            FWD.SETTLEMENT amount.
+*
+* 14/09/04 - GLOBUS_EN_10002339
+*            SBL trade capture. Don't add zero price to ADD.INFO.REC. Fix
+*            bug in buy/sell backs for buyer/seller.
+*
+* 26/10/04 - GLOBUS_CI_10024215
+*            When messages supressed using the send.notice flags this is not
+*            recorded on the contract.
+*
+* 28/04/06 - GLOBUS_BG_100011119
+*            Re-organise the add.info section. It's no good using z+1 to
+*            build the array as the mapping adresses set field numbers so
+*            it's next to impossible to reconcile the two.
+*            Set only 1 deal.price.type depending on security.
+*
+* 03/05/06 - GLOBUS_BG_100011151
+*            Deal price incorrect for prct & yiel price types. Should not
+*            be prefixed by currency. Use cache.read for sc.del.instr
+*            and sc.clearing.system
+*
+* 20/07/10 - 68871: Amend SC routines to use the Customer Service API's
+*
+*-----------------------------------------------------------------------
+$INSERT I_COMMON
+$INSERT I_EQUATE
+$INSERT I_RP.COMMON
+$INSERT I_F.COMPANY
+$INSERT I_F.SC.DEL.INSTR
+$INSERT I_F.SC.CLEARING.SYSTEM
+$INSERT I_F.CUSTOMER.SECURITY
+$INSERT I_F.EB.ACTIVITY
+$INSERT I_F.REPO
+$INSERT I_F.SECURITY.MASTER
+$INSERT I_F.SECURITY.TRANSFER
+$INSERT I_F.USER
+$INSERT I_F.REPO.TYPE     ;* EN_10002339
+$INSERT I_F.PRICE.TYPE    ;* BG_100011119
+$INSERT I_CustomerService_Language
+
+      GOSUB INITIALISE
+
+      GOSUB BUILD.HEADER        ;* BG_100007113 s
+
+* User Routines are later recorded in REC9 by EB.HANDOFF routine if specified in EB.ADVICES record
+      REC9 = ""
+
+      GOSUB BUILD.REPO.HANDOFF.REC        ;* build handoff record for REPO contract
+
+      MM.ID = R.NEW(RP.MM.CONTRACT.ID)
+      R.MM.MONEY.MARKET = ''
+      IF MM.ID THEN
+         GOSUB BUILD.MM.HANDOFF.REC      ;* build handoff record for Money Market contract
+      END   ;* BG_100007113 e
+
+      IF RUNNING.UNDER.BATCH THEN
+         ST.CONTRACT.ID.FIELD = RP.ST.CONTRACT.ID
+         ST.REVERSE.ID.FIELD = RP.ST.REVERSE.ID
+      END ELSE
+         IF R.NEW(RP.ST.UNAU.CONT.ID) NE '' OR R.NEW(RP.ST.UNAU.REV.ID) NE '' THEN         ;* EN_10002339
+            ST.CONTRACT.ID.FIELD = RP.ST.UNAU.CONT.ID
+            ST.REVERSE.ID.FIELD = RP.ST.UNAU.REV.ID
+         END ELSE    ;* EN_10002339 s
+* If we are early maturing a contract then there will be no unauthorised security.transfers
+* so we use the authorised ones.
+            ST.CONTRACT.ID.FIELD = RP.ST.CONTRACT.ID
+            ST.REVERSE.ID.FIELD = RP.ST.REVERSE.ID
+         END         ;* EN_10002339 e
+      END
+      NEAR.LEG.COUNT = DCOUNT(R.NEW(ST.CONTRACT.ID.FIELD),VM)
+      FAR.LEG.COUNT = DCOUNT(R.NEW(ST.REVERSE.ID.FIELD),VM)
+      IF NEAR.LEG.COUNT > FAR.LEG.COUNT THEN
+         CNT.MAX = NEAR.LEG.COUNT
+      END ELSE
+         CNT.MAX = FAR.LEG.COUNT
+      END
+
+      FOR CONTRACT.CNT = 1 TO CNT.MAX
+         GOSUB CREATE.HANDOFF.INFO       ;* Populate HANDOFF.INFO
+         GOSUB CALL.HANDOFF    ;* EN_10001499 S
+      NEXT CONTRACT.CNT
+
+      RETURN          ;* EN_10001499 E
+
+*---------------------------------------------------------------------
+CALL.HANDOFF:
+
+      ACTIVITY.CODE = ""
+      ACTIVITY.CODE<1> = R.NEW(RP.ACTIVITY.CODE)
+      ACTIVITY.CODE<2> = R.NEW(RP.ACTIVITY.DATE)
+
+      ADVICE.TYPE = R.NEW(RP.REPO.TYPE)   ;* Get Repo Type
+      SEND.NOTICE = R.NEW(RP.SEND.NOTICE)
+
+      ACTIVITY.DATE.INFO = R.NEW(RP.DAYS.DELIVERY)
+      ACTIVITY.DATE.INFO<2> = R.NEW(RP.BUSINESS.CENTRE)
+      ACTIVITY.DATE.INFO<3> = ''          ;* ccy.code for payment advice
+      ACTIVITY.DATE.INFO<4> = ''          ;* NOSTRO.ACC
+
+      PREVIEW.MODE = ""
+      DELIVERY.REF = ""
+      ERROR.MESSAGE = ""
+
+      MAT HANDOFF.INFO = ''
+
+      HANDOFF.INFO(1) = R.NEW.DYN
+      HANDOFF.INFO(2) = R.OLD.DYN
+      HANDOFF.INFO(3) = R.MM.MONEY.MARKET
+      HANDOFF.INFO(4) = REC4
+      HANDOFF.INFO(5) = REC5
+      HANDOFF.INFO(6) = REC6
+      HANDOFF.INFO(7) = REC7
+      HANDOFF.INFO(8) = HEADER.REC
+      HANDOFF.INFO(9) = REC9
+
+      CALL EB.HANDOFF(ACTIVITY.CODE, ADVICE.TYPE, ACTIVITY.DATE.INFO, SEND.NOTICE, MAT HANDOFF.INFO, PREVIEW.MODE, DELIVERY.REF, ERROR.MESSAGE)
+
+      IF DELIVERY.REF THEN
+* on subsequent calls capture only the delivery references and append to the existing references
+         NO.VMS = DCOUNT(DELIVERY.REF<1>,VM)       ;* BG_100007113 s
+         FOR VM.CNT = 1 TO NO.VMS
+            BEGIN CASE        ;* CI_10024215 s
+               CASE DELIVERY.REF<1,VM.CNT>[1,1] = 'D'
+* delivery produced so capture the references and mapping keys
+                  R.NEW(RP.MAPPING.KEY)<1,VM.CNT,-1> = DELIVERY.REF<2,VM.CNT>
+                  R.NEW(RP.MSG.REF)<1,VM.CNT,-1> = DELIVERY.REF<1,VM.CNT>
+
+               CASE DELIVERY.REF<2,VM.CNT>[1,19] = 'KEY NOT DEFINED FOR'
+* key not defined, this is because REPO doesn't do the MT54x messages and it's left to SECURITY.TRANSFER to do it
+* so don't capture these details.
+
+               CASE DELIVERY.REF<1,VM.CNT> = 'MESSAGE NOT PRODUCED'
+* messages supressed but still capture the details, change message for consistency with netting messages
+                  R.NEW(RP.MAPPING.KEY)<1,VM.CNT,-1> = DELIVERY.REF<2,VM.CNT>
+                  R.NEW(RP.MSG.REF)<1,VM.CNT,-1> = 'MESSAGE SUPPRESSED'
+
+            END CASE          ;* CI_10023215 e
+         NEXT VM.CNT ;* BG_100007113 e
+      END
+
+      RETURN          ;* To calling program
+
+
+*-----------------------------------------------------------------------------
+BUILD.REPO.HANDOFF.REC:
+* build handoff record for REPO contract
+
+      MATBUILD R.NEW.DYN FROM R.NEW       ;* BG_100007113
+      MATBUILD R.OLD.DYN FROM R.OLD       ;* BG_100007113
+
+      RETURN
+
+*-----------------------------------------------------------------------------
+BUILD.MM.HANDOFF.REC:
+* build handoff record for Money Market contract
+
+      ER = ''
+      CALL F.READ(FN.MM.MONEY.MARKET,MM.ID,R.MM.MONEY.MARKET,F.MM.MONEY.MARKET,ER)          ;* BG_10007113
+
+* Get it from history if not on live file
+      IF ER THEN
+         ER = ''
+         CALL F.READ.HISTORY(FN.MM.MONEY.MARKET$HIS, MM.ID, R.MM.MONEY.MARKET, F.MM.MONEY.MARKET$HIS, ER)      ;* BG_10007113
+      END
+
+      RETURN
+
+*-----------------------------------------------------------------------------
+CREATE.HANDOFF.INFO:
+* build handoff records for the security transfers.
+
+* Current securities (substitution, increase or addition)
+      REC4 = ""
+      REC5 = ""
+      ADD.INFO.REC = ''         ;* BG_100007113
+
+      THIS.SEC.ID = R.NEW(ST.CONTRACT.ID.FIELD)<1,CONTRACT.CNT>         ;* BG_100007113
+      IF THIS.SEC.ID NE '' THEN ;* BG_100007113
+         R.SECURITY.TRANSFER = ""
+         ER = ""
+         CALL F.READ(FN.SECURITY.TRANSFER,THIS.SEC.ID,R.SECURITY.TRANSFER,F.SECURITY.TRANSFER,ER)    ;* BG_100007113
+* Get it from history if not on live file
+         IF ER THEN
+            ER = ''
+            CALL F.READ.HISTORY(FN.SECURITY.TRANSFER$HIS, THIS.SEC.ID,R.SECURITY.TRANSFER, F.SECURITY.TRANSFER$HIS, ER)
+         END
+
+         IF NOT(ER) THEN       ;* Add Security to REC4
+            FOR SEC.FIELD = 1 TO SC.STR.STATEMENT.NOS - 1   ;* exclude the system fields
+               REC4<SEC.FIELD> = LOWER(R.SECURITY.TRANSFER<SEC.FIELD>)
+            NEXT
+            GOSUB BUILD.ADDITIONAL.INFO
+         END
+
+         REC5 = ADD.INFO.REC   ;* BG_100002053
+      END   ;* BG_100007113
+
+* Reversed securities (substitution, decrease or removal)
+      REC6 = ""
+      REC7 = ""
+      ADD.INFO.REC = ''         ;* BG_100007113
+
+      THIS.SEC.ID = R.NEW(ST.REVERSE.ID.FIELD)<1,CONTRACT.CNT>
+      IF THIS.SEC.ID NE '' THEN ;* BG_100007113
+         R.SECURITY.TRANSFER = ""        ;* BG_100007113
+         ER = ""
+         CALL F.READ(FN.SECURITY.TRANSFER,THIS.SEC.ID,R.SECURITY.TRANSFER,F.SECURITY.TRANSFER,ER)    ;* BG_100007113
+* Get it from history if not on live file
+         IF ER THEN
+            ER = ''
+            CALL F.READ.HISTORY(FN.SECURITY.TRANSFER$HIS, THIS.SEC.ID,R.SECURITY.TRANSFER, F.SECURITY.TRANSFER$HIS, ER) ;* BG_100007113
+         END
+
+         IF NOT(ER) THEN       ;* Add Security to REC6
+            FOR SEC.FIELD = 1 TO SC.STR.STATEMENT.NOS - 1   ;* exclude the system fields
+               REC6<SEC.FIELD> = LOWER(R.SECURITY.TRANSFER<SEC.FIELD>)         ;* BG_100007113
+            NEXT
+            GOSUB BUILD.ADDITIONAL.INFO
+         END
+         REC7 = ADD.INFO.REC   ;* BG_100002053
+      END   ;* BG_100007113
+
+      RETURN          ;* From CREATE.HANDOFF.INFO
+
+*-----------------------------------------------------------------------------
+BUILD.HEADER:
+
+      HEADER.REC = ""
+
+* Mandatory fields required by DE.MAPPING
+      HEADER.REC<1> = ID.COMPANY
+      HEADER.REC<2> = R.COMPANY(EB.COM.CUSTOMER.COMPANY)
+      HEADER.REC<3> = ""        ;*  print.format see EB.HANDOFF
+      HEADER.REC<4> = ""        ;*  message.type see EB.HANDOFF
+      HEADER.REC<5> = R.NEW(RP.CURRENCY)
+      HEADER.REC<6> = R.USER<EB.USE.DEPARTMENT.CODE>          ;* GB0000612
+      HEADER.REC<7> = ID.NEW    ;* Trans. Ref.
+
+* Optional fields
+      HEADER.REC<8> = R.NEW(RP.COUNTERPARTY)        ;* Customer No
+      CUST.NO = R.NEW(RP.COUNTERPARTY)
+            
+      customerKey = CUST.NO
+      CUST.LANG = ''
+      customerLanguage = ''
+      CALL CustomerService.getLanguage(customerKey,customerLanguage) 
+      IF ETEXT = "" THEN
+         CUST.LANG = customerLanguage<Language.language>
+      END ELSE
+         ETEXT = '' ;* don't fatal on language retrieval
+      END
+      
+      HEADER.REC<9> = CUST.LANG ;* Customer Language
+      HEADER.REC<10> = R.NEW(RP.DRAWDOWN.ACCOUNT)   ;* payment account ???
+      HEADER.REC<11> = R.NEW(RP.VALUE.DATE)
+      HEADER.REC<12> = R.NEW(RP.PRINCIPAL.AMOUNT.1) ;* amount due ???
+
+      IF R.NEW(RP.PRIN.BEN.BANK.1) AND (R.NEW(RP.PRIN.BEN.BANK.2) OR R.NEW(RP.PRIN.ADDRESS)) THEN
+         INTERMEDIARY = R.NEW(RP.PRIN.BEN.BANK.1)
+         ACCT.WITH.BANK = R.NEW(RP.PRIN.BEN.BANK.2)
+      END ELSE
+         INTERMEDIARY = ''
+         ACCT.WITH.BANK = R.NEW(RP.PRIN.BEN.BANK.1)
+      END
+
+      IF ACCT.WITH.BANK EQ '' THEN
+         ACCT.WITH.BANK = R.NEW(RP.PRIN.ADDRESS)
+      END
+
+      HEADER.REC<13> = INTERMEDIARY
+      HEADER.REC<14> = ACCT.WITH.BANK
+      HEADER.REC<15> = R.NEW(RP.COUNTERPARTY)       ;* Beneficiary institution
+      HEADER.REC<16> = R.NEW(RP.BENEF.PRIN.ACCT)    ;* Beneficiary ACC
+      HEADER.REC<17> = ""       ;* Bank to Bank Info
+
+      RETURN
+
+*-----------------------------------------------------------------------------
+BUILD.ADDITIONAL.INFO:
+
+* Changed to single values   ; * BG_100007113
+* Start of blocks
+      ADD.INFO.REC<1> = 'GENL'  ;* general
+      ADD.INFO.REC<2> = 'CONFDET'         ;* confirmation details
+      ADD.INFO.REC<3> = 'CONFPRTY'        ;* confirmation party
+      ADD.INFO.REC<4> = 'SETDET'          ;* settlement details
+      ADD.INFO.REC<5> = 'SETPRTY'         ;* settlement party
+      ADD.INFO.REC<6> = 'CSHPRTY'         ;* cash party
+      ADD.INFO.REC<7> = 'AMT'   ;* amount
+      ADD.INFO.REC<8> = 'REPO'  ;* Repo
+      ADD.INFO.REC<9> = ''      ;* reserved
+      ADD.INFO.REC<10> = ''     ;* reserved
+* Further identification
+      THIS.TRANS.TYPE = R.SECURITY.TRANSFER<SC.STR.TRANSACTION.TYPE>    ;* BG_100007113
+      DEB.CRED = ''   ;* EN_10001499 S
+      ERR = ''
+      CALL SC.GET.TRANS.TYPE(THIS.TRANS.TYPE, DEB.CRED, ERR)
+      IF DEB.CRED = 'DEBIT' THEN
+         DEL.REC = 'DEL'
+      END ELSE
+         DEL.REC = 'REC'
+      END
+* delivery instructions
+      DELIVERY.TYPE = R.SECURITY.TRANSFER<SC.STR.DELIVERY.INSTR>        ;* BG_100007113
+      R.SC.DEL.INSTR = ''       ;* BG_100007113 s
+      YERR = ''
+      CALL CACHE.READ('F.SC.DEL.INSTR',DELIVERY.TYPE,R.SC.DEL.INSTR,YERR)   ; * BG_100011151
+      WITH.PAYMENT = R.SC.DEL.INSTR<SC.DLI.WITH.PAYMENT.FLAG> ;* BG_10007113 e
+      IF WITH.PAYMENT[1,1] = 'Y' THEN
+         DELIV.INSTR = 'APMT'
+      END ELSE
+         DELIV.INSTR = 'FREE'
+      END   ;* EN_10001499 E
+      ADD.INFO.REC<11> = DEL.REC:DELIV.INSTR
+* Identification of security
+      ISIN = ''
+      SEC.MASTER.ID = R.SECURITY.TRANSFER<SC.STR.SECURITY.NO>
+      R.SECURITY.MASTER = ''    ;* BG_100007113 s
+      YERR = ''
+      CALL F.READ(FN.SECURITY.MASTER,SEC.MASTER.ID,R.SECURITY.MASTER,F.SECURITY.MASTER,YERR)
+      ISIN = R.SECURITY.MASTER<SC.SCM.I.S.I.N.>     ;* BG_100007113 e
+      IF ISIN THEN
+         ISIN = 'ISIN ':ISIN
+      END ELSE
+         ISIN = SEC.MASTER.ID
+      END
+      ADD.INFO.REC<12> = ISIN
+* Description of security
+      NO.VMS = DCOUNT(R.SECURITY.MASTER<SC.SCM.DESCRIPT>,VM)  ;* BG_100007113 s
+      SEC.DESC = '' ; ENGLISH.DESC = ''
+      FOR VM.CNT = 1 TO NO.VMS
+         SEC.DESC := R.SECURITY.MASTER<SC.SCM.DESCRIPT,VM.CNT,CUST.LANG>:' '
+         ENGLISH.DESC := R.SECURITY.MASTER<SC.SCM.DESCRIPT,VM.CNT,1>:' '
+      NEXT VM.CNT
+      IF SEC.DESC = '' THEN
+         SEC.DESC = ENGLISH.DESC
+      END   ;* BG_100007113 e
+      ADD.INFO.REC<13> = SEC.DESC[1,35]
+* Type of security
+      BOND.OR.SHARE = R.SECURITY.MASTER<SC.SCM.BOND.OR.SHARE> ;* BG_100007113
+      IF BOND.OR.SHARE EQ 'B' THEN
+         SEC.TYPE = 'FMT'
+         NOM.TYPE = 'FAMT'     ;* CI_10013273 S-E
+      END ELSE
+         SEC.TYPE = 'SHS'
+         NOM.TYPE = 'UNIT'     ;* CI_10013273 S-E
+      END
+      ADD.INFO.REC<14> = SEC.TYPE
+* Quantity of security
+      ADD.INFO.REC<15> = ':CONF//':NOM.TYPE:'/':R.SECURITY.TRANSFER<SC.STR.NO.NOMINAL>      ;* CI_10013273 S-E ; * BG_100007113
+* Deal amount only for single security
+      LOCATE R.SECURITY.TRANSFER<SC.STR.SECURITY.NO> IN R.NEW(RP.NEW.SEC.CODE)<1,1> SETTING POS THEN  ;* BG_100007113 s
+         IF R.SECURITY.TRANSFER<SC.STR.TRANSACTION.TYPE> = R.NEW(RP.SC.TRANS.TYPE) THEN
+* this is a near leg transfer so use the figure from TOTAL.SETTLEMENT
+            ADD.INFO.REC<16> = R.NEW(RP.CURRENCY):R.NEW(RP.TOTAL.SETTLEMNT)<1,POS>
+         END ELSE
+* this is a far leg security transfer so use the figure from FWD.SETTLEMENT
+            ADD.INFO.REC<16> = R.NEW(RP.CURRENCY):R.NEW(RP.FWD.SETTLEMNT)<1,POS>
+         END
+      END   ;* BG_100007113 s
+* Safekeeping account
+      R.SC.CLEARING.SYSTEM = '' ;* BG_100007113 s
+      YERR = ''
+      SC.CLEARING.SYSTEM.ID = R.SECURITY.TRANSFER<SC.STR.DEPOSITORY>
+      CALL CACHE.READ('F.SC.CLEARING.SYSTEM',SC.CLEARING.SYSTEM.ID,R.SC.CLEARING.SYSTEM,YERR)   ; * BG_100011151
+      BNK.DEPO.ACCOUNT = R.SC.CLEARING.SYSTEM<SC.CLS.BNK.DEPOT.ACCOUNT> ;* BG_100007113
+      ADD.INFO.REC<17> = BNK.DEPO.ACCOUNT
+* Receiver/Deliverer of security
+      CLEARING.SYSTEM.NAME = R.SC.CLEARING.SYSTEM<SC.CLS.SYSTEM.NAME>   ;* BG_100007113
+      BEGIN CASE
+         CASE CLEARING.SYSTEM.NAME EQ 'EUROCLEAR'
+            CUS.DEPO.CODE.FIELD = SC.CSC.EUROCLEAR.CODE
+
+         CASE CLEARING.SYSTEM.NAME EQ 'CEDEL'
+            CUS.DEPO.CODE.FIELD = SC.CSC.CEDEL.CODE
+
+         CASE OTHERWISE
+            CUS.DEPO.CODE.FIELD = ''
+      END CASE
+      IF CUS.DEPO.CODE.FIELD THEN
+         R.CUSTOMER.SECURITY = ''        ;* BG_100007113 s
+         YERR = ''
+         CUSTOMER.SECURITY.ID = R.SECURITY.TRANSFER<SC.STR.CUSTOMER.NO>
+         CALL F.READ(FN.CUSTOMER.SECURITY,CUSTOMER.SECURITY.ID,R.CUSTOMER.SECURITY,F.CUSTOMER.SECURITY,YERR)
+         CUS.DEPO.CODE = R.CUSTOMER.SECURITY<CUS.DEPO.CODE.FIELD>      ;* BG_100007113
+      END ELSE
+         CUS.DEPO.CODE = R.SECURITY.TRANSFER<SC.STR.CUSTOMER.NO>       ;* use CUS no instead
+      END
+      ADD.INFO.REC<18> = CUS.DEPO.CODE
+      ADD.INFO.REC<19> = ''     ;* reserved
+      ADD.INFO.REC<20> = ''     ;* reserved
+* Sender's reference
+      ADD.INFO.REC<21> = 'SEME'
+* Function of message
+      IF R.NEW(V-8)[1,3] = "RNA" THEN
+         FUNC.OF.MSG = 'CANC'
+      END ELSE
+         FUNC.OF.MSG = 'NEWM'
+      END
+      ADD.INFO.REC<22> = FUNC.OF.MSG
+* Trade transaction type
+      ADD.INFO.REC<23> = 'TRTR//TRAD'
+* Trade Date/time qualifier
+      TRADE.DATE.TIME = 'TRAD'
+      ADD.INFO.REC<24> = TRADE.DATE.TIME
+* Settlement Date qualifier
+      SETT.DATE = 'SETT'
+      ADD.INFO.REC<25> = SETT.DATE
+* Deal price qualifier
+      DEAL.PRICE.QUALIFIER = 'DEAL'
+      ADD.INFO.REC<26> = DEAL.PRICE.QUALIFIER
+* Deal price types - percentage and actual amount
+      DEAL.PRICE.PREFIX = ''    ;* BG_100011151
+      PRICE.TYPE = R.SECURITY.MASTER<SC.SCM.PRICE.TYPE>       ;* BG_100011119 s
+      CALL CACHE.READ('F.PRICE.TYPE',PRICE.TYPE,R.PRICE.TYPE,'')
+      IF R.PRICE.TYPE<SC.PRT.PERCENTAGE> = 'Y' AND (R.PRICE.TYPE<SC.PRT.CALCULATION.METHOD>[5] = 'YIELD' OR R.PRICE.TYPE<SC.PRT.CALCULATION.METHOD> = 'DISCOUNT') THEN
+         DEAL.PRICE.TYPE = 'YIEL'
+      END ELSE
+         IF R.SECURITY.MASTER<SC.SCM.BOND.OR.SHARE> = 'B' THEN
+            DEAL.PRICE.TYPE = 'PRCT'
+         END ELSE
+            DEAL.PRICE.TYPE = 'ACTU'
+            DEAL.PRICE.PREFIX = R.SECURITY.TRANSFER<SC.STR.SECURITY.CCY>        ; * BG_100011151
+         END
+      END   ;* BG_100011119 e
+      ADD.INFO.REC<27> = DEAL.PRICE.TYPE
+      ADD.INFO.REC<28> = ''     ;* BG_100011119
+* Deal price
+* GB9900570
+* EN_10002339 s
+      IF RP$REPO.TYPE<RP.TYP.DEFAULT.PRICE> = 'NO' AND R.SECURITY.TRANSFER<SC.STR.PRICE> = 0 THEN 
+* If default price is NO and price is zero then clear the controlling fields
+* but leave the price as it's a mandatory field
+          ADD.INFO.REC<26> = "" ; * BG_100011151
+          ADD.INFO.REC<27> = "" ; * BG_100011151
+      END ELSE
+         IF DEAL.PRICE.TYPE = "ACTU" THEN        ; * BG_100011151 s
+* 90B Tag
+            ADD.INFO.REC<29> = DEAL.PRICE.PREFIX:R.SECURITY.TRANSFER<SC.STR.PRICE>         ;* CI_10013273 S-E ; * BG_100007113
+         END ELSE
+* 90a Tag
+            ADD.INFO.REC<26> = ""
+            ADD.INFO.REC<27> = ""
+            ADD.INFO.REC<58> = DEAL.PRICE.QUALIFIER
+            ADD.INFO.REC<59> = DEAL.PRICE.TYPE
+            ADD.INFO.REC<60> = R.SECURITY.TRANSFER<SC.STR.PRICE>
+         END    ; * BG_100011151 e
+      END   ;* EN_10002339 e 
+* Confirmation qualifier1
+      CONF.QUAL = 'BUSE'
+      ADD.INFO.REC<30> = CONF.QUAL
+* work out buy/sell, repo/reso, etc
+* There is/was a bug with buy/sell.back, sell/buy.back where transaction.index
+* was not set, a buy/sell.back should be like a loan, a sell/buy.back a deposit.
+      TRANSACTION.INDEX = R.NEW(RP.TRANSACTION.INDEX)         ;* EN_10002339 s
+      IF TRANSACTION.INDEX = '' THEN
+         IF R.NEW(RP.DEAL.TYPE) = 'BUY/SELL.BACK' THEN
+            TRANSACTION.INDEX = 'LOAN'
+         END
+      END
+      IF TRANSACTION.INDEX EQ 'LOAN' THEN ;* EN_10002339 e
+         BUY.SELL = 'BUYI'
+         BANK = 'BUYR'
+         CPARTY = 'SELL'
+         SETT.IND = 'REPC'
+         DEPO.IND = 'RECU'
+      END ELSE
+         BUY.SELL = 'SELL'
+         CPARTY = 'BUYR'
+         BANK = 'SELL'
+         SETT.IND = 'REPO'
+         DEPO.IND = 'DECU'
+      END
+* Confirmation indicator1
+      ADD.INFO.REC<31> = BUY.SELL
+* Confirmation qualifier2
+      CONF.QUAL = 'PAYM'
+      ADD.INFO.REC<32> = CONF.QUAL
+* Confirmation indicator2
+      ADD.INFO.REC<33> = DELIV.INSTR
+* Confirmation parties
+      ADD.INFO.REC<34> = CPARTY
+      ADD.INFO.REC<35> = BANK
+* Qualifier of quantity of security
+      NOMINAL.QUAL = 'CONF'
+      ADD.INFO.REC<36> = NOMINAL.QUAL
+* Type of quantity of security
+      NOMINAL.TYPE = 'FAMT'     ;* face value
+      ADD.INFO.REC<37> = NOMINAL.TYPE
+* Settlement qualifier
+      SETT.QUAL = 'SETR'
+      ADD.INFO.REC<38> = SETT.QUAL
+* Settlement indicator
+      ADD.INFO.REC<39> = SETT.IND
+* Standing instructions override
+      STANDING.INSTR.QUAL = 'STAN'
+      ADD.INFO.REC<40> = STANDING.INSTR.QUAL
+      STANDING.INSTR.OVERRIDE = 'Y'
+      ADD.INFO.REC<41> = STANDING.INSTR.OVERRIDE
+      STANDING.INSTR.OVERRIDE = 'N'
+      ADD.INFO.REC<42> = STANDING.INSTR.OVERRIDE
+* Settlement party - depository
+      ADD.INFO.REC<43> = DEPO.IND
+* Cash parties
+      ACCOUNT.WITH.BANK = 'ACCW'
+      ADD.INFO.REC<44> = ACCOUNT.WITH.BANK
+      BENEFICIARY = 'BENM'
+      ADD.INFO.REC<45> = BENEFICIARY
+* value date qualifier
+      VAL.DATE.QUAL = 'VALU'
+      ADD.INFO.REC<46> = VAL.DATE.QUAL
+* REPO sequence is on contract level rather than security level Repurchase date/time qualifier
+      REPUR.QUAL = 'REPU'
+      ADD.INFO.REC<47> = REPUR.QUAL
+* Repo rate qualifier1
+      REPO.RATE.QUAL1 = 'MICO'
+      ADD.INFO.REC<48> = REPO.RATE.QUAL1
+* Repo rate indicator1
+      BEGIN CASE
+         CASE R.NEW(RP.INTEREST.BASIS) MATCHES 'A':VM:'A1'
+            REPO.RATE.IND1 = 'A001'
+
+         CASE R.NEW(RP.INTEREST.BASIS) EQ 'A2'
+            REPO.RATE.IND1 = 'A007'
+
+         CASE R.NEW(RP.INTEREST.BASIS) EQ 'B'
+            REPO.RATE.IND1 = 'A004'
+
+         CASE R.NEW(RP.INTEREST.BASIS) EQ 'C'
+            REPO.RATE.IND1 = 'A006'
+
+         CASE R.NEW(RP.INTEREST.BASIS) EQ 'D'
+            REPO.RATE.IND1 = 'A003'
+
+         CASE R.NEW(RP.INTEREST.BASIS) EQ 'E'
+            REPO.RATE.IND1 = 'A005'
+
+         CASE R.NEW(RP.INTEREST.BASIS) EQ 'F'
+            REPO.RATE.IND1 = 'A002'
+
+         CASE OTHERWISE
+            REPO.RATE.IND1 = 'OTHER'
+      END CASE
+      ADD.INFO.REC<49> = REPO.RATE.IND1
+* Repo rate qualifier2
+      REPO.RATE.QUAL2 = 'RERT'
+      ADD.INFO.REC<50> = REPO.RATE.QUAL2
+* Repo rate indicator2
+      REPO.RATE.IND2 = 'FIXE'
+      ADD.INFO.REC<51> = REPO.RATE.IND2
+* Repo qualifier
+      REPO.QUAL = 'REPO'
+      ADD.INFO.REC<52> = REPO.QUAL
+* Repurchase amount qualifier
+      REPUR.AMT.QUAL = 'REPA'
+      ADD.INFO.REC<53> = REPUR.AMT.QUAL
+* Repurchase premium amount qualifier
+      REPUR.PREM.AMT.QUAL = 'REPP'
+      ADD.INFO.REC<54> = REPUR.PREM.AMT.QUAL
+* Repurchase premium amount
+      REPUR.PREM.AMT = R.NEW(RP.PRINCIPAL.AMOUNT.2) - R.NEW(RP.PRINCIPAL.AMOUNT.1)
+      ADD.INFO.REC<55> = REPUR.PREM.AMT
+* Repurchase narrative
+      REPUR.NARR = R.NEW(RP.AGREEMENT.TYPE)
+      IF REPUR.NARR THEN
+         END.LINE = 3
+      END ELSE
+         END.LINE = 4
+      END
+      FOR YI = 1 TO END.LINE
+         NARRATIVE = R.NEW(RP.CONDITION)<1,YI>
+         IF NARRATIVE THEN
+            REPUR.NARR<1,-1> = NARRATIVE
+         END
+      NEXT YI
+      ADD.INFO.REC<56> = REPUR.NARR
+* CI_10015856 START
+      IF R.NEW(RP.REPO.RATE) THEN
+         IF R.NEW(RP.REPO.RATE) GE 0 THEN
+            SW.REPO.SIGN = ''
+         END ELSE
+            SW.REPO.SIGN = 'N'
+         END
+         SW.REPO.RATE = ABS(R.NEW(RP.REPO.RATE))
+         ADD.INFO.REC<57> = 'REPO//':SW.REPO.SIGN:SW.REPO.RATE
+      END
+* CI_10015856 END
+* <58>, <59> and <60> used for tag 90A
+
+      RETURN
+
+*-----------------------------------------------------------------------------
+INITIALISE:
+
+      FN.MM.MONEY.MARKET = "F.MM.MONEY.MARKET"
+      F.MM.MONEY.MARKET = ""
+      CALL OPF(FN.MM.MONEY.MARKET, F.MM.MONEY.MARKET)
+
+      FN.MM.MONEY.MARKET$HIS = "F.MM.MONEY.MARKET$HIS"
+      F.MM.MONEY.MARKET$HIS = ""
+      CALL OPF(FN.MM.MONEY.MARKET$HIS, F.MM.MONEY.MARKET$HIS)
+
+      FN.SECURITY.TRANSFER = "F.SECURITY.TRANSFER"
+      F.SECURITY.TRANSFER = ""
+      CALL OPF(FN.SECURITY.TRANSFER, F.SECURITY.TRANSFER)
+
+      FN.SECURITY.TRANSFER$HIS = "F.SECURITY.TRANSFER$HIS"
+      F.SECURITY.TRANSFER$HIS = ""
+      CALL OPF(FN.SECURITY.TRANSFER$HIS, F.SECURITY.TRANSFER$HIS)
+
+      FN.SECURITY.MASTER = 'F.SECURITY.MASTER'      ;* BG_100007113 s
+      F.SECURITY.MASTER = ''
+      CALL OPF(FN.SECURITY.MASTER,F.SECURITY.MASTER)
+
+      FN.CUSTOMER.SECURITY = 'F.CUSTOMER.SECURITY'
+      F.CUSTOMER.SECURITY = ''
+      CALL OPF(FN.CUSTOMER.SECURITY,F.CUSTOMER.SECURITY)
+
+      DIM HANDOFF.INFO(9)
+
+      RETURN
+
+   END

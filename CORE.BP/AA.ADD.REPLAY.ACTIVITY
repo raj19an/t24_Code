@@ -1,0 +1,533 @@
+*-----------------------------------------------------------------------------
+* <Rating>-233</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE AA.ADD.REPLAY.ACTIVITY(pendingSecondaryList)
+*
+** Routine to get the next scheduled or replay activity and add it to the OFS queue
+** This will check the control information built in common in the master
+** AA Arrangement activity request
+** Nothing will be added if there are pending secondary activities
+**
+** Arguments
+**  pendingSecondaryList - list of secondary activities to be processed
+*
+*-----------------------------------------------------------------------------
+
+*** <region name= Modification History>
+*** <desc>Modifications done in the sub-routine</desc>
+* Modification History
+*
+* 23/01/09 - BG_100021747
+*            Ref : TTS0905356
+*            Introduced the new Initiation Type named as "ADJUST". If the Initiation Type
+*            equal to "ADJUST" then no need to set the masterId variable. Set the masterId variable
+*            only for Master Activity.
+*
+* 26/01/09 - BG_10021786
+*            Only start to add activities once the secondary activities are completed
+*
+* 28/01/09 - BG_100021793
+*            Cater for use iin simulation mode too. In this case no processing is required
+*            thre reversals will be handled and the sim processor will handle replay
+*
+* 30/01/09 - BG_100021897
+*            Add re-accrual back to the date of original accrual
+*
+* 31/01/09 - BG_100021900
+*            Add master id back to the pending list for zero auth on completion to ensure
+*            activities are processed in the correct sequence
+*
+* 02/02/09 - BG_100021912
+*            Replace the transaction amount wiht the orginal amount from the underlying
+*            transaction when replaying the activity
+*
+* 03/02/09 - BG_100021901
+*            New method to determine list of fields to clear in AAA
+*
+* 09/02/09 - BG_100022012
+*            During Simulation, skip processing only in BUILD and PROCESS mode.
+*            EXECUTE should follow the same path as ordinary transaction.
+*
+* 12/03/09 - BG_100022602
+*            Activity initiation changed to include EOD and SOD
+*
+* 23/03/09 - BG_100022666
+*            Ref : TTS0906470
+*            Always use the current Product Id while adding new request into the
+*            Queue.
+*
+* 08/04/09 - BG_100023115
+*            No need to clear the Product Id if the current activity is equal to
+*            Change Product.
+*
+* 09/04/09 - BG_100023160
+*            Stop playing forward scheduled activity as well as stopping Issue bill
+*            activity for payoff during replay
+*
+* 22/05/09 - CI_10063065
+*            Ref: HD0918342
+*            System throws error when an activity is triggered after renewals
+*
+* 23/04/09 - BG_100023352
+*            Ref : TTS0906628
+*            Get the next activity id from the AA.ARRANGEMENT.ACTIVITY record instead
+*            of using the common variable AA$ACTIVITY.ID.
+*
+* 13/11/09 - BG_100025809
+*            Ref : TTS0910495
+*            To handle forward dated conditions add an arrgument to return Property Effective dates
+*            for AA.BUILD.PROPERTY.DETAILS routine.
+*
+* 11/11/10 - Task - 73553
+*            Ref: Enhancement 19422
+*            Changes for zero authoriser version. For 0 auth, not necessary to form A message
+*
+* 14/10/10 - CI_10071706
+*            REF : HD1032140
+*            New intition type PAY*SOD,PAY*EOD introduced to handle COB TXN activities
+*
+* 18/03/11 - Task - 174485
+*            Defect - 156998
+*            Code has removed for building the changed property details and same code has moved to
+*            AA.CHECK.BACK.VALUE routine.
+*
+*
+* 19/12/11 - Defect:- 325229
+*            Task:-326592
+*            Overrides are triggered at the validation level while a backdated activity is triggered.
+*
+*
+*** </region>
+*-----------------------------------------------------------------------------
+
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_AA.APP.COMMON
+    $INSERT I_AA.ACTION.CONTEXT
+    $INSERT I_AA.RR.CONTROL
+    $INSERT I_F.AA.ARRANGEMENT.ACTIVITY
+    $INSERT I_AA.SIM.COMMON
+    $INSERT I_GTS.COMMON
+
+*
+    GOSUB FIND.MASTER.ID
+    GOSUB PROCESS
+*
+    RETURN
+*
+*-----------------------------------------------------------------------------
+FIND.MASTER.ID:
+*
+    masterId = ''   ;* The id of the initiating AAA of the whole sequence
+    BEGIN CASE
+    CASE c_arrActivityRec<AA.ARR.ACT.REV.MASTER.AAA>
+        masterId = c_arrActivityRec<AA.ARR.ACT.REV.MASTER.AAA>
+    CASE 1
+        masterId = c_arrActivityRec<AA.ARR.ACT.MASTER.AAA>
+    END CASE
+    RETURN
+*
+*----------------------------------------------------------------------------
+PROCESS:
+*
+** If there is something to do we should find the record loaded in common
+** this is done by AA.RR.CHECK
+*
+    IF masterId THEN
+        LOCATE masterId IN aaRR_AAAMasterId<1> SETTING mpos THEN
+            GOSUB INITIALISE
+            GOSUB PROCESS.PENDING
+            GOSUB GET.NEXT.ACTIVITY
+            GOSUB ADD.REPLAY.REQUEST
+            GOSUB ADD.ACTIVITY.LIST
+            GOSUB UPDATE.CONTROL
+        END
+    END
+*
+    RETURN
+*
+*--------------------------------------------------------------------
+INITIALISE:
+*
+    arrId = c_arrActivityRec<AA.ARR.ACT.ARRANGEMENT>
+    productLine = c_arrActivityRec<AA.ARR.ACT.ACTIVITY.CLASS>["-",1,1]
+*
+    controlRec = RAISE(aaRR_AAAMasterRec<mpos>)   ;* All the details of reversed and replayed AAAs
+    startDate = controlRec<AA.RRC.LAST.PROCESS.DATE>        ;* Date to process from
+    startMode = controlRec<AA.RRC.LAST.PROCESS.STAGE>       ;* Stage to process from
+    IF startDate = "" THEN
+        startDate = controlRec<AA.RRC.START.DATE>
+        startMode = controlRec<AA.RRC.START.STAGE>
+    END
+*
+    endDate = controlRec<AA.RRC.REPLAY.TO.DATE>   ;* Future Date to go up to
+    endMode = "REPLAY"        ;* Only as far as online replay
+*
+    replayList = ''
+    replayList<1> = controlRec<AA.RRC.REPLAY.DATES.LEFT>    ;* Dates to replay
+    replayList<2> = controlRec<AA.RRC.REPLAY.IDS.LEFT>      ;* AAA on the dates shown to replay
+    replayList<5> = controlRec<AA.RRC.REPLAY.STAGE.LEFT>    ;* AAA stage  for the activites shown to replay
+    replayList<6> = controlRec<AA.RRC.REPLAY.REC> ;* AAA replay activity record
+*
+    previousActivity = controlRec<AA.RRC.LAST.ACTIVITY>     ;* Last activity run
+    previousDate = controlRec<AA.RRC.LAST.PROCESS.DATE>     ;* last date run
+    previousStage = controlRec<AA.RRC.LAST.PROCESS.STAGE>   ;* last stage run
+*
+    RETURN
+*
+*--------------------------------------------------------------------
+PROCESS.PENDING:
+*
+** Here we manage secondary activities. If a list of new activities to
+** process is supplied we'll add it in the working list
+** We will remove any id supplied from the pending list once processed
+** and only when the pending list is empty will we add the next activity
+*
+    newPendList = pendingSecondaryList
+    LOOP
+        REMOVE pendId FROM newPendList SETTING YD
+    WHILE pendId:YD
+        IF pendId THEN
+            LOCATE pendId IN controlRec<AA.RRC.PENDING.SECONDARY,1> SETTING pendPos ELSE
+                controlRec<AA.RRC.PENDING.SECONDARY,-1> = pendId
+            END
+        END
+    REPEAT
+*
+** Now look to remove the current ID from the list
+*
+    LOCATE ID.NEW IN controlRec<AA.RRC.PENDING.SECONDARY,1> SETTING pendPos THEN
+        DEL controlRec<AA.RRC.PENDING.SECONDARY, pendPos>
+    END
+*
+    RETURN
+*
+*--------------------------------------------------------------------
+GET.NEXT.ACTIVITY:
+*
+    nextActivity = ''
+    replayIdx = ''  ;* Index of current RR activity
+    activityFunction = ''
+    activityField = ''        ;* Field holding the delete/auth activities
+    BEGIN CASE
+    CASE controlRec<AA.RRC.PENDING.SECONDARY>     ;* Need to wait for secondary activities to be finished
+    CASE aaSR_AAAMasterId MATCHES 'PROCESS':VM:'BUILD'      ;* Simulation request do nothing. Execute should follow the same path as oridinary txn
+    CASE c_arrActivityStatus["-",1,1] = "UNAUTH"
+        activityFunction = "I"
+        GOSUB SEARCH.FOR.NEXT.ACTIVITY
+    CASE c_arrActivityStatus = "DELETE" ;* Add deletion of remaining reversal
+        activityFunction = "D"
+        activityList = controlRec<AA.RRC.LAST.REVERSE.ID>
+        activityField = AA.RRC.LAST.REVERSE.ID
+    CASE c_arrActivityStatus = "REVERSE"          ;* Reversal of the master needs to get the next input
+        activityFunction = "I"
+        GOSUB SEARCH.FOR.NEXT.ACTIVITY  ;* Reversing this activity could result in replay
+    CASE c_arrActivityStatus = "DELETE-REV"
+        activityFunction = "D"
+        activityList = controlRec<AA.RRC.LAST.REVERSE.ID>   ;* Replay is deleted before master
+        activityField = AA.RRC.LAST.REVERSE.ID
+    CASE c_arrActivityStatus = "AUTH-REV" AND NOT(c_arrZeroAuthoriseInput)      ;*For zero auth version, don't form A message. Template will take care
+        activityFunction = "A"
+        activityList = controlRec<AA.RRC.REPLAY.NEW.IDS>    ;* Add list replay finally
+        activityField = AA.RRC.REPLAY.NEW.IDS
+    CASE c_arrActivityStatus = "AUTH" AND NOT(c_arrZeroAuthoriseInput)          ;*For zero auth version, don't form A message. Template will take care
+        activityFunction = "A"
+        activityList = controlRec<AA.RRC.REPLAY.NEW.IDS>
+        activityField = AA.RRC.REPLAY.NEW.IDS
+    END CASE
+*
+    RETURN
+*
+*-------------------------------------------------------------------
+SEARCH.FOR.NEXT.ACTIVITY:
+*
+** The next activity can be a scheduled activity and should be written
+** to AA.SCHEDULED.ACTIVITY with the next date
+** it could also be an activity that needs to be replayed after being
+** reversed
+** This process is in a loop as it is possible that the next scheduled
+** activity can return the same activity and date and loop forever.
+** This is a bug but in order to process we will set the next date to
+** null
+*
+    activityFound = ''
+    LOOP
+    UNTIL activityFound
+        nextDate = '' ; nextMode = '' ; nextBatch = ''      ;* Next batch to process
+        startInfo = startDate
+        startInfo<2> = startMode
+        endInfo = endDate
+        endInfo<2> = endMode
+        CALL AA.GET.NEXT.SCHEDULED.ACTIVITY(arrId, productLine, startInfo, endInfo, "", replayList, nextActivity, nextDate, nextMode, nextBatch)
+        nextDate = nextDate<1,1>        ;* Something strange being returned here
+        GOSUB CHECK.ACTIVITY
+
+        BEGIN CASE
+        CASE nextActivity = ''          ;* Nothing else to do get out
+            activityFound = 1
+        CASE previousDate NE nextDate   ;* different date get out
+            activityFound = 1
+        CASE previousStage NE nextMode  ;* different mode get out
+            activityFound = 1
+        CASE previousActivity NE nextActivity     ;* different activity get out
+            activityFound = 1
+        CASE 1      ;* We've come up with the same activity cycle to stop looping set next date to null
+            CALL AA.SET.SCHEDULED.ACTIVITY(arrId, nextActivity, "", "CYCLE", "")          ;* we need to log this
+        END CASE
+    REPEAT
+*
+    RETURN
+*
+*--------------------------------------------------------------------
+CHECK.ACTIVITY:
+
+*Stop playing forward scheduled activity as well as stopping Issue bill
+*activity for payoff during replay
+
+    BEGIN CASE
+    CASE nextMode = "REPLAY"
+    CASE nextDate LT TODAY
+    CASE nextDate = TODAY AND nextMode MATCHES "COB-SOD":VM:"COB-ONLINE"
+    CASE 1
+        nextActivity = ''
+    END CASE
+    RETURN
+
+*-------------------------------------------------------------------------
+UPDATE.CONTROL:
+*
+** Update the control record with the latest date, process mode
+** and remove replayed AAA from the list to replay
+** put it all back into controlRec and add in common
+** Store the replay new ids for information too
+*
+** First figure out if there is anything left to process at all
+** if there is nothing we should delete/write the RR control record
+*
+    endOfActivity = ''        ;* Set to true when there are no more activities found
+    BEGIN CASE
+    CASE controlRec<AA.RRC.PENDING.SECONDARY>     ;* Still items to be processed
+*
+    CASE aaSR_AAAMasterId MATCHES 'PROCESS':VM:'BUILD'      ;* In case of simulation do nothing
+        IF aaSR_AAAMasterRec<AA.SIMC.CURRENT.STATUS> = 'COMPLETED' THEN         ;* No more sim to do
+            endOfActivity = 1
+        END
+*
+    CASE c_arrActivityStatus["-",1,1] MATCHES "UNAUTH":VM:"REVERSE"   ;* See if there anything left to do
+
+        IF nextMode MATCHES "PAY-SOD":VM:"PAY-EOD":VM:"REPLAY" THEN
+            LOCATE nextDate IN replayList<1,1> SETTING POS THEN
+                DEL replayList<2,POS,1>
+                DEL replayList<5,POS,1> ;**delete stage
+                DEL replayList<6,POS>   ;* Delete aaa record
+
+                IF replayList<2,POS> = "" THEN    ;* If we have got rid of the last activity
+                    DEL replayList<2,POS>
+                    DEL replayList<5,POS>
+                    DEL replayList<1,POS>         ;* Remove the date too
+                END
+                controlRec<AA.RRC.REPLAY.DATES.LEFT> = replayList<1>
+                controlRec<AA.RRC.REPLAY.IDS.LEFT> = replayList<2>
+                controlRec<AA.RRC.REPLAY.STAGE.LEFT> = replayList<5>
+                controlRec<AA.RRC.REPLAY.REC> = replayList<6>
+            END
+        END ELSE    ;* For scheduled activities keep the last processed for comparison
+            controlRec<AA.RRC.LAST.PROCESS.DATE> = nextDate
+            controlRec<AA.RRC.LAST.PROCESS.STAGE> = nextMode
+            controlRec<AA.RRC.LAST.ACTIVITY> = nextActivity
+        END
+        IF nextActivity = '' THEN
+            endOfActivity = 1
+        END
+*
+    CASE activityField        ;* For anything else pop the list back into the record
+        controlRec<activityField> = activityList
+        IF activityList = '' THEN
+            endOfActivity = 1
+        END
+*
+    END CASE
+*
+** Update the reversal list in common
+*
+    IF c_arrActivityStatus = "AUTH-REV" OR (c_arrActivityStatus = "DELETE-REV" AND controlRec<AA.RRC.LAST.ACTIVITY.STATUS> NE "UNAUTH-CHG") THEN
+        LOCATE ID.NEW IN aaRR_reversedAAA<1,1> SETTING revPos THEN    ;* Tidy up reversal list
+            DEL aaRR_reversedAAA<1,revPos>
+            DEL aaRR_reversedAAA<2,revPos>
+        END
+    END
+*
+** Now depending on whether this is the final activity or not we need to tidy
+** up the record by deleting or writing it back
+*
+    BEGIN CASE
+    CASE NOT(endOfActivity)   ;* Something left to do
+        aaRR_AAAMasterRec<mpos> = LOWER(controlRec)         ;* Put back in common
+    CASE controlRec<AA.RRC.LAST.ACTIVITY.STATUS> EQ "UNAUTH-CHG" AND c_arrActivityStatus["-",1,1] = "DELETE"  ;* We'll go back through the record
+        controlRec<AA.RRC.PENDING.SECONDARY,-1> = masterId  ;* Put back master to avoid incorrect order
+        aaRR_AAAMasterRec<mpos> = LOWER(controlRec)         ;* Put back in common
+    CASE c_arrActivityStatus["-",1,1] MATCHES "AUTH":VM:"DELETE"      ;* Delete the record
+        DEL aaRR_AAAMasterId<mpos>      ;* Tidy up the master list in common
+        DEL aaRR_AAAMasterRec<mpos>
+        CALL F.DELETE("F.AA.RR.CONTROL", masterId)
+    CASE aaSR_AAAMasterRec    ;* Do the accrual catch up
+        GOSUB ACCRUE.TO.DATE
+        aaRR_AAAMasterRec<mpos> = LOWER(controlRec)
+        CALL F.WRITE("F.AA.RR.CONTROL", masterId, controlRec)
+    CASE controlRec<AA.RRC.NO.AUTH> = 0 ;* input or delete of AAA
+        GOSUB ACCRUE.TO.DATE  ;* Re-accrue
+        controlRec<AA.RRC.PENDING.SECONDARY,-1> = masterId  ;* Add the master Id back to stop early adding of auth activity
+        aaRR_AAAMasterRec<mpos> = LOWER(controlRec)         ;* Put back in common
+        CALL F.WRITE("F.AA.RR.CONTROL", masterId, controlRec)         ;* For zero auth leave in common
+    CASE 1          ;* unauth or reverse
+        DEL aaRR_AAAMasterId<mpos>      ;* Tidy up the master list in common
+        DEL aaRR_AAAMasterRec<mpos>
+        GOSUB ACCRUE.TO.DATE
+        CALL F.WRITE("F.AA.RR.CONTROL", masterId, controlRec)         ;* For zero auth leave in common
+    END CASE
+
+    RETURN
+*
+*--------------------------------------------------------------------
+ACCRUE.TO.DATE:
+*
+** Make sure the the contract is accrued back to the original date before the correction
+*
+    accrualRequests = ''
+    accrueToDates = controlRec<AA.RRC.ACCRUAL.ADJUST.TO>
+    accrueProperties = controlRec<AA.RRC.ACCRUAL.ADJUST>
+    accrueStartDate = controlRec<AA.RRC.START.DATE>
+    CALL AA.REPLAY.ACCRUAL(masterId, accrueProperties, accrueStartDate, accrueToDates, accrualRequests)
+    idx = ''
+    activityFunction = "I"
+    accrualCount = ''         ;* Count of re-accrual done
+    LOOP
+        idx += 1
+    WHILE accrualRequests<idx>
+        IF accrualRequests<idx> NE "NONE" THEN
+            recordId = ''
+            CALL AA.GET.ARRANGEMENT.ACTIVITY.ID("TRANS", recordId)
+            controlRec<AA.RRC.REPLAY.NEW.IDS,-1> = recordId
+            aaaRequest = RAISE(accrualRequests<idx>)
+            GOSUB ADD.ACTIVITY.TO.QUEUE
+            accrualCount += 1
+        END
+    REPEAT
+    IF accrualCount THEN
+        GOSUB ADD.LIST.TO.QUEUE         ;* Append the re-accrual requests together
+    END
+*
+    RETURN
+*
+*--------------------------------------------------------------------------------
+ADD.REPLAY.REQUEST:
+*
+** Append the replay request to the queue. For a replay request we will
+** need to build the record based on the original record
+** For scheduled activities we only need to build the AAA request
+** For both in Input mode we should supply the MASTER.AAA id populated
+*
+    aaaRequest = '' ;* the arrangement activity to be built
+*
+    IF nextActivity THEN
+        IF nextMode  MATCHES "PAY-SOD":VM:"PAY-EOD":VM:"REPLAY" THEN
+
+*** Replayed aaa request has already build and available in the Control Rec. Just locate the position
+*** and take it from the ReplayList<6>
+
+            LOCATE nextDate IN replayList<1,1> SETTING POS THEN
+                aaaRequest = RAISE(RAISE(replayList<6,POS>))
+            END
+
+        END ELSE
+*
+** Build the basic scheduled request
+*
+*            aaaRequest<AA.ARR.ACT.PRODUCT> = c_arrActivityRec<AA.ARR.ACT.PRODUCT>
+* For all the Arrangement Activities including the Change Product activity, the product will be
+* the initial product assigned to the New Arrangement.
+* Since this does not matches with the product in AA.ARRANGEMENT, system throws the error.
+
+            aaaRequest<AA.ARR.ACT.ACTIVITY> = nextActivity
+            aaaRequest<AA.ARR.ACT.ARRANGEMENT> = arrId
+            aaaRequest<AA.ARR.ACT.EFFECTIVE.DATE> = nextDate
+            aaaRequest<AA.ARR.ACT.CUSTOMER> = c_arrActivityRec<AA.ARR.ACT.CUSTOMER>
+            BEGIN CASE
+
+            CASE nextMode = 'COB-EOD'
+                aaaRequest<AA.ARR.ACT.INITIATION.TYPE> = "SCHEDULED*EOD"
+            CASE nextMode = 'PAY-EOD'
+                aaaRequest<AA.ARR.ACT.INITIATION.TYPE> = "PAY*EOD"
+            CASE nextMode = 'PAY-SOD'
+                aaaRequest<AA.ARR.ACT.INITIATION.TYPE> = "PAY*SOD"
+            CASE 1
+
+                aaaRequest<AA.ARR.ACT.INITIATION.TYPE> = "SCHEDULED*SOD"
+
+            END CASE
+
+        END
+*
+** Store the id of the arrangement that orignated this replay request
+*
+        aaaRequest<AA.ARR.ACT.MASTER.AAA> = masterId
+*
+** Allocate Id for new AAA
+*
+        recordId = ''
+        CALL AA.GET.ARRANGEMENT.ACTIVITY.ID("TRANS", recordId)
+        controlRec<AA.RRC.REPLAY.NEW.IDS,-1> = recordId
+        GOSUB ADD.ACTIVITY.TO.QUEUE
+        GOSUB ADD.LIST.TO.QUEUE
+*
+    END
+*
+    RETURN
+*
+*--------------------------------------------------------------------------------
+ADD.ACTIVITY.TO.QUEUE:
+*
+** Append to queue, set the OFS.OPERATION in default as a "PROCESS" and suppose if its triggered during the validation level change it to the VALIDATE mode.
+**
+
+    PROCESS.MODE = 'PROCESS'
+
+    IF OFS$OPERATION = 'VALIDATE' THEN
+        PROCESS.MODE = 'VALIDATE'
+    END
+
+    CALL AA.PROCESS.CONTRACT(PROCESS.MODE, "OFS", "AA.ARRANGEMENT.ACTIVITY", recordId, activityFunction, aaaRequest, "", "", "")
+*
+    RETURN
+*
+*-------------------------------------------------------------------------------
+ADD.LIST.TO.QUEUE:
+*
+    CALL AA.ACTION.LIST.MANAGER("INSERT", "", "", "")
+*
+    RETURN
+*
+*-------------------------------------------------------------------------------
+ADD.ACTIVITY.LIST:
+*
+** Add a single activity from the control record
+** used for delete, reverse and authorise
+*
+    IF activityField THEN
+        activityList = controlRec<activityField>  ;* List of activities to process
+        IF activityList THEN
+            recordId = activityList<1,1>
+            aaaRequest = ''
+            GOSUB ADD.ACTIVITY.TO.QUEUE
+            GOSUB ADD.LIST.TO.QUEUE
+            DEL activityList<1,1>       ;* Remove processed id from the list
+        END
+*
+    END
+*
+    RETURN
+*
+*-------------------------------------------------------------------------------
+*
+END
+

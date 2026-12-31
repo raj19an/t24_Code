@@ -1,0 +1,264 @@
+*-----------------------------------------------------------------------------
+* <Rating>300</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE NOFILE.EB.UPDATE.CLIENT.SEARCH( returnArray)
+*-----------------------------------------------------------------------------
+!** Searches the F.EB.UPDATE file for records containing the given string
+* @author agoulding@temenos.com
+* @stereotype subroutine
+* @package infra.eb
+*!
+* 03/03/09 - BG_100022417
+*            T24 Updates Fixes
+*
+* 09/03/09 - BG_100022471
+*            Updated
+*
+* 11/03/09 - BG_100022569
+*            More T24 Updates Fixes
+*
+* 20/03/09 - BG_100022639
+*            Search all published updates via drilldown correctly
+*
+* 29/07/09 - BG_100024671
+*            T24 Updates shows duplicate records
+*
+*-----------------------------------------------------------------------------
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.EB.UPDATE
+    $INSERT I_F.EB.UPDATE.SYSTEM
+    $INSERT I_F.EB.UPDATE.ITEM
+    $INSERT I_DAS.COMMON
+    $INSERT I_DAS.EB.UPDATE
+    $INSERT I_DAS.EB.UPDATE.ITEM
+    $INSERT I_ENQUIRY.COMMON
+    $INSERT I_F.EB.SUB.PRODUCT
+    $INSERT I_System
+* Enquiry Inxers -----------------------------------------------------------
+
+    EQU Enq_RelatedUpdate TO 1
+    EQU Enq_Reference TO 2
+    EQU Enq_Product TO 3
+    EQU Enq_Component TO 4
+    EQU Enq_Problem TO 5
+    EQU Enq_Symptom TO 6
+    EQU Enq_Priority TO 7
+
+*-----------------------------------------------------------------------------
+    GOSUB init
+    IF( Valid) THEN GOSUB getFilteredEbUpdateList
+    IF( Valid) THEN GOSUB process
+    IF( Valid) THEN GOSUB finalise
+
+    RETURN
+*-----------------------------------------------------------------------------
+init:
+    returnArray = "";
+    itemIdList = "";
+    returnIds = "";
+    Valid = 1;
+* Get the currently selected system id
+    ebUpdateSystemId = System.getVariable( "CURRENT.UPDATES.SELECTED.SYSTEM.ID");
+    ebUpdateSystemRecord = '';
+    retError = '';
+    CALL CACHE.READ('F.EB.UPDATE.SYSTEM', ebUpdateSystemId, ebUpdateSystemRecord, retError);
+    IF retError THEN
+        errorMessage = "Please select a system to search for problems or symptoms";
+        CALL TXT( errorMessage);
+        GOSUB reportError
+        Valid = 0;
+    END
+
+* Get the description for the selected system
+    selectedSystemDescription = ebUpdateSystemRecord< EbUpdateSystem_Description>;
+
+* BG_100022639 S
+    IF COUNT(D.RANGE.AND.VALUE<1>,"_") = 3 THEN
+* R09_EB_BrowserClient_3 for example
+        OLD.D.RANGE.AND.VALUE<1> = D.RANGE.AND.VALUE<1>
+
+        release = FIELD(D.RANGE.AND.VALUE<1>,"_",1)
+        product = FIELD(D.RANGE.AND.VALUE<1>,"_",2)
+        component = FIELD(D.RANGE.AND.VALUE<1>,"_",3)
+
+        componentId = product : "_" : component
+
+* quick check to see if it actually is a drilldown...
+        CALL CACHE.READ('F.EB.COMPONENT', componentId, R.EB.COMPONENT, retError);
+
+* from a drilldown, remove the sequence number. This lets you search all items
+        IF R.EB.COMPONENT THEN
+            D.RANGE.AND.VALUE<1> = release :"_": componentId : "_"
+        END ELSE
+* this is rare but can happen..
+            D.RANGE.AND.VALUE<1> = OLD.D.RANGE.AND.VALUE<1>
+        END
+    END
+* BG_100022639 E
+
+    RETURN
+*-----------------------------------------------------------------------------
+getFilteredEbUpdateList:
+
+* Select ALL EB.UPDATE Records with PUBLISHED = 'YES'
+    tableName   = 'EB.UPDATE';
+    updateList  = dasEbUpdateAllPublished;
+    dasArgs     = '';
+    tableSuffix = ''          ;* e.g. '$HIS'
+    CALL DAS(tableName, updateList, dasArgs, tableSuffix);
+
+* Remove updates for releases that aren't relevant to the system
+    CALL filterRelease( ebUpdateSystemRecord, updateList);
+
+* Filter installed updates
+    CALL filterInstalledUpdates( ebUpdateSystemRecord, updateList);
+
+    RETURN
+*-----------------------------------------------------------------------------
+process:
+
+    tableName   = 'EB.UPDATE.ITEM';
+    tableSuffix = '';
+    itemList  = searchEbUpdateItems;
+    dasArgs = D.RANGE.AND.VALUE<1>;
+    totalList = "";
+* Check if there a spaces in the args provided.
+* Convert spaces into FMs so that we can run the das for each token
+    IF INDEX( dasArgs, SM, 1) > 0 THEN
+        CONVERT SM TO FM IN dasArgs;
+        numberOfArgs = DCOUNT( dasArgs, FM);
+        FOR i = 1 TO numberOfArgs
+            currentArg = dasArgs< i>;
+            IF currentArg NE "" THEN
+                itemList  = searchEbUpdateItems;
+                CALL DAS( tableName, itemList, currentArg, tableSuffix);
+                GOSUB getLatestRevision ;*Filter the list based on latest revision
+                IF totalList EQ "" THEN
+                    totalList := finalList        ;*Assign the latest revision of EbUpdateitems to totalList
+                END ELSE
+                    totalList := FM : finalList   ;*Append the latest revision of EbUpdateitems with totalList
+                END
+            END
+        NEXT i
+    END ELSE
+* If there are no args show all ids
+        IF dasArgs EQ "" THEN
+            itemList = allEbUpdateItemIds;
+        END
+        tableSuffix = '';
+        CALL DAS( tableName, itemList, dasArgs, tableSuffix);
+        GOSUB getLatestRevision         ;*Filter the list based on latest revision
+        totalList = finalList ;*Assign the latest revision of items to totalList
+    END
+
+    totalList = SORT( totalList);
+
+    relatedUpdateId = '';
+    LOOP
+        REMOVE itemId FROM totalList SETTING idMark
+    WHILE itemId:idMark DO
+* Is this item already in the return list, if so ignore.
+        LOCATE itemId IN itemIdList SETTING itemListPos ELSE
+            ebUpdateItemRecord = '';
+            retError = '';
+            CALL CACHE.READ( 'F.EB.UPDATE.ITEM', itemId, ebUpdateItemRecord, retError);
+* If the item really exists
+            IF NOT( retError) THEN
+* Get the related update for this item
+                relatedUpdateId = ebUpdateItemRecord< EbUpdateItem_RelatedUpdate>;
+* Does this item belong to the user's selected system?
+                LOCATE relatedUpdateId IN updateList SETTING itemPos THEN
+                    GOSUB addEnqRow
+* Update the items list
+                    itemIdList< -1> = itemId;
+                END
+            END
+        END
+    REPEAT
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+addEnqRow:
+
+    enqRow = "";
+* Update id of this item
+    enqRow< Enq_RelatedUpdate> = ebUpdateItemRecord< EbUpdateItem_RelatedUpdate>;
+* The reference this item fixes
+    enqRow< Enq_Reference> = ebUpdateItemRecord< EbUpdateItem_Reference>;
+* Check to see if the product given is a sub product, if so then read it's product
+    givenProduct = FIELD( ebUpdateItemRecord< EbUpdateItem_RelatedUpdate>, "_", 2);
+    GOSUB getProduct
+* The product of this item
+    enqRow< Enq_Product> = returnedProduct;
+* The component of this item
+    theRelatedUpdate = ebUpdateItemRecord< EbUpdateItem_RelatedUpdate>;
+    thisComponent = FIELD( theRelatedUpdate, "_", 2) : "_" : FIELD( theRelatedUpdate, "_", 3);
+    enqRow< Enq_Component> = thisComponent;
+* The problem it solves
+    enqRow< Enq_Problem> = ebUpdateItemRecord< EbUpdateItem_Problem>;
+* Any symptoms
+    enqRow< Enq_Symptom> = ebUpdateItemRecord< EbUpdateItem_Symptom>;
+* Add priority
+    enqRow< Enq_Priority> = ebUpdateItemRecord< EbUpdateItem_Priority>;
+* Set delimiter
+    CONVERT FM TO '*' IN enqRow;
+* Add to enquiry result
+    returnArray< -1> = enqRow;
+    RETURN
+*-----------------------------------------------------------------------------
+getProduct:
+* Return the product if no sub product is found
+    returnedProduct = givenProduct
+* Read the sub product to see if the given product is actually a sub product
+    ebSubProductRecord = '';
+    retError = '';
+    CALL CACHE.READ('F.EB.SUB.PRODUCT', givenProduct, ebSubProductRecord, retError);
+* Is it a sub product
+    IF NOT( retError) THEN
+* Set the product to this sub product's product
+        returnedProduct = ebSubProductRecord< EbSubProduct_Product>;
+    END
+
+
+    RETURN
+*-----------------------------------------------------------------------------
+finalise:
+* How many records have been returned
+    numberOfRecords = DCOUNT( returnArray, FM);
+* No Records?
+    IF numberOfRecords < 1 THEN
+        errorMessage = "No matching references, problems or symptoms for " :selectedSystemDescription;
+        CALL TXT( errorMessage);
+        GOSUB reportError
+    END
+
+    RETURN
+*-----------------------------------------------------------------------------
+reportError:
+
+    returnArray< -1> = "*****" : errorMessage : "*";
+    RETURN
+*-----------------------------------------------------------------------------
+getLatestRevision:
+
+    latestRev = 0   ;*Hold the latest revision of EbUpdateitem from the list
+    nofList = DCOUNT(itemList,@FM)      ;*Total number of EbUpdateItems present in the list
+    FOR itemsCheck = 1 TO nofList
+        itemIdFinal = itemList<itemsCheck>        ;*Hold the individual item from the list
+        itemsRev = FIELD(itemList<itemsCheck>,"_",4,1)      ;*Hold the revision of current item
+        IF itemsRev GE latestRev THEN   ;*If current item is latest one
+            IF itemsRev GT latestRev THEN         ;*If this revision is higher than our Latest revision
+                finalList = ''          ;*It may be contains the previous highest revision items, so clear it
+            END
+            finalList<-1> = itemIdFinal ;*Append the current EbUpdateitem with existing list
+            latestRev = itemsRev        ;*Assign the current revision as the latest revision
+        END
+    NEXT itemsCheck
+
+    RETURN
+*-----------------------------------------------------------------------------
+
+END
+

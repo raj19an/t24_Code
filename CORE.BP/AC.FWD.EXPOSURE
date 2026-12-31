@@ -1,0 +1,325 @@
+*-----------------------------------------------------------------------------
+* <Rating>-157</Rating>
+*-----------------------------------------------------------------------------
+* Version 9 29/09/00  GLOBUS Release No. G14.1.01 04/12/03
+* Version 9.1.0A released on 29/09/89
+    SUBROUTINE AC.FWD.EXPOSURE(ACCOUNT)
+REM "FWD.EXPOSURE",840820-001,"MAINPGM"
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.ACCOUNT
+    $INSERT I_F.STMT.ENTRY
+    $INSERT I_AC.FWD.EXPOSURE.COMMON
+    $INSERT I_F.DATES         ;* EN_100001639
+    $INSERT I_F.ACCOUNT.PARAMETER
+    $INSERT I_AccountService_ExposureDetails
+    $INSERT I_ParameterDetails
+*
+*************************************************************************
+*
+* CHANGE CONTROL
+* --------------
+*
+* 14/07/98 - GB9800851
+*            The program needs to be changed to process the exposure date
+*            splitting if present in the entry.
+*
+* 11/02/00 - GB0000031
+*            If the account is missing on the exposure date, fatal error
+*            is produced. The for next is changed to loop remove
+*            structure.
+*
+* 29/03/00 - GB0000638
+*            FWD.EXPOSURE - Warning - Variable unassigned.
+*            This is because YMESS was not being initialised.
+*            after further investigation, it was also
+*            noticed that the locate in YR.STMT.ENT
+*            <AC.STE.EXP.SPLIT.DATE> was using the wrong
+*            variable. It was using YID1, which is the
+*            statement entry id, rather than the date.
+*
+*28/02/02 - EN_10000421
+*           Update AC.OPEN.AVAILABLE.BALANCE for Available funds
+*           processing
+*
+*01/04/02 - EN_10000563
+*           Multi threading of this job
+*
+*07/05/02 - EN_10000650
+*           Remove changes from EN_10000421
+*
+*12/06/02 - CI_10002261
+*           Empty Account Record - Update the account file only when
+*           the corresponding stmt.entry record is in valid status
+*
+* 05/09/02 - GLOBUS_EN_10001063
+*          Conversion Of all Error Messages to Error Codes
+*
+* 19/12/02 - BG_100003037
+*            Removal of change done in PIF CI_10002261.
+*            Initialise the variblae YERR.ID is not happen.
+* 18/02/03 - EN_100001639
+*            Restructure DATE.EXPOSURE to be keyed on ACCOUNT-DATE , currently
+*            it is keyed on DATE only.
+*            New concat file ACCOUNT.EXPOSURE has been created keyed on ACCOUNT
+*            with all exposure dates
+*            The select routined has now produced a list of accounts with
+*            exposure date less than today
+*            The main routine will now read the ACCOUNT.EXPOSURE for each
+*            account from the list and then reads the DATE.EXPOSURE to
+*            get the list of stmt.ids to be processed
+* 18/03/04 - BG_100006428
+*            The .SELECT has been changed to select DATE.EXPOSURE with EXP.DATE
+*            LE today.
+* 14/10/04 - EN_10002355
+*            Concat file ACCOUNT.EXPOSURE is replaced by EXPOSURE.DATES
+*            field on ACCOUNT.
+* 01/11/04 - EN_10002358
+*            Remove update of Currency Market balance fields.
+* 01/12/04 - EN_10002375
+*            The .SELECT has changed to select ACCOUNT with NEXT.EXP.DATE
+*
+* 15/05/06 - EN_10002924
+*            Use core routine and set the flag ENT.TODAY.UPDATE in
+*            in ACCOUNT.PARAMETER to get OPEN.ACTUAL.BAL and OPEN.CLEARED.BAL
+*            to avoid the usage of OPEN balances fields in ACCOUNT application
+*            and hence allow removal of ACCT.ENT.TODAY .
+*
+* 24/04/08 - CI_10054910
+*            Performance related changes in the select routines.
+*
+* 06/10/09 - EN_10004380
+*            Raise either Override or Balance related accounting alerts from core accounting
+*            by a call to AC.EVENT.DETECT which in turn will call TEC.RECORD.EVENT.
+*
+* 05/05/11 - Enhancement 182576 / Task 191515
+*            Moving Exposure Management Fields from ACCOUNT to EB.CONTRACT.BALANCES
+*
+* 27/05/11 - Enhancement 182581 / Task 209173
+*            Move Account Balance Fields to ECB.
+*            Introduced Service routines to get, update and set the account balances.
+*
+* 07/12/2011 - DEFECT 281731 / TASK 335852
+*              Wrong Updation of Online Cleared Balance and Working Balance
+*              in Value Dated Accounting system
+*
+*************************************************************************
+*
+    GOSUB INITIALISE
+    GOSUB MAIN.PROCESS
+    RETURN
+*
+*************************************************************************
+INITIALISE:
+    YAMT = ""
+    YERR.ID = ""    ;**GB0000031S/E
+    YMESS = ""      ;* GB0000638 S/E
+* Get balances as per the flag
+    ENT.TODAY.UPD = 0
+    IF R.ACCOUNT.PARAMETER<AC.PAR.ENT.TODAY.UPDATE>[1,1] NE "N" THEN
+        ENT.TODAY.UPD = 1
+    END
+*
+    RETURN
+
+*************************************************************************
+MAIN.PROCESS:
+
+    GOSUB READ.ACCOUNT
+
+    GOSUB READ.LOCK.ECB
+
+    accountExposureDates = ''
+    responseDetails = ''
+
+    accountKey = ACCOUNT
+    CALL AccountService.getExposureDetails(accountKey, accountExposureDates, responseDetails)
+
+    IF (accountExposureDates<ExposureDetails.nextExpDate> GT TODAY) OR (accountExposureDates<ExposureDetails.nextExpDate> = '') THEN
+        YMESS = 'NOT OK'
+    END
+    IF YMESS EQ "" THEN
+        GOSUB GET.ACCOUNT.BALANCES
+        GOSUB PROCESS.EXPOSURE
+        GOSUB WRITE.ECB
+    END ELSE
+        CALL F.RELEASE("F.EB.CONTRACT.BALANCES", ACCOUNT, F.EB.CONTRACT.BALANCES)
+    END
+    RETURN
+
+*************************************************************************
+GET.ACCOUNT.BALANCES:
+*--------------------
+* Get the account balanced by using service
+
+    CALL AccountService.getOpenClearedBalance(ACCOUNT, openClearedBal, response)
+    CALL AccountService.getOnlineClearedBalance(ACCOUNT, onlineClearedBal, response)
+    CALL AccountService.getWorkingBalance(ACCOUNT, workingBal, response)
+
+    RETURN
+*------------------------------------------------------------------------
+PROCESS.EXPOSURE:
+** Forward exposure dates are held in the ACCOUNT.DATES.XREF file now
+** We'll read the record and process all the dates less than today
+
+    R.ACCT.EXPOSURE = accountExposureDates<ExposureDetails.exposureDates>
+
+    LOOP
+        REMOVE EXP.DATE FROM R.ACCT.EXPOSURE SETTING EXP.DELIM
+
+    WHILE EXP.DATE:EXP.DELIM
+
+        IF EXP.DATE <= R.DATES(EB.DAT.TODAY) THEN
+            EXP.KEY = ACCOUNT:'-':EXP.DATE
+            ETEXT = '' ; R.DATE.EXPOSURE = '' ; READ.ERR = ''
+            CALL F.READU("F.DATE.EXPOSURE", EXP.KEY, R.DATE.EXPOSURE, F.DATE.EXPOSURE, READ.ERR, "")
+            IF READ.ERR THEN
+                CALL F.RELEASE("F.DATE.EXPOSURE", EXP.KEY, F.DATE.EXPOSURE)
+                ETEXT ='AC.RTN.REC.MISS'
+            END
+            LOOP
+                REMOVE STMT.ID FROM R.DATE.EXPOSURE SETTING NUM.DELIM
+            WHILE STMT.ID:NUM.DELIM
+                GOSUB PROCESS.STMT
+            REPEAT
+            GOSUB WRITE.FWD.EXP
+        END
+    REPEAT
+
+    RETURN
+*************************************************************************
+
+PROCESS.STMT:
+*
+* Variables for TEC images
+    ECB.BEFORE.REC = ''
+    ECB.AFTER.REC = ''
+    ECB.BEFORE.REC = CONTRACT.DETAILS          ;*ECB record without the effect of current entry.
+
+    ETEXT = '' ; YR.STMT.ENT = ''
+    CALL F.READ("F.STMT.ENTRY", STMT.ID, YR.STMT.ENT, F.STMT.ENTRY, "")
+    IF YR.STMT.ENT <> "" THEN ;* BG_100003037 S/E
+        YAMT = ""
+        IF YR.STMT.ENT<AC.STE.EXP.SPLIT.DATE> THEN
+            LOCATE EXP.DATE IN YR.STMT.ENT<AC.STE.EXP.SPLIT.DATE,1> SETTING EXP.POSN THEN ;* GB0000638 S/E
+                YAMT = YR.STMT.ENT<AC.STE.EXP.SPLIT.AMT,EXP.POSN>
+            END
+        END ELSE
+            IF YR.STMT.ENT<AC.STE.AMOUNT.FCY> <> "" THEN
+                YAMT = YR.STMT.ENT<AC.STE.AMOUNT.FCY>
+            END ELSE
+                YAMT = YR.STMT.ENT<AC.STE.AMOUNT.LCY>
+            END
+        END
+        *
+        GOSUB UPDATE.OPEN.CLEARED.BAL
+
+        GOSUB UPDATE.ONLINE.CLEAREAD.BAL
+
+        GOSUB UPDATE.WORKING.BAL
+
+        CALL AC.EVENT.DETECT("","SOD",YR.STMT.ENT,ECB.BEFORE.REC,CONTRACT.DETAILS,'')
+
+    END
+*
+    RETURN
+************************************************************************
+UPDATE.OPEN.CLEARED.BAL:
+*-----------------------
+* Pass the necessary information to update service
+* Service call to update and set open cleared balance.
+
+    PARAMETER.DETAILS = ''
+    PARAMETER.DETAILS<In.amount> = YAMT
+    PARAMETER.DETAILS<In.entTodayUpdate> = ENT.TODAY.UPD
+    PARAMETER.DETAILS<In.basedOnEntry> = 'AC.FWD.EXPOSURE'
+    CALL AccountService.updateOpenClearedBalance(PARAMETER.DETAILS, openClearedBal, balanceUpdate, response)
+    CALL AccountService.setOpenClearedBalance(openClearedBal, CONTRACT.DETAILS, response)
+
+    RETURN
+*------------------------------------------------------------------------
+UPDATE.ONLINE.CLEAREAD.BAL:
+*--------------------------
+* Pass the necessary information to update service
+* Service call update and set online cleared balance.
+
+    PARAMETER.DETAILS = ''
+    PARAMETER.DETAILS<In.amount> = YAMT
+    PARAMETER.DETAILS<In.basedOnEntry> = 'AC.FWD.EXPOSURE'
+    CALL AccountService.updateOnlineClearedBalance(PARAMETER.DETAILS, onlineClearedBal, balanceUpdate, response)
+    CALL AccountService.setOnlineClearedBalance(onlineClearedBal, CONTRACT.DETAILS, response)
+
+    RETURN
+*------------------------------------------------------------------------
+UPDATE.WORKING.BAL:
+*------------------
+* Pass the necessary information to update service
+* Service call to update and set working balance.
+
+    PARAMETER.DETAILS = ''
+    PARAMETER.DETAILS<In.amount> = YAMT
+    PARAMETER.DETAILS<In.basedOnEntry> = 'AC.FWD.EXPOSURE'
+    CALL AccountService.updateWorkingBalance(PARAMETER.DETAILS, workingBal, balanceUpdate, response)
+    CALL AccountService.setWorkingBalance(workingBal, CONTRACT.DETAILS, response)
+
+    RETURN
+*------------------------------------------------------------------------
+READ.ACCOUNT:
+*
+    YR.ACCOUNT = ""
+    ETEXT = "" ; READ.ERR = ''
+    CALL F.READ("F.ACCOUNT", ACCOUNT, YR.ACCOUNT, F.ACCOUNT, READ.ERR)
+    IF READ.ERR THEN
+        E ="AC.RTN.MISS.AC.FILE.REC":FM:ACCOUNT
+        GOSUB UPDATE.EXCEPTION.LOG
+    END
+
+    RETURN
+************************************************************************
+READ.LOCK.ECB:
+*
+    RECORD.LOCK = 'LOCK'
+    CONTRACT.DETAILS = ''
+    YERR = ''
+    CALL EB.READ.CONTRACT.BALANCES(ACCOUNT, CONTRACT.DETAILS ,YERR ,RECORD.LOCK)
+
+    RETURN
+*********************************************************************
+**GB0000031 Starts
+UPDATE.EXCEPTION.LOG:
+    YERR.ID = ACCOUNT
+    YMESS = "ACCOUNT ALREADY CLOSED"
+    CALL TXT(E)
+    CALL EXCEPTION.LOG("S","AC","AC.FWD.EXPOSURE","ACCOUNT","920",YMESS,"F.ACCOUNT",YERR.ID,1,E,R.USER<AC.DEPT.CODE>)
+    RETURN
+**GB0000031 Ends
+************************************************************************
+WRITE.ECB:
+*
+    CALL EB.WRITE.CONTRACT.BALANCES(ACCOUNT, CONTRACT.DETAILS)
+
+    RETURN
+*************************************************************************
+WRITE.FWD.EXP:
+** Delete the record as we've just gone through all the ids
+*
+    CALL F.DELETE(YF.DATE.EXPOSURE,EXP.KEY)
+    GOSUB UPDATE.ACCOUNT.EXPOSURE
+*
+    RETURN
+***************************************************************************
+UPDATE.ACCOUNT.EXPOSURE:
+
+    accountExposureDatesOut = ''
+    responseDetails = ''
+    exposureDate = EXP.DATE
+    accountExposureDatesIn = R.ACCT.EXPOSURE
+
+    CALL AccountService.removeExposureDetails(exposureDate, accountExposureDatesIn, accountExposureDatesOut, responseDetails)
+    responseDetails = ''
+    CALL AccountService.setExposureDetails(accountExposureDatesOut,CONTRACT.DETAILS, responseDetails)
+
+    RETURN
+*************************************************************************
+    END
+

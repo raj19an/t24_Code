@@ -1,0 +1,344 @@
+* Version 4 02/06/00  GLOBUS Release No. G10.2.01 25/02/00
+*-----------------------------------------------------------------------------
+* <Rating>-183</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE RE.BUILD.SYS.SUMMARY
+*
+
+*****************************************************************
+* Maintenance:
+*
+* 19/11/04 - BG_100007633
+*            To re-run job only if a regen has been run.
+* 23/11/04 - BG_100007675
+*            The check for REGEN wrongly placed, should be before
+*            INITIALISE and leave the routine completely.
+*
+* 29/03/05 - CI_10028848
+*            Amended to update details for each book in a multi book env
+*
+* 16/09/05 - CI_10034752
+*            Make sure the error is raised for each compnay written
+* 27/01/07 - EN_10003112
+*            To create a special record for PL.CLOSE.OUT. The key to EB.SYSTEM.SUMMARY
+*            will have the 'CL' in the date part of the key.
+* 23/04/07 - BG_100013447
+*            Change of field name
+*
+* 17/08/07 - EN_10003461
+*            Generation of position accounting entries to balance by
+*            currency.
+*
+* 13/04/09 - EN_10004040 Ref: SAR-2008-09-18-0003
+*            Multi GAAP Reporting
+*            Build system summary for each position type
+*            To achieve this new flag variable BUILD.BY.POS.TYPE is introduced
+*            to call EU.STORE.AL.DETS & EU.STORE.PL.DETS with that.
+*****************************************************************
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.EB.SYSTEM.SUMMARY
+    $INSERT I_F.EU.PARAMETER
+    $INSERT I_F.USER
+    $INSERT I_F.CONSOLIDATE.COND
+    $INSERT I_F.EB.EOD.ERROR.DETAIL
+    $INSERT I_F.COMPANY
+    $INSERT I_BATCH.FILES
+    $INSERT I_F.PL.CLOSE.PARAMETER
+*
+** This routine builds a summary of the non contingent items
+** in the system, &#27;[. Details are stored by currency with their
+** local equivalents
+*
+
+* BG_100007675 S
+* If re-run ensure that it is done only if there has been a regen.
+    IF BATCH.DETAILS<3> = "REGEN" THEN  ;* running second time to check for regen
+        RECON.KEY = 'RE.CONTRACT.RECON.BUILD-':R.COMPANY(EB.COM.FINANCIAL.COM)
+        READ RECON.REC FROM F.LOCKING, RECON.KEY ELSE
+            RETURN  ;* no regen taken place
+        END
+    END
+
+* BG_100007675 E
+
+
+    GOSUB INITIALISE
+
+* If is run as part of the PL.CLOSE.OUT process and the close.out run is not set then do not proceed further
+    IF INDEX(BATCH.INFO<1>,"PL.MOVE.TO.AL",1) AND R.PLC.PARAM<PL.PAR.CLOSE.OUT.RUN> NE 'Y' THEN
+        RETURN
+    END
+
+* This flag value is passed in parameter PRE.POST of EU.STORE.AL.DETS & EU.STORE.PL.DETS
+* So that for each company, CAL & CPL total is done based on position type.
+    BUILD.BY.POS.TYPE = 1
+
+    GOSUB UPDATE.AL.POSITION
+    GOSUB UPDATE.PL.POSITION
+    GOSUB PERFORM.CHECKS
+*
+    RETURN
+*
+*-----------------------------------------------------------
+INITIALISE:
+*==========
+
+    F.EB.SYSTEM.SUMMARY = ''
+    CALL OPF("F.EB.SYSTEM.SUMMARY", F.EB.SYSTEM.SUMMARY)
+*
+    F.EB.SYSTEM.SUMMARY$HIS = ''
+    CALL OPF("F.EB.SYSTEM.SUMMARY$HIS", F.EB.SYSTEM.SUMMARY$HIS)
+*
+    ID.CONSOLIDATE.COND = "ASSET&LIAB"
+    R.CONSOLIDATE.COND = ""
+    ERR = ""
+    CALL RE.READ.CONSOLIDATE.COND(ID.CONSOLIDATE.COND, R.CONSOLIDATE.COND, ERR)
+    RECON.FLAG = R.CONSOLIDATE.COND<RE.CON.CONTRACT.RECON>
+    POSITION.ENTRY = R.CONSOLIDATE.COND<RE.CON.POSITION.ENTRY>
+*
+    SUMMARY.LIST = ''         ;* List of records generated
+
+    R.PLC.PARAM = ""
+    ERR.MSG = ""
+
+    CALL RE.GET.PL.CLOSE.PARAMETER(ID.COMPANY,R.PLC.PARAM,ERR.MSG)
+*
+    RETURN
+*
+*-----------------------------------------------------------
+READ.SYSTEM.SUMMARY:
+*===================
+*
+    READ R.SYSTEM.SUMMARY FROM F.EB.SYSTEM.SUMMARY, SUMMARY.ID ELSE
+        R.SYSTEM.SUMMARY = ''
+    END
+    R.SYSTEM.SUMMARY.ORIG = R.SYSTEM.SUMMARY      ;* Store for history
+*
+    RETURN
+*
+*-----------------------------------------------------------
+UPDATE.AL.POSITION:
+*==================
+** Build the AL position using the Euro routine. Map the contents
+** from the Euro parameter layout to the system summary record
+*
+    AL.PL = 'AL'
+    R.EU.PARAMS = ''
+    PRE.POST = 'PRE':FM:'DETAIL'
+    IF POSITION.ENTRY EQ "ACCOUNT" THEN
+        PRE.POST := FM : "CONT"
+    END
+    PRE.POST<4> = BUILD.BY.POS.TYPE     ;* Set a flag value to build position for each position type
+    CO.CODES = ''
+    CALL EU.STORE.AL.DETS(PRE.POST, CO.CODES, R.EU.PARAMS)
+*
+    GOSUB UPDATE.SYS.SUMMARY
+*
+    RETURN
+*
+*----------------------------------------------------------
+UPDATE.PL.POSITION:
+*==================
+** Similar to the AL process
+*
+    AL.PL = 'PL'
+    R.EU.PARAMS = ''
+    CO.CODES = ''
+    PRE.POST = 'PRE'
+    PRE.POST<4> = BUILD.BY.POS.TYPE     ;* Set a flag value to build position for each position type
+    CALL EU.STORE.PL.DETS(PRE.POST, CO.CODES, R.EU.PARAMS)
+*
+    GOSUB UPDATE.SYS.SUMMARY
+*
+    RETURN
+*
+*----------------------------------------------------------
+UPDATE.SYS.SUMMARY:
+*==================
+** Update the EB.SYSTEM.SUMMARY record for each company code returned
+*
+    CO.CNT = ''
+    YID.DATE = ""
+
+* EN_10003112
+*IF run AS part of PL.CLOSE.OUT THEN set the ID TO the processing DATE FROM PL.CLOSE.PARAMETER(e.g 20001231CL)
+    IF R.PLC.PARAM<PL.PAR.CLOSE.OUT.RUN> EQ 'Y' THEN
+        YID.DATE = R.PLC.PARAM<PL.PAR.PROCESSING.DATE>
+    END ELSE
+        YID.DATE = TODAY
+    END
+
+    LOOP
+        CO.CNT += 1
+        CO.ID = CO.CODES<CO.CNT>
+    WHILE CO.ID
+        SUMMARY.ID = CO.ID['-',1,1]:"-":YID.DATE:"-":CO.ID['-',2,1]   ;* Since id is like US0010001-TR now
+        LOCATE SUMMARY.ID IN SUMMARY.LIST<1> SETTING SUM.POS ELSE
+            SUMMARY.LIST<-1> = SUMMARY.ID     ;* Keep a list for later review
+        END
+        GOSUB READ.SYSTEM.SUMMARY
+        R.SYSTEM.SUMMARY<EB.SYSUM.POSITION.ENTRY> = POSITION.ENTRY
+        IF AL.PL = 'AL' THEN
+            R.SYSTEM.SUMMARY<EB.SYSUM.AL.CCY.MKT> = RAISE(R.EU.PARAMS<CO.CNT,EUP.AL.CCY>)
+            R.SYSTEM.SUMMARY<EB.SYSUM.AL.CCY> = RAISE(FIELDS(R.EU.PARAMS<CO.CNT,EUP.AL.CCY>,'.',3,1))
+            R.SYSTEM.SUMMARY<EB.SYSUM.AL.CCY.BAL.AMT> = RAISE(R.EU.PARAMS<CO.CNT,EUP.AL.BAL.AMT.BEF>)
+            R.SYSTEM.SUMMARY<EB.SYSUM.AL.LCL.BAL> = RAISE(R.EU.PARAMS<CO.CNT,EUP.AL.LCL.BAL.BEF>)
+            R.SYSTEM.SUMMARY<EB.SYSUM.AL.CCY.POSN> = RAISE(R.EU.PARAMS<CO.CNT,EUP.AL.POSN.BEF>)
+            R.SYSTEM.SUMMARY<EB.SYSUM.AL.LCL.POS> = RAISE(R.EU.PARAMS<CO.CNT,EUP.AL.LCL.POS.BEF>)
+            R.SYSTEM.SUMMARY<EB.SYSUM.AL.CCY.EXCEP> = SUBS(R.SYSTEM.SUMMARY<EB.SYSUM.AL.CCY.POSN>,R.SYSTEM.SUMMARY<EB.SYSUM.AL.CCY.BAL.AMT>)
+            R.SYSTEM.SUMMARY<EB.SYSUM.AL.LCY.EXCEP> = SUBS(R.SYSTEM.SUMMARY<EB.SYSUM.AL.LCL.POS>,R.SYSTEM.SUMMARY<EB.SYSUM.AL.LCL.BAL>)
+            R.SYSTEM.SUMMARY<EB.SYSUM.AL.TOTAL.LCY> = SUM(R.SYSTEM.SUMMARY<EB.SYSUM.AL.LCL.BAL>)
+            R.SYSTEM.SUMMARY<EB.SYSUM.CON.CCY.BAL> = RAISE(R.EU.PARAMS<CO.CNT, EUP.CONT.BAL.BEF>)
+            R.SYSTEM.SUMMARY<EB.SYSUM.CON.LCL.BAL> = RAISE(R.EU.PARAMS<CO.CNT, EUP.CONT.LCL.BEF>)
+            R.SYSTEM.SUMMARY<EB.SYSUM.CON.CCY.POS> = RAISE(R.EU.PARAMS<CO.CNT, EUP.CON.POS.BEF>)
+            R.SYSTEM.SUMMARY<EB.SYSUM.CON.LCL.POS> = RAISE(R.EU.PARAMS<CO.CNT, EUP.CON.POS.LCL.BEF>)
+        END ELSE
+            R.SYSTEM.SUMMARY<EB.SYSUM.PL.TOTAL.LCY> = RAISE(R.EU.PARAMS<CO.CNT,EUP.PL.TOTAL.LCY.BEF>)
+        END
+        GOSUB WRITE.SYSTEM.SUMMARY
+    REPEAT
+*
+    RETURN
+*
+*----------------------------------------------------------
+PERFORM.CHECKS:
+*===============
+** Raise an error if the system is out of balance
+** and do it for each company there has been some movement
+*
+    IF RECON.FLAG OR POSITION.ENTRY EQ "ACCOUNT" THEN
+        LOOP
+            REMOVE SUMMARY.ID FROM SUMMARY.LIST SETTING YD
+        WHILE SUMMARY.ID
+            GOSUB READ.SYSTEM.SUMMARY
+            IF RECON.FLAG OR POSITION.ENTRY EQ "ACCOUNT" THEN
+                * Exception amount check
+                GOSUB EXCEPT.AMT.LCY.CHECK
+            END
+            IF POSITION.ENTRY EQ "ACCOUNT" THEN
+                * Balance check
+                GOSUB BALANCE.CHECK
+            END
+        REPEAT
+    END
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+
+*** <region name= EXCEPT.AMT.LCY.CHECK>
+EXCEPT.AMT.LCY.CHECK:
+*** <desc>Exception amount check </desc>
+
+    IF R.SYSTEM.SUMMARY<EB.SYSUM.EXCEPT.AMT.LCY> THEN
+        * Raise 402 error
+        GOSUB RAISE.402.ERROR
+    END
+
+    RETURN
+
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= BALANCE.CHECK>
+BALANCE.CHECK:
+*** <desc>Balance check </desc>
+
+    AL.CCY.LIST = R.SYSTEM.SUMMARY<EB.SYSUM.AL.CCY>
+    AL.CCY.BAL.AMT.LIST = R.SYSTEM.SUMMARY<EB.SYSUM.AL.CCY.BAL.AMT>
+    AL.LCL.BAL.LIST = R.SYSTEM.SUMMARY<EB.SYSUM.AL.LCL.BAL>
+    LOOP
+        REMOVE AL.CCY FROM AL.CCY.LIST SETTING AL.CCY.MARK
+        REMOVE AL.CCY.BAL.AMT FROM AL.CCY.BAL.AMT.LIST SETTING AL.CCY.BAL.AMT.MARK
+        REMOVE AL.LCL.BAL FROM AL.LCL.BAL.LIST SETTING AL.LCL.BAL.MARK
+    WHILE AL.CCY : AL.CCY.MARK DO
+        IF AL.CCY NE LCCY AND (AL.CCY.BAL.AMT OR AL.LCL.BAL) THEN
+            * Raise 404 error
+            GOSUB RAISE.404.ERROR
+        END
+    REPEAT
+
+    RETURN
+
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= RAISE.402.ERROR>
+RAISE.402.ERROR:
+*** <desc>Raise 402 error </desc>
+
+    ERROR.NO = "402"
+    ERROR.SHORT.DESC = 'SYSTEM LOCAL CCY EXCEPTION'
+    ERROR.DESC = 'SYSTEM LOCAL CURRENCY EXCEPTION - AMOUNT ':R.SYSTEM.SUMMARY<EB.SYSUM.EXCEPT.AMT.LCY>
+* Raise error
+    GOSUB RAISE.ERROR
+
+    RETURN
+
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= RAISE.404.ERROR>
+RAISE.404.ERROR:
+*** <desc>Raise 404 error </desc>
+
+    ERROR.NO = "404"
+    ERROR.SHORT.DESC = "FOREIGN CCY NOT NETTING TO ZERO"
+    ERROR.DESC = AL.CCY : " NETS TO " : AL.CCY.BAL.AMT : " AND LOCAL NETS TO " : AL.LCL.BAL
+* Raise error
+    GOSUB RAISE.ERROR
+
+    RETURN
+
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= RAISE.ERROR>
+RAISE.ERROR:
+*** <desc>Raise error </desc>
+
+    CALL.ARG = "RE.BUILD.SYS.SUMMARY"
+    CALL.ARG<2> = "RE"
+    CALL.ARG<3> = "REVAL." : ERROR.NO
+    CALL.ARG<4> = ERROR.SHORT.DESC
+    CALL.ARG<5> = "NO"
+    CALL.ARG<6> = ERROR.NO
+    TEXT = ""
+    TEXT<2,EB.ERR.DET.APPLIC.ID> = TODAY
+    TEXT<2,EB.ERR.DET.ROUTINE> = "RE.BUILD.SYS.SUMMARY"
+    TEXT<2,EB.ERR.DET.ERROR.CODE> = "REVAL." : ERROR.NO
+    TEXT<2,EB.ERR.DET.REC.DESC> = ERROR.DESC
+    CALL FATAL.ERROR(CALL.ARG)
+
+    RETURN
+
+*** </region>
+
+*-----------------------------------------------------------
+WRITE.SYSTEM.SUMMARY:
+*====================
+*
+    IF R.SYSTEM.SUMMARY.ORIG THEN
+        WRITE R.SYSTEM.SUMMARY.ORIG TO F.EB.SYSTEM.SUMMARY$HIS, SUMMARY.ID:';':R.SYSTEM.SUMMARY.ORIG<EB.SYSUM.CURR.NO>
+    END
+*
+    R.SYSTEM.SUMMARY<EB.SYSUM.EXCEPT.AMT.LCY> = R.SYSTEM.SUMMARY<EB.SYSUM.AL.TOTAL.LCY> + R.SYSTEM.SUMMARY<EB.SYSUM.PL.TOTAL.LCY>
+    R.SYSTEM.SUMMARY<EB.SYSUM.CURR.NO> = R.SYSTEM.SUMMARY.ORIG<EB.SYSUM.CURR.NO> + 1
+    R.SYSTEM.SUMMARY<EB.SYSUM.INPUTTER> = "SY_SYSTEM.SUMMARY"
+    R.SYSTEM.SUMMARY<EB.SYSUM.AUTHORISER> = TNO:'_':OPERATOR
+    R.SYSTEM.SUMMARY<EB.SYSUM.CO.CODE> = CO.ID['-',1,1] ;* Since id is like US0010001-TR now
+    R.SYSTEM.SUMMARY<EB.SYSUM.DEPT.CODE> = R.USER<EB.USE.DEPARTMENT.CODE>
+    TIME.STAMP = TIMEDATE()
+    X = OCONV(DATE(),"D-")
+    X = X[9,2]:X[1,2]:X[4,2]:TIME.STAMP[1,2]:TIME.STAMP[4,2]
+    R.SYSTEM.SUMMARY<EB.SYSUM.DATE.TIME> = X
+    WRITE R.SYSTEM.SUMMARY TO F.EB.SYSTEM.SUMMARY, SUMMARY.ID
+*
+    RETURN
+
+    END

@@ -1,0 +1,314 @@
+*-----------------------------------------------------------------------------
+* <Rating>-200</Rating>
+*-----------------------------------------------------------------------------
+* Version 8 16/05/01  GLOBUS Release No. G12.2.00 04/04/02
+    SUBROUTINE RP.EOD.LIQ.TO.HIS(REPO.ID)
+*---------------------------------------------------------------------
+*
+* Routine to move FWD contracts to CUR if the value date is LE R.DATES(EB.DAT.PERIOD.END)
+* Child contracts takencare of in the respective MM or Security transfer EOD.
+*
+* MULTI-THREAD:
+* This routine is modified to be the record routine for the multi thread job
+* RP.EOD.LIQ.TO.HIS.
+*
+* INCOMING:
+*   REPO.ID - Repo contract ID.
+*
+*----------------------------------------------------------------------
+*
+* 20/05/98 - GB9800518
+*            Initial version
+*
+* 24/11/00 - GB0000737
+*            Fatal Error in EOD.CONSOL.UPDATE-missing SWAP contract
+*
+* 15/10/2002 - GLOBUS_EN_10001412  -  CREATION
+*              MULTI-THREADING OF THIS JOB
+*
+* 05/05/06 - GLOBUS_CI_10040960
+*            Remove contract from repo or reso.position
+*
+* 24/05/2006 - GLOBUS_EN_10002938
+*              Enhancement Reference - SAR-2006-03-02-0002
+*              Open Trade Archiving.Margin calls on open trade.
+*              Margin call trade date.
+*
+* 05/07/06 - GLOBUS_BG_100011620
+*             Bug fixes for SAR-2006-03-02-0002
+*
+* 24/07/06 - GLOBUS_BG_100011739
+*            Wrong Variable name.
+*
+* 27/07/06 - GLOBUS_BG_100011766
+*            repo moved to history despite a margin call being unsettled,
+*            this was because it was still in $nau only.
+*
+* 09/10/07 - GLOBUS_CI_10051801 - dgearing@temenos.com
+*            contract not moved to history correctly after settlement as
+*            read of ;1 $his record is made from wrong file.
+*
+* 06/10/09 - GLOBUS_BG_100025402 - dgearing@temenos.com
+*            Add release call for repo lock.
+*----------------------------------------------------------------------
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_RP.EOD.LIQ.TO.HIS.COMMON
+    $INSERT I_F.REPO
+    $INSERT I_F.REPO.POSITION ;* CI_10040960
+    $INSERT I_F.SECURITY.TRANSFER       ;* CI_10040960
+    $INSERT I_F.SECURITY.MASTER         ;* CI_10040960
+    $INSERT I_F.SUB.ASSET.TYPE          ;* CI_10040960
+    $INSERT I_F.SC.SETTLEMENT
+
+    GOSUB READ.REPO
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+READ.REPO:
+* The REPO Record is read. Then we read the SCTR corresponding to it.
+* It is then checked if the SCTR record is a SETTLED one or not. Based on
+* the dates we move the records to History if it is completely settled.
+    R.REPO = ''
+    CALL F.READU(FN.REPO,REPO.ID,R.REPO,F.REPO, '' , '')
+    WRITE.TO.HIS = 0
+    BEGIN CASE
+
+        CASE ((R.REPO<RP.CONTRACT.STATUS> = 'LIQ' AND R.REPO<RP.MATURITY.DATE> NE'0') AND (R.REPO<RP.MATURITY.DATE> < REPO.DATE.TO.HIS))
+            * a repo with a maturity date which has passed its maturity date and is now
+            * liq so can be moved to history
+            WRITE.TO.HIS = 1
+
+        CASE R.REPO<RP.MATURITY.DATE> = 0 AND SUM(R.REPO<RP.NEW.NOMINAL>) = 0
+            * open repo transaction (an sbl trade) where all stock has been returned so
+            * it's a candidate to be moved to history
+            GOSUB DETERMINE.SETTLEMENT.DETAILS ; * determine the settlement details
+
+    END CASE
+
+    IF WRITE.TO.HIS THEN
+        GOSUB WRITE.TO.HIS.AND.DELETE
+        GOSUB REMOVE.FROM.POSITION.FILE
+    END ELSE
+        CALL F.RELEASE(FN.REPO,REPO.ID,F.REPO)
+    END
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+WRITE.TO.HIS.AND.DELETE:
+* update the existing record and move to history
+* delete the record from the live file.
+
+*
+* Change the status...
+    OP.NAME = '1_RP.EOD.LIQ.TO.HIS'
+    INS OP.NAME BEFORE R.REPO<RP.INPUTTER,1>
+*
+* Then write the record to the live and history files via AUTH.AND.HIST.WRITE
+    ID.NEW = REPO.ID
+    MATPARSE R.NEW FROM R.REPO
+    CALL AUTH.AND.HIST.WRITE
+*
+* Then kill the live record...
+    CALL F.DELETE(FN.REPO, REPO.ID)
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+REMOVE.FROM.POSITION.FILE:
+* remove from the repo/reso.position file
+
+* determine which file needs updating
+    IF R.REPO<RP.TRANSACTION.INDEX> = 'DEPOSIT' THEN        ;* CI_10040958 s
+        FN.DEL.FILENAME = FN.REPO.POSITION
+        F.DEL.FILENAME = F.REPO.POSITION
+    END ELSE
+        FN.DEL.FILENAME = FN.RESO.POSITION
+        F.DEL.FILENAME = F.RESO.POSITION
+    END
+* for each security.transfer, work out the repo/reso.position key
+* and then remove the repo id from this record.
+    SECURITY.TRANSFER.LIST = R.REPO<RP.ST.CONTRACT.ID>:VM:R.REPO<RP.ST.REVERSE.ID>
+    INTERNAL.REPO = (R.REPO<RP.RT.DEAL.TYPE> = 'INTERNAL')
+    LOOP
+        REMOVE SECURITY.TRANSFER.ID FROM SECURITY.TRANSFER.LIST SETTING MORE.SCTR
+    WHILE SECURITY.TRANSFER.ID:MORE.SCTR
+        CALL F.READ(FN.SECURITY.TRANSFER,SECURITY.TRANSFER.ID,R.SECURITY.TRANSFER,F.SECURITY.TRANSFER,ER)
+        IF ER = '' THEN
+            GOSUB SET.BASE.ID ;* Set the common parts of the id
+            DEL.FILENAME.ID = R.REPO<RP.BANK.PORTFOLIO>:'.':BASE.FILENAME.ID
+            GOSUB DEL.CONTRACT.ID       ;* Delete contract multi-value set
+            IF INTERNAL.REPO THEN
+                * for internal repos we need to remove the transaction referemce from the
+                * counterparty position as well. So swap the files and update accordingly.
+                GOSUB DEL.REPO.RESO
+            END
+        END
+    REPEAT          ;* CI_10040958 e
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+DEL.REPO.RESO:
+
+* This GOSUB will assign the file name to which the contract belongs and delete the corresponding record.
+    DEL.FILENAME.ID = R.REPO<RP.MARGIN.PORTFOLIO>:'.':BASE.FILENAME.ID
+    IF FN.DEL.FILENAME = FN.REPO.POSITION THEN
+        FN.DEL.FILENAME = FN.RESO.POSITION
+        F.DEL.FILENAME = F.RESO.POSITION
+    END ELSE
+        FN.DEL.FILENAME = FN.REPO.POSITION
+        F.DEL.FILENAME = F.REPO.POSITION
+    END
+    GOSUB DEL.CONTRACT.ID     ;* Delete contract multi-value set
+
+    RETURN
+*-----------------------------------------------------------------------------
+*** <region name= DEL.CONTRACT.ID>
+DEL.CONTRACT.ID:
+*** <desc>Delete contract multi-value set</desc>
+
+    R.DEL.FILENAME = ''
+    YERR = ''
+    RETRY = 'R'
+    RECORD.UPDATED = 0
+    CALL F.READU(FN.DEL.FILENAME,DEL.FILENAME.ID,R.DEL.FILENAME,F.DEL.FILENAME,YERR,RETRY)
+    LOCATE REPO.ID IN R.DEL.FILENAME<RP.POS.CONTRACT.ID,1> SETTING YPOS THEN
+        DEL R.DEL.FILENAME<RP.POS.NOMINAL,YPOS>
+        DEL R.DEL.FILENAME<RP.POS.COST.PRICE,YPOS>
+        DEL R.DEL.FILENAME<RP.POS.CONTRACT.ID,YPOS>
+        DEL R.DEL.FILENAME<RP.POS.COUNTERPARTY,YPOS>
+        RECORD.UPDATED = 1
+    END
+    IF RECORD.UPDATED THEN
+        GOSUB DEL.FILES
+    END ELSE
+        CALL F.RELEASE(FN.DEL.FILENAME,DEL.FILENAME.ID,F.DEL.FILENAME)
+    END
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+DEL.FILES:
+* GOSUB called from DEL.CONTRACT.ID to delete the corresponding file name.
+
+    IF R.DEL.FILENAME<RP.POS.CLOSING.BAL.NO.NOM> = 0 AND R.DEL.FILENAME<RP.POS.CONTRACT.ID> = '' THEN
+        CALL F.DELETE(FN.DEL.FILENAME,DEL.FILENAME.ID)
+    END ELSE
+        CALL F.WRITE(FN.DEL.FILENAME,DEL.FILENAME.ID,R.DEL.FILENAME)
+    END
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+*** <region name= SET.BASE.ID>
+SET.BASE.ID:
+*** <desc>Set the common parts of the id</desc>
+* get the security details, ok to use cache.read here as the sub.asset
+* shouldn't change while the cobs running
+
+    SM.ID = R.SECURITY.TRANSFER<SC.STR.SECURITY.NO>
+    CALL CACHE.READ('F.SECURITY.MASTER',SM.ID,R.SECURITY.MASTER,'')
+    SUB.ASSET.TYPE = R.SECURITY.MASTER<SC.SCM.SUB.ASSET.TYPE>
+    CALL CACHE.READ('F.SUB.ASSET.TYPE',SUB.ASSET.TYPE,R.SUB.ASSET.TYPE,'')
+
+    BASE.FILENAME.ID = R.SECURITY.TRANSFER<SC.STR.SECURITY.NO>:'.'
+    BASE.FILENAME.ID := R.SECURITY.TRANSFER<SC.STR.DEPOSITORY>:'.'
+    BASE.FILENAME.ID := R.SECURITY.TRANSFER<SC.STR.NOMINEE.CODE>:'.'
+    IF R.SUB.ASSET.TYPE<SC.CSG.KASSENOBLIGATIONEN> = 'YES' AND R.SECURITY.MASTER<SC.SCM.ACCRUAL.START.DATE> = '' THEN
+        BASE.FILENAME.ID := R.SECURITY.TRANSFER<SC.STR.MATURITY.DATE>:'.'
+        INT.RATE = R.SECURITY.MASTER<SC.STR.INTEREST.RATE>
+        CONVERT '.' TO '' IN INT.RATE
+        BASE.FILENAME.ID := INT.RATE:'.'
+    END ELSE
+        BASE.FILENAME.ID := '..'
+    END
+    BASE.FILENAME.ID := R.SECURITY.TRANSFER<SC.STR.SUB.ACCOUNT>
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+*** <region name= DETERMINE.SETTLEMENT.DETAILS>
+DETERMINE.SETTLEMENT.DETAILS:
+*** <desc>determine the settlement details,
+* BG_100011766 new subroutine,</desc>
+
+    SCTR.LIST = R.REPO<RP.ST.CONTRACT.ID>
+    LAST.SETTLEMENT.DATE = ''
+
+    LOOP
+        REMOVE SCTR.KEY FROM SCTR.LIST SETTING SCTR.POS
+    WHILE SCTR.KEY:SCTR.POS AND LAST.SETTLEMENT.DATE < REPO.DATE.TO.HIS
+        SCTR.ERR = ''
+        R.SECURITY.TRANSFER = ''
+        CALL F.READ(FN.SECURITY.TRANSFER,SCTR.KEY,R.SECURITY.TRANSFER,F.SECURITY.TRANSFER,SCTR.ERR)
+        SCTR.VAL.DATE = R.SECURITY.TRANSFER<SC.STR.VALUE.DATE>
+        IF R.SECURITY.TRANSFER<SC.STR.SEC.HOLD.SETTLE> = 'YES' THEN ; * BG_100011766 s
+            * Actual settlement used, so we need to find the actual date
+            * settlement occurred from sc.settlement, this cannot have been
+            * before the value date.
+            GOSUB GET.SETTLEMENT.DATE         ;* This GOSUB  will get the settlement date based upon the history record that is read. It is againnst this date that the action of the repo record being moved to history is based on.
+        END ELSE
+            IF SCTR.VAL.DATE > LAST.SETTLEMENT.DATE THEN
+                LAST.SETTLEMENT.DATE = SCTR.VAL.DATE
+            END
+        END   ; * BG_100011766 e
+    REPEAT
+
+    IF LAST.SETTLEMENT.DATE < REPO.DATE.TO.HIS AND LAST.SETTLEMENT.DATE THEN   ; * BG_100011766
+        WRITE.TO.HIS = 1
+    END
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+*** <region name= GET.SETTLEMENT.DATE>
+GET.SETTLEMENT.DATE:
+* This subroutine returns the SETTLEMENT date based on which the REPO records are
+* moved TO HISTORY OR LEFT untouched if the underlying SCTR is unsettled.
+*** <desc>This GOSUB  will get the settlement date based upon the history record that is read.
+* It is against this DATE that the action of the repo record being moved to history is based on.</desc>
+* check for unauthorised settlement record first, because it may well have been
+* settled in the past but now some settlement may be being reversed.
+    R.SC.SETTLEMENT = '' ; * BG_100011766 s
+    YERR = ''
+    CALL F.READ(FN.SC.SETTLEMENT$NAU,SCTR.KEY,R.SC.SETTLEMENT,F.SC.SETTLEMENT$NAU,YERR)
+    IF YERR NE '' THEN ; * BG_100011766 e
+        * no unauthorised record so let find the record and work out the settled date
+        SETT.ERR = ''
+        R.SC.SETTLEMENT = ''
+        CALL F.READ(FN.SC.SETTLEMENT,SCTR.KEY,R.SC.SETTLEMENT,F.SC.SETTLEMENT,SETT.ERR)
+        IF SETT.ERR NE '' THEN  ; * BG_100011766
+            * no live record, this could mean that the system has moved it to history
+            * already through the cob job, so we need to find it.
+            SETT.HIS.ID = SCTR.KEY:';1' ; * CI_10051801
+            SETT.HIS.ERR = ''
+            R.SC.SETTLEMENT = ''
+            CALL F.READ(FN.SC.SETTLEMENT$HIS,SETT.HIS.ID,R.SC.SETTLEMENT,F.SC.SETTLEMENT$HIS,SETT.HIS.ERR) ; * CI_10051801
+            IF SETT.HIS.ERR = '' THEN  ; * BG_100011766
+                * at least one history record exists so use the core program to find
+                * the last one
+                SETT.HIS.ID = SCTR.KEY ; * CI_10051801
+                CALL EB.READ.HISTORY.REC(F.SC.SETTLEMENT$HIS,SETT.HIS.ID,R.SC.SETTLEMENT,SETT.ERROR)   ; * BG_100011766
+            END
+        END
+    END   ; * BG_100011766
+* now we have a settlement record, from either live or history or unauthorised
+* determine the settlement date
+    IF R.SC.SETTLEMENT<SC.SETT.SETTLEMENT.DATE> > LAST.SETTLEMENT.DATE THEN
+        LAST.SETTLEMENT.DATE = R.SC.SETTLEMENT<SC.SETT.SETTLEMENT.DATE>
+    END
+    IF R.SC.SETTLEMENT<SC.SETT.SETTLEMENT.DATE> = '' THEN
+        * its unsettled, so we won't move this to history yet
+        LAST.SETTLEMENT.DATE = REPO.DATE.TO.HIS + 1
+    END
+
+    RETURN
+*** </region>
+
+    END

@@ -1,0 +1,996 @@
+* Version 3 02/06/00  GLOBUS Release No. 200508 30/06/05
+*-----------------------------------------------------------------------------
+* <Rating>-228</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE MI.EOD.BUILD.COF(BM.ID)
+*-----------------------------------------------------------------------------
+* Routine to run the building of MI.COF.ENTRIES records, as set on the
+* application MI.BUILD.COF.ENTRIES. Records on the MI.BUILD.COF.ENTRIES file are
+* set on the batch job MI.EOD.BUILD.COF.ENTRIES and each one is run in turn
+*
+* 30/11/07 - EN_10003569
+*            Multithreading of the process of generating COF entries, Daily
+*            CoF entries instead of having one CoF for the entire month, and
+*            Once CoF entry produced, then immediately MI.AUTO.ENTRY will also
+*            produced directly now.
+*
+* 04/12/07 - BG_100016139
+*            This job itself will run as service in online to rebuild CoF and
+*            it's MI.AUTO.ENTRY.
+*
+* 07/03/08 - BG_100017519
+*            In case, if the local routine is attached in the MI.PARAMETER, then
+*            that should be called to get the source amount and no of days while
+*            calculating the CoF amount.
+*
+* 17/03/08 - BG_100017734
+*            Changes done to raise separate CoF entries, if additional MI.COF.TYPE
+*            are specified and to post additional CoF entries correctly for CR
+*            side.
+*
+* 25/04/08 - CI_10054749
+*            COF.ENTRY.ID field in BM has to be cleared, in case of rebuild.
+*
+* 12/05/08 - BG_100018421
+*            Changes done to write xref file with CoF entry id alone.
+*
+* 05/06/08 - CI_10055877
+*            MI.COF.ENTIRES are updated with wrong DATE.POSTED.
+*
+* 04/12/08 - EN_10003943
+*            Feed transfer pricing using from market value rather than book cost in securities.
+*            Fetch SOURCE.FIELD.CR and SOURCE.FIELD.DR applications wise as is given in
+*            MI.PARAMETER.
+*
+* 21/04/09 - BG_100023230
+*            Back valuation process should be done only when accrual date in BALANCE
+*            MOVEMENT is back dated to arrive at the correct cof amount.Also value from
+*            INTEREST.KEY is taken based on whether Asset/Liability.Also when rate is
+*            specified instead of key, NO.OF.DAYS is arrived from the ACCR.DATE till
+*            the PERIOD.END.DATE.
+*
+* 24/04/09 - BG_100023379
+*            When POST.BACK.VALUE is set in MI.PARAMETER, for non back dated
+*            contracts/ transactions system should pick default category
+*            To get MONTH.FLAG, ACCR.DATE should be compared with LAST.WORKING.DAY
+*
+* 29/04/09 - BG_100023439
+*            For a back dated contract in Match funding,
+*            in case of interest key is given, COF amount is calculated wrongly
+*
+* 20/07/09 - EN_10004166
+*            For a back dated contract, COF amount raised in different categories
+*            for the period, starting from the month in which value date of the
+*            contract falls and up to today have to be calculated. COF amount for
+*            this period with new principal amount is calculated.
+*
+*            If the method followed is ADJ, differential amount
+*            of the above is raised, otherwise old COF amount is reversed
+*            and the new COF amount is rebooked in respective category.
+*
+*            This process will happen only for contracts.
+* 27/04/10 - RTC - 44336
+*            Performance Problem while Building the COF Entries from BM ,for that stystem will select Both accounts and  contracts in single contol list and filtering is done in record routine.
+* 11/05/10 - RTC -48003
+*            POSTED.DATE has been updated wrongly when there is more than one transaction for a given month
+* 22/06/10 - RTC-60535
+*            POST.DATE has been updated wrongly and COF Entries are not cleared
+*
+* 03/11/11 - RTC - 302295
+*            No.of.days returned from the MI hook routine which is attached in MI.PARAMETER is not considering for COF amount calc
+*-----------------------------------------------------------------------------
+    $INSERT I_EQUATE
+    $INSERT I_COMMON
+    $INSERT I_F.COMPANY
+    $INSERT I_F.MI.BUILD.COF.ENTRIES
+    $INSERT I_F.MI.PARAMETER
+    $INSERT I_F.BALANCE.MOVEMENT
+    $INSERT I_F.MI.COF.ENTRIES
+    $INSERT I_MI.COMMON
+    $INSERT I_F.INTEREST.BASIS
+    $INSERT I_F.CURRENCY
+    $INSERT I_F.MI.COF.TYPE
+    $INSERT I_F.MI.DATES
+    $INSERT I_F.MI.ENTRY.TYPE
+    $INSERT I_MI.EOD.BUILD.COF.COMMON
+    $INSERT I_F.DATES
+    $INSERT I_BATCH.FILES
+    $INSERT I_F.SEC.ACC.MASTER
+    $INSERT I_F.STMT.ENTRY
+*-----------------------------------------------------------------------------
+
+    FILE.NAME = CONTROL.LIST<1,1>
+    R.BALANCE.MOVEMENT = '' ; YERR = ''
+    CALL F.READ(FN.BALANCE.MOVEMENT, BM.ID, R.BALANCE.MOVEMENT, F.BALANCE.MOVEMENT, YERR)
+    BEGIN CASE
+        CASE FILE.NAME EQ 'ACCCONTRACT'
+            IF  R.BALANCE.MOVEMENT<BL.MV.CONTRACT.FILE> = 'ACCOUNT' AND NOT(BUILD.ACC.LIST) THEN
+                RETURN
+            END
+            IF  R.BALANCE.MOVEMENT<BL.MV.CONTRACT.FILE> NE  'ACCOUNT' AND NOT(BUILD.CON.LIST) THEN
+                RETURN
+            END
+        CASE FILE.NAME = 'UPD.MI.DATES'
+            GOSUB UPDATE.MI.DATES
+            RETURN
+    END CASE
+    IF  R.BALANCE.MOVEMENT<BL.MV.CONTRACT.FILE> = 'ACCOUNT' AND BUILD.ACC.LIST THEN
+        FILE.NAME='ACCOUNT'
+    END
+    IF  R.BALANCE.MOVEMENT<BL.MV.CONTRACT.FILE> NE 'ACCOUNT' AND BUILD.ACC.LIST THEN
+        FILE.NAME='CONTRACT'
+    END
+
+    GOSUB INITIALISE
+
+    IF R.BALANCE.MOVEMENT<BL.MV.FUNDING.DEPT> THEN
+        GOSUB CREATE.COF.ENTRY
+    END
+
+    GOSUB CREATE.ADD.COF.ENTRY
+
+    IF POST.STYLE = "PL" THEN
+        V = 11
+        FWD = ''
+        CALL EB.ACCOUNTING('TP',"SAO",ENTRY,FWD)  ;* To raise TP as Categ entries
+    END
+
+*Only when there is a movement ACCR.DATE is populated in BM. After processing this should be cleared
+    IF R.BALANCE.MOVEMENT<BL.MV.ACCR.DATE> THEN
+        R.BALANCE.MOVEMENT<BL.MV.ACCR.DATE> = ''
+    END
+
+    CALL F.WRITE(FN.BALANCE.MOVEMENT, BM.ID, R.BALANCE.MOVEMENT)
+
+    IF R.MI.COF.ENTRIES.XREF THEN
+        GOSUB WRITE.XREF.REC
+    END
+
+*--   Clear the field join cache
+    FIELD.JOIN.CACHE = ''
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+
+*** <region name= INITIALISE>
+INITIALISE:
+*----------
+
+    ADD.COF.LIST = ''
+    POST.STYLE = ''
+    POST.MTHD = ''
+    POST.BACK.VALUE = ''
+    BACKVALUATION = ''
+
+    ENTRY = ''
+    MARGIN = ''
+    INT.KEY = ''
+    YR.MONTH = BM.ID['*', 2, 1]
+    R.ENTRY = ''
+    FCY.CURR = ''
+    COF.CNT = ''
+    OLD.COF = ''
+
+    POST.STYLE = R.MI.PARAMETER<MI.PARAM.TP.POSTING.STYLE>
+    POST.MTHD = R.MI.PARAMETER<MI.PARAM.TP.POSTING.METHOD>
+    POST.BACK.VALUE = R.MI.PARAMETER<MI.PARAM.POST.BACK.VALUE>
+
+
+*Categories for Prev month, Prev year and default are taken from MI.PARAMETER
+
+    DEFAULT.ASST.CATEG = R.MI.PARAMETER<MI.PARAM.PL.CATEGORY.ASST>
+    DEFAULT.LIAB.CATEG = R.MI.PARAMETER<MI.PARAM.PL.CATEGORY.LIAB>
+    UOF.PL.PREV.MONTH = R.MI.PARAMETER<MI.PARAM.UOF.PL.PREV.MONTH>
+    UOF.PL.PREV.YEAR = R.MI.PARAMETER<MI.PARAM.UOF.PL.PREV.YEAR>
+    COF.PL.PREV.MONTH = R.MI.PARAMETER<MI.PARAM.COF.PL.PREV.MONTH>
+    COF.PL.PREV.YEAR = R.MI.PARAMETER<MI.PARAM.COF.PL.PREV.YEAR>
+
+    IF REBUILD.DATE AND OLD.YR.MONTH <> YR.MONTH THEN
+        GOSUB SET.DAYS.IN.MONTH
+    END
+    IF POST.DATE = '' OR YR.MONTH = R.DATES(EB.DAT.LAST.WORKING.DAY)[1,6] THEN
+        POST.DATE = R.DATES(EB.DAT.LAST.WORKING.DAY)
+    END ELSE
+        POST.DATE = PERIOD.END.DATE
+        CALL CDT('', POST.DATE, '-1C')
+    END
+
+
+    R.MI.COF.ENTRIES.XREF = '' ; FM.SEP = ''
+
+    MI.COF.ENTRIES.XREF.ID = FILE.NAME : '*' : POST.DATE : '*' :SESSION.NO:'*': SEQUENCE.NO
+
+
+    IF REBUILD.DATE AND ONLINE.SERVICE THEN
+        R.BALANCE.MOVEMENT<BL.MV.COF.ENTRY.ID> = ''
+        R.BALANCE.MOVEMENT<BL.MV.PL.CATEGORY> = ''
+        R.BALANCE.MOVEMENT<BL.MV.TOTAL.TP.LCY> = ''
+        R.BALANCE.MOVEMENT<BL.MV.TOTAL.TP.FCY> = ''
+    END
+
+    IF R.BALANCE.MOVEMENT<BL.MV.CURRENCY> NE LCCY THEN
+        FCY.CURR = 1
+    END
+
+    CONTRACT.ID = FIELD(BM.ID,'*',1)
+
+    ACCR.DATE = R.BALANCE.MOVEMENT<BL.MV.ACCR.DATE>
+    LASTWORK.DAY = R.DATES(EB.DAT.LAST.WORKING.DAY)
+
+*BACKVALUATION process done only for contracts
+    IF POST.BACK.VALUE[1,1] = 'Y' AND ACCR.DATE AND ACCR.DATE < LASTWORK.DAY AND FILE.NAME EQ 'CONTRACT' THEN
+        BACKVALUATION = 1
+    END
+
+    IF R.BALANCE.MOVEMENT<BL.MV.SYSTEM.ID> = "SC" THEN
+        PORTFOLIO.ID = FIELD(CONTRACT.ID,'.',1)
+        CALL F.READ(FN.SEC.ACC.MASTER,PORTFOLIO.ID,R.SAM,F.SEC.ACC.MASTER,ER)
+    END
+
+*This will populate ADD.COF.LIST with total COF raised upto yesterday
+    CALL MI.GET.TOTAL.TP(BM.ID)
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+*
+*** <region name= READ.MI.COF.TYPE>
+READ.MI.COF.TYPE:
+***
+    R.ADD.COF.TYPE = '' ; ER = ''
+    CALL F.READ(FN.MI.COF.TYPE, ADD.COF.TYPE, R.ADD.COF.TYPE, F.MI.COF.TYPE, ER)
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= CREATE.COF.ENTRY>
+CREATE.COF.ENTRY:
+*----------------
+    COF.PROCESS = 1
+    ADD.COF.PROCESS = ''
+    ADD.COF.TYPE = 'CoF.SYSTEM'
+    FILE.TO.PASS = "BALANCE.MOVEMENT":FM:"N"
+    CALL LOAD.MI.COMMON(FILE.TO.PASS)
+
+    TRANS.CODE.CR = R.MI.PARAMETER<MI.PARAM.TRANS.CODE.CR>
+    TRANS.CODE.DR = R.MI.PARAMETER<MI.PARAM.TRANS.CODE.DR>
+    FUNDING.DEPT = R.BALANCE.MOVEMENT<BL.MV.FUNDING.DEPT>
+    REFIN.RATE.CR = R.BALANCE.MOVEMENT<BL.MV.REFIN.RATE.CR>
+    REFIN.RATE.DR = R.BALANCE.MOVEMENT<BL.MV.REFIN.RATE.DR>
+    MI.ENTRY.TYPE.CR = R.MI.PARAMETER<MI.PARAM.ENTRY.TYPE.CR>
+    MI.ENTRY.TYPE.DR = R.MI.PARAMETER<MI.PARAM.ENTRY.TYPE.DR>
+    SYS.ID = R.BALANCE.MOVEMENT<BL.MV.SYSTEM.ID>
+    GOSUB BUILD.COF.ENTRY
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+*** <region name= CREATE.ADD.COF.ENTRY>
+CREATE.ADD.COF.ENTRY:
+*-------------------
+    COF.PROCESS = ''
+    ADD.COF.PROCESS = ''
+
+    FILE.TO.PASS = "BALANCE.MOVEMENT":FM:"N"
+    CALL LOAD.MI.COMMON(FILE.TO.PASS)
+
+    NO.ADD.COF.TYPE = DCOUNT(R.MI.BUILD.COF.ENTRIES<MI.B.COF.ADD.COF.TYPE>,VM)
+    FOR CTR = 1 TO NO.ADD.COF.TYPE
+        ADD.COF.TYPE = R.MI.BUILD.COF.ENTRIES<MI.B.COF.ADD.COF.TYPE><1,CTR>
+        GOSUB READ.MI.COF.TYPE
+
+        LOCATE ADD.COF.TYPE IN R.BALANCE.MOVEMENT<BL.MV.ADD.COF.TYPE,1> SETTING ADD.COF.TYPE.POSITION THEN
+            IF R.MI.BUILD.COF.ENTRIES<MI.B.COF.PROCESS.COF.ACC, CTR> = "YES" AND FILE.NAME EQ 'ACCOUNT' THEN
+                ADD.COF.PROCESS = 1
+            END
+            IF R.MI.BUILD.COF.ENTRIES<MI.B.COF.PROCESS.COF.CON, CTR> = "YES" AND FILE.NAME EQ 'CONTRACT' THEN
+                ADD.COF.PROCESS = 1
+            END
+            IF ADD.COF.PROCESS THEN
+                DEFAULT.ASST.CATEG = R.ADD.COF.TYPE<MI.COF.TYP.PL.CATEGORY>
+                DEFAULT.LIAB.CATEG = R.ADD.COF.TYPE<MI.COF.TYP.PL.CATEGORY>
+                TRANS.CODE.CR = R.ADD.COF.TYPE<MI.COF.TYP.TRANS.CODE.CR>
+                TRANS.CODE.DR = R.ADD.COF.TYPE<MI.COF.TYP.TRANS.CODE.DR>
+                FUNDING.DEPT = R.BALANCE.MOVEMENT<BL.MV.ADD.COF.DEPT,ADD.COF.TYPE.POSITION>
+                REFIN.RATE.CR = R.BALANCE.MOVEMENT<BL.MV.ADD.COF.RATE.CR, ADD.COF.TYPE.POSITION>
+                REFIN.RATE.DR = R.BALANCE.MOVEMENT<BL.MV.ADD.COF.RATE.DR, ADD.COF.TYPE.POSITION>
+                MI.ENTRY.TYPE.CR = R.ADD.COF.TYPE<MI.COF.TYP.ENTRY.TYPE.CR>
+                MI.ENTRY.TYPE.DR = R.ADD.COF.TYPE<MI.COF.TYP.ENTRY.TYPE.DR>
+                GOSUB BUILD.COF.ENTRY
+            END
+        END
+    NEXT CTR
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= BUILD.COF.ENTRY>
+BUILD.COF.ENTRY:
+*---------------
+    APP.SET = ''
+    NO.OF.DAYS = ''
+    DAYS.IN.YEAR = ''
+    LOCATE R.BALANCE.MOVEMENT<BL.MV.INTEREST.BASIS> IN INT.BASIS.LIST<1,1> SETTING INT.POS THEN
+        NO.OF.DAYS = INT.BASIS.LIST<3,INT.POS>
+        DAYS.IN.YEAR = INT.BASIS.LIST<2,INT.POS>
+    END ELSE
+        LOCATE LCY.BASIS IN INT.BASIS.LIST<1,1> SETTING INT.POS THEN
+            NO.OF.DAYS = INT.BASIS.LIST<3,INT.POS>
+            DAYS.IN.YEAR = INT.BASIS.LIST<2,INT.POS>
+        END
+    END
+
+    R.MI.COF = ''
+    R.MI.COF<MI.COF.TRANS.CODE.CR> = TRANS.CODE.CR
+    R.MI.COF<MI.COF.TRANS.CODE.DR> = TRANS.CODE.DR
+    R.MI.COF<MI.COF.OUR.REFERENCE> = R.BALANCE.MOVEMENT<BL.MV.CONTRACT.ID>
+    R.MI.COF<MI.COF.SYSTEM.ID> = R.BALANCE.MOVEMENT<BL.MV.SYSTEM.ID>
+    R.MI.COF<MI.COF.CUSTOMER.NO> = R.BALANCE.MOVEMENT<BL.MV.CUSTOMER.NO>
+    R.MI.COF<MI.COF.DATE.POSTED> = POST.DATE
+    R.MI.COF<MI.COF.CURRENCY> = R.BALANCE.MOVEMENT<BL.MV.CURRENCY>
+    R.MI.COF<MI.COF.CO.CODE> = R.BALANCE.MOVEMENT<BL.MV.CO.CODE>
+
+    FIELD.TO.FIND = "PRODUCT.CATEGORY"
+    GOSUB IDENTIFY.FIELD
+    R.MI.COF<MI.COF.PRODUCT.CATEGORY> = RETURN.DATA
+
+    FIELD.TO.FIND = "ACCT.OFFICER"
+    GOSUB IDENTIFY.FIELD
+    R.MI.COF<MI.COF.ACCOUNT.OFFICER> = RETURN.DATA
+
+*--   Set the funding department.
+    R.MI.COF<MI.COF.FUNDING.DEPT> = FUNDING.DEPT
+
+    SAVE.NO.OF.DAYS = NO.OF.DAYS
+
+    IF REFIN.RATE.CR AND LOCAL.ROUTINE THEN
+        *--   the local routine will be called with two parameters, the first one is BM id (incoming), the 2nd one
+        *--   will hold the sign of CR/DR (incoming), will return with the amount which will be used to calculate
+        *--   CoF amount.
+        SOURCE.AMT = 'CR' ; Y.NO.OF.DAYS = ''
+        CALL @LOCAL.ROUTINE(BM.ID, SOURCE.AMT, Y.NO.OF.DAYS)
+        SOURCE.FIELD = SOURCE.AMT
+        IF Y.NO.OF.DAYS THEN
+            NO.OF.DAYS = Y.NO.OF.DAYS
+        END
+    END ELSE
+        *--   Then the credit refinancing entry
+        FIELD.NO = MI.PARAM.SOURCE.FIELD.CR
+        GOSUB GET.APP.FIELD
+        GOSUB IDENTIFY.FIELD
+        SOURCE.FIELD = RETURN.DATA
+    END
+
+*--   swap the values in the fields ACCOUNT.OFFICER and FUNDING.DEPT.
+*--   so that account officer of the contract gets credited and funding department gets debited
+    IF COF.PROCESS AND SOURCE.FIELD THEN
+        TEMP = R.MI.COF<MI.COF.ACCOUNT.OFFICER>
+        R.MI.COF<MI.COF.ACCOUNT.OFFICER> = R.MI.COF<MI.COF.FUNDING.DEPT>
+        R.MI.COF<MI.COF.FUNDING.DEPT> = TEMP
+    END
+
+    R.MI.COF<MI.COF.MI.ENTRY.TYPE> = MI.ENTRY.TYPE.CR
+    REFIN.RATE = REFIN.RATE.CR
+    CR.FLAG = 'CR'
+
+    IF SOURCE.FIELD > 0 THEN
+        M.POS = 1
+        GOSUB GET.INT.KEY
+        IF SYS.ID = "SC" THEN
+            IF SC.CR.AMT THEN
+                GOSUB WRITE.COF
+            END
+        END ELSE
+            GOSUB WRITE.COF
+        END
+    END
+
+    IF COF.PROCESS AND SOURCE.FIELD THEN
+        *--   Swap the values back after writing the credit refin entry
+        TEMP = R.MI.COF<MI.COF.FUNDING.DEPT>
+        R.MI.COF<MI.COF.FUNDING.DEPT> = R.MI.COF<MI.COF.ACCOUNT.OFFICER>
+        R.MI.COF<MI.COF.ACCOUNT.OFFICER> = TEMP
+    END
+
+    NO.OF.DAYS = SAVE.NO.OF.DAYS        ;* Just restore, if it is changed with the previous call of local routine.
+    IF REFIN.RATE.DR AND LOCAL.ROUTINE THEN
+        SOURCE.AMT = 'DR' ; Y.NO.OF.DAYS = ''
+        CALL @LOCAL.ROUTINE(BM.ID, SOURCE.AMT, Y.NO.OF.DAYS)
+        SOURCE.FIELD = SOURCE.AMT
+        IF Y.NO.OF.DAYS THEN
+            NO.OF.DAYS = Y.NO.OF.DAYS
+        END
+    END ELSE
+        *--   Then the debit refinancing entry
+        FIELD.NO = MI.PARAM.SOURCE.FIELD.DR
+        GOSUB GET.APP.FIELD
+        GOSUB IDENTIFY.FIELD
+        SOURCE.FIELD = RETURN.DATA
+    END
+
+    R.MI.COF<MI.COF.MI.ENTRY.TYPE> = MI.ENTRY.TYPE.DR
+    REFIN.RATE = REFIN.RATE.DR
+    CR.FLAG = 'DR'
+
+    IF SOURCE.FIELD < 0 THEN
+        M.POS = 2
+        GOSUB GET.INT.KEY
+        IF SYS.ID = "SC" THEN
+            IF SC.DR.AMT THEN
+                GOSUB WRITE.COF
+            END
+        END ELSE
+            GOSUB WRITE.COF
+        END
+    END
+
+    RETURN
+*** </region>
+*------------------------------------------------------------------------------
+GET.INT.KEY:
+*-----------
+
+    IF FIELD(R.BALANCE.MOVEMENT<BL.MV.INTEREST.KEY,M.POS>,'*',2) THEN
+        MARGIN = FIELD(R.BALANCE.MOVEMENT<BL.MV.INTEREST.KEY,M.POS>,'*',2)
+        INT.KEY = FIELD(R.BALANCE.MOVEMENT<BL.MV.INTEREST.KEY,M.POS>,'*',1)
+    END ELSE
+        INT.KEY = R.BALANCE.MOVEMENT<BL.MV.INTEREST.KEY,M.POS>
+    END
+
+    RETURN
+*******************************************************************************
+GET.PL.CATEG:
+*----------
+*COF.CNT EQ 1, for current month
+*COF.CNT EQ 2, for prev month
+*COF.CNT EQ 3, for prev year
+
+    BEGIN CASE
+
+        CASE ADD.COF.PROCESS AND COF.CNT = 1
+            PL.CATGRY = R.ADD.COF.TYPE<MI.COF.TYP.PL.CATEGORY>
+
+        CASE CR.FLAG = "CR" AND NOT(ADD.COF.PROCESS) AND COF.CNT = 1
+            PL.CATGRY = DEFAULT.LIAB.CATEG
+
+        CASE CR.FLAG = "CR" AND COF.CNT = 2
+            PL.CATGRY = UOF.PL.PREV.MONTH
+
+        CASE CR.FLAG = "CR" AND COF.CNT = 3
+            PL.CATGRY = UOF.PL.PREV.YEAR
+
+        CASE CR.FLAG = "DR" AND NOT(ADD.COF.PROCESS) AND COF.CNT = 1
+            PL.CATGRY = DEFAULT.ASST.CATEG
+
+        CASE CR.FLAG = "DR" AND COF.CNT = 2
+            PL.CATGRY = COF.PL.PREV.MONTH
+
+        CASE CR.FLAG = "DR" AND COF.CNT = 3
+            PL.CATGRY = COF.PL.PREV.YEAR
+
+    END CASE
+
+    RETURN
+*-----------------------------------------------------------------------------
+WRITE.COF:
+*--------
+    GOSUB CALC.COF.AMOUNT
+
+*If Backvaluation (only for contracts) is set, 2 or 3 COF entries has to be raised
+    IF POST.MTHD ELSE
+        IF TODAY.COF.AMT THEN
+            GOSUB WRITE.COF.ENTRY
+        END
+        RETURN
+    END
+    IF BACKVALUATION THEN
+        LOOP
+        UNTIL COF.CNT EQ 0
+
+            BEGIN CASE
+                CASE COF.CNT = 3
+
+                    TODAY.COF.AMT = PREV.YR.AMT - OLD.YEAR.AMT
+                    GOSUB DECIDE.SIGN
+                CASE COF.CNT = 2
+
+                    IF PREV.MON.AMT THEN
+                        TODAY.COF.AMT = PREV.MON.AMT - OLD.MONTH.AMT
+                        GOSUB DECIDE.SIGN
+                    END ELSE
+                        *If it is year start and also backvaluation to prev year, only COF amount for prev year and
+                        *current month is calculated. Old COF in this respective category is updated in current month BM
+                        GOSUB UPD.OLD.MON.COF
+                    END
+                CASE COF.CNT = 1
+
+                    TODAY.COF.AMT = THIS.MON.AMT - OLD.THIS.MON.AMT
+                    GOSUB DECIDE.SIGN
+            END CASE
+
+            GOSUB UPD.ARR
+
+            COF.CNT = COF.CNT - 1
+
+        REPEAT
+
+    END ELSE
+
+        IF COF.AMOUNT THEN
+            TODAY.COF.AMT = COF.AMOUNT - YEST.COF.AMT
+        END
+
+        IF TODAY.COF.AMT THEN
+            GOSUB UPD.ARR
+        END
+    END
+
+    RETURN
+*------------------------------------------------------------------------------
+*
+UPD.OLD.MON.COF:
+*---------------
+
+    GOSUB GET.PL.CATEG
+    R.MI.COF<MI.COF.PL.CATEGORY> = PL.CATGRY
+
+    IF FCY.CURR THEN
+        R.MI.COF<MI.COF.AMOUNT.FCY> = OLD.MONTH.AMT
+        R.MI.COF<MI.COF.AMOUNT.LCY> = OLD.MONTH.AMT.LCY
+    END ELSE
+        R.MI.COF<MI.COF.AMOUNT.LCY> = OLD.MONTH.AMT
+    END
+
+    IF ADD.COF.PROCESS THEN
+        PL.CATEG = R.MI.COF<MI.COF.PL.CATEGORY>:'-':CR.FLAG:'-':ADD.COF.TYPE
+    END ELSE
+        PL.CATEG = R.MI.COF<MI.COF.PL.CATEGORY>:'-':CR.FLAG
+    END
+
+*Current month BM is updated for prev month category, if it is year start.
+    GOSUB UPDATE.BAL.MVMT
+
+    RETURN
+*
+*--------------------------------------------------------------------------------
+DECIDE.SIGN:
+*----------
+    IF CR.FLAG EQ 'CR' THEN
+        IF TODAY.COF.AMT < 0 THEN
+            TODAY.COF.AMT = TODAY.COF.AMT * (-1)
+        END
+    END ELSE
+        IF TODAY.COF.AMT > 0 THEN
+            TODAY.COF.AMT = TODAY.COF.AMT * (-1)
+        END
+    END
+    RETURN
+*-------------------------------------------------------------------------------
+UPD.ARR:
+*------
+
+    GOSUB GET.PL.CATEG
+    R.MI.COF<MI.COF.PL.CATEGORY> = PL.CATGRY
+
+*--      Then convert to local if required.
+    IF TODAY.COF.AMT THEN
+        IF R.MI.COF<MI.COF.CURRENCY> = LCCY THEN
+            TODAY.COF.AMT = OCONV(ICONV(TODAY.COF.AMT, LCY.MD), LCY.MD)
+            R.MI.COF<MI.COF.AMOUNT.LCY> = TODAY.COF.AMT
+        END ELSE
+            XRATE = '' ; COF.AMOUNT.LCY = ''
+            ENTRY.CCY = R.MI.COF<MI.COF.CURRENCY>
+            GOSUB CHECK.CCY   ;* Xrate calculation and formatting.
+            CALL MIDDLE.RATE.CONV.CHECK(TODAY.COF.AMT, R.MI.COF<MI.COF.CURRENCY>, XRATE, "1", COF.AMOUNT.LCY, "", "")
+            R.MI.COF<MI.COF.AMOUNT.LCY> = COF.AMOUNT.LCY
+            R.MI.COF<MI.COF.AMOUNT.FCY> = TODAY.COF.AMT
+            R.MI.COF<MI.COF.EXCHANGE.RATE> = XRATE
+        END
+    END
+
+    GOSUB WRITE.COF.ENTRY
+
+    RETURN
+*-------------------------------------------------------------------------------
+GET.APP.FIELD:
+*------------
+
+    LOCATE SYS.ID IN R.MI.PARAMETER<MI.PARAM.APPLICATION,1> SETTING S.POS THEN
+        FIELD.TO.FIND = R.MI.PARAMETER<FIELD.NO,S.POS>
+    END ELSE
+        LOCATE "ALL" IN R.MI.PARAMETER<MI.PARAM.APPLICATION,1> SETTING A.POS THEN
+            FIELD.TO.FIND = R.MI.PARAMETER<FIELD.NO,A.POS>
+        END ELSE
+            LOCATE "REST" IN R.MI.PARAMETER<MI.PARAM.APPLICATION,1> SETTING R.POS THEN
+                FIELD.TO.FIND = R.MI.PARAMETER<FIELD.NO,R.POS>
+            END
+        END
+    END
+    APP.SET = 1     ;* To identiy field based on SOURCE.FIELD.CR and DR
+    RETURN
+
+*----------------------------------------------------------------------------------
+*** <region name= IDENTIFY.FIELD>
+IDENTIFY.FIELD:
+*--------------
+*-- for SC, get RETURN.DATA from CURR.MARKET.VALUE by default
+    SC.CR.AMT = 0
+    SC.DR.AMT = 0
+    RETURN.DATA = ''
+    IF APP.SET AND SYS.ID = "SC" AND R.MI.PARAMETER<MI.PARAM.BOOK.MARKET> = "MARKET.VALUE" AND R.SAM<SC.SAM.DEALER.BOOK> THEN
+        RETURN.DATA = R.BALANCE.MOVEMENT<BL.MV.CURR.MARKET.VALUE>
+        IF RETURN.DATA GT 0 THEN
+            SC.CR.AMT = 1
+        END ELSE
+            SC.DR.AMT = 1
+        END
+    END ELSE
+        CALL MI.FIELD.JOIN("BALANCE.MOVEMENT", BM.ID, R.BALANCE.MOVEMENT, FIELD.TO.FIND, RETURN.DATA)
+    END
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= WRITE.COF.ENTRY>
+WRITE.COF.ENTRY:
+*---------------
+
+    CALL ALLOCATE.UNIQUE.TIME(CURR.TIME)
+    ID.WRITE = T.DATE : CURR.TIME
+
+    CALL F.WRITE(FN.MI.COF.ENTRIES, ID.WRITE, R.MI.COF)
+
+*--   Update CoF entry id, which will be used to generate DAILY CoF entries.
+    IF ADD.COF.PROCESS THEN
+        ID.WRITE := '-':ADD.COF.TYPE
+    END
+
+    R.BALANCE.MOVEMENT<BL.MV.COF.ENTRY.ID, -1> = ID.WRITE
+
+    IF ADD.COF.PROCESS THEN
+        PL.CATEG = R.MI.COF<MI.COF.PL.CATEGORY>:'-':CR.FLAG:'-':ADD.COF.TYPE
+        R.ENTRY = CR.FLAG:'-': ADD.COF.TYPE
+    END ELSE
+        PL.CATEG = R.MI.COF<MI.COF.PL.CATEGORY>:'-':CR.FLAG
+        R.ENTRY = CR.FLAG
+    END
+
+*--   Update the MI.COF.ENTRIES.XREF file
+    ID.WRITE = ID.WRITE['-',1,1]
+    R.MI.COF.ENTRIES.XREF := FM.SEP:ID.WRITE
+    FM.SEP = @FM
+
+*If the method is IO, COF up to yesterday has to be sent for reversal and rebooking. This is used in
+*MI.GET.TP.AMOUNT.
+
+    IF POST.MTHD = "IO" THEN
+        IF BACKVALUATION THEN
+            BEGIN CASE
+                CASE COF.CNT = 3 AND FCY.CURR
+
+                    OLD.COF<1,-1> = OLD.YEAR.AMT
+                    OLD.COF<2,-1> = OLD.YEAR.AMT.LCY
+                CASE COF.CNT = 2 AND FCY.CURR
+
+                    OLD.COF<1,-1> = OLD.MONTH.AMT
+                    OLD.COF<2,-1> = OLD.MONTH.AMT.LCY
+                CASE COF.CNT = 1 AND FCY.CURR
+
+                    OLD.COF<1,-1> = OLD.THIS.MON.AMT
+                    OLD.COF<2,-1> = OLD.THIS.MON.AMT.LCY
+                CASE COF.CNT = 3
+
+                    OLD.COF<1,-1> = OLD.YEAR.AMT
+                CASE COF.CNT = 2
+
+                    OLD.COF<1,-1> = OLD.MONTH.AMT
+                CASE COF.CNT = 1
+
+                    OLD.COF<1,-1> = OLD.THIS.MON.AMT
+            END CASE
+
+        END ELSE
+
+            OLD.COF<1,-1> = YEST.COF.AMT
+            IF FCY.CURR THEN
+                OLD.COF<2,-1> = YEST.COF.AMT.LCY
+            END
+        END
+        OLD.COF<3,-1> = PL.CATEG
+    END
+
+    SOURCE.FILE = "MI.COF.ENTRIES"
+    CALL MI.CREATE.AUTO.ENTRY(ID.WRITE, R.MI.COF, SOURCE.FILE,R.ENTRY)
+
+    IF R.ENTRY AND POST.STYLE = "PL" THEN
+        ENTRY<-1> = R.ENTRY
+    END
+*Current month BM is updated with Total TP.
+    GOSUB UPDATE.BAL.MVMT
+
+*--   Restore back the common variables as it may be unloaded by the MI.CREATE.AUTO.ENTRY.
+    FILE.TO.PASS = "BALANCE.MOVEMENT":FM:"N"
+    CALL LOAD.MI.COMMON(FILE.TO.PASS)
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+UPDATE.BAL.MVMT:
+*---------------
+
+* For back valuation to post to corect category
+    LOCATE PL.CATEG IN R.BALANCE.MOVEMENT<BL.MV.PL.CATEGORY,1> SETTING POS THEN
+        IF R.MI.COF<MI.COF.CURRENCY> = LCCY THEN
+            R.BALANCE.MOVEMENT<BL.MV.TOTAL.TP.LCY,POS> += R.MI.COF<MI.COF.AMOUNT.LCY>
+        END ELSE
+            R.BALANCE.MOVEMENT<BL.MV.TOTAL.TP.LCY,POS> += R.MI.COF<MI.COF.AMOUNT.LCY>
+            R.BALANCE.MOVEMENT<BL.MV.TOTAL.TP.FCY,POS> += R.MI.COF<MI.COF.AMOUNT.FCY>
+        END
+    END ELSE
+        INS PL.CATEG BEFORE R.BALANCE.MOVEMENT<BL.MV.PL.CATEGORY,POS>
+        IF R.MI.COF<MI.COF.CURRENCY> = LCCY THEN
+            INS R.MI.COF<MI.COF.AMOUNT.LCY> BEFORE R.BALANCE.MOVEMENT<BL.MV.TOTAL.TP.LCY,POS>
+        END ELSE
+            INS R.MI.COF<MI.COF.AMOUNT.LCY> BEFORE R.BALANCE.MOVEMENT<BL.MV.TOTAL.TP.LCY,POS>
+            INS R.MI.COF<MI.COF.AMOUNT.FCY> BEFORE R.BALANCE.MOVEMENT<BL.MV.TOTAL.TP.FCY,POS>
+        END
+    END
+    RETURN
+*-----------------------------------------------------------------------------
+
+*** <region name= WRITE.XREF.REC>
+WRITE.XREF.REC:
+*--------------
+
+*--   Read the existing xref entries and append the new entries to the
+*--   the read array to avoid overwriting of xref entries
+    EXIST.COF.ENTRIES.XREF = '' ; YERR = ''
+    CALL F.READ(FN.MI.COF.ENTRIES.XREF, MI.COF.ENTRIES.XREF.ID, EXIST.COF.ENTRIES.XREF, F.MI.COF.ENTRIES.XREF, YERR)
+
+    IF EXIST.COF.ENTRIES.XREF THEN
+        EXIST.COF.ENTRIES.XREF<-1> = R.MI.COF.ENTRIES.XREF
+        RECORDS.NOW = DCOUNT(EXIST.COF.ENTRIES.XREF, FM)
+        IF RECORDS.NOW > 200 THEN
+            SEQUENCE.NO += 1
+            MI.COF.ENTRIES.XREF.ID = FILE.NAME : '*' : POST.DATE : '*' :SESSION.NO:'*': SEQUENCE.NO
+        END ELSE
+            R.MI.COF.ENTRIES.XREF = EXIST.COF.ENTRIES.XREF
+        END
+    END
+
+    CALL F.WRITE(FN.MI.COF.ENTRIES.XREF, MI.COF.ENTRIES.XREF.ID, R.MI.COF.ENTRIES.XREF)
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= CALC.COF.AMOUNT>
+CALC.COF.AMOUNT:
+*--------------
+
+    TODAY.COF.AMT = ''
+    PREV.MONTH.END = PERIOD.START.DATE
+    CALL CDT('', PREV.MONTH.END, '-1C')
+
+    IF NOT(NUM(SOURCE.FIELD)) THEN
+        RETURN
+    END
+    IF POST.MTHD NE '' THEN
+        *--Calculates COF amount for contracts and also for accounts.
+        CALL MI.SPLIT.TP.ACCRUAL(SOURCE.FIELD)
+        RETURN
+    END
+
+*-- Set the cof amount
+    COF.AMOUNT = ''
+    YEST.COF.AMT = 0
+    TODAY.COF.AMT = ''
+
+*-- Get the cof amount from 1st of this month till yesterday
+    GOSUB GET.YEST.COF.AMOUNT
+
+    IF DAYS.IN.YEAR AND NO.OF.DAYS THEN
+        *--     Caclulate cof amount from 1st of this month till today
+        COF.AMOUNT = SOURCE.FIELD * REFIN.RATE * (NO.OF.DAYS / DAYS.IN.YEAR)
+        COF.AMOUNT = COF.AMOUNT / 100
+
+        *--     Find the today cof amount
+        IF COF.AMOUNT THEN
+            TODAY.COF.AMT = COF.AMOUNT - YEST.COF.AMT
+        END
+
+        COF.CNT = 1
+        GOSUB GET.PL.CATEG
+        R.MI.COF<MI.COF.PL.CATEGORY> = PL.CATGRY
+
+        *--     Then convert to local if required.
+        IF TODAY.COF.AMT THEN
+            IF R.MI.COF<MI.COF.CURRENCY> = LCCY THEN
+                TODAY.COF.AMT = OCONV(ICONV(TODAY.COF.AMT, LCY.MD), LCY.MD)
+                R.MI.COF<MI.COF.AMOUNT.LCY> = TODAY.COF.AMT
+            END ELSE
+                XRATE = '' ; COF.AMOUNT.LCY = ''
+                ENTRY.CCY = R.MI.COF<MI.COF.CURRENCY>
+                GOSUB CHECK.CCY         ;* Xrate calculation and formatting.
+                CALL MIDDLE.RATE.CONV.CHECK(TODAY.COF.AMT, R.MI.COF<MI.COF.CURRENCY>, XRATE, "1", COF.AMOUNT.LCY, "", "")
+                R.MI.COF<MI.COF.AMOUNT.LCY> = COF.AMOUNT.LCY
+                R.MI.COF<MI.COF.AMOUNT.FCY> = TODAY.COF.AMT
+                R.MI.COF<MI.COF.EXCHANGE.RATE> = XRATE
+            END
+        END
+    END
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+*** <region name= GET.YEST.COF.AMOUNT>
+GET.YEST.COF.AMOUNT:
+*-------------------
+
+    LOCATE ADD.COF.TYPE IN ADD.COF.LIST<1,1> SETTING AC.POS THEN
+        LOCATE R.MI.COF<MI.COF.MI.ENTRY.TYPE> IN ADD.COF.LIST<2, AC.POS,1> SETTING MT.POS THEN
+            YEST.COF.AMT = ADD.COF.LIST<3, AC.POS, MT.POS>
+        END
+    END
+*--   Additional CoF amount have always been posted as negative irrespective of asset or
+*--   liability, so need to negate the amount as of yesterday and calcuate the today's
+*--   CoF amount correctly.
+    IF CR.FLAG AND ADD.COF.PROCESS THEN
+        YEST.COF.AMT = YEST.COF.AMT * (-1)
+    END
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+*** <region name= CHECK.CCY>
+CHECK.CCY:
+*---------
+*--   Try to find currency information in the cache. If not found then load the information
+
+    LOCATE ENTRY.CCY IN CCY.INFO<1,1> BY 'AR' SETTING INFO.POS ELSE
+        INS ENTRY.CCY BEFORE CCY.INFO<1,INFO.POS>
+        INS '' BEFORE CCY.INFO<2,INFO.POS>
+        INS '' BEFORE CCY.INFO<3,INFO.POS>
+
+        CCY = ENTRY.CCY : VM : POST.DATE
+        RATE = ''
+        CALL MIDDLE.RATE.CONV.CHECK('10', CCY, RATE, '1', '', '', '')
+        XRATE = RATE
+
+        *--      Read the historic record to obtain the quotation code.
+        HIS.REC = ''
+        RETURN.DATA = ''
+        CALL GET.CCY.HISTORY(PERIOD.END.DATE, ENTRY.CCY, HIS.REC, RETURN.DATA)
+        CODE = HIS.REC<EB.CUR.QUOTATION.CODE>
+        IF CODE <> '' THEN
+            MULTI.CODE = 1
+            FOR I = 1 TO CODE
+                MULTI.CODE = MULTI.CODE*10
+            NEXT I
+
+            RATE = RATE / MULTI.CODE
+        END ELSE
+            IF RATE THEN
+                RATE = 1 / RATE
+            END
+        END
+        CCY.INFO<2,INFO.POS> = RATE     ;* Rate including quotation code
+        CCY.INFO<3,INFO.POS> = HIS.REC<EB.CUR.NO.OF.DECIMALS>
+        CCY.INFO<4,INFO.POS> = XRATE    ;* Rate on record
+
+    END
+
+*--   Calc here
+    RATE = CCY.INFO<2,INFO.POS>
+    MD = 'MD' : CCY.INFO<3,INFO.POS>
+    XRATE = CCY.INFO<4,INFO.POS>
+    COF.AMOUNT.LCY = TODAY.COF.AMT * RATE
+
+*--   Format amounts here
+    TODAY.COF.AMT = OCONV(ICONV(TODAY.COF.AMT, MD), MD)
+    COF.AMOUNT.LCY = OCONV(ICONV(COF.AMOUNT.LCY, LCY.MD), LCY.MD)
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= UPDATE.MI.DATES>
+UPDATE.MI.DATES:
+*--------------
+
+    YESTERDAY = R.DATES(EB.DAT.LAST.PERIOD.END)
+    IF R.MI.BUILD.COF.ENTRIES<MI.B.COF.PROCESS.ACCOUNTS> = 'YES' THEN
+        R.MI.DATES<MI.DAT.ACCOUNT.COF> = YESTERDAY
+    END
+
+    IF R.MI.BUILD.COF.ENTRIES<MI.B.COF.PROCESS.CONTRACTS> = 'YES' THEN
+        R.MI.DATES<MI.DAT.CONTRACT.COF> = YESTERDAY
+    END
+
+    NO.ADD.COF.TYPE = DCOUNT(R.MI.BUILD.COF.ENTRIES<MI.B.COF.ADD.COF.TYPE>, VM)
+    FOR CTR = 1 TO NO.ADD.COF.TYPE
+        ADD.COF.TYPE = R.MI.BUILD.COF.ENTRIES<MI.B.COF.ADD.COF.TYPE><1,CTR>
+
+        *--      Look for ADD.COF.TYPE in MI.DATES to insert last run date
+        LOCATE ADD.COF.TYPE IN R.MI.DATES<MI.DAT.ADD.COF.TYPE,1> SETTING COF.TYPE.POS ELSE
+            INS ADD.COF.TYPE BEFORE R.MI.DATES<MI.DAT.ADD.COF.TYPE,COF.TYPE.POS>
+            INS '' BEFORE R.MI.DATES<MI.DAT.LAST.RUN.DT.ACC,COF.TYPE.POS>
+            INS '' BEFORE R.MI.DATES<MI.DAT.LAST.RUN.DT.CON,COF.TYPE.POS>
+        END
+        IF R.MI.BUILD.COF.ENTRIES<MI.B.COF.PROCESS.COF.ACC, CTR> = "YES" THEN
+            R.MI.DATES<MI.DAT.LAST.RUN.DT.ACC, COF.TYPE.POS> = YESTERDAY
+        END
+        IF R.MI.BUILD.COF.ENTRIES<MI.B.COF.PROCESS.COF.CON, CTR> = "YES" THEN
+            R.MI.DATES<MI.DAT.LAST.RUN.DT.CON, COF.TYPE.POS> = YESTERDAY
+        END
+
+    NEXT CTR
+
+    CALL F.WRITE(FN.MI.DATES, MI.DATE.ID, R.MI.DATES)
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= SET.DAYS.IN.MONTH>
+SET.DAYS.IN.MONTH:
+*-----------------
+*--   Change the PERIOD.START.DATE, PERIOD.END.DATE, and also corresponding days
+*--   for all interest basis in the current month here. This part is executed
+*--   while rebuilding CoF and MI.AUTO.ENTRY - online service.
+
+
+    PERIOD.START.DATE = YR.MONTH :'01'
+    IF YR.MONTH[5,2] = 12 THEN
+        PERIOD.YR = YR.MONTH[1,4] + 1
+        PERIOD.END.DATE = PERIOD.YR : '0101'
+    END ELSE
+        PERIOD.END.DATE = (YR.MONTH + 1) : '01'
+    END
+
+    NO.OF.ITEMS = DCOUNT(INT.BASIS.LIST<1>, VM)
+    FOR I = 1 TO NO.OF.ITEMS
+        NO.OF.DAYS = 0
+        IB.ID = INT.BASIS.LIST<1,I>
+        CALL BD.CALC.DAYS(PERIOD.START.DATE, PERIOD.END.DATE, IB.ID, NO.OF.DAYS)
+        INT.BASIS.LIST<3,I> = NO.OF.DAYS
+    NEXT I
+    IF YR.MONTH NE POST.DATE[1,6] THEN
+        POST.DATE = PERIOD.END.DATE
+        CALL CDT('', POST.DATE, '-1C')
+    END
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+FATAL:
+*-----
+
+    CALL.ARG = 'MI.EOD.BUILD.COF'
+    CALL.ARG<2> = ''
+    CALL.ARG<3> = BM.ID
+    CALL.ARG<4> =  TEXT
+    CALL.ARG<5> = "NO"
+    CALL.ARG<6> = ''
+
+    CALL FATAL.ERROR(CALL.ARG)
+
+    RETURN
+
+    END
+

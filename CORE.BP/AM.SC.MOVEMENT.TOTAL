@@ -1,0 +1,167 @@
+* Version 1 13/04/00  GLOBUS Release No. G14.0.00 03/07/03
+*-----------------------------------------------------------------------------
+* <Rating>-46</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE AM.SC.MOVEMENT.TOTAL(ID)
+*-----------------------------------------------------------------------------
+* Mutli-threaded service routine
+*
+* Perform the transaction/contract processing in this routine. All files & standard
+* variables should be setup IN AM.SC.MOVEMENT.TOTAL.LOAD AND passed USING the named
+* common I_AM.SC.MOVEMENT.TOTAL.COMMON
+* Also runs via ORDER.BY.CUST application.
+* When running via the service it will read the obc record and write out
+* the total to a work file for consolidation by a post process.
+* When running via obc it will pass the total back to obc and that will
+* consolidate the total.
+*-----------------------------------------------------------------------------
+*** <region name= Modification History>
+*** <desc>Modification History </desc>
+*
+* 16/04/07 - GLOBUS_EN_10003311
+*          New subroutine
+*
+* 13/08/07 - GLOBUS_BG_100014896
+*            Incorrect total built when service is run
+*
+* 24/03/09 - GLOBUS_CI_10061578 - dgearing@temenos.com
+*            Error when processing a sell order for a set nominal. The customer nominals
+*            are not calculated correctly as the total position across all
+*            selected totals is not built. Use the service based routine to
+*            build the totals for order.by.cust run.
+*            Also modify so that this includes or excludes open order positions
+*            depending on the flag in the obc record.
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= Inserts>
+*** <desc>Inserts </desc>
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_AM.SC.MOVEMENT.TOTAL.COMMON
+    $INSERT I_ORDER.BY.CUST.COMMON
+    $INSERT I_F.ORDER.BY.CUST
+    $INSERT I_F.SEC.ACC.MASTER
+    $INSERT I_F.SECURITY.POSITION
+*** </region>
+*-----------------------------------------------------------------------------
+
+    IF RUNNING.UNDER.BATCH THEN
+        GOSUB READ.OBC.RECORD ; *Read order.by.cust record
+    END ELSE
+        LIST.ID = ID
+        MATBUILD R.ORDER.BY.CUST FROM R.NEW
+        ID = 0 ; * reset to zero so that read failures where as position
+                 * does not exist don't pass back keys
+    END
+
+    WORK.TOT = 0 ; * BG_100014896
+    BEGIN CASE
+        CASE R.ORDER.BY.CUST<SC.ORD.ORDER.TYPE> = 'PURCHASE'
+            R.SEC.ACC.MASTER = ''
+            YERR = ''
+            CALL F.READ(FN.SEC.ACC.MASTER,LIST.ID,R.SEC.ACC.MASTER,F.SEC.ACC.MASTER,YERR)
+            VALUATION.AMT = R.SEC.ACC.MASTER<SC.SAM.VALUATION.AMT,1>
+            IF R.ORDER.BY.CUST<SC.ORD.INC.OPEN.ORDERS> = "YES" THEN
+* Add the open order val to the valuation amount
+                VALUATION.AMT += R.SEC.ACC.MASTER<SC.SAM.NET.OPN.ORD.VAL>     ;* BG_100015077
+            END
+            IF R.SEC.ACC.MASTER<SC.SAM.VALUATION.CURRENCY> NE R.ORDER.BY.CUST<SC.ORD.SETTLE.CCY.CR> THEN
+                AMT1 = VALUATION.AMT
+                CCY1 = R.SEC.ACC.MASTER<SC.SAM.VALUATION.CURRENCY>
+                CCY2 = R.ORDER.BY.CUST<SC.ORD.SETTLE.CCY.CR>
+                AMT2 = '' ; Y1 = '' ; EX.RATE = '' ; Y2 = '' ; Y3 = '' ; RT.CODE = ''
+                CALL EXCHRATE(1,CCY1,AMT1,CCY2,AMT2,Y1,EX.RATE,Y2,Y3,RT.CODE)
+                VALUATION.AMT = AMT2
+            END
+            WORK.TOT = VALUATION.AMT
+
+        CASE R.ORDER.BY.CUST<SC.ORD.ORDER.TYPE> = 'SELL' OR R.ORDER.BY.CUST<SC.ORD.ORDER.TYPE> = 'SWITCH' ; * BG_100014896
+            SP.ID = LIST.ID
+            IF FIELD(SP.ID,'.',2) = R.ORDER.BY.CUST<SC.ORD.SECURITY.NO.DB> THEN ; * BG_100014896
+                GOSUB READ.SEC.POSITION
+                * Work out the nominal available to sell,
+                * closing balance less nominal lent (via bond.lent.master) less unsettled credit.
+                WORK.TOT = SP.RECORD<SC.SCP.CLOSING.BAL.NO.NOM> - (SP.RECORD<SC.SCP.NO.NOM.BOND.LENT> + SP.RECORD<SC.SCP.UNSETTLED.NOM.CR>)
+                IF R.ORDER.BY.CUST<SC.ORD.INC.OPEN.ORDERS> = "YES" THEN
+                * add (or subtract as the field is signed) the outstanding open orders
+                    WORK.TOT += SP.RECORD<SC.SCP.NET.OPEN.ORD.POS>
+                END
+            END
+
+        CASE 1
+            WORK.TOT = 0
+
+    END CASE
+
+    IF WORK.TOT < 0 THEN
+        * If the valuation or position is less than zero then ignore it.
+        WORK.TOT = 0
+    END
+    IF WORK.TOT THEN ; * BG_100014896
+        GOSUB WRITE.WORK.RECORD ; *Write work record
+    END
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+READ.SEC.POSITION:
+* read security position record via SC API.
+
+    REV1 = ''
+    REV2 = ''
+    REV3 = ''
+    REV4 = ''
+    READ.ERROR = ''
+    SP.RECORD = ''
+    SP.RECORD.ORG = ''
+    LOCK.RECORD = 0
+    PROCESS.MAIN.SP = 0
+
+    CALL SC.READ.POSITION(SP.ID,LOCK.RECORD,PROCESS.MAIN.SP,REV1,REV2,SP.RECORD,SP.RECORD.ORG,READ.ERROR,REV3,REV4)
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+*** <region name= READ.OBC.RECORD>
+READ.OBC.RECORD:
+*** <desc>Read order.by.cust record </desc>
+
+    OBC.ID = FIELD(ID,"_",1)
+    SUFFIX = FIELD(OBC.ID,"$",2)
+    OBC.ID = FIELD(OBC.ID,"$",1)
+    THREAD.TYPE = FIELD(ID,"_",2)
+    LIST.ID = FIELD(ID,"_",3)
+
+    R.ORDER.BY.CUST = ''
+    YERR = ''
+    IF SUFFIX = '' THEN
+        CALL F.READ(FN.ORDER.BY.CUST,OBC.ID,R.ORDER.BY.CUST,F.ORDER.BY.CUST,YERR)
+    END ELSE
+        CALL F.READ(FN.ORDER.BY.CUST$NAU,OBC.ID,R.ORDER.BY.CUST,F.ORDER.BY.CUST$NAU,YERR)
+    END
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+*** <region name= WRITE.WORK.RECORD>
+WRITE.WORK.RECORD:
+*** <desc>Write work record </desc>
+
+    IF RUNNING.UNDER.BATCH THEN
+    * write out a record for the post job to pick up and consolidate
+        AM.SC.MOVEMENT.TOTS.ID = OBC.ID:"_":TNO
+        R.AM.SC.MOVEMENT.TOTS = ''
+        YERR = ''
+        CALL F.READ(FN.AM.SC.MOVEMENT.TOTS,AM.SC.MOVEMENT.TOTS.ID,R.AM.SC.MOVEMENT.TOTS,F.AM.SC.MOVEMENT.TOTS,YERR)
+        R.AM.SC.MOVEMENT.TOTS<1> += WORK.TOT
+        CALL F.WRITE(FN.AM.SC.MOVEMENT.TOTS,AM.SC.MOVEMENT.TOTS.ID,R.AM.SC.MOVEMENT.TOTS)
+    END ELSE
+    * pass the total back to obc to add up
+        ID = WORK.TOT
+    END
+
+    RETURN
+*** </region>
+
+    END

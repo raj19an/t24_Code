@@ -1,0 +1,1605 @@
+* Version 8 07/06/01  GLOBUS Release No. G12.0.00 29/06/01
+*-----------------------------------------------------------------------------
+* <Rating>17984</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE DE.O.ST400.STACHEM.UNIX
+*
+* Interface module for outward SWIFT
+*
+* Switch   : ST400 (VAX)
+*
+* Protocol : STACHEM
+*
+* Host     : GENERIC UNIX
+*
+************************************************************************
+*
+* This routine processes outward SWIFT messages from GLOBUS to STACHEM and
+* deals with switch level responses to those messages.
+*
+* Modification history
+*
+* Based on original DE.O.ST400.TCPIP.UNIX code
+*
+* Two ASCII sequential files must exist at specified location for
+* communications with the VMS server to take place.
+* The file names are given in the F.DE.PARM file.
+*
+* The 'c' server is started from the VMS machine by the STACHEM operator.
+*
+* This version written by A.Holliger in Geneva in October 1992.
+*
+*
+* 01/07/92 - GB9200584
+*            Diversion of selected message types to ascii disk files
+*            for onward transfer to other packages such as nostro recon
+*
+* 19/03/93 - GB9300421
+*            Initialise MESSAGE.DIVERTED variable at top of program to
+*            prevent error "variable previously undefined".
+*
+* GB9301815 - 16-12-93
+*           - Merge of Aura Interface from BDG
+*
+* 10-02-94 - GB9400073
+*            Use new routine DE.UPDATE.FICHE.FILES to update standard
+*            fiche files
+*            Delivery fiche files are redundant
+*
+* GB9400575 - 04-05-94
+*             STACHEM delivery enhancements
+*             - Use NFS to transfer files
+*             - Check node name
+*             - Check null MISN from STACHEM
+*             - Allow STACHEM nostro reconciliation
+*             - Performance optimisation
+*
+* 19/03/97 - GB9700330
+*            Remove DE.O.MSG.COUNT and DE.I.MSG.COUNT files - these are
+*            now obsolete
+*
+* 07/03/00 - GB9901561
+*            To solve the problem of checking the crash time
+*            against the Delivery key.
+*
+* 25/08/04 - BG_100007070
+*            Pass on the phantom name while calling the routine,
+*            DE.COMMON.INITIALISATION.  Its used to read the records
+*            of F.DE.PHANTOM.
+*
+* 21/08/06 - EN_10003048
+*            DE.O.HISTORY.QUEUE file re-structure
+*
+* 06/03/07 - EN_10003245
+*            Data Access Service - FT - Application Changes
+*
+* 15/09/10 - 42147: Amend Infrastructure routines to use the Customer Service API's
+*
+************************************************************************
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_SUBNAMES
+    $INSERT I_F.DE.PARM
+    $INSERT I_F.DE.HOLD.INTERFACE.MSG
+    $INSERT I_F.DE.HEADER
+    $INSERT I_DE.SWITCHES.AND.CARRIERS
+    $INSERT I_F.DE.SYSLOG
+    $INSERT I_F.DATES
+    $INSERT I_F.DE.MSG.AUDIT
+    $INSERT I_DE.EQUATES
+    $INSERT I_F.SPF
+    $INSERT I_F.DE.PHANTOM.LOG
+    $INSERT I_F.REM.JNL.PARAM
+    $INSERT I_F.DE.SWIFT.DIVERSION
+    $INSERT I_F.DEPT.ACCT.OFFICER
+    $INSERT I_F.ACCOUNT
+    $INSERT I_DAS.COMMON
+    $INSERT I_DAS.DE.O.AWAK
+    $INSERT I_F.CUSTOMER
+    $INSERT I_F.DE.ADDRESS 
+    $INSERT I_CustomerService_AddressIDDetails
+    $INSERT I_CustomerService_SWIFTDetails 
+    $INSERT I_CustomerService_TELEXDetails 
+    $INSERT I_CustomerService_DataField
+    $INSERT I_CustomerService_AddressField    
+
+    COMMON/SYSLOG/F.DE.SYSLOG,DE.DUMMY1,R.SYSLOG(DE.SYS.DIM),V$DEBUG
+    COMMON/MARTIN/F.IN.FIFO,F.OUT.FIFO
+*
+    DIM R.PARM(DE.PAR.DIM+9), R.HEAD(DE.HDR.DIM+9), R.AUDIT(DE.ADT.DIM+9), C.AUDIT(DE.ADT.DIM+9)
+    THIS.HANDLER = DE.SWT.SWIFT
+    AUDIT.KEY.PREFIX = THIS.HANDLER:'.':DE.DIR.OUTPUT:'.'
+    INTERACTIVE = ''
+    TERM.REASON = "Normal"
+    INTERACTIVE = 'DE.O.CC.SWIFT'       ;* BG_100007070 -s/e
+    CALL DE.COMMON.INITIALISATION(INTERACTIVE)
+    PROGRAM.TERMINATING = FALSE
+    ER = FALSE
+    ANSWER = ''
+    R.KEY = 'UNSET'
+    PRTY.KEY = ''
+    MISN = 'UNSET'
+    MESSAGE.DIVERTED = 0
+*
+    CRLF = CHARX(013):CHARX(010)
+    CR = CHARX(013)
+    LF = CHARX(010)
+    FFFF = CHARX(012):CHARX(012)
+    SOH = CHARX(001)
+    ETX = CHARX(003)
+    DATA.ACC.NAME = R.SPF.SYSTEM<SPF.DATA.ACC.NAME>
+    R.SYSLOG(DE.SYS.CARRIER) = "SWIFT"
+    R.SYSLOG(DE.SYS.LINE.NO) = "1"
+    R.SYSLOG(DE.SYS.TEXT) = ""
+    R.SYSLOG(DE.SYS.IN.OUT) = "O"
+    NO.RECS = 0
+*
+    GOSUB STACHEM.CONSTANTS
+*
+* Open the voc file
+*
+    F.VOC = ""
+    OPEN "","VOC" TO F.VOC ELSE
+        CALL DE.SQ.MSG('PROGRAM CANNOT BE RUN - VOC FILE OPEN FAILED',1)
+        RETURN
+    END
+*
+* Open the parameter file
+*
+    F.DE.PARM = ''
+    CALL OPF('F.DE.PARM',F.DE.PARM)
+    F.DE.SYSLOG = "" ; CALL OPF("F.DE.SYSLOG",F.DE.SYSLOG)
+    F.PROTOCOL = "" ; CALL OPF("F.PROTOCOL",F.PROTOCOL)
+    F.JOURNAL = "" ; CALL OPF("F.JOURNAL",F.JOURNAL)
+*
+* Open the SWIFT diversion file and see if there are any instructions to
+* divert certain message types. The file will be selected and the list
+* of divertable messages built once only at startup.
+*
+    F.DE.SWIFT.DIVERSION = ''
+    CALL OPF("F.DE.SWIFT.DIVERSION",F.DE.SWIFT.DIVERSION)
+    DIVERT.LIST = ''
+    TABLE.NAME = 'DE.SWIFT.DIVERSION'
+    THE.LIST = DAS$ALL.IDS
+    THE.ARGS = ''
+    TABLE.SUFFIX = ''
+    CALL DAS(TABLE.NAME,THE.LIST,THE.ARGS,TABLE.SUFFIX)
+    LOOP
+        REMOVE ID FROM THE.LIST SETTING ID.POS
+    WHILE ID <> "" DO
+        DIVERT.LIST<1,-1> = ID
+    REPEAT
+    IF DIVERT.LIST = '' THEN DIVERSIONS = 0 ELSE DIVERSIONS = 1
+    IF DIVERSIONS THEN
+*
+* If diversions are defined then make sure their files can be opened OK
+*
+        FOR D = 1 TO COUNT(DIVERT.LIST<1>,VM) + (DIVERT.LIST<1> NE '')
+            R.DIVERT = ''
+            READ R.DIVERT FROM F.DE.SWIFT.DIVERSION,DIVERT.LIST<1,D> ELSE R.DIVERT = ''
+            R.VOC = ''
+            READ R.VOC FROM F.VOC,R.DIVERT<DE.SD.OUTWARD.FILE> ELSE
+                CALL DE.SQ.MSG('DIVERSION TABLE ':DIVERT.LIST<D>:' CONTAINS NON-EXISTENT FILENAME ':R.DIVERT<DE.SD.OUTWARD.FILE>,1)
+                RETURN
+            END
+            F.DIVERT = ''
+            OPEN '',R.DIVERT<DE.SD.OUTWARD.FILE> TO F.DIVERT ELSE
+                CALL DE.SQ.MSG('DIVERSION FILE ':R.DIVERT<DE.SD.OUTWARD.FILE>:' CANNOT BE OPENED',1)
+                RETURN
+            END
+            DIVERT.LIST<DE.SD.DIVERT.ADDRESS+1,-1> = R.DIVERT<DE.SD.DIVERT.ADDRESS>
+            DIVERT.LIST<DE.SD.DIVERT.FORMAT+1,-1> = R.DIVERT<DE.SD.DIVERT.FORMAT>
+            DIVERT.LIST<DE.SD.OUTWARD.FILE+1,-1> = R.DIVERT<DE.SD.OUTWARD.FILE>
+            DIVERT.LIST<DE.SD.OUTWARD.RECORD+1,-1> = R.DIVERT<DE.SD.OUTWARD.RECORD>
+            DIVERT.LIST<DE.SD.USE.CUST.ADDRESS+1,-1> = R.DIVERT<DE.SD.USE.CUST.ADDRESS>
+            DIVERT.LIST<DE.SD.ADD.DELIMITERS+1,-1> = R.DIVERT<DE.SD.ADD.DELIMITERS>
+            DIVERT.LIST<DE.SD.TRAILER.FORMAT+1,-1> = R.DIVERT<DE.SD.TRAILER.FORMAT>
+        NEXT D
+    END
+*
+* Open the remote journal parameter file and read the system record
+* If the system is a remote standby then all outgoing swift messages
+* should be checked against the sent swift file.
+*
+    F.REMOTE.PARAM = ""
+    CALL OPF("F.REMOTE.JOURNAL.PARAMETER",F.REMOTE.PARAM)
+    R.REMOTE = ""
+    READ R.REMOTE FROM F.REMOTE.PARAM,"SYSTEM" ELSE R.REMOTE = ""
+    SYSMODE = R.REMOTE<RJP.SYSTEM.MODE>
+*
+* Check that shutdown carrier control on parameter file is blank or 'C'
+*
+    MATREAD R.PARM FROM F.DE.PARM,'SYSTEM.STATUS' ELSE MAT R.PARM = ''
+    IF R.PARM(DE.PAR.WAIT.TIME) = 0 THEN R.PARM(DE.PAR.WAIT.TIME) = 1
+* Setup field debug to determine whether to display messages
+    V$DEBUG = 0
+    IF R.PARM(DE.PAR.DEBUG) = 'Y' THEN V$DEBUG = 1
+    IF INTERACTIVE AND V$DEBUG THEN EXECUTE 'COMO ON DE.O.CC.SWIFT'
+    RCV.TIME.OUT = 120 * R.PARM(DE.PAR.WAIT.TIME)
+    RCV.RETRIES = 1
+    SND.TIME.OUT = 120 * R.PARM(DE.PAR.WAIT.TIME)
+    SND.RETRIES = 1
+*
+    LOCATE 'SWIFT' IN R.PARM(DE.PAR.OUTWARD.CARRIERS)<1,1> SETTING CARRIER.POS ELSE
+        CALL DE.SQ.MSG('PROGRAM CANNOT BE RUN - CARRIER NOT AVAILABLE',1)
+        RETURN
+    END
+    IF R.PARM(DE.PAR.SHUT.OUT.CARR)<1,CARRIER.POS> THEN
+        IF R.PARM(DE.PAR.SHUT.OUT.CARR)<1,CARRIER.POS> <> 'C' THEN
+            IF R.PARM(DE.PAR.SHUT.OUT.CARR)<1,CARRIER.POS> = 'A' THEN CALL DE.SQ.MSG('PROGRAM CANNOT BE RUN - ALREADY ACTIVE',1)
+            ELSE
+                CALL DE.SQ.MSG('PROGRAM CANNOT BE RUN - CARRIER SHUTDOWN',1)
+                IF R.PARM(DE.PAR.SHUT.OUT.CARR)<1,CARRIER.POS> <> 'E' THEN
+LCK01:              MATREADU R.PARM FROM F.DE.PARM,'SYSTEM.STATUS' LOCKED
+                        TEXT = 'FILE=F.DE.PARM ID=SYSTEM.STATUS'
+                        CALL LCK1
+                        GOTO LCK01
+                    END ELSE
+                        MAT R.PARM = ''
+                    END
+                    R.PARM(DE.PAR.SHUT.OUT.CARR)<1,CARRIER.POS> = 'C'
+                    MATWRITE R.PARM TO F.DE.PARM,'SYSTEM.STATUS'
+                END
+            END
+            RETURN
+        END
+    END
+*
+* Determine the connection type to SWIFT. This may be 1 for SWIFT I
+* (to be phased out) or 2 for SWIFT II. There may also be an extension
+* of 'T' denoting a test and training connection.
+*
+    IF R.PARM(DE.PAR.SWIFT.NETWORK)[1,1] = '1' THEN NETWORK = 1 ELSE NETWORK = 2
+    IF R.PARM(DE.PAR.SWIFT.NETWORK)[1] = 'T' THEN TRAINING = 1 ELSE TRAINING = 0
+*
+    IF V$DEBUG THEN CRT 'DE.O.ST400.STACHEM.UNIX RUNNING'
+*
+* Open files
+*
+    F.DE.HOLD.INTERFACE.MSG = '' ; CALL OPF('F.DE.HOLD.INTERFACE.MSG',F.DE.HOLD.INTERFACE.MSG)
+    FN.DE.O.PRI.SWIFT = 'F.DE.O.PRI.SWIFT'; F.DE.O.PRI.SWIFT = "" ; CALL OPF(FN.DE.O.PRI.SWIFT,F.DE.O.PRI.SWIFT)
+    F.DE.O.MSG.SWIFT = "" ; CALL OPF("F.DE.O.MSG.SWIFT",F.DE.O.MSG.SWIFT)
+    F.DE.O.HEADER = "" ; CALL OPF("F.DE.O.HEADER",F.DE.O.HEADER)
+    FN.DE.O.AWAK = 'F.DE.O.AWAK'; F.DE.O.AWAK = '' ; CALL OPF(FN.DE.O.AWAK,F.DE.O.AWAK)
+    F.DE.O.REPAIR = '' ; CALL OPF('F.DE.O.REPAIR',F.DE.O.REPAIR)
+    F.DE.SRN = '' ; CALL OPF('F.DE.SRN',F.DE.SRN)
+    F.DE.PHANTOM.LOG = '' ; CALL OPF("F.DE.PHANTOM.LOG",F.DE.PHANTOM.LOG)
+    F.DE.SENT.SWIFT = '' ; CALL OPF('F.DE.SENT.SWIFT',F.DE.SENT.SWIFT)
+    F.DE.MSG.AUDIT = '' ; CALL OPF('F.DE.MSG.AUDIT',F.DE.MSG.AUDIT)
+    F.DEPT.ACCT.OFFICER = '' ; CALL OPF('F.DEPT.ACCT.OFFICER',F.DEPT.ACCT.OFFICER)
+    F.ACCOUNT = '' ; CALL OPF('F.ACCOUNT',F.ACCOUNT)
+
+*
+* Only open history files if maintain history is specified on the
+* parameter file
+*
+    IF R.PARM(DE.PAR.MAINTAIN.HISTORY) = 'Y' THEN
+        F.DE.O.HISTORY = "" ; CALL OPF("F.DE.O.HISTORY",F.DE.O.HISTORY)
+        F.DE.O.HISTORY.QUEUE = '' ; CALL OPF('F.DE.O.HISTORY.QUEUE',F.DE.O.HISTORY.QUEUE)
+        F.DE.O.HEADER.ARCH = '' ; CALL OPF('F.DE.O.HEADER.ARCH',F.DE.O.HEADER.ARCH)
+    END
+*
+* Attempt to open the communication files required for the VMS server
+* process. Failures here mean comms cannot proceed.
+* The network file adress of the VAX directory and the UNIX directory
+* where the files are located are held in the SWIFT.LINECOMM
+* field on DE.PARM
+*
+    DEPT.LOCAL.REF = FIELD(R.PARM(DE.PAR.SWIFT.LINECOMM),',',1)
+    IF DEPT.LOCAL.REF = 0 THEN DEPT.LOCAL.REF = 1
+    VAX.DIR = FIELD(R.PARM(DE.PAR.SWIFT.LINECOMM),',',2)
+    UNIX.DIR = FIELD(R.PARM(DE.PAR.SWIFT.LINECOMM),',',3)
+    PWD.DIR = FIELD(R.PARM(DE.PAR.SWIFT.LINECOMM),',',4)
+    IF LEN(PWD.DIR) < 5 THEN PWD.DIR = 'MISSING'
+    PWD.LENGTH = LEN(PWD.DIR)
+    CALL DE.WRITE.SYSLOG(0,'SWIFT Outward message handler started on ':VAX.DIR:'.')
+*
+* Open STACHEM pipes
+*
+    F.PIPES = ''
+    OPENPATH UNIX.DIR TO F.PIPES ELSE
+        REPLY = 'Failed to open ':UNIX.DIR
+        GOSUB BADRC
+        TERM.REASON = "Pipe broken"
+        GOTO V$EXIT
+    END
+*
+* Update status on parameter file to 'A' - active
+* And while DE.PARM is locked, find the node name
+*
+LCK2: MATREADU R.PARM FROM F.DE.PARM,'SYSTEM.STATUS' LOCKED
+        TEXT = 'FILE=F.DE.PARM ID=SYSTEM.STATUS'
+        CALL LCK1
+        GOTO LCK2
+    END ELSE
+        MAT R.PARM = ''
+    END
+    GOSUB FIND.NODE.NAME
+    GOSUB FIND.PWD.NAME
+    IF PROGRAM.TERMINATING THEN
+        TERM.REASON = "Security check"
+        GOTO V$EXIT
+    END
+    R.PARM(DE.PAR.SHUT.OUT.CARR)<1,CARRIER.POS> = 'A'
+    MATWRITE R.PARM TO F.DE.PARM,'SYSTEM.STATUS'
+*
+* Read the SPF to see if there is a crash time.  If there is, every
+* record will have to be checked against the time on the SPF
+*
+    CRASH.TIME = R.SPF.SYSTEM<SPF.RECV.DATE.TIME>
+*
+* Set operating mode to batch (in case any calling subroutines use
+* F.READ, F.WRITE, etc.)
+*
+    R.SPF.SYSTEM<SPF.OP.MODE> = 'B'
+*
+*
+* Main processing loop.
+* ---------------------
+    READ.START = 1
+    LOOP
+        READ.COUNT = 0
+        LOOP
+            READ.COUNT += 1
+            TERM.REASON = "Normal"
+            GOSUB UPDATE.PHANTOM.LOG
+            GOSUB CHECK.SYSTEM.SHUTDOWN
+            IF STOP.STATUS = 'U' THEN
+                GOTO V$EXIT
+            END
+            IF STOP.STATUS = 'N' AND READ.COUNT > READ.PRIORITY THEN
+                GOTO V$EXIT
+            END
+            CARR.QUEUE.FILE = FN.DE.O.PRI.SWIFT
+            IF NOT(SAVE.R.KEY) THEN
+                CALL DE.CHECK.FOR.MSG.TO.SEND(CARR.QUEUE.FILE,R.KEY,PRTY.KEY)
+                SAVE.R.KEY = R.KEY
+            END
+            R.KEY = FIELD(SAVE.R.KEY<1>,"-",2)
+            IF SAVE.R.KEY THEN SAVE.R.KEY = DELETE(SAVE.R.KEY,1,0,0)
+        WHILE R.KEY
+            GOSUB PROCESSING
+            IF PROGRAM.TERMINATING THEN GOTO V$EXIT
+        REPEAT
+    WHILE STOP.STATUS = 'A'
+        GOSUB CHECK.MSG.STATUS          ;* Check status of msgs sent
+        IF PROGRAM.TERMINATING THEN GOTO V$EXIT
+        GOSUB BIG.PAUSE
+    REPEAT
+*
+    V$EXIT:
+    IF V$DEBUG THEN CRT 'Detaching... '
+*
+* Log termination.
+*
+    CALL DE.WRITE.SYSLOG(99,'SWIFT Outward message handler stopped.')
+LCK12: MATREADU R.PARM FROM F.DE.PARM,'SYSTEM.STATUS' LOCKED
+        TEXT = 'FILE=F.DE.PARM ID=SYSTEM.STATUS'
+        CALL LCK1
+        GOTO LCK12
+    END ELSE
+        MAT R.PARM = ''
+    END
+    LOCATE 'SWIFT' IN R.PARM(DE.PAR.OUTWARD.CARRIERS)<1,1> SETTING CARRIER.POS
+    ELSE CALL DE.WRITE.SYSLOG(99,'SWIFT missing from DE.PAR.OUTWARD.CARRIERS')
+    R.PARM(DE.PAR.SHUT.OUT.CARR)<1,CARRIER.POS> = 'C'
+    MATWRITE R.PARM TO F.DE.PARM,'SYSTEM.STATUS'
+    GOSUB UPDATE.PHANTOM.LOG
+    IF V$DEBUG THEN CRT 'PROGRAM TERMINATING. Press any key to continue... '
+    IF INTERACTIVE AND V$DEBUG THEN INPUT ANS,1
+*
+* Set operating mode back to "O" - on-line
+*
+    R.SPF.SYSTEM<SPF.OP.MODE> = 'O'
+    IF INTERACTIVE AND V$DEBUG THEN EXECUTE 'COMO OFF'
+    RELEASE
+    RETURN
+*************************************************************************
+*
+PROCESSING:
+*
+* Read the header and message records
+*
+    HDR.KEY = FIELD(R.KEY,'.',1)
+    AV = FIELD(R.KEY,'.',2)
+*
+    MATREAD R.HEAD FROM F.DE.O.HEADER,HDR.KEY ELSE MAT R.HEAD = ''
+    READ R.MSG FROM F.DE.O.MSG.SWIFT,R.KEY ELSE NULL
+*
+* Remove error message from header record if there has been a prior error
+* in carrier control
+*
+    R.HEAD(DE.HDR.MSG.ERROR.CODE)<1,AV> = ''
+*
+* If crash time is after the time from the key, message must be flagged
+* as a PDE.  However, if message exists on F.DE.SENT.SWIFT, the
+* message should not be sent as it has already been received
+* sucessfully.
+*
+    MESSAGE.ALREADY.SENT = 0
+    R.TEMPKEY = R.KEY[2,8]:R.KEY[15,5]  ;** GB9901561
+    IF CRASH.TIME > R.TEMPKEY OR SYSMODE = "REMOTE" THEN    ;** GB9901561
+        MESSAGE.ALREADY.SENT = 1
+        READ R.SENT FROM F.DE.SENT.SWIFT,R.KEY ELSE
+            MESSAGE.ALREADY.SENT = 0
+            IF SYSMODE <> "REMOTE" THEN
+                R.HEAD(DE.HDR.POS.DUP.ENTRY)<1,AV> = 'PDE'
+            END
+        END
+    END
+    IF MESSAGE.ALREADY.SENT THEN
+        GOSUB MESSAGE.ALREADY.SENT
+    END ELSE
+        GOSUB SEND.MSG
+    END
+    RETURN
+*
+******************************************************************
+*
+MESSAGE.ALREADY.SENT:
+*
+* Message already sent.  Update the header record
+*
+    SENT.SRN = R.SENT<1>[')',2,1]
+    R.HEAD(DE.HDR.MSG.DISP)<1,AV> = 'ACK'
+    R.HEAD(DE.HDR.SEND.STAMP)<1,AV> = 'BEFORE CRASH AT ':OCONV(CRASH.TIME[9,5],'MTS')
+    R.HEAD(DE.HDR.FROM.ADDRESS)<1,AV> = SENT.SRN
+    MATWRITE R.HEAD TO F.DE.O.HEADER,HDR.KEY
+*
+* Write secondary key to SRN
+*
+    WRITE R.KEY TO F.DE.SRN,SENT.SRN
+*
+* Delete the message the ACK relates to from the outward message file
+*
+    DELETE F.DE.O.MSG.SWIFT,R.KEY
+*
+* Add message details to history file if appropiate
+*
+    GOSUB UPDATE.HISTORY
+    IF R.PARM(DE.PAR.MAINTAIN.HISTORY) = 'Y' THEN MATWRITE R.HEAD TO F.DE.O.HEADER.ARCH,HDR.KEY
+*
+* Remove key from the priority file
+*
+    GOSUB DELETE.PRIORITY.KEY
+    RETURN
+*
+***********************************************************************
+*
+SEND.MSG:
+*
+* Message should be sent out
+*
+* GB9200584 - Check for diversions to disk files
+*
+    IF DIVERSIONS THEN GOSUB DIVERSION.PROCESSING
+    IF MESSAGE.DIVERTED THEN RETURN
+*
+* Allocate the next MSN number
+*
+    GOSUB READU.MISN
+*
+* Check with the message number from STACHEM
+*
+    GOSUB STACHEM.READ.E002
+    IF PROGRAM.TERMINATING THEN RETURN
+    IF STACHEM.SEQ = 0 THEN GOSUB CLEAR.MSG.AUDIT
+*
+    IF STACHEM.SEQ = NEXT.MISN THEN
+        CALL DE.WRITE.SYSLOG(9,'SWIFT Outward message handler. Possible duplicate.')
+        CALL DE.WRITE.SYSLOG(9,'Message number & in STACHEM, & in GLOBUS ^.':STACHEM.SEQ:'@':R.LOCKING)
+        READ R.LOCKING FROM F.LOCKING,OUT.NEXT.KEY ELSE R.LOCKING = ''
+        LAST.HANDLER = R.LOCKING[1,1]
+        IF LAST.HANDLER = THIS.HANDLER THEN
+            GOSUB INCREMENT.MISN
+            R.HEAD(DE.HDR.POS.DUP.ENTRY)<1,AV> = 'PDE'
+        END ELSE
+            CALL DE.WRITE.SYSLOG(9,'Another handler must send this message again with PDE.')
+            RELEASE F.LOCKING,OUT.SEQ.KEY
+            GOSUB BIG.PAUSE
+        END
+        GO TO SEND.MSG
+    END
+    IF STACHEM.SEQ <> MISN THEN
+        CALL DE.WRITE.SYSLOG(9,'SWIFT Outward message handler. Sequence error.')
+        CALL DE.WRITE.SYSLOG(9,'Message number & in STACHEM, & in GLOBUS ^.':STACHEM.SEQ:'@':R.LOCKING)
+        TERM.REASON = 'ERR 9 SEQ'
+        PROGRAM.TERMINATING = TRUE
+        RETURN
+    END
+    PDE.FLAG = FALSE
+    IF R.HEAD(DE.HDR.POS.DUP.ENTRY)<1,AV> OR R.HEAD(DE.HDR.APP.PDE)
+    THEN PDE.FLAG = TRUE
+    IF R.KEY['.',2,1] # '1' THEN PDE.FLAG = TRUE
+*
+    AUDIT.KEY = AUDIT.KEY.PREFIX:MISN
+LCK25: MATREADU R.AUDIT FROM F.DE.MSG.AUDIT, AUDIT.KEY LOCKED
+        TEXT = 'FILE=F.DE.MSG.AUDIT ID=':AUDIT.KEY
+        CALL LCK1
+        GOTO LCK25
+    END ELSE
+        MAT R.AUDIT = TRUE
+    END
+    IF NOT(R.AUDIT(DE.ADT.RECORD.ARCHIVED)) THEN
+        CALL DE.WRITE.SYSLOG(9,'SWIFT Outward message handler error.')
+        CALL DE.WRITE.SYSLOG(9,'Unarchived audit file record & encountered ^.':AUDIT.KEY)
+        TERM.REASON = 'ERR 9 AUDIT'
+    END
+    MAT R.AUDIT = ''
+*
+* Update header record with MISN
+*
+    R.HEAD(DE.HDR.CAR.SEQ.NO)<1,AV> = MISN
+    R.HEAD(DE.HDR.BANK.DATE)<1,AV> = TODAY
+    MATWRITE R.HEAD TO F.DE.O.HEADER,HDR.KEY
+* If fiching required then take copy of header record.
+    MESSAGE = R.MSG
+*
+* No SWIFT trailer and no SWIFT header for STACHEM !
+*
+    START.MESSAGE = INDEX(MESSAGE,'{4:':CRLF,1) + 5
+    MESSAGE = MESSAGE[START.MESSAGE,9999]
+    MESSAGE = MESSAGE['}',1,1]
+*
+* Take copy of message and store it in f.fiche.de.msg for fiching
+* sometime.
+*
+    IF R.SPF.SYSTEM<SPF.MICROFICHE.OUTPUT> = 'Y' THEN       ;* Fiche output?
+        CALL DE.UPDATE.FICHE.FILES(R.KEY,MAT R.HEAD,MESSAGE)
+    END
+*
+* Send the message & check for a response.
+*
+    STACHEM.MESSAGE = MESSAGE
+    DEST.SWIFT.ID = R.HEAD(DE.HDR.TO.ADDRESS)<1,1>
+    FROM.SWIFT.ID = R.HEAD(DE.HDR.FROM.ADDRESS)
+*
+    GOSUB STACHEM.MANAGEMENT.HEADER
+    GOSUB STACHEM.ROUTING.HEADER
+    GOSUB STACHEM.DEFINITION.HEADER
+*
+    GOSUB STACHEM.WRITE.MESSAGE
+    CALL DE.WRITE.SYSLOG(1,'Writing message & with number & into STACHEM.^':R.KEY:'@':STACHEM.SEQ)
+*
+    REPLY = STACHEM.RESPONSE
+    RET.CODE = REPLY[STACHEM.FM,2,1]
+    ERR.MSG = REPLY[STACHEM.FM,3,1]
+    TRUE.MISN = REPLY[STACHEM.FM,4,1]
+    TRUE.MISN = TRUE.MISN[1,4]
+*
+* Continue processing according to the response
+*
+    SWITCH.ACK.NAK = ERR.MSG
+    SWITCH.ERR.CODE = RET.CODE
+    IF V$DEBUG THEN CRT 'SWITCH.ACK.NAK=':SWITCH.ACK.NAK
+    IF V$DEBUG THEN CRT 'RET.CODE=':RET.CODE
+*
+    BEGIN CASE
+*
+    CASE RET.CODE = '0' OR RET.CODE = '2'
+*
+* Received response is a success or message already transmitted,
+* ie duplicate secondary key (= host key) in a write request.
+*
+        TERM.REASON = 'Normal'
+        PROGRAM.TERMINATING = FALSE
+*
+* Write record to history file key if history maintenance is required
+*
+        GOSUB UPDATE.HISTORY
+*
+* Update delivery header file
+*
+        R.HEAD(DE.HDR.MSG.DISP)<1,AV> = "WACK"
+        R.HEAD(DE.HDR.MSG.ERROR.CODE)<1,AV> = ''
+        DIETER.DT = ''
+        PRIME.DT = DATE()
+        CALL DIETER.DATE(DIETER.DT,PRIME.DT,'')
+        R.HEAD(DE.HDR.SEND.STAMP)<1,AV> = DIETER.DT:' ':OCONV(TIME(),'MTS')
+        MATWRITE R.HEAD TO F.DE.O.HEADER,HDR.KEY
+*
+* Write header to header archive file if history maintenance is required
+*
+        IF R.PARM(DE.PAR.MAINTAIN.HISTORY) = 'Y' THEN MATWRITE R.HEAD TO F.DE.O.HEADER.ARCH,HDR.KEY
+*
+* Remove message key from priority file
+*
+        GOSUB DELETE.PRIORITY.KEY
+*
+* Add an entry to the awaiting acknowledgement queue
+*
+        AWAK.ID = 'SWIFT-':R.KEY; R.AWAK = ''
+        CALL F.WRITE(FN.DE.O.AWAK,AWAK.ID,R.AWAK)
+*
+* Increment MISN and update on audit file
+*
+        IF RET.CODE = '0' OR MISN = NEXT.MISN THEN
+            GOSUB UPDATE.AUDIT
+            IF TRUE.MISN >= MISN THEN
+                MISN = TRUE.MISN
+                GOSUB INCREMENT.MISN
+            END
+        END
+        RETURN
+*
+    CASE OTHERWISE
+        IF RET.CODE = '1' OR RET.CODE = '3' THEN
+* Write error in STACHEM (for any reason except duplicate secondary key)
+            CALL DE.WRITE.SYSLOG(5,'SWIFT Outward message handler error.')
+            CALL DE.WRITE.SYSLOG(5,'Error message= & Failing message was= & MISN= &^':REPLY:'@':R.KEY:'@':MISN)
+        END ELSE
+* Error - Undefined response received from STACHEM.
+            CALL DE.WRITE.SYSLOG(7,'SWIFT Outward message handler error.')
+            CALL DE.WRITE.SYSLOG(7,'Unknown reply= &. Failing message was= &. MISN= &^':REPLY:'@':R.KEY:'@':MISN)
+        END
+*
+        TERM.REASON = 'ERR 300 STACHEM'
+        PROGRAM.TERMINATING = TRUE
+        RELEASE F.LOCKING,OUT.SEQ.KEY
+        RETURN
+*
+    END CASE
+*
+* Release locking, just in case...
+*
+    RELEASE F.LOCKING,OUT.SEQ.KEY
+    RETURN
+*
+* Read the parameter file to determine whether to shutdown the carrier
+* -------------------------------------------------------------------
+CHECK.SYSTEM.SHUTDOWN:
+*
+    SAVE.R.KEY = ''
+    MATREAD R.PARM FROM F.DE.PARM,"SYSTEM.STATUS" ELSE MAT R.PARM = ''
+    IF R.PARM(DE.PAR.WAIT.TIME) = 0 THEN R.PARM(DE.PAR.WAIT.TIME) = 1
+    STOP.STATUS = R.PARM(DE.PAR.SHUT.OUT.CARR)<1,CARRIER.POS>
+    READ.PRIORITY = R.PARM(DE.PAR.READ.PRIORITY)
+    READ.NORMAL = R.PARM(DE.PAR.READ.NORMAL)
+*
+    RETURN
+*
+* Update audit file for this MISN.
+* ---------------------------------------------
+UPDATE.AUDIT:
+    R.AUDIT(DE.ADT.HEADER.FILE.KEY)=HDR.KEY
+    R.AUDIT(DE.ADT.HEADER.FILE.MV.OFFSET)=AV
+    R.AUDIT(DE.ADT.DATE.TIME.STAMP) = R.DATES(EB.DAT.TODAY):OCONV(TIME(),'MTS')
+    R.AUDIT(DE.ADT.SWITCH.ACK.NAK)=SWITCH.ACK.NAK
+    R.AUDIT(DE.ADT.SWITCH.ERR.CODE)=SWITCH.ERR.CODE
+    R.AUDIT(DE.ADT.CARRIER)=DE.CAR.SWIFT
+    MATWRITE R.AUDIT TO F.DE.MSG.AUDIT, AUDIT.KEY
+    RETURN
+*
+* Increment MISN
+*
+INCREMENT.MISN:
+    IF V$DEBUG THEN CRT 'Updating MISN'
+    IF MISN = 9999 THEN MISN = 0 ELSE MISN = MISN + 1
+    MISN = FMT(MISN,'4"0"R')
+    OUT.COUNT = ""
+    R.LOCKING = THIS.HANDLER:'.':MISN
+    WRITE R.LOCKING TO F.LOCKING,OUT.SEQ.KEY
+    RETURN
+*
+*-------------------------------------------------------------------------
+READU.MISN:
+*==============
+*
+    MISN = ""
+    READU R.LOCKING FROM F.LOCKING,OUT.SEQ.KEY LOCKED
+        TEXT = "LOCKING RECORD LOCKED ":OUT.SEQ.KEY
+        GOSUB V$PAUSE
+        CALL LCK1
+        GOTO READU.MISN
+    END ELSE
+        MISN = ""
+    END
+    MISN = R.LOCKING[3,4]
+    LAST.HANDLER = R.LOCKING[1,1]
+    MISN = FMT(MISN,"4'0'R")
+    IF MISN = 0 THEN LAST.MISN = 9999 ELSE LAST.MISN = MISN - 1
+    IF MISN = 9999 THEN NEXT.MISN = 0 ELSE NEXT.MISN = MISN + 1
+    IF V$DEBUG THEN CRT 'MISN = ':MISN
+    NEXT.MISN = FMT(NEXT.MISN,'4"0"R')
+    R.LOCKING = THIS.HANDLER:'.':NEXT.MISN
+    WRITE R.LOCKING TO F.LOCKING,OUT.NEXT.KEY
+    RETURN
+*
+* Remove key from the priority file
+* ---------------------------------------------
+DELETE.PRIORITY.KEY:
+    ADD.OR.DEL = 1
+    PRI.ID = PRTY.KEY:'-':R.KEY
+    CARR.FILE.QUEUE = FN.DE.O.PRI.SWIFT
+    CALL DE.UPDATE.PRI.QUEUE(CARR.FILE.QUEUE,PRI.ID,ADD.OR.DEL)
+
+    RETURN
+*
+* Update the history files if history maintenance is required
+* ---------------------------------------------
+UPDATE.HISTORY:
+    IF R.PARM(DE.PAR.MAINTAIN.HISTORY) = 'Y' THEN
+*
+        WRITE R.MSG TO F.DE.O.HISTORY,R.KEY
+*
+* Add key to history queue
+*
+        V$DATE = R.KEY[2,8]
+*Change the code to restructure the DE.O.HISTORY.QUEUE format to avoid locking
+        Q.ID = ''
+        Q.ID = R.KEY:"-":V$DATE
+        WRITE V$DATE TO F.DE.O.HISTORY.QUEUE,Q.ID
+    END
+    RETURN
+*-------------------------------------------------------------
+* BADRC - Report invalid BD$ RCs
+* ------------------------------
+BADRC:
+    CALL DE.WRITE.SYSLOG(3,'SWIFT Outward message handler error.')
+    CALL DE.WRITE.SYSLOG(3,'Reply & Failing message was= & MISN= &^':REPLY:'@':R.KEY:'@':MISN)
+    IF V$DEBUG THEN CRT REPLY
+    RETURN
+*
+* Check audit records between old and new seq num are all archived.
+* ---------------------------------------------------------------------
+CHECK.AUDIT.RECORDS:
+    ALL.ARCHIVED = FALSE
+    IF V$DEBUG THEN CALL DE.SQ.YON.MSG('Check & from & to &. ':FM:AUDIT.KEY.PREFIX:VM:AUDIT.KEY.FROM.NUM:VM:AUDIT.KEY.TO.NUM,ANSWER)
+    IF ANSWER = 'NO' THEN
+        ALL.ARCHIVED = TRUE
+        C.AUDIT.KEY = AUDIT.KEY.PREFIX:FMT(AUDIT.KEY.FROM.NUM,'4"0"R')
+        RETURN
+    END
+    IF INTERACTIVE AND V$DEBUG THEN
+        CRT 'Checking switch sequence numbers against audit file. Please be patient. Press any key to exit.'
+        INPUT ANSWER,-1
+        IF ANSWER THEN
+            INPUT ANSWER,1    ;* FLUSH IT
+            CRT 'Cancelled.'
+            RETURN
+        END
+    END
+    IF AUDIT.KEY.FROM.NUM > AUDIT.KEY.TO.NUM THEN
+        SAVED.SEQ.NUM = AUDIT.KEY.TO.NUM          ;* ALLOW FOR WRAP AROUND
+        AUDIT.KEY.TO.NUM = 9999
+        WRAP = TRUE
+    END ELSE
+        WRAP = FALSE
+    END
+    LOOP
+        CRT 'AUDIT.KEY.FROM.NUM=':AUDIT.KEY.FROM.NUM:' AUDIT.KEY.TO.NUM=':AUDIT.KEY.TO.NUM:' WRAP=':WRAP
+*
+        FOR SEQ.NUM = AUDIT.KEY.FROM.NUM TO AUDIT.KEY.TO.NUM
+            C.AUDIT.KEY = AUDIT.KEY.PREFIX:FMT(SEQ.NUM,'4"0"R')
+            MATREAD C.AUDIT FROM F.DE.MSG.AUDIT, C.AUDIT.KEY ELSE C.AUDIT(DE.ADT.RECORD.ARCHIVED)=TRUE        ;* ITS ALREADY GONE
+            IF V$DEBUG THEN IF NOT(MOD(C.AUDIT.KEY[5,4],20)) THEN CRT 'Checking F.DE.MSG.AUDIT, ':C.AUDIT.KEY:'. Archived flag = ':C.AUDIT(DE.ADT.RECORD.ARCHIVED)
+            IF NOT(C.AUDIT(DE.ADT.RECORD.ARCHIVED)) THEN RETURN
+        NEXT SEQ.NUM
+    WHILE WRAP
+        AUDIT.KEY.FROM.NUM = 1
+        AUDIT.KEY.TO.NUM = SAVED.SEQ.NUM
+        WRAP = FALSE
+    REPEAT
+    ALL.ARCHIVED = TRUE
+    RETURN
+*
+************************************************************************
+*
+UPDATE.PHANTOM.LOG:
+*
+* Subroutine to update the phantom log with detai ls of the reason for
+* the stop and the last activity time if still running OK.
+*
+    R.PHANT = ''
+    READU R.PHANT FROM F.DE.PHANTOM.LOG,"DE.O.CC.SWIFT" LOCKED
+        NULL
+    END ELSE
+        R.PHANT = ''
+    END
+    IF TERM.REASON THEN R.PHANT<DE.PHL.LAST.TERMINATION> = TERM.REASON
+    ELSE R.PHANT<DE.PHL.LAST.TERMINATION> = 'Normal'
+    R.PHANT<DE.PHL.LAST.ACTIVITY> = OCONV(DATE(),'D2 E'):" ":OCONV(TIME(),'MTS')
+    R.PHANT<DE.PHL.PHANTOM.NO> = @USERNO
+    WRITE R.PHANT TO F.DE.PHANTOM.LOG,"DE.O.CC.SWIFT"
+    RETURN
+*
+CHECK.MSG.STATUS:
+*
+* Subroutine to check if some awaiting acknowledgement messages have
+* been sent and update appropriate message queues.
+*
+    IF V$DEBUG THEN CRT "IN CHECK.MSG.STATUS"
+*
+    RET.KEY = ''
+*
+*
+* Read the awaiting acknowledgement queue
+    AWAK.LIST = ''; NO.OF.KEYS = ''
+    TABLE.NAME = 'DE.O.AWAK'
+    THE.LIST = DAS.DE.O.AWAK$SWIFT
+    THE.ARGS = ''
+    TABLE.SUFFIX = ''
+    CALL DAS(TABLE.NAME,THE.LIST,THE.ARGS,TABLE.SUFFIX)
+    AWAK.LIST = THE.LIST
+    NO.OF.KEYS = DCOUNT(AWAK.LIST,FM)
+    IF NO.OF.KEYS THEN
+        NB = NO.OF.KEYS
+        AWAK.LIST = FIELDS(AWAK.LIST,'-',2)
+    END ELSE
+        GOTO RTN.CHECK.MSG.STATUS
+    END
+*
+    IF READ.START > NB THEN READ.START = 1
+    FOR READ.COUNT = READ.START TO NB
+        MSG.ID = AWAK.LIST <READ.COUNT>
+        IF MSG.ID NE '' THEN
+*
+* Read the status of the message sent to STACHEM
+*
+            R.KEY = MSG.ID
+            IF V$DEBUG THEN PRINT 'R.KEY=':R.KEY
+            GOSUB STACHEM.READ.MESSAGE
+            IF PROGRAM.TERMINATING THEN READ.COUNT = NB
+            ELSE
+*
+                MSG.STATUS.ACKD = 0     ;* Initialise msg status acknowledged
+*
+                REPLY = STACHEM.RESPONSE[5,9999]
+                RET.CODE = REPLY[5,1]   ;* Status of message
+                ERR.MSG = REPLY[44,3]   ;* Text of status
+                MSG.TYPE = REPLY[331,3] ;* Message type
+                NETWORK.STAMP = REPLY[67,8]
+                NETWORK.DATE = REPLY[56,11]
+                FROM.ADDRESS = REPLY[295,12]
+                STACHEM.MSG.NUMBER = REPLY[47,5]
+                CARRIER.SEQ.NUM = REPLY[1,4]:'(':REPLY[47,5]:')'
+                ERROR.CODES = REPLY[78,30]
+                SRN.KEY = REPLY[INDEX(REPLY,'{1:',1)+6,22]
+*
+                IF V$DEBUG THEN
+                    PRINT 'Response : ',REPLY
+                    PRINT 'Status : ':RET.CODE:' Text : ':ERR.MSG
+                END
+                IF RET.CODE = 4 THEN MSG.STATUS = 'F'
+                ELSE IF RET.CODE = 5 THEN MSG.STATUS = 'T'
+                ELSE MSG.STATUS = 'Q'
+*
+                BEGIN CASE
+                CASE MSG.STATUS = 'F'   ;* Message failed
+                    MSG.STATUS.ACKD = 1
+                    GOSUB CARRIER.NAK   ;* STACHEM could not send it
+                CASE MSG.STATUS = 'T'   ;* Message has been transmitted
+                    MSG.STATUS.ACKD = 1
+                    GOSUB CARRIER.ACK   ;* STACHEM has sent it ok
+                CASE RET.CODE = 'Q'
+                    IF V$DEBUG THEN CRT 'NOT YET ANSWERED'
+                END CASE
+                TERM.REASON = "Normal"
+                GOSUB UPDATE.PHANTOM.LOG
+                GOSUB CHECK.SYSTEM.SHUTDOWN
+                IF STOP.STATUS = 'U' THEN
+                    PROGRAM.TERMINATING = TRUE
+                END
+                GOSUB V$PAUSE
+            END
+        END
+        IF READ.COUNT = NB THEN READ.START = 1 ELSE
+            IF READ.COUNT/READ.NORMAL = INT(READ.COUNT/READ.NORMAL) THEN
+                READ.START = READ.COUNT + 1
+                READ.COUNT = NB
+            END
+        END
+    NEXT READ.COUNT
+    IF STOP.STATUS = 'N' THEN
+        PROGRAM.TERMINATING = TRUE
+    END
+*
+RTN.CHECK.MSG.STATUS:
+    RETURN
+* -----------------------------------------------------------------------
+*
+* Carrier ACK.
+*
+* Positive acknowledgment - update queues and status
+*
+* -----------------------------------------------------------------------
+CARRIER.ACK:
+    GOSUB COMMON.CARRIER.ACK.NAK.BIT
+    IF PROGRAM.TERMINATING THEN RETURN
+*
+* Update header record
+*
+    R.HEAD(DE.HDR.MSG.DISP)<1,AV> = 'ACK'
+    R.HEAD(DE.HDR.MSG.ERROR.CODE)<1,AV> = ''
+    R.HEAD(DE.HDR.CAR.SEQ.NO)<1,AV> = CARRIER.SEQ.NUM
+    R.HEAD(DE.HDR.DEL.RCV.STAMP)<1,AV> = OCONV(TIME(),'MTS')
+*      R.HEAD(DE.HDR.SWITCH.ID)<1,AV> = "STACHEM"
+    MATWRITE R.HEAD TO F.DE.O.HEADER,HDR.KEY
+*
+* Write STACHEM key to SRN
+*
+    WRITE R.KEY TO F.DE.SRN,SRN.KEY
+*
+* Delete the message the ACK relates to from the outbound message file
+*
+    DELETE F.DE.O.MSG.SWIFT,R.KEY
+*
+* Update the sent file with the delivery key.message number
+*
+    R.SPF.SYSTEM<SPF.OP.MODE> = 'O'
+    R.SENT = MISN:'(':STACHEM.MSG.NUMBER:')':SRN.KEY
+    CALL F.WRITE("F.DE.SENT.SWIFT",R.KEY,R.SENT)
+    CALL JOURNAL.UPDATE(R.KEY)
+    R.SPF.SYSTEM<SPF.OP.MODE> = 'B'
+    RETURN
+*
+* -----------------------------------------------------------------------
+*
+* Carrier NAK
+*
+* Negative acknowledgment - update queues and status
+*
+* -----------------------------------------------------------------------
+CARRIER.NAK:
+    GOSUB COMMON.CARRIER.ACK.NAK.BIT
+    IF PROGRAM.TERMINATING THEN RETURN
+*
+* Update header record.  If message has been resubmitted or rerouted, it
+* will become just RESUBMITTED or REROUTED, otherwise it will go into
+* repair.
+*
+    IF FIELD(R.HEAD(DE.HDR.MSG.DISP)<1,AV>,'-',2) THEN
+        IF R.HEAD(DE.HDR.MSG.DISP)<1,AV>[1,1] = 'W' THEN R.HEAD(DE.HDR.MSG.DISP)<1,AV> = FIELD(R.HEAD(DE.HDR.MSG.DISP)<1,AV>,'-',2)
+        MATWRITE R.HEAD TO F.DE.O.HEADER,HDR.KEY
+    END ELSE
+        R.HEAD(DE.HDR.MSG.DISP)<1,AV> = "REPAIR"
+        IF ERROR.CODES = '' THEN
+            R.HEAD(DE.HDR.MSG.ERROR.CODE)<1,AV> = 'NAK - ERROR CODE NOT FOUND'
+        END ELSE
+            R.HEAD(DE.HDR.MSG.ERROR.CODE)<1,AV> = "NAK &#":ERROR.CODES
+        END
+        MATWRITE R.HEAD TO F.DE.O.HEADER,HDR.KEY
+*
+* Write message to repair file
+*
+        R.REPAIR = R.KEY
+        CALL DE.UPDATE.O.REPAIR(R.REPAIR,'')
+    END
+    RETURN
+*
+* Positive or negative acknowledgment
+*
+* -----------------------------------------------------------------------
+COMMON.CARRIER.ACK.NAK.BIT:
+*
+    IF RET.CODE = "5" THEN
+        CARRIER.ACK.NAK = "ACK"
+        CARRIER.ERR.TXT = "DATE ":NETWORK.DATE:" AT ":NETWORK.STAMP
+    END ELSE
+        CARRIER.ACK.NAK = "NAK"
+        CARRIER.ERR.TXT = ERROR.CODES
+    END
+*
+    HDR.KEY = FIELD(R.KEY,'.',1)
+    AV = FIELD(R.KEY,'.',2)
+*
+* Get the corresponding header record.
+*
+    MATREAD R.HEAD FROM F.DE.O.HEADER, HDR.KEY ELSE
+        MAT R.HEAD = ''
+        CALL DE.WRITE.SYSLOG(210,'SWIFT Outward message handler error.')
+        CALL DE.WRITE.SYSLOG(210,'Message & not on header file &.^':HDR.KEY:'@':REPLY)
+        TERM.REASON = 'ERR 210 HEADER'
+        PROGRAM.TERMINATING = TRUE
+        RETURN
+    END
+*
+* Delete the message key from the AWAK file
+*
+    AWAK.ID = 'SWIFT-':R.KEY; R.AWAK = ''; AWAK.ERR = ''
+    CALL F.READ(FN.DE.O.AWAK,AWAK.ID,R.AWAK,F.DE.O.AWAK,AWAK.ERR)
+    IF NOT(AWAK.ERR) THEN
+
+        CALL F.DELETE(FN.DE.O.AWAK,AWAK.ID)
+    END ELSE
+        CALL DE.WRITE.SYSLOG(203,'SWIFT Outward message handler error.')
+        CALL DE.WRITE.SYSLOG(203,'AWAK record & missing.^':R.KEY)
+    END
+*
+* Get audit file key.
+*
+    MISN = R.HEAD(DE.HDR.CAR.SEQ.NO)<1,AV>['(',1,1]
+    O.AUDIT.KEY = AUDIT.KEY.PREFIX:MISN
+*
+* Get existing audit file record.
+*
+LCK27: MATREADU R.AUDIT FROM F.DE.MSG.AUDIT, O.AUDIT.KEY LOCKED
+        TEXT = 'F.DE.MSG.AUDIT, ':O.AUDIT.KEY
+        CALL LCK1
+        GOTO LCK27
+    END ELSE
+        MAT R.AUDIT = ''
+        CALL DE.WRITE.SYSLOG(203,'SWIFT Outward message handler error.')
+        CALL DE.WRITE.SYSLOG(203,'Carrier ACK/NAK received for MISN= & but audit file record & missing.^':MISN:'@':O.AUDIT.KEY)
+        RELEASE F.DE.MSG.AUDIT,O.AUDIT.KEY
+        RETURN
+    END
+*
+* Update audit record with ACK/NAK details.
+*
+    R.AUDIT(DE.ADT.CARRIER.SEQ.NUM)<-1> = CARRIER.SEQ.NUM
+    R.AUDIT(DE.ADT.CARRIER.ACK.NAK)<-1> = CARRIER.ACK.NAK
+    R.AUDIT(DE.ADT.CARRIER.ERROR.TEXT)<-1> = CARRIER.ERR.TXT
+    MATWRITE R.AUDIT TO F.DE.MSG.AUDIT, O.AUDIT.KEY
+    RETURN
+*
+    V$PAUSE:
+*
+    IF V$DEBUG THEN CRT TIMEDATE()[1,8]:' Pausing.'
+    CALL !SLEEP$(1000*R.PARM(DE.PAR.WAIT.TIME))   ;* x Secs.
+    IF INTERACTIVE THEN
+        INPUT ANSWER,-1
+        IF ANSWER THEN
+            INPUT ANSWER,1    ;* Flush it.
+            TERM.REASON = 'USER STOP'
+            PROGRAM.TERMINATING = TRUE
+            CRT 'Cancelled.'
+        END
+    END
+    RETURN
+*
+BIG.PAUSE:
+    R.PARM(DE.PAR.WAIT.TIME) = R.PARM(DE.PAR.WAIT.TIME) * 30
+    GOSUB V$PAUSE
+    R.PARM(DE.PAR.WAIT.TIME) = R.PARM(DE.PAR.WAIT.TIME) / 30
+    RETURN
+*
+CLEAR.MSG.AUDIT:
+*
+* Clear the F.DE.MSG.AUDIT FILE and set OUT-STACHEM to 0000.
+* This happens when the STEFEMIS file has been cleared.
+*
+    CLEARFILE F.DE.MSG.AUDIT LOCKED
+        TEXT = 'F.DE.MSG.AUDIT LOCKED : CANNOT CLEAR.'
+        CALL LCK1
+        GOTO CLEAR.MSG.AUDIT
+    END
+    MISN = 9999
+    GOSUB INCREMENT.MISN
+    GOSUB READU.MISN
+    RETURN
+*
+*
+**   STACHEM ROUTINES
+*
+STACHEM.CONSTANTS:
+    STEFEMIS = 'STEFEMIS'
+    ORIGIN.APPL = 'HOST'
+    DESTIN.APPL = 'STACHEM'
+    STACHEM.PIPE.OUT = 'f_de_o_stswfto'
+    STACHEM.PIPE.IN = 'f_de_o_stswfti'
+    STACHEM.PIPE.ERASE = 'f_de_o_stswfte'
+    STACHEM.END = CHARX(03)
+    STACHEM.LF = CHARX(126)
+    STACHEM.FM = '?'
+    STACHEM.IM = '!'
+    STACHEM.CNT = 0
+    DEST.TELEX = ''
+    DEST.ANSB = ''
+    DEST.STACHEM.ID = ''
+    DEST.SWIFT.ID = ''
+    DEST.CLEARING.ID = ''
+    FROM.SWIFT.ID = ''
+    FROM.CLEARING.ID = ''
+    OUT.SEQ.KEY = "OUT-STACHEM"
+    OUT.NEXT.KEY = "NEXT-STACHEM"
+    IN.SEQ.KEY = "IN-STACHEM"
+    RETURN
+*
+*
+STACHEM.MANAGEMENT.HEADER:
+    STACHEM.HEAD = SPACE(177)
+    STACHEM.HEAD[1,4] = FMT(STACHEM.SEQ,'4"0"R')
+    STACHEM.HEAD[5,1] = '1'
+    VAR.DATE = OCONV(ICONV(R.KEY[2,8],'D'),'D')
+    CONVERT ' ' TO '-' IN VAR.DATE
+    STACHEM.HEAD[6,11] = VAR.DATE
+    STACHEM.HEAD[17,8] = OCONV(R.KEY[10,5],'MTS')
+    STACHEM.HEAD[25,11] = ' '
+    STACHEM.HEAD[36,8] = ' '
+    STACHEM.HEAD[44,3] = ' '
+    STACHEM.HEAD[47,5] = ' '
+    STACHEM.HEAD[52,4] = 'SWIF'
+    STACHEM.HEAD[56,11] = ' '
+    STACHEM.HEAD[67,8] = ' '
+    STACHEM.HEAD[75,3] = ' '
+    IF PDE.FLAG THEN
+        STACHEM.HEAD[75,3] = 'PDE'
+    END
+    STACHEM.HEAD[78,100] = ' '
+    RETURN
+*
+*
+STACHEM.ROUTING.HEADER:
+    GOSUB STACHEM.GET.DEPT
+    STACHEM.ROUTE = SPACE(65)
+    STACHEM.ROUTE[1,1] = CHARX(02)
+    STACHEM.ROUTE[2,5] = ' '
+    STACHEM.ROUTE[7,12] = ORIGIN.APPL
+    STACHEM.ROUTE[19,12] = DESTIN.APPL
+    STACHEM.ROUTE[31,4] = 'MSG'
+    STACHEM.ROUTE[35,16] = R.KEY[3,16]
+    STACHEM.ROUTE[51,14] = ' '
+    STACHEM.ROUTE[65,1] = CR
+    RETURN
+*
+*
+STACHEM.DEFINITION.HEADER:
+    GOSUB FIND.STACHEM.ID
+    STACHEM.DEF = SPACE(394)
+    STACHEM.DEF[1,35] = ' '
+    STACHEM.DEF[36,16] = R.KEY[3,16]
+    STACHEM.DEF[52,12] = FROM.SWIFT.ID
+    STACHEM.DEF[64,12] = DEST.STACHEM.ID
+    STACHEM.DEF[76,11] = ' '
+    IF R.HEAD(DE.HDR.TEST.KEY.REQ) = 'Y' THEN STACHEM.DEF[87,1] = 'Y'
+    ELSE STACHEM.DEF[87,1] = 'N'
+    MSG.TYPE = R.HEAD(DE.HDR.MESSAGE.TYPE)
+    READ R.ACCOUNT FROM F.ACCOUNT,R.HEAD(DE.HDR.AC.NO.)
+    ELSE R.ACCOUNT = ''
+    IF MSG.TYPE = '950' AND R.ACCOUNT<AC.RECONCILE.ACCT> = 'Y'
+    THEN MSG.TYPE = 'NOS'
+    STACHEM.DEF[88,3] = MSG.TYPE
+    IF R.HEAD(DE.HDR.PRIORITY) = 'N' THEN STACHEM.DEF[91,2] = '02'
+    ELSE STACHEM.DEF[91,2] = '01'
+    STACHEM.DEF[93,1] = '0'
+    IF PDE.FLAG THEN
+        STACHEM.DEF[93,1] = '1'
+    END
+    IF R.HEAD(DE.HDR.CURRENCY) # '' THEN
+        CURR.AMT = R.HEAD(DE.HDR.CURRENCY):'/'
+        CURR.AMT := R.HEAD(DE.HDR.AMOUNT):'//'
+        CONVERT '.' TO ',' IN CURR.AMT
+    END ELSE CURR.AMT = 'XXX/0//'
+    STACHEM.DEF[94,175] = CURR.AMT
+    STACHEM.DEF[269,11] = DEST.SWIFT.ID
+    STACHEM.DEF[280,35] = R.HEAD(DE.HDR.NAME.TITLE)<1,1>
+    STACHEM.DEF[315,16] = DEST.TELEX
+    STACHEM.DEF[331,20] = DEST.ANSB
+    STACHEM.DEF[351,04] = ORIGIN.DEPT
+    STACHEM.DEF[355,18] = ' '
+    STACHEM.DEF[373,18] = ' '
+    STACHEM.DEF[391,04] = ' '
+    RETURN
+*
+*
+STACHEM.READ.E002:
+    STACHEM.REC = 'R':STACHEM.FM
+    STACHEM.REC := NODE.NAME:STACHEM.FM
+    STACHEM.REC := STEFEMIS:STACHEM.FM
+    STACHEM.REC := 'E002':STACHEM.FM
+    STACHEM.REC := '                ':STACHEM.IM
+    WRITE STACHEM.REC TO F.PIPES,STACHEM.PIPE.OUT
+    ERR.MSG = 'Swift handler. E002 STACHEM record cannot be read;Reply = '
+    GOSUB STACHEM.GET.RESPONSE
+    STACHEM.SEQ = STACHEM.RESPONSE[9,4]
+    IF V$DEBUG THEN PRINT 'STACHEM.SEQ = ':STACHEM.SEQ
+    IF STACHEM.RESPONSE[3,1] # '0' THEN
+        CALL DE.WRITE.SYSLOG(300,ERR.MSG[';',1,1])
+        CALL DE.WRITE.SYSLOG(300,ERR.MSG[';',2,1]:STACHEM.RESPONSE)
+        TERM.REASON = 'ERR 300 STACHEM'
+        PROGRAM.TERMINATING = TRUE
+    END
+    ELSE IF NOT(NUM(STACHEM.SEQ)) THEN
+        CALL DE.WRITE.SYSLOG(300,"STACHEM sequence number not numeric : ":STACHEM.RESPONSE)
+        TERM.REASON = 'ERR 300 STACHEM'
+        PROGRAM.TERMINATING = TRUE
+        STACHEM.REC = 'Q':STACHEM.FM
+        STACHEM.REC := NODE.NAME:STACHEM.FM
+        STACHEM.REC := 'ALL':STACHEM.IM
+        WRITE STACHEM.REC TO F.PIPES,STACHEM.PIPE.OUT
+    END
+    RETURN
+*
+*
+STACHEM.WRITE.MESSAGE:
+    STACHEM.REC = 'W':STACHEM.FM
+    STACHEM.REC := NODE.NAME:STACHEM.FM
+    STACHEM.REC := STEFEMIS:STACHEM.FM
+    STACHEM.REC := FMT(STACHEM.SEQ,'4"0"R'):STACHEM.FM
+    STACHEM.REC := R.KEY[3,16]:STACHEM.FM
+    STACHEM.REC := STACHEM.HEAD
+    STACHEM.REC := STACHEM.ROUTE
+    STACHEM.REC := STACHEM.DEF
+    STACHEM.REC := STACHEM.MESSAGE
+    STACHEM.REC := STACHEM.END:STACHEM.IM
+    IF V$DEBUG = TRUE THEN PRINT 'STACHEM.REC : ':STACHEM.REC
+*
+    CONVERT LF TO STACHEM.LF IN STACHEM.REC
+    WRITE STACHEM.REC TO F.PIPES,STACHEM.PIPE.OUT
+    ERR.MSG = 'Swift handler. ':R.KEY:' STACHEM record cannot be written;Reply = '
+    GOSUB STACHEM.GET.RESPONSE
+    IF STACHEM.RESPONSE[3,1] <> '0' THEN
+        PROGRAM.TERMINATING = TRUE
+        TERM.REASON = "ERR STACHEM=":STACHEM.RESPONSE[3,1]
+        CALL DE.WRITE.SYSLOG(0,ERR.MSG[';',1,1])
+        CALL DE.WRITE.SYSLOG(0,ERR.MSG[';',2,1]:STACHEM.RESPONSE:CHARX(13):CHARX(10):'R.KEY =':R.KEY)
+    END
+    RETURN
+*
+*
+STACHEM.READ.MESSAGE:
+    STACHEM.REC = 'R':STACHEM.FM
+    STACHEM.REC := NODE.NAME:STACHEM.FM
+    STACHEM.REC := STEFEMIS:STACHEM.FM
+    STACHEM.REC := '    ':STACHEM.FM
+    STACHEM.REC := R.KEY[3,16]:STACHEM.IM
+    WRITE STACHEM.REC TO F.PIPES,STACHEM.PIPE.OUT
+    ERR.MSG = 'Swift handler. ':R.KEY:' STACHEM record cannot be read;Reply = '
+    GOSUB STACHEM.GET.RESPONSE
+    IF STACHEM.RESPONSE[3,1] > '1' THEN
+        CALL DE.WRITE.SYSLOG(300,ERR.MSG[';',1,1])
+        CALL DE.WRITE.SYSLOG(300,ERR.MSG[';',2,1]:STACHEM.RESPONSE)
+    END
+    IF STACHEM.RESPONSE[3,1] = '1' THEN
+* If the record cannot be read, it means that STACHEM has already
+* sent it to the network and got an acknowledgement
+        PROGRAM.TERMINATING = FALSE
+        STACHEM.RESPONSE = SPACE(177)
+        STACHEM.RESPONSE[1,4] = 'A':STACHEM.FM:'1':STACHEM.FM
+        STACHEM.RESPONSE[9,1] = '5'
+        STACHEM.RESPONSE[43,3] = 'ACK'
+    END
+    RETURN
+*
+*
+STACHEM.GET.RESPONSE:
+    GOSUB ERASE.RESPONSE
+    IF STACHEM.RESPONSE[1,1] = 'X' THEN RETURN
+    STACHEM.RESPONSE = ''
+    DCP.COMMAND = "sh -c '":'cp ':UNIX.DIR:STACHEM.PIPE.OUT
+    DCP.COMMAND := " ":VAX.DIR:STACHEM.PIPE.ERASE:"'"
+    IF V$DEBUG THEN PRINT DCP.COMMAND
+    IF V$DEBUG THEN PRINT 'SENT TO VAX : ':STACHEM.REC
+    EXECUTE DCP.COMMAND
+    DCP.COMMAND = "SH -c 'mv ":VAX.DIR:STACHEM.PIPE.ERASE
+    DCP.COMMAND := ". ":VAX.DIR:STACHEM.PIPE.OUT:"'"
+    EXECUTE DCP.COMMAND
+    GOSUB V$PAUSE
+    START.TIME = TIME()
+    LOOP
+        DCP.COMMAND = "sh -c 'cp ":VAX.DIR:STACHEM.PIPE.IN
+        DCP.COMMAND := ". ":UNIX.DIR:STACHEM.PIPE.IN:"'"
+        IF V$DEBUG THEN PRINT DCP.COMMAND
+        EXECUTE DCP.COMMAND
+        GOSUB V$PAUSE
+        READ STACHEM.RESPONSE FROM F.PIPES,STACHEM.PIPE.IN
+        ELSE STACHEM.RESPONSE = ''
+        IF V$DEBUG THEN PRINT 'RECEIVED = ':STACHEM.RESPONSE
+        END.COUNT = COUNT(STACHEM.RESPONSE,STACHEM.IM)
+        IF END.COUNT < 1 THEN STACHEM.RESPONSE = ''
+        IF STACHEM.RESPONSE = '' AND TIME() > START.TIME + RCV.TIME.OUT
+        THEN
+            STACHEM.RESPONSE = 'X':STACHEM.FM:'9':STACHEM.FM:'TIME OUT '
+            STACHEM.RESPONSE := FMT(TIME() - START.TIME,"#####")
+        END
+    WHILE STACHEM.RESPONSE = ''
+        DELETE F.PIPES,STACHEM.PIPE.IN
+        GOSUB V$PAUSE ; GOSUB V$PAUSE
+    REPEAT
+    RETURN
+*
+* Effacement de la reponse
+*
+ERASE.RESPONSE:
+    RESPONSE = 'ERASING RESPONSE'
+    WRITE RESPONSE TO F.PIPES,STACHEM.PIPE.ERASE
+    RESPONSE = ''
+    WRITE RESPONSE TO F.PIPES,STACHEM.PIPE.IN
+    DCP.COMMAND = "sh -c '":'cp ':UNIX.DIR:STACHEM.PIPE.IN
+    DCP.COMMAND := " ":VAX.DIR:STACHEM.PIPE.IN:"'"
+    IF V$DEBUG THEN PRINT DCP.COMMAND
+    EXECUTE DCP.COMMAND
+    START.TIME = TIME()
+    LOOP
+        DCP.COMMAND = "sh -c 'cp ":VAX.DIR:STACHEM.PIPE.IN
+        DCP.COMMAND := ". ":UNIX.DIR:STACHEM.PIPE.ERASE:"'"
+        IF V$DEBUG THEN PRINT DCP.COMMAND
+        EXECUTE DCP.COMMAND
+        READ STACHEM.RESPONSE FROM F.PIPES,STACHEM.PIPE.ERASE
+        ELSE STACHEM.RESPONSE = 'ERASING RESPONSE'
+        IF V$DEBUG THEN PRINT 'ERASING, RESPONSE = ':STACHEM.RESPONSE
+        IF STACHEM.RESPONSE = 'ERASING RESPONSE' AND TIME() > START.TIME + RCV.TIME.OUT THEN
+            STACHEM.RESPONSE = 'X':STACHEM.FM:'9':STACHEM.FM:'TIME OUT'
+        END
+    WHILE STACHEM.RESPONSE = 'ERASING RESPONSE'
+        GOSUB V$PAUSE
+    REPEAT
+    RESPONSE = ''
+    WRITE RESPONSE TO F.PIPES,STACHEM.PIPE.ERASE
+    RETURN
+*
+* FIND THE STACHEM DEPARTMENT FOR THIS MESSAGE
+*
+STACHEM.GET.DEPT:
+    DEPT.KEY = R.HEAD(DE.HDR.APPLICATION)[1,2]
+    ALL.TRIED = FALSE
+    LOOP
+        DEPT.KEY := '.':R.HEAD(DE.HDR.MESSAGE.TYPE)
+        DEPT.KEY := '.':R.HEAD(DE.HDR.APP.FORMAT)
+        DEPT.KEY := '.':R.HEAD(DE.HDR.FORMAT)
+        IF V$DEBUG THEN PRINT 'DEPT.KEY=',DEPT.KEY
+        READ ORIGIN.DEPT FROM F.DE.HOLD.INTERFACE.MSG,DEPT.KEY
+        ELSE
+            DEPT.KEY = DEPT.KEY['.',1,3]:'.'
+            IF V$DEBUG THEN PRINT 'DEPT.KEY=',DEPT.KEY
+            READ ORIGIN.DEPT FROM F.DE.HOLD.INTERFACE.MSG,DEPT.KEY
+            ELSE
+                DEPT.KEY = DEPT.KEY['.',1,2]:'..'
+                IF V$DEBUG THEN PRINT 'DEPT.KEY=',DEPT.KEY
+                READ ORIGIN.DEPT FROM F.DE.HOLD.INTERFACE.MSG,DEPT.KEY
+                ELSE
+                    DEPT.KEY = DEPT.KEY['.',1,1]:'...'
+                    IF V$DEBUG THEN PRINT 'DEPT.KEY=',DEPT.KEY
+                    READ ORIGIN.DEPT FROM F.DE.HOLD.INTERFACE.MSG,DEPT.KEY
+                    ELSE ORIGIN.DEPT = '    '
+                END
+            END
+        END
+    UNTIL ALL.TRIED OR ORIGIN.DEPT > ''
+        DEPT.KEY = 'ALL'
+        ALL.TRIED = TRUE
+    REPEAT
+    ORIGIN.DEPT = FMT(ORIGIN.DEPT<1>,'5L')
+    IF ORIGIN.DEPT[1,1] = '#' THEN
+        READ R.DEPT FROM F.DEPT.ACCT.OFFICER,R.HEAD(DE.HDR.DEPARTMENT)
+        ELSE R.DEPT = ''
+        IF R.DEPT<EB.DAO.LOCAL.REF,DEPT.LOCAL.REF> = ''
+        THEN ORIGIN.DEPT = ORIGIN.DEPT[2,4]
+        ELSE ORIGIN.DEPT = R.DEPT<EB.DAO.LOCAL.REF,DEPT.LOCAL.REF>
+    END
+    RETURN
+    
+*-----------------------------------------------------------------------------
+*
+FIND.STACHEM.ID:
+*
+* Access stachem address from delivery.address file
+*
+    delivery.interfaceId = ''
+
+    addressKey = R.HEAD(DE.HDR.CUS.COMPANY):'.C-':R.HEAD(DE.HDR.CUSTOMER.NO):".SWIFT.1"
+    GOSUB GetInterfaceId ;* via service API 
+    IF ETEXT = '' THEN
+        delivery.interfaceId = addressField<AddressField.anyAddressField>
+    END ELSE
+        addressKey = R.HEAD(DE.HDR.CUS.COMPANY):'.C-':R.HEAD(DE.HDR.CUSTOMER.NO):".TELEX.1"
+        GOSUB GetInterfaceId ;* via service API
+        IF ETEXT = '' THEN
+           delivery.interfaceId = addressField<AddressField.anyAddressField>
+        END ELSE
+           ERR.MSG = "WARNING - STACHEM receiver address (&) does not exist#":R.HEAD(DE.HDR.CUSTOMER.NO)
+           CALL DE.WRITE.SYSLOG(300,ERR.MSG)
+           CALL DE.WRITE.SYSLOG(300,'Reply = ':STACHEM.RESPONSE)
+        END
+    END
+
+    DEST.STACHEM.ID = delivery.interfaceId
+    
+    RETURN
+    
+*-----------------------------------------------------------------------------
+*** <region name= GetInterfaceId>
+GetInterfaceId:
+*** <desc>via service API </desc>
+
+    fieldName = 'INTERFACE.ID'
+    fieldNumber = DE.ADD.INTERFACE.ID
+    fieldOption = ''
+    addressField = ''
+    CALL CustomerService.getAddressProperty(addressKey,fieldName,fieldNumber,fieldOption,addressField)
+    
+    RETURN
+
+*** </region>
+ 
+*-----------------------------------------------------------------------------     
+*
+* Find node name to transmit it to STACHEM for security purpose.
+*
+FIND.NODE.NAME:
+*
+    EXECUTE 'SH -c "rm ':UNIX.DIR:'node.name"'
+    EXECUTE 'SH -c "hostname > ':UNIX.DIR:'node.name"'
+    START.TIME = TIME()
+    LOOP
+        GOSUB V$PAUSE
+        READ NODE.NAME FROM F.PIPES,"node.name" ELSE NODE.NAME = ''
+        IF TIME() > START.TIME + RCV.TIME.OUT THEN
+            CALL DE.WRITE.SYSLOG(0,'SWIFT Outward message handler error: node name not found.')
+            PROGRAM.TERMINATING = TRUE
+        END
+    UNTIL NODE.NAME
+    REPEAT
+    NODE.NAME = FMT(NODE.NAME,'6*L')
+    RETURN
+*
+*
+* Find UNIX pwd to ensure that we are on the live environment
+*
+FIND.PWD.NAME:
+*
+    EXECUTE 'SH -c "rm ':UNIX.DIR:'pwd.name"'
+    EXECUTE 'SH -c "pwd > ':UNIX.DIR:'pwd.name"'
+    START.TIME = TIME()
+    LOOP
+        GOSUB V$PAUSE
+        READ PWD.NAME FROM F.PIPES,"pwd.name" ELSE PWD.NAME = ''
+        IF TIME() > START.TIME + RCV.TIME.OUT THEN
+            CALL DE.WRITE.SYSLOG(0,'SWIFT Outward message handler error: pwd name not found.')
+            PROGRAM.TERMINATING = TRUE
+        END
+    UNTIL PWD.NAME
+    REPEAT
+    IF PWD.DIR # PWD.NAME[1,PWD.LENGTH] THEN
+        CALL DE.WRITE.SYSLOG(0,'SWIFT Outward message handler error: pwd name illegal.')
+        CALL DE.WRITE.SYSLOG(0,'In DE.PARM, pwd = ':PWD.DIR:' and pwd is ':PWD.NAME:'.')
+        PROGRAM.TERMINATING = TRUE
+    END
+    RETURN
+*
+************************************************************************
+DIVERSION.PROCESSING:
+*
+* Subroutine to allow for diversion of certain SWIFT message types to a
+* disk file in a specific format for onward transfer to reconciliation
+* packages etc. A diverted message is treated as complete (ACK) status
+* and is moved to history etc. This normally done only after a SWIFT
+* network ACK is received by the inward message handler. Sequence no's
+* remain unaffected by diversions.
+*
+    MESSAGE.DIVERTED = 0
+    LOCATE R.HEAD(DE.HDR.MESSAGE.TYPE) IN DIVERT.LIST<1,1> SETTING DIVERT ELSE DIVERT = 0
+    IF NOT(DIVERT) THEN RETURN
+    IF R.HEAD(DE.HDR.TO.ADDRESS)<1,AV> <> DIVERT.LIST<DE.SD.DIVERT.ADDRESS+1,DIVERT> THEN RETURN
+    F.DIVERT = ''
+    OPEN '',DIVERT.LIST<DE.SD.OUTWARD.FILE+1,DIVERT> TO F.DIVERT ELSE
+        TERM.REASON = 'DIVERT FILE'
+        PROGRAM.TERMINATING = TRUE
+        PRINT "Diversion file open failure on ":DIVERT.LIST<DE.SD.OUTWARD.FILE+1,DIVERT>
+        GOTO V$EXIT
+    END
+*
+* Add ST400 header to message
+*
+    MESSAGE = '#PA':'0':MISN:'MMSG':R.MSG
+*
+* Add trailer, with PDE if necessary
+*
+    IF NETWORK = 1 THEN
+        IF R.HEAD(DE.HDR.POS.DUP.ENTRY)<1,AV> THEN
+            IF INDEX("369",R.HEAD(DE.HDR.MESSAGE.TYPE)[1,1],1) THEN
+                MESSAGE = MESSAGE:CRLF:"-PDE":CRLF
+            END ELSE
+                MESSAGE = MESSAGE:CRLF:"-AUT/1234":CRLF:"PDE":CRLF
+            END
+        END ELSE
+            IF INDEX("369",R.HEAD(DE.HDR.MESSAGE.TYPE)[1,1],1) THEN
+                MESSAGE = MESSAGE:CRLF:"-"
+            END ELSE
+                MESSAGE = MESSAGE:CRLF:"-AUT/1234":CRLF
+            END
+        END
+    END ELSE
+*
+* Insert the user message reference for later retrieval from the audit
+* file. This is subfield 108 of block 3.
+*
+        POS = INDEX(MESSAGE,'108:xxxxx',1)
+        IF POS THEN
+            MESSAGE = MESSAGE[1,POS+3]:MISN:MESSAGE[POS+9,LEN(MESSAGE)]
+        END
+        IF R.HEAD(DE.HDR.POS.DUP.ENTRY)<1,AV> THEN
+            MESSAGE := "{5:"
+            IF TRAINING THEN MESSAGE := "{TNG:}"
+            MESSAGE := "{PDE:}}"
+        END ELSE
+            IF TRAINING THEN MESSAGE := "{5:{TNG:}}"
+        END
+    END
+*
+* Take copy of message and store it in f.fiche.de.msg for fiching
+* sometime.
+*
+    IF R.SPF.SYSTEM<SPF.MICROFICHE.OUTPUT> = 'Y' THEN       ;* Fiche output?
+        CALL DE.UPDATE.FICHE.FILES(R.KEY,MAT R.HEAD,MESSAGE)
+    END
+    R.HEAD(DE.HDR.CAR.SEQ.NO)<1,AV> = '99999'
+*
+* Divert the message into the specified record in the file
+*
+* Add any special formatting necessary for the destination.
+*
+    BEGIN CASE
+    CASE DIVERT.LIST<DE.SD.DIVERT.FORMAT+1,DIVERT> NE ''
+        IF DIVERT.LIST<DE.SD.USE.CUST.ADDRESS+1,DIVERT> = 'Y' THEN
+            keyDetails = ''
+            keyDetails<AddressIDDetails.customerKey> = R.HEAD(DE.HDR.CUSTOMER.NO)
+            keyDetails<AddressIDDetails.preferredLang> = LNGG
+            keyDetails<AddressIDDetails.companyCode> = R.HEAD(DE.HDR.CUS.COMPANY)
+            keyDetails<AddressIDDetails.addressNumber> = 1
+            address = ''
+            CALL CustomerService.getSWIFTAddress(keyDetails, address)
+            IF ETEXT = '' THEN
+                delivery.address = address<SWIFTDetails.code> 
+                YNEW.SWIFT.ADD = delivery.address
+                IF LEN(YNEW.SWIFT.ADD) = 11 THEN
+                    YNEW.SWIFT.ADD = YNEW.SWIFT.ADD[1,8]:"X":YNEW.SWIFT.ADD[9,3]
+                END ELSE
+                    YNEW.SWIFT.ADD = FMT(YNEW.SWIFT.ADD,'12"X"L')
+                END
+            END ELSE
+                customerKey = R.HEAD(DE.HDR.CUSTOMER.NO)
+                fieldName = 'CUS.MNEMONIC'
+                fieldNumber = EB.CUS.MNEMONIC
+                fieldOption = ''
+                dataField = ''
+                CALL CustomerService.getProperty(customerKey,fieldName,fieldNumber,fieldOption,dataField)
+                IF ETEXT = '' THEN
+                   customerMnemonic = dataField<DataField.enrichment>
+                END ELSE ;* error handling
+                   customerMnemonic = ''
+                   ETEXT = ''
+                END               
+                YNEW.SWIFT.ADD = customerMnemonic
+                YNEW.SWIFT.ADD = FMT(YNEW.SWIFT.ADD,'12" "L')
+            END
+            YSWIFT.POS = INDEX(MESSAGE,DIVERT.LIST<DE.SD.DIVERT.ADDRESS+1,DIVERT>,1)
+            MESSAGE = MESSAGE[1,YSWIFT.POS-1]:YNEW.SWIFT.ADD:MESSAGE[YSWIFT.POS+LEN(DIVERT.LIST<DE.SD.DIVERT.ADDRESS+1,DIVERT>),LEN(MESSAGE)]
+        END
+        IF DIVERT.LIST<DE.SD.TRAILER.FORMAT+1,DIVERT> THEN
+            MESSAGE := DIVERT.LIST<DE.SD.TRAILER.FORMAT+1,DIVERT>
+        END
+        IF DIVERT.LIST<DE.SD.ADD.DELIMITERS+1,DIVERT> = 'Y' THEN
+            MESSAGE = SOH:MESSAGE:ETX
+        END
+        DIVERT.KEY = DIVERT.LIST<DE.SD.OUTWARD.RECORD+1,DIVERT>
+        IF INDEX(DIVERT.KEY,'<DATE>',1) NE 0 THEN
+            START.POS = INDEX(DIVERT.KEY,'<DATE>',1)
+            END.POS = START.POS + 6
+            IF START.POS = 1 THEN
+                DIVERT.KEY = TODAY:DIVERT.KEY[END.POS,999]
+            END ELSE
+                FIRST.PART = DIVERT.KEY[1,START.POS-1]
+                SECOND.PART = DIVERT.KEY[END.POS,999]
+                DIVERT.KEY = FIRST.PART:TODAY:SECOND.PART
+            END
+        END
+        R.DIVERT = ''
+        READU R.DIVERT FROM F.DIVERT,DIVERT.KEY ELSE R.DIVERT = ''
+        R.DIVERT := MESSAGE:CRLF
+        WRITE R.DIVERT TO F.DIVERT,DIVERT.KEY
+    CASE OTHERWISE
+        NULL
+    END CASE
+    R.HEAD(DE.HDR.MSG.DISP)<1,AV> = 'ACK'
+    R.HEAD(DE.HDR.SEND.STAMP)<1,AV> = 'DIVERTED TO DISKFILE ':DIVERT.LIST<DE.SD.OUTWARD.FILE+1,DIVERT>
+    R.HEAD(DE.HDR.DEL.RCV.STAMP)<1,AV> = OCONV(DATE(),'D2E'):' ':OCONV(TIME(),'MTS')
+    MATWRITE R.HEAD TO F.DE.O.HEADER,HDR.KEY
+*
+* Delete the message the ACK relates to from the outward message file
+*
+    DELETE F.DE.O.MSG.SWIFT,R.KEY
+*
+* Add message details to history file if appropiate
+*
+    GOSUB UPDATE.HISTORY
+    IF R.PARM(DE.PAR.MAINTAIN.HISTORY) = 'Y' THEN MATWRITE R.HEAD TO F.DE.O.HEADER.ARCH,HDR.KEY
+*
+* Remove key from the priority file
+*
+    GOSUB DELETE.PRIORITY.KEY
+    MESSAGE.DIVERTED = 1
+    RETURN
+
+END

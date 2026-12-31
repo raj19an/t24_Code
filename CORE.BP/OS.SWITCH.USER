@@ -1,0 +1,462 @@
+* Version 3 02/06/00  GLOBUS Release No. G13.2.01 28/03/03
+*-----------------------------------------------------------------------------
+* <Rating>356</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE OS.SWITCH.USER(THE.TOKEN)
+*
+************************************************************************
+* Routine to check the validaty of a supplied token, and where valid
+* to switch the user context to that token.
+*
+* The token will be invalid if:
+*   o not supplied
+*   o supplied but has been deleted (user signed on elsewhere)
+*   o supplied but has expired
+*   o supplied but user no longer valid
+*
+* Any token that is used is moved from the OS.TOKEN file to the OS.TOKEN.USE
+* file. This should mean that the number of tokens on OS.TOKEN is the same
+* as the current number of active users.
+*
+* Once a token has been processed
+*
+************************************************************************
+* Modification History :
+*
+*   21/01/03   GLOBUS_BG_100003116
+*      A token that is valid is added to a list of used tokens for that user
+*      allowing one token to service (concurrent) requests. If this happens
+*      a used token is set to expire 30 seconds from first use. A user can only
+*      have 5 "used" tokens hanging around before they are deleted.
+*
+* 07/07/03 - GLOBUS_BG_100004724
+*            Cache the BROWSER.PARAMETERS and BROWSER.PREFERENCES records
+*            and store in I_BROWSER.TAGS
+*
+* 12/08/03 - GLOBUS_BG_100004965
+*            Now checks to see if R$BROWSER.PARAMETERS is null, as oppossed to = ''
+*
+* 19/09/03 - GLOBUS_EB_10002005
+*            Log more detail for SECURITY.VIOLATION errors.
+*
+* 22/12/03 - GLOBUS_BG_100005881
+*            Moved the initialise call to the start of the program - fixes
+*            the F.READ on BROWSER.PREFERENCES problem when the token is null.
+*
+* 22/04/04 - GLOBUS_BG_100006577
+*            Fix for SECURITY.VIOLATION errors - change to parameters to call
+*               to S.BATCH.SIGN.ON.
+*
+* 05/07/04 - GLOBUS_BG_100006863
+*            Read the "compiled" user profile (i.e. with USER.SMS.GROUP info)
+*            from the cache.
+*
+* 14/12/04 - GLOBUS_BG_100007777
+*            Remove use of sequence numbers on stack items as not used.
+*            Ensure company is set in the DETAILS record correctly.
+*            Added token information in call to PRO for SECURITY.VIOLATIONs.
+*
+* 21/12/04 - GLOBUS_BG_100007807
+*            Ensure the correct DETAILS are compared when checking the
+*            status of the S.BATCH.SIGN.ON call.
+*
+* 10/03/05 - GLOBUS_BG_100008322
+*            Do not report expired tokens as they are not relevant if they
+*            have expired on the stack during concurrent requests.
+*
+* 13/03/06 - GLOBUS_BG_100010564   (TTS0551380)
+*            Retrieve the function from the cache file, as stored
+*            during login.
+*
+* 22/03/06 - GLOBUS_BG_100010692 HD0604039
+*            User time out changes for browser.
+*
+* 25/07/06 - BG_100011765
+*            clear users locks if time out occurs
+*
+* 16/03/07 - GLOBUS_BG100013367    (HD0619076)
+*            Change READ command due to SECURITY.VIOLATION problems.
+*
+* 21/03/07 - EN_10003168
+*            Context flow
+*
+* 07/08/07 - CI_10050768 (HD0713341)
+*            TIMEOUT functionality not working in Browser
+*
+* 07/09/07 - GLOBUS_EN_10003502      SAR-2007-07-05-0004
+*            Use the new System API to load any System and user variables.
+*
+* 29/10/07 - GLOBUS_BG_100015576
+*            Read BROWSER.PREFERENCES before loading the External User
+*            record otherwise we lose the settings.
+*
+* 19/11/07 - BG_100015930
+*            Moved reading for BROWSER.PREFERENCES to just before EB.LOAD.CONTEXT.FLOW
+*
+* 23/01/08 - BG_100016765
+*            Handle tokens correctly for external users
+*
+* 08/05/08 - EN_10003651
+*            Improve Browser Tokens
+*
+* 21/05/08 - GLOBUS_CI_10055505
+*            Error Message "Duplicate OFS Message"
+*
+* 10/07/08 - BG_100019111
+*            Window Ref need not be used to check Duplicate msg.
+*
+* 16/07/08 - BG_100019190
+*            Use External User ID, if present, to write to F.OS.XML.CACHE
+*
+* 21/08/08 - BG_100019638
+*            Use CACHE.READ instead of F.READ
+*
+* 18/03/09 - BG_100022797
+*            Unassigned variable SAVED.ETEXT
+*
+* 01/06/09 - BG_100023910
+*            Improved Browser Performance for AA
+*
+* 22/09/09 - BG_100025242
+*            Reduce IO on token file
+*
+* 05/02/10 - 20291(Defect:15948)
+*            The log off in ARC-IB requires the link to be clicked twice 
+*            before the log off actually takes place
+*
+* 17/08/10 - Task:77491(Defect :76361)
+*            The users encounter timeout at user has 24/7 access to the T24 system.
+*
+* 19/10/10 - Task:99211(Defect :76361)
+*             Token for the user is not updated to the file F.OS.TOKEN when user has 24/7 access to the T24 system.
+*
+* 28/03/11 - Task : 180260 (Defect : 170066)
+*            Time out error is displayed in browser.
+*
+* 29/06/11 - Enhancement:227153/Task:235786
+*            Remove Hard coded errors and Overrides- Development-Coding task for Component EB_BrowserFramework 
+************************************************************************
+
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.USER
+    $INSERT I_F.BROWSER.PARAMETERS
+    $INSERT I_GTS.COMMON
+    $INSERT I_BROWSER.TAGS
+    $INSERT I_TOKEN.COMMON
+    $INSERT I_F.SPF ;* GLOBUS_BG_100010692 /S /E.
+*
+    COMMON/OSUCOM/OSU_LAST.OPERATOR,OSU_LAST.USER.REC,OSU_LAST.TOKEN.ID,OSU_LAST.TOKEN.REC
+*
+* These items are set to null to indicate that the user has not been switched
+*
+
+    GOSUB INITIALISE          ;*GLOBUS_BG_100005881
+*
+** For bulk requests we only need to do this processing for the first request
+*
+    IF NOT(FIRST.REQUEST) THEN
+        IF THE.TOKEN = OSU_LAST.TOKEN.ID THEN
+            C$THE.TOKEN = THE.TOKEN
+            OPERATOR = OSU_LAST.OPERATOR
+            R.USER = OSU_LAST.USER.REC
+            R.TOKEN = OSU_LAST.TOKEN.REC
+            R.TOKEN<4> = TIME()         ;* Make sure we update the last time in memory
+            R.TOKEN<5> = DATE()         ;* and date just in case we span midnight
+            RETURN
+        END
+    END
+*
+    OPERATOR = ''
+    R.USER = ''
+
+    IF THE.TOKEN = '' THEN
+        ETEXT = 'OF.RTN.SECURITY.VIOLATION'
+        CALL PRO( "NO TOKEN SUPPLIED FOR SWITCHING USER" )  ;* GLOBUS_EN_10002005
+        GOTO EXIT.SUB
+    END
+
+    GOSUB GET.TOKEN
+
+    IF R.TOKEN = '' THEN
+        ETEXT = 'OF.RTN.SECURITY.VIOLATION'
+        CALL PRO( "CANNOT FIND TOKEN IN FILE FOR SWITCHING USER - TOKEN IS " : THE.TOKEN )          ;* GLOBUS_EN_10002005, GLOBUS_BG_100007777
+        GOTO EXIT.SUB
+    END
+
+    USER.ID = R.TOKEN<1>
+
+* BG_100016765 S
+    IF R.TOKEN<6> THEN
+        STACK.ID = R.TOKEN<6>:'-STACK'
+    END ELSE
+        STACK.ID = USER.ID:'-STACK'
+    END
+* BG_100016765 E
+
+    GOSUB READ.BROWSER.PREFERENCES      ;* BG_100015930 S E
+*
+* Check the time out of the token
+*
+    GOSUB CHECK.EXPIRY        ;* Check that the token has not expired
+    IF ETEXT = '' THEN
+        DETAILS = R.TOKEN
+        DETAILS<3> = ID.COMPANY         ;* GLOBUS_BG_100006577 S, GLOBUS_BG_100007777
+        SAVED.DETAILS = DETAILS         ;* GLOBUS_BG_100007807
+        CALL S.BATCH.SIGN.ON('', DETAILS)         ;* Actaully switch the user using good old S.BATCH.SIGN.ON
+        IF DETAILS <> SAVED.DETAILS THEN          ;* But if the argument gets changed then we know there was an error ; * GLOBUS_BG_100007807
+            ETEXT = DETAILS
+        END         ;* GLOBUS_BG_100006577 E
+
+        CALL System.loadVariables       ;* Load system and user variables       ;* GLOBUS_EN_10003502
+        CALL EB.LOAD.CONTEXT.FLOW       ;* EN_10003168 /S /E
+    END
+*
+* Add this token to the list of dodgy tokens for the user. These tokens have already been used and
+* we use this to produce the sequence number on the ACTIVE.MSG.REF to handle concurrent processing
+* of messages from the same user.
+*
+*  EN_10003651 S E Removed gosub DO.STACK.AND.REF
+
+EXIT.SUB:
+    IF ETEXT THEN
+        IF USER.ID THEN
+            OPERATOR = USER.ID
+            CALL DESTROY.USER.TOKENS    ;* Switching has caused an error so blow the user away
+        END
+        CALL STORE.END.ERROR
+        OPERATOR = ''         ;* Failure but might have another user
+        R.USER = '' ;* Failure but might have another user
+        IF SAVED.ETEXT THEN ETEXT = SAVED.ETEXT   ;* GLOBUS_BG_100010692 /S /E
+    END ELSE
+        GOSUB LOAD.USER.DATA  ;* Load the user data    ; * GLOBUS_BG_100006863
+    END
+    OSU_LAST.TOKEN.ID = THE.TOKEN
+    OSU_LAST.OPERATOR = OPERATOR
+    OSU_LAST.TOKEN.REC = R.TOKEN
+    OSU_LAST.USER.REC = R.USER
+    IF NOT(TOKEN.UPDATED) AND NOT(TOKEN.LOCKED) THEN          ;* if I have not written the token back to the disk, I have to release the lock
+        RELEASE F.OS.TOKEN,THE.TOKEN    ;* release the lock on token
+    END
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+
+INITIALISE:
+*
+* Get it all ready
+*
+
+    USER.ID = ''
+
+    FN.OS.TOKEN.USE = 'F.OS.TOKEN.USE'
+    F.OS.TOKEN.USE = ''
+    CALL OPF(FN.OS.TOKEN.USE, F.OS.TOKEN.USE)
+
+    FN.OS.TOKEN = 'F.OS.TOKEN'
+    F.OS.TOKEN = ''
+    CALL OPF(FN.OS.TOKEN, F.OS.TOKEN)
+
+    FN.USER = 'F.USER'
+    F.USER = ''
+    CALL OPF(FN.USER, F.USER)
+
+    FN.BROWSER.PREFERENCES = 'F.BROWSER.PREFERENCES'
+    F.BROWSER.PREFERENCES = ''
+    CALL OPF(FN.BROWSER.PREFERENCES, F.BROWSER.PREFERENCES)
+
+
+* Check if we have a browser parameters record in memory. If not, open the file and read it in.
+
+    IF NOT(R$BROWSER.PARAMETERS) THEN   ;*GLOBUS_BG_100004965
+        FN.BROWSER.PARAMETERS = 'F.BROWSER.PARAMETERS'
+        F.BROWSER.PARAMETERS = ''
+        CALL OPF(FN.BROWSER.PARAMETERS, F.BROWSER.PARAMETERS)
+
+        R$BROWSER.PARAMETERS = ''
+        CALL CACHE.READ(FN.BROWSER.PARAMETERS, "SYSTEM" ,R$BROWSER.PARAMETERS, ERR)       ;* BG_100019638
+    END
+
+    THE.STACK.SIZE = R$BROWSER.PARAMETERS<BP.STACK.DEPTH>
+    STACK.TIME.OUT = R$BROWSER.PARAMETERS<BP.USED.TIMEOUT>
+    IF NOT(THE.STACK.SIZE) THEN
+        THE.STACK.SIZE = 5
+    END
+
+    IF NOT(STACK.TIME.OUT) THEN
+        STACK.TIME.OUT = 30
+    END
+
+    SAVED.ETEXT = ''
+
+*
+    FIRST.REQUEST = ''
+    CALL EB.DETERMINE.FIRST.REQUEST(FIRST.REQUEST)
+*
+    TOKEN.UPDATED = '' ;*flag to indicate token updation
+    RETURN
+
+*-----------------------------------------------------------------------------
+
+GET.TOKEN:
+*
+* Read the token ready for the call
+*
+
+    TOKEN.ALREADY.USED = ''
+    TOKEN.LOCKED = ''         ;* Set if the token is already locked - someone else is going to update
+    R.TOKEN = ''
+
+    READU R.TOKEN FROM F.OS.TOKEN, THE.TOKEN LOCKED
+        TOKEN.LOCKED = 1
+        READ R.TOKEN FROM F.OS.TOKEN, THE.TOKEN ELSE NULL   ;* "LIVE" file
+    END ELSE
+    END
+
+    IF R.TOKEN = '' THEN
+        TOKEN.ALREADY.USED = 1
+    END
+
+
+    RETURN
+*
+*-----------------------------------------------------------------------------
+*
+CHECK.EXPIRY:
+
+* Check that the token has not expired
+
+* Read the stack of tokens - if the token is in the stack then we are working with a concurrent request.
+* This doesn't happen very often, but can happen from multiple auto launch enquiries or where the
+* user is committing multiple transactions.
+    TOKEN.IN.STACK =''
+    DIFF.DATES = '' ;*How mamy days between current date and last date
+    TIME.OUT.REACHED = 0      ;* check whether the token is expiry or not
+    
+    IF TOKEN.ALREADY.USED THEN          ;* Already used once
+
+        READ R.STACK FROM F.OS.TOKEN.USE, STACK.ID ELSE R.STACK = ''
+        LOCATE THE.TOKEN IN R.STACK<1> SETTING TOKEN.IN.STACK ELSE
+            ETEXT = 'EB-NOSTACK.SEC.VIOLATION'
+            CALL PRO( "CANNOT FIND TOKEN IN STACK FILE FOR SWITCHING USER  - TOKEN IS " : THE.TOKEN : ", USER IS " : USER.ID )    ;* GLOBUS_EN_10002005, GLOBUS_BG_100007777
+            RETURN
+        END
+    END
+
+    LAST.TIME = R.TOKEN<4>
+    R.TMP.USER = ''
+* Read the user id. Check that the user profile is actually in the database.
+* NB Don't use cache.read as this data changes quite frequently
+    CALL CACHE.READ("F.USER",USER.ID,R.TMP.USER,ER)
+    IF R.TMP.USER = '' THEN
+        ETEXT = 'EB-NOUSER.SEC.VIOLATION'       ;* shouldn't really happen
+        CALL PRO( "CANNOT FIND USER IN FILE FOR SWITCHING USER - USER IS " : USER.ID )    ;* GLOBUS_EN_10002005, GLOBUS_BG_100007777
+    END
+
+* GLOBUS_BG_100010692 /S
+
+    LAST.DATE = R.TOKEN<5>    ;* Last contacted date
+    TIME.OUT.MODE = R.SPF.SYSTEM<SPF.TIMEOUT.MODE>
+    CUR.DATE = DATE()
+
+        IF TIME.OUT.MODE EQ 'ACTIVE' THEN             ;* when timeout mode is set to active read it from SPF record.
+        IF OFS$OPERATION EQ "PROCESS" OR OFS$OPERATION EQ "VALIDATE" THEN
+            TIME.OUT = R.SPF.SYSTEM<SPF.AUTOLOG.TIME.MINS>
+        END ELSE
+            TIME.OUT = R.TMP.USER<EB.USE.TIME.OUT.MINUTES>
+        END
+    END ELSE
+        TIME.OUT.MODE = 'PASSIVE'
+        TIME.OUT = R.TMP.USER<EB.USE.TIME.OUT.MINUTES>
+    END
+
+    TIME.OUT = (TIME.OUT * 60)
+    CUR.TIME = TIME()
+
+    DIFF.DATES = CUR.DATE - LAST.DATE
+    BEGIN CASE
+    CASE DIFF.DATES GT 1  ;*if it is more the one day from last transaction then expiry the session
+        TIME.OUT.REACHED = 1
+    CASE DIFF.DATES EQ 1 AND (LAST.TIME + TIME.OUT) LT ((24*3600) + CUR.TIME)   ;*if it is noe day but we reached the time out mins then expiry the session
+        TIME.OUT.REACHED = 1
+    CASE (LAST.TIME + TIME.OUT) LE CUR.TIME   ;*if we reach the time out mins then expiry the session
+        TIME.OUT.REACHED = 1
+    CASE OTHERWISE
+
+    END CASE
+
+    IF TIME.OUT.REACHED THEN
+        OPERATOR = USER.ID
+        UNLOCK.ID = 'ALL'     ;* BG_100011765/S
+        IF PGM.TYPE = "W" THEN
+            FN.FILENAME = 'F.':APPLICATION
+        END ELSE
+            FN.FILENAME = 'F.':APPLICATION:'$NAU'
+        END
+        LOCK.TYPE = 'UNLOCK.ALL'
+        F.FILENAME = ''
+        CALL EB.RECORD.LOCK(LOCK.TYPE, FN.FILENAME, F.FILENAME, UNLOCK.ID)      ;* BG_100011765/E
+        ETEXT  = 'EB-USER.TIME.OUT.REACHED' ; SAVED.ETEXT = ETEXT
+
+        CALL PRO('TIME OUT REACHED FOR USER :' : USER.ID)
+
+        IF ETEXT='' THEN
+            ETEXT=SAVED.ETEXT ;* Restore the error text
+        END
+
+        RETURN
+    END
+
+* EN_10003651 S
+* update the token time - we need this now because there's only 1 token!
+    IF NOT(TOKEN.LOCKED) AND ETEXT = "" THEN ;*some other user as already locked and trying to update
+* transactions within a 60 second time frame - avoid writing to token
+        LAST.TIME = LAST.TIME + 60
+        IF DIFF.DATES EQ 1 THEN         ;* If it's one day different then current time has to be change.
+            CUR.TIME = (24*3600) + CUR.TIME
+        END
+        IF CUR.TIME GT LAST.TIME THEN
+            R.TOKEN<4> = TIME()
+            R.TOKEN<5> = DATE()
+            * Redundant lock removed LOG.WRITE does a lock.
+            CALL LOG.WRITE("F.OS.TOKEN",THE.TOKEN,R.TOKEN,'')
+            TOKEN.UPDATED = 1 ;*token updated         
+        END
+    END
+* EN_10003651 E
+
+* GLOBUS_BG_100010692 /E
+
+    RETURN
+*-----------------------------------------------------------------------------
+LOAD.USER.DATA:     * GLOBUS_BG_100006863 S
+*
+* Loads the user's data from the cache and reads their Browser Preferences
+
+    CALL GET.USER(THE.USER.ID)          ;* BG_100019190
+    CACHE.ID = THE.USER.ID
+    CACHE.TYPE = 'USER.PROFILE'
+    THE.RESPONSE = ''
+    CALL OS.USE.CACHE(CACHE.TYPE, CACHE.ID, '', THE.RESPONSE)
+    IF THE.RESPONSE = '' THEN
+        ETEXT = 'OF.RTN.SECURITY.VIOLATION'
+        CALL PRO( "CANNOT FIND USER PROFILE IN CACHE FILE  - USER IS " : OPERATOR )       ;* GLOBUS_BG_100007777
+    END ELSE
+        R.USER = THE.RESPONSE
+        C$FUNCTION.LIST = RAISE( R.USER<EB.USE.AUDIT.DATE.TIME + 2> ) ;* Get the function list from the cache     GLOBUS_BG_100010564
+    END
+
+    RETURN          ;* GLOBUS_BG_100006863 E
+
+*-----------------------------------------------------------------------------
+READ.BROWSER.PREFERENCES:
+* Read in Browser Preferences here ; * BG_100015576
+    R$BROWSER.PREFERENCES = ''          ;*    Read this into common
+    BROWSER.PREFERENCES.ID = USER.ID
+    CALL CACHE.READ(FN.BROWSER.PREFERENCES, BROWSER.PREFERENCES.ID, R$BROWSER.PREFERENCES, '')      ;* BG_100019638
+    RETURN
+*-----------------------------------------------------------------------------
+* <new subroutines>
+END
+

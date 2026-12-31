@@ -1,0 +1,299 @@
+*-----------------------------------------------------------------------------
+* <Rating>-122</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE DD.FWD.ACCOUNTING(ENTRY.ID,ENTRY.REC,REV.IND,CONT.ID)
+****************************************************************
+* This handle the forward accounting of DD.
+* This is called from the core accounting routine
+* EB.ENTRY.REC.UPDATE to handle the forward entries.
+* While creating forward entries a new DD.ITEM is created
+* with the details available in STMT.ENTRY and corresponding
+* DD link files are updated.
+* The Created DD.ITEM id is included in STMT.ENTRY record.
+*
+*  Input Parameter:
+*  ENTRY.ID   -   STMT.ENTRY id
+*  ENTRY.REC  -   STMT.ENTRY record
+*  REV.IND    -   Reversal marker
+*  CONT.ID    -   Contract Id
+*
+****************************************************************
+* Modification History:
+****************************************************************
+* 25/09/03 - EN_10002016
+*            New Routine - Direct Debit Enhancement
+*
+* 10/10/03 - BG_10005283
+*            Direct Debits - Bug Fixes
+*
+* 24/02/04 - BG_100006314/BG_100006340
+*            Merging of DD.STANDALONE with DD.MANDATE
+* 23/03/04 - BG_100006443/BG_100006435
+*            Bug fix in Merging of DD.STANDALONE with DD.MANDATE
+* 28/04/04 - CI_10019387
+*            Introduce the flag STAND.ALONE.FLAG if the entries
+*            are for Standalone.
+*
+* 25/04/05 - EN_10002478
+*            Reserved Argument of DD.UPDATE.FILES is used to pass the
+*            currency of the mandate.
+*            SAR-2004-08-23-0002
+*
+* 17/02/07 - BG_100013035
+*            CODE.REVIEW changes.
+*
+* 21/10/08 - BG_100020495
+*            Check Master account with mandate account when master account is there
+*
+* 15/12/08 - BG_100021328
+*            Removed assigning of master account into stmt account number
+*
+* 03/06/09 - BG_100023914
+*            When there are multiple DD.DDI for the same account, the status of
+*            few DD.ITEM is changed to DELETED.ITEM.
+*
+* 17/11/09 - BG_100025754
+*            When a DD.ITEM created for FT.BULK.ITEM is RESUBMITTED thru DD.RETURN, a new
+*            DD.ITEM for resubmission process is not created.
+*
+* 19/03/10 - Defect 31967
+*            Code changed because of performance problem.
+*
+*______________________________________________________________________________________
+*
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.STMT.ENTRY
+    $INSERT I_F.DD.ITEM
+    $INSERT I_F.USER
+*   $INSERT I_F.DD.STANDALONE   ;  * BG_100005283  , BG_100006314
+    $INSERT I_F.DD.DDI        ;* BG_100005283
+    $INSERT I_F.FT.BULK.MASTER
+
+*______________________________________________________________________________________
+*
+
+    GOSUB INIT
+* Process only when Account number and Mandate are present.
+
+    IF ENT.ACCT.NO EQ '' OR ENT.DD.MAND EQ '' THEN
+        RETURN
+    END
+
+    GOSUB INITIALISE
+    IF INTERNAL.DD AND RUNNING.UNDER.BATCH AND REV.IND THEN
+        RETURN      ;* Skipping the DELETION process for internal requests with reversal mode.
+    END
+
+* If there is master account then it should be same as Mandate Account
+    IF ENT.MASTER.ACCOUNT THEN
+
+        IF ENT.MASTER.ACCOUNT NE MAND.ACCT.NO THEN
+            RETURN
+        END
+
+    END ELSE
+        * STMT account and Mandate Account should be same
+        IF ENT.ACCT.NO NE MAND.ACCT.NO THEN
+            RETURN
+        END
+    END
+
+
+    BEGIN CASE
+        CASE (ENT.DD.ITEM EQ '') AND (REV.IND EQ '')
+            * Create New DD.ITEM
+            GOSUB NEW.ENTRY
+        CASE (ENT.DD.ITEM NE '') AND (REV.IND EQ '1')
+            * Process while deleting the accounting entry
+            GOSUB DELETE.ENTRY
+        CASE (ENT.DD.ITEM NE '') AND (REV.IND EQ '')
+
+            * Creating a new Item from the existing item during Resubmission of the Item
+            GOSUB RESUBMIT.ENTRY
+    END CASE
+
+    RETURN
+*______________________________________________________________________________________
+*
+NEW.ENTRY:
+
+* When the Mandate is DDI then the entries are from Mortgage ( MG can have DDI only)
+* In this case the new Items should be created only for Debit entries.
+* When the Entries has STANDALONE mandate (S-) then entries are for Standalone
+* So the entries are generated from DD module. In this case the items should be generated for
+* credit entries
+
+    IF (STAND.ALONE.FLAG = "" AND ENT.AMOUNT < 0) OR (STAND.ALONE.FLAG = "Y" AND ENT.AMOUNT > 0) THEN         ;* CI_10019387 S/E
+
+        ITEM.ID = ''
+        CALL DD.CREATE.NEW.ITEM(ENTRY.ID,ENTRY.REC,CONT.ID,ITEM.ID)
+        ENTRY.REC<AC.STE.DD.ITEM.REF> = ITEM.ID
+
+        * BG_100005283 - S
+        * while creating new item from Standalone parameter Id has to set
+        * from the standalone record (available in R.NEW)
+        ** BG_100006314-S
+
+        IF STAND.ALONE.FLAG = "Y" THEN  ;* CI_10019387 S/E
+            ENT.PARAM.ID = R.NEW(DD.DDI.PARAM.ID)
+            ** BG_100006314 -E
+        END ELSE
+            ENT.PARAM.ID = ''
+        END
+        CALL DD.UPDATE.FILES(CONT.ID,ENT.DD.MAND,ITEM.ID,ENT.VAL.DATE,ENT.PARAM.ID,MAND.CCY,'','')  ;* EN_10002478 - S/E
+        CALL DD.STATUS.DELIVERY ('DD.ITEM',ITEM.ID,'YES','','NEW.ITEM','','','','','',ENT.PARAM.ID,'','')
+        * BG_100005283 - E
+    END
+    RETURN
+*______________________________________________________________________________________
+*
+DELETE.ENTRY:
+
+* While deleting the counting entries, the corresponding Item has to be deleted
+* But only when the ITEM status is 'NEW.ITEM'. It means the claim is not yet sent
+*
+    GOSUB READ.DD.ITEM
+    IF R.DD.ITEM THEN
+        IF R.DD.ITEM<DD.ITEM.STATUS> NE 'NEW.ITEM' THEN
+
+            * If the Item is already processed update the exception log to inform
+            * the item is not deleted
+
+            GOSUB UPDATE.EXCEPTION.LOG
+        END ELSE
+
+            * If the Item is marked as deleted.item the Delink the deleted item from
+            * the DD link files
+
+            CALL DD.APPL.DELINK (CONT.ID,ENT.DD.MAND,ENT.DD.ITEM)
+        END
+    END
+
+    RETURN
+*______________________________________________________________________________________
+*
+RESUBMIT.ENTRY:
+
+* During Resubmission entries are generated from DD.
+* create new Items for Credit entries.
+
+    IF ENT.AMOUNT > 0 THEN
+        ITEM.ID =''
+
+        * Create New DD.ITEM from the entry
+        CALL DD.CREATE.NEW.ITEM(ENTRY.ID,ENTRY.REC,CONT.ID,ITEM.ID)
+
+        * BG_100005283 - S
+        * Call Parameter Id with ''
+        CALL DD.STATUS.DELIVERY ('DD.ITEM',ITEM.ID,'YES','','RESUBMITTED.ITEM','','','','','','','','')
+        CALL DD.UPDATE.FILES(CONT.ID,ENT.DD.MAND,ITEM.ID,ENT.VAL.DATE,'',MAND.CCY,'','')  ;* EN_10002478 - S/E
+        * BG_100005283 - E
+
+        * Store the new Item id in Original Item as resubmitted item
+        GOSUB READ.DD.ITEM
+        ORG.DD.ITEM = R.DD.ITEM
+        ORG.DD.ITEM<DD.ITEM.RESUB.DD.ID> = ITEM.ID
+        CALL F.WRITE(FN.DD.ITEM,ENT.DD.ITEM,ORG.DD.ITEM)
+        * Include the NEW id in STMT entry
+        ENTRY.REC<AC.STE.DD.ITEM.REF> = ITEM.ID
+    END
+
+    RETURN
+
+*______________________________________________________________________________________
+*
+INIT:
+
+    ENT.ACCT.NO = ENTRY.REC<AC.STE.ACCOUNT.NUMBER>
+    ENT.DD.MAND = ENTRY.REC<AC.STE.DD.MANDATE.REF>
+    ENT.DD.ITEM = ENTRY.REC<AC.STE.DD.ITEM.REF>
+    ENT.AMOUNT = ENTRY.REC<AC.STE.AMOUNT.LCY>
+    ENT.VAL.DATE = ENTRY.REC<AC.STE.VALUE.DATE>
+    ENT.MASTER.ACCOUNT = ENTRY.REC<AC.STE.MASTER.ACCOUNT>
+
+    RETURN
+*______________________________________________________________________________________
+*
+INITIALISE:
+
+    REQ.TYPE = ''
+    MAND.CCY = ''
+    INTERNAL.DD = 0 ;* Set a flag to identify INTERNAL DD
+
+    FN.DD.ITEM = 'F.DD.ITEM'
+    FV.DD.ITEM = ''
+    CALL OPF(FN.DD.ITEM,FV.DD.ITEM)
+*
+    GOSUB READ.DD.ITEM
+*
+    REQ.TYPE = R.DD.ITEM<DD.ITEM.REQUEST.TYPE>
+*
+* Identify whether the account to be debited is T24 account from the DD.ITEM.
+*
+    IF REQ.TYPE MATCHES "BULK-INTERNAL":VM:"INTERNAL" THEN
+        INTERNAL.DD = 1
+    END
+*
+*Get the mandate acct and ccy based on whether the DD.ITEM is for BULK or not.
+*
+    GOSUB ARRIVE.MANDATE.DETAILS
+
+    STAND.ALONE.FLAG = ""
+    IF APPLICATION = "DD.DDI" THEN
+        MAND.CCY = R.NEW(DD.DDI.CURRENCY)
+        IF R.NEW(DD.DDI.STAND.ALONE.DDI) = "Y" THEN
+            STAND.ALONE.FLAG = "Y"
+        END
+    END
+    IF MAND.CCY = '' THEN
+        MAND.CCY = LCCY
+    END
+
+*
+    RETURN
+*______________________________________________________________________________________
+*
+UPDATE.EXCEPTION.LOG:
+    LOG.TEXT = "ITEM NOT DELETED-STATUS NE NEW.ITEM"
+    DEP.CODE = R.USER<EB.USE.DEPT.CODE>
+    CALL EXCEPTION.LOG("S","DD","DD.FWD.ACCOUNTING","DD","","",FN.DD.ITEM,ENT.DD.ITEM,"",LOG.TEXT,DEP.CODE)
+    RETURN
+*______________________________________________________________________________________
+*
+ARRIVE.MANDATE.DETAILS:
+*--------------------*
+*
+*-- When a DD.ITEM created for FT.BULK.ITEM is processed then identify it by the REQUEST.TYPE.
+*-- For a BULK the mandate to be referred is the FT.BULK.MASTER record.
+*
+    IF REQ.TYPE MATCHES "BULK-INTERNAL":VM:"BULK" THEN
+        FN.FT.BULK.MASTER = 'F.FT.BULK.MASTER'
+        FV.FT.BULK.MASTER = ''
+        CALL OPF(FN.FT.BULK.MASTER,FV.FT.BULK.MASTER)
+        CALL F.READ(FN.FT.BULK.MASTER,ENT.DD.MAND,R.BLK.MAS,FV.DD.DDI,R.ERR)
+        * Get the Mandate acct and Ccy from the FT.BULK.MASTER record.
+        MAND.ACCT.NO = R.BLK.MAS<FT.BLK.MAS.ACTIVE.ACCOUNT>
+        MAND.CCY = R.BLK.MAS<FT.BLK.MAS.CURRENCY>
+    END ELSE
+        *
+        FN.DD.DDI = 'F.DD.DDI'
+        FV.DD.DDI =  ''
+        CALL OPF(FN.DD.DDI,FV.DD.DDI)
+        CALL F.READ(FN.DD.DDI,ENT.DD.MAND,R.DD.DDI,FV.DD.DDI,R.ERR)
+        * Get mandate account no from mandate id itself for DD.DDI.
+        MAND.ACCT.NO = FIELD(ENT.DD.MAND,'.',1)
+        MAND.CCY = R.DD.DDI<DD.DDI.CURRENCY>
+    END
+    RETURN
+*______________________________________________________________________________________
+*
+READ.DD.ITEM:
+*----------*
+    RTERR = ""
+    R.DD.ITEM = ""
+    CALL F.READ(FN.DD.ITEM,ENT.DD.ITEM,R.DD.ITEM,FV.DD.ITEM,RTERR)
+    RETURN
+*______________________________________________________________________________________
+*
+    END

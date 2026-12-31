@@ -1,0 +1,813 @@
+*-----------------------------------------------------------------------------
+* <Rating>1485</Rating>
+*-----------------------------------------------------------------------------
+* Version 9 15/05/01  GLOBUS Release No. G12.0.00 29/06/01
+*
+************************************************************************
+*
+    SUBROUTINE GB.REPORT.REQUEST.RUN(GEN.CRF.EX, REPLACE.OLD.DATA,
+    RETURNS.LIST,PL.AL.INDICATOR)
+*
+************************************************************************
+*
+*  This program can be run either on line as part of GB.REPORT.REQUEST
+*  using the verify function, ar can be called in the overnight batch run.
+*  Using the returns list passed, it will generate each return to a form
+*  suitable to be downloaded to SPRING.
+*
+*  If the GEN.CRF.EX flag is set to yes, then it will first call
+*  RE.RETURN.EXTRACT to get a fresh balance sheet extract file to be used
+*  for the production of figures here.
+*
+* PIF GB9400223; Fix for split between Foreign and Local in Profit and
+* Loss.
+*
+*  GB9600735 - 04/06/96
+*              Modifications to correct the X01 handoff file (Assets)
+*              and X02 handoff file (Liabilities), so that records are
+*              not overwritten or extra ones generated.
+*
+* 17/09/02 - GLOBUS_EN_10001137
+*          Conversion Of all Error Messages to Error Codes
+*
+* 28/02/03 - GLOBUS_BG_100003666
+*            Conversion of '$' to '_' in routine name.
+*
+* 04/06/03 - GLOBUS_BG_100004358
+*            Conversion of "$" & "_"  to "."  in routine name.
+*            (overwrite/ignore the previous conversion of  "$" to "_").
+*            This is to ensure that routines will compile and work in
+*            jBASE 4.1 and on non ASCII platforms.
+*
+* 23/05/05 - EN_10002483
+*            Call to read CONSOLIDATE.COND changed to RE.READ.CONSOLIDATE.COND
+*
+************************************************************************
+*
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.GB.LEDGER.CODES
+    $INSERT I_F.GB.REPORT.CONTROL
+    $INSERT I_F.GB.REPORT.LAYOUT
+    $INSERT I_F.GB.REPORT.REQUEST
+    $INSERT I_F.COMPANY
+    $INSERT I_F.RE.RETURN.EXTRACT
+    $INSERT I_F.RE.EXTRACT.PARAMS
+    $INSERT I_F.CONSOLIDATE.COND
+    $INSERT I_F.CURRENCY
+*
+************************************************************************
+*
+MAIN:
+*
+    GOSUB INITIALISE
+*
+* Setup static arrays and matricees for all returns requested
+*
+    GOSUB SET.UP.TABLES
+
+    IF GEN.CRF.EX EQ 'YES' THEN
+        GOSUB GEN.EXTRACTS
+    END
+*
+* Process in turn all returns requested
+*
+    FOR C.RET = 1 TO NO.OF.RETURNS
+
+        RETURN.ID = RETURNS.LIST<1,C.RET>
+
+        GOSUB PROCESS.RETURNS
+
+    NEXT C.RET
+
+    RETURN
+*
+************************************************************************
+*
+INITIALISE:
+*
+* Open Files
+*
+    F.GB.LEDGER.CODES='' ; F.GB.LEDGER.CODES.NAME = 'F.GB.LEDGER.CODES'
+    CALL OPF(F.GB.LEDGER.CODES.NAME,F.GB.LEDGER.CODES)
+
+    F.GB.REPORT.CONTROL='' ; F.GB.REPORT.CONTROL.NAME = 'F.GB.REPORT.CONTROL'
+    CALL OPF(F.GB.REPORT.CONTROL.NAME,F.GB.REPORT.CONTROL)
+
+    F.GB.REPORT.LAYOUT='' ; F.GB.REPORT.LAYOUT.NAME = 'F.GB.REPORT.LAYOUT'
+    CALL OPF(F.GB.REPORT.LAYOUT.NAME,F.GB.REPORT.LAYOUT)
+
+    F.RE.EXTRACT.PARAMS='' ; F.RE.EXTRACT.PARAMS.NAME = 'F.RE.EXTRACT.PARAMS'
+    CALL OPF(F.RE.EXTRACT.PARAMS.NAME,F.RE.EXTRACT.PARAMS)
+
+    F.GB.SPRING.HANDOFF='' ; F.GB.SPRING.HANDOFF.NAME = 'F.GB.SPRING.HANDOFF'
+    CALL OPF('F.GB.SPRING.HANDOFF',F.GB.SPRING.HANDOFF)
+*
+* Constants
+*
+    OPER.LIST = 'EQ RG LT GT NE LK UL LE GE NR'
+    CONVERT ' ' TO FM IN OPER.LIST
+*
+* Equates
+*
+    EQU M.KEY1 TO 1, M.KEY2 TO 2, M.VAL TO 3
+*
+* Variables
+*
+    DIM LEDG.MAT(20,3)
+
+    NO.OF.RETURNS = DCOUNT(RETURNS.LIST,VM)
+
+    SPR.COMPANY = R.COMPANY(EB.COM.MNEMONIC)[1,2]
+    SPR.FXID = 'D'
+    SPR.YEAR = TODAY[4,1]
+    SPR.PERIOD = TODAY[5,2]
+    SPR.EXT = 'X'
+
+    TABLE.POS = ''
+    TABLE.DEF.VALS = ''
+    TMP.REC = ''
+    CRF.EX.FILES = ''
+    CRF.LY.FIELDS = ''
+    CRF.AM.FIELDS = ''
+*
+* Local currency decimals
+*
+    LOC.CCY.DEC = 0
+
+    READ LOC.CCY.REC FROM F.CURRENCY, LCCY THEN
+        LOC.CCY.DEC = LOC.CCY.REC<EB.CUR.NO.OF.DECIMALS>
+    END
+*
+* Records
+*
+    CONS.REC = ''
+    IF PL.AL.INDICATOR = "AL" THEN
+        CALL RE.READ.CONSOLIDATE.COND("ASSET&LIAB", CONS.REC, "")
+    END ELSE
+        CALL RE.READ.CONSOLIDATE.COND("PROFIT&LOSS",CONS.REC, "")
+    END
+
+    RETURN
+*
+************************************************************************
+*
+SET.UP.TABLES:
+*
+* This subroutine build up layout arrays for all the source data files
+* requested in the returns list.  The layout.files field is read from
+* the gb.report.control record for each return.  Then the relevant
+* gb.report.layout record is read.  From this the following arrays are
+* created :-
+*
+*      CRF.EX.FILES        - Holds the re.extract.params record names used.
+*      CRF.LY.FIELDS       - Holds the field names from the consolidate.cond
+*                            asset&liab record for the extract.params record.
+*      CRF.AM.FIELDS       - Holds the position of the amount fields.
+*      TABLE.POS           - Holds the names of all the replacement tables
+*                            required from the gb.ledger.codes file.
+*      TABLE.DEF.VALS      - Holds the 'not found' default values for
+*                            each replacement table.
+*      LEDG.MAT            - Matrix holding ledger.codes record in the form :
+*                            LEDG.MAT(X,Y) where X represents the ledger.code
+*                            record position index from the table.pos array,
+*                            and Y represents 1,2, and 3 where 1 is the
+*                            ledger.key1 replacement code, 2 is the
+*                            ledger.key2 replacement code, and 3 is the
+*                            globus values.range value.
+*
+    TABLE.POS = ''
+
+    FOR C.RET = 1 TO NO.OF.RETURNS
+
+        REPS = ''
+
+        CALL F.READV(F.GB.REPORT.CONTROL.NAME,RETURNS.LIST<1,C.RET>,REPS,
+        GB.RC.LAYOUT.FILES,F.GB.REPORT.CONTROL,ER)
+
+        NO.REPS = DCOUNT(REPS,VM)
+
+        FOR C.REP = 1 TO NO.REPS
+
+            READ REP.LYT.REC FROM F.GB.REPORT.LAYOUT, REPS<1,C.REP> ELSE NULL
+
+            V$REPLACE = REP.LYT.REC<GB.RL.REPLACE.SPLIT>
+            TBLS = REP.LYT.REC<GB.RL.LEDGER.TABLE>
+
+            IF REP.LYT.REC<GB.RL.SOURCE.DATA> EQ 'CRF' THEN
+                LOCATE REP.LYT.REC<GB.RL.SOURCE.DATA.FILE> IN CRF.EX.FILES<1> SETTING POS ELSE
+                    GOSUB BUILD.LAYOUT.TABLE
+                END
+            END
+
+            NO.OF.TBLS = DCOUNT(V$REPLACE,VM)
+
+            FOR C.TBL = 1 TO NO.OF.TBLS
+                IF V$REPLACE<1,C.TBL> EQ 'REPLACE' THEN
+                    LOCATE TBLS<1,C.TBL> IN TABLE.POS<1> SETTING POS ELSE
+                        TABLE.POS<-1> = TBLS<1,C.TBL>
+                    END
+                END
+            NEXT C.TBL
+
+        NEXT C.REP
+
+    NEXT C.RET
+
+    NO.OF.TBLS = DCOUNT(TABLE.POS,FM)
+
+    FOR V$INDEX = 1 TO NO.OF.TBLS
+
+        R.LEDG.CODE = ''
+
+        READ R.LEDG.CODE FROM F.GB.LEDGER.CODES, TABLE.POS<V$INDEX> ELSE
+            TEXT = "LEDGER CODES NOT DEFINED FOR ":TABLE.POS<V$INDEX>
+            GOTO FATAL.ERROR
+        END
+
+        TABLE.DEF.VALS<V$INDEX,1> = R.LEDG.CODE<GB.LC.KEY1.NOT.FOUND.VAL>
+        TABLE.DEF.VALS<V$INDEX,2> = R.LEDG.CODE<GB.LC.KEY2.NOT.FOUND.VAL>
+
+        GOSUB UPDATE.MATRIX
+
+    NEXT V$INDEX
+
+    RETURN
+*
+************************************************************************
+*
+PROCESS.RETURNS:
+*
+* For each return to process, read in the gb.report.control record and
+* generate the extract file record.
+*
+    OUT.REC = ''
+    REP.CTRL.REC = ''
+    LEDGER.CODES = ''
+    SPRING.VALS = ''
+
+    READ REP.CTRL.REC FROM F.GB.REPORT.CONTROL, RETURN.ID ELSE
+        TEXT = '& MISSING IN &':FM:RETURN.ID:VM:F.GB.REPORT.CONTROL.NAME
+        GOTO FATAL.ERROR
+    END
+
+    GOSUB OPEN.SPRING.RECORD
+*
+* Determine format of amounts for handoff file
+*
+    DIVISOR = REP.CTRL.REC<GB.RC.AMOUNT.UNITS>
+*
+* Generate one record for all layout file defined on the gb.report.control
+* record.
+*
+    NO.OF.LAYOUTS = DCOUNT(REP.CTRL.REC<GB.RC.LAYOUT.FILES>,VM)
+
+    FOR C.LYT = 1 TO NO.OF.LAYOUTS
+
+        GOSUB PROCESS.LAYOUTS
+
+    NEXT C.LYT
+
+    GOSUB OUTPUT.RECORD
+
+
+    RETURN
+*
+************************************************************************
+*
+PROCESS.LAYOUTS:
+*
+* Read in the gb.report.layout record and evaluate the format of the
+* ledger code and extract the data from the re.extract.params file record.
+*
+    REP.LYT.REC = ''
+    TMP.ID = REP.CTRL.REC<GB.RC.LAYOUT.FILES,C.LYT>
+
+    READ REP.LYT.REC FROM F.GB.REPORT.LAYOUT, TMP.ID ELSE
+        TEXT = '& MISSING IN &':FM:REP.CTRL.REC<GB.RC.LAYOUT.FILES,C.LYT>
+        TEXT := VM:F.GB.REPORT.LAYOUT.NAME
+        GOTO FATAL.ERROR
+    END
+
+    GOSUB SELECT.EXTRACT
+
+    CNT = DCOUNT(REP.LYT.REC<GB.RL.PARAMETER>,VM)
+    NO.OF.LEDG.CODES = DCOUNT(REP.LYT.REC<GB.RL.LEDGER.CODE>,VM)
+    GLBS.COND.TBL = ''
+    TABLE.COND.TBL = ''
+    NO.OF.GLBS.CONDS = 0
+    NO.OF.TBLS.CONDS = 0
+
+    FOR X = 1 TO CNT
+        IF REP.LYT.REC<GB.RL.GLOBUS.VALUE,X> NE '' THEN
+            GLOBUS.COND = REP.LYT.REC<GB.RL.PARAMETER,X>
+            GLOBUS.COND<1,-1> = REP.LYT.REC<GB.RL.OPERAND,X>
+            GLOBUS.COND<1,-1> = REP.LYT.REC<GB.RL.GLOBUS.VALUE,X>
+            GLBS.COND.TBL<-1> = GLOBUS.COND
+            NO.OF.GLBS.CONDS += 1
+        END ELSE
+            TABLE.COND = REP.LYT.REC<GB.RL.PARAMETER,X>
+            TABLE.COND<1,-1> = REP.LYT.REC<GB.RL.OPERAND,X>
+            TABLE.COND<1,-1> = REP.LYT.REC<GB.RL.TABLE.VALUE,X>
+            TABLE.COND.TBL<-1> = TABLE.COND
+            NO.OF.TBLS.CONDS += 1
+        END
+    NEXT X
+
+    GOSUB DO.CONVERSIONS
+
+    RETURN
+*
+************************************************************************
+*
+SELECT.EXTRACT:
+*
+* Generate the extract file name.  For CRF extracts the file name will
+* consist of the source.data.file from the gb.report.layout record prefixed
+* with 'F.RE.CRF'.  This file will have been created by the RE.RETURN.ETRACT
+* application, which relies on the RE.EXTRACT.PARAMS record.  Once the file
+* has been opened,  select the entire file.
+*
+    BEGIN CASE
+
+    CASE REP.LYT.REC<GB.RL.SOURCE.DATA> EQ 'CRF'
+
+        EX.FL = REP.LYT.REC<GB.RL.SOURCE.DATA.FILE>
+        EX.FILE = ''
+        EX.FILE.NAME = 'F.RE.CRF.':EX.FL
+
+        LOCATE EX.FL IN CRF.EX.FILES<1> SETTING POS THEN
+            TBL.POS = POS
+        END
+
+        CALL OPF(EX.FILE.NAME,EX.FILE)
+
+        SELECT EX.FILE
+
+    CASE OTHERWISE
+
+        ETEXT ='GB.RTN.INVALID.EXTRACT.SOURCE':FM:REP.LYT.REC<GB.RL.SOURCE.DATA>
+        GOTO FATAL.ERROR
+
+    END CASE
+
+    RETURN
+*
+************************************************************************
+*
+DO.CONVERSIONS:
+*
+    LYT.FLD = CRF.LY.FIELDS<TBL.POS>
+    CONVERT VM TO FM IN LYT.FLD
+
+    AM.FLD = CRF.AM.FIELDS<TBL.POS,1>
+
+    LOOP
+        READNEXT EX.ID ELSE EX.ID = ''
+    UNTIL EX.ID EQ ''
+
+        EX.REC = ''
+        DONT.OUTPUT = ''
+
+        READ EX.REC FROM EX.FILE, EX.ID ELSE NULL
+
+***!        GOSUB REVERSE.BAL   ;* GB9600735
+
+        FOR X = 1 TO NO.OF.GLBS.CONDS
+
+            PARAM = GLBS.COND.TBL<X,1>
+            IF PARAM[1,4] EQ 'DESC' THEN
+                PARAM1 = PARAM[1,5]
+                PARAM2 = PARAM[8,1]
+            END ELSE
+                PARAM1 = PARAM
+                PARAM2 = ''
+            END
+
+            LOCATE PARAM1 IN LYT.FLD<1> SETTING POS THEN
+                PARAM = EX.REC<POS>
+                IF PARAM2 THEN
+                    PARAM = FIELD(PARAM,'-',PARAM2)
+                END
+                OPERAND = GLBS.COND.TBL<X,2>
+                VALUE = GLBS.COND.TBL<X,3>
+                GOSUB EVALUATE.CONDS
+            END
+
+        UNTIL DONT.OUTPUT EQ 'N'
+
+        NEXT X
+
+        IF DONT.OUTPUT NE 'N' THEN
+            GOSUB CONVERT.TO.SPRING
+
+            FOR X = 1 TO NO.OF.TBLS.CONDS
+
+                PARAM = TABLE.COND.TBL<X,1>
+                IF PARAM[1,4] EQ 'DESC' THEN
+                    PARAM1 = PARAM[1,5]
+                    PARAM2 = PARAM[8,1]
+                END ELSE
+                    PARAM1 = PARAM
+                    PARAM2 = ''
+                END
+
+                LOCATE PARAM1 IN LYT.FLD<1> SETTING POS THEN
+                    PARAM = EX.REC<POS>
+                    IF PARAM2 THEN
+                        PARAM = FIELD(PARAM,'-',PARAM2)
+                    END
+                    OPERAND = TABLE.COND.TBL<X,2>
+                    VALUE = TABLE.COND.TBL<X,3>
+                    GOSUB EVALUATE.CONDS
+                END
+
+            UNTIL DONT.OUTPUT EQ 'N'
+
+            NEXT X
+
+            IF DONT.OUTPUT NE 'N' THEN
+                LOCATE LEDG.CODE IN LEDGER.CODES<1> SETTING POS THEN
+                    SPRING.VALS<POS> = SPRING.VALS<POS> + EX.REC<AM.FLD>
+                END ELSE
+                    LEDGER.CODES<-1> = LEDG.CODE
+                    SPRING.VALS<-1> = EX.REC<AM.FLD>
+                END
+            END
+        END
+
+    REPEAT
+
+    RETURN
+*
+************************************************************************
+*
+EVALUATE.CONDS:
+*
+    LOCATE OPERAND IN OPER.LIST<1> SETTING POS THEN
+        OPER = POS
+        ITEM.TRUE = 0
+        FIELD1 = PARAM
+        N.VALS = DCOUNT(VALUE,SM)
+
+        FOR C.VAL = 1 TO N.VALS
+            FIELD2 = VALUE<1,1,C.VAL>
+            IF OPERAND MATCHES 'RG':VM:'NR' THEN
+                CONVERT '-' TO VM IN FIELD2
+*
+* For range matching, take only the field value before any decimal
+* places. ('.')
+*
+                FIELD1 = FIELD(FIELD1,'.',1)
+            END
+            GOSUB MATCH.FIELD
+            IF IMATCH THEN
+                ITEM.TRUE = 1
+            END
+        NEXT C.VAL
+
+        IF NOT(ITEM.TRUE) THEN
+            DONT.OUTPUT = 'N'
+        END
+    END
+
+    RETURN
+*
+************************************************************************
+*
+CONVERT.TO.SPRING:
+*
+    LEDG.CODE = ''
+
+    FOR X = 1 TO NO.OF.LEDG.CODES
+
+        PARAM = REP.LYT.REC<GB.RL.LEDGER.CODE,X>
+        IF PARAM[1,4] EQ 'DESC' THEN
+            PARAM1 = PARAM[1,5]
+            PARAM2 = PARAM[8,1]
+        END ELSE
+            PARAM1 = PARAM
+            PARAM2 = ''
+        END
+
+        LOCATE PARAM1 IN LYT.FLD<1> SETTING POS THEN
+            CDE = EX.REC<POS>
+            IF PARAM2 THEN
+                CDE = FIELD(CDE,'-',PARAM2)
+            END
+
+            BEGIN CASE
+            CASE REP.LYT.REC<GB.RL.REPLACE.SPLIT,X> EQ 'REPLACE'
+                LEDG.TABLE = REP.LYT.REC<GB.RL.LEDGER.TABLE,X>
+                LEVEL = REP.LYT.REC<GB.RL.LEDGER.LEVEL,X>
+                GOSUB REPLACE.CDE
+                EX.REC<POS> = CDE
+            CASE REP.LYT.REC<GB.RL.REPLACE.SPLIT,X> EQ 'SPLIT'
+                LEDG.TABLE = REP.LYT.REC<GB.RL.LEDGER.TABLE,X>
+                GOSUB SPLIT.CDE
+            END CASE
+
+            LEDG.CODE := CDE
+
+        END ELSE
+            IF PARAM EQ 'CONSTANT' THEN
+                LEDG.CODE := REP.LYT.REC<GB.RL.LEDGER.TABLE,X>
+            END
+        END
+
+    NEXT X
+
+    RETURN
+*
+************************************************************************
+*
+REPLACE.CDE:
+*
+* Replace the globus parameter value for the GB.LEDGER.CODES value.
+*
+    LOCATE LEDG.TABLE IN TABLE.POS<1> SETTING V$INDEX THEN
+        LOCATE CDE IN LEDG.MAT(V$INDEX,M.VAL)<1> BY 'AL' SETTING P THEN
+            CDE = LEDG.MAT(V$INDEX,LEVEL)<P>
+        END ELSE
+            RNG = INDEX(LEDG.MAT(V$INDEX,M.VAL)<P-1>,'-',1)
+            IF RNG THEN
+                FST = LEDG.MAT(V$INDEX,M.VAL)<P-1>[1,RNG-1]
+                LST = LEDG.MAT(V$INDEX,M.VAL)<P-1>[RNG+1,999]
+                IF (CDE GE FST) AND (CDE LE LST) THEN
+                    CDE = LEDG.MAT(V$INDEX,LEVEL)<P-1>
+                END ELSE
+                    CDE = TABLE.DEF.VALS<V$INDEX,LEVEL>
+                END
+            END ELSE
+                CDE = TABLE.DEF.VALS<V$INDEX,LEVEL>
+            END
+        END
+    END
+
+    RETURN
+*
+************************************************************************
+*
+SPLIT.CDE:
+*
+* Split either the currency or nationality as follows :-
+*
+* CURRENCY - 'S' for local currency, 'F' for non-local.
+*
+* COUNTRY  - 'L' for local country, 'F' for non-local.
+*
+    BEGIN CASE
+
+    CASE PARAM EQ 'CCY'
+        BEGIN CASE
+        CASE LEDG.TABLE EQ 'STERLING/FOREIGN'
+            BEGIN CASE
+            CASE PL.AL.INDICATOR = 'PL'
+                CDE = 'S'
+            CASE CDE EQ LCCY
+                CDE = 'S'
+            CASE 1
+                CDE = 'F'
+            END CASE
+        END CASE
+
+    CASE PARAM MATCHES 'RESIDENCE':VM:'NATIONALITY'
+        BEGIN CASE
+        CASE LEDG.TABLE EQ 'LOCAL/FOREIGN'
+            IF CDE EQ R.COMPANY(EB.COM.LOCAL.COUNTRY) THEN
+                CDE = 'L'
+            END ELSE
+                CDE = 'F'
+            END
+        END CASE
+
+    END CASE
+
+    RETURN
+*
+************************************************************************
+*
+BUILD.LAYOUT.TABLE:
+*
+* Reads in the extract.params record and constructs the crf.ly.fields,
+* crf.am.fields and crf.ex.files arrays.  The re.extract.params record
+* is constructed by defining the position of each extract field within the
+* consolidate.cond record.  This subroutine replaces the position number
+* for the consolidate.cond name.
+*
+    LYT.FLD = 'CCY'
+
+    READ EXT.REC FROM F.RE.EXTRACT.PARAMS,REP.LYT.REC<GB.RL.SOURCE.DATA.FILE> ELSE NULL
+
+    CNT = DCOUNT(EXT.REC<RE.EXP.REP.LINE.NARR>,VM)
+
+    FOR X = 1 TO CNT
+        LYT.FLD<1,-1> = 'DESC':EXT.REC<RE.EXP.REP.LINE.NARR,X>
+    NEXT X
+
+    IF PL.AL.INDICATOR = "AL" THEN
+        CNT = DCOUNT(EXT.REC<RE.EXP.ASSET.KEY.POS>,VM)
+    END ELSE
+        CNT = DCOUNT(EXT.REC<RE.EXP.PROFIT.KEY.POS>,VM)
+    END
+
+    FOR X = 1 TO CNT
+        IF PL.AL.INDICATOR = "AL" THEN
+            LYT.FLD<1,-1> = CONS.REC<RE.CON.NAME,EXT.REC<RE.EXP.ASSET.KEY.POS,X>>
+        END ELSE
+            LYT.FLD<1,-1> = CONS.REC<RE.CON.NAME,EXT.REC<RE.EXP.PROFIT.KEY.POS,X>>
+        END
+    NEXT X
+
+    LOCAL.CCY.FLD = COUNT(LYT.FLD<1>,VM) + 2
+    FOREIGN.CCY.FLD = LOCAL.CCY.FLD + 1
+
+    CRF.EX.FILES<-1> = REP.LYT.REC<GB.RL.SOURCE.DATA.FILE>
+    CRF.LY.FIELDS<-1> = LYT.FLD
+    CRF.AM.FIELDS<-1> = LOCAL.CCY.FLD:VM:FOREIGN.CCY.FLD
+
+    RETURN
+*
+************************************************************************
+*
+UPDATE.MATRIX:
+*
+* For the current ledger.code record, this subroutine constructs the
+* LEDG.MAT matrix. The LEDG.MAT(index,m.val) position holds the Globus
+* value.range entries in sorted order.
+*
+    C.AV = 0 ; STR1 = '' ; STR2 = '' ; STR3 = ''
+
+    KEYS1 = R.LEDG.CODE<GB.LC.LEDGER.KEY.1>
+    KEYS2 = R.LEDG.CODE<GB.LC.LEDGER.KEY.2>
+
+    LOOP
+        REMOVE K1 FROM KEYS1 SETTING DELIM1
+        REMOVE K2 FROM KEYS2 SETTING DELIM2
+
+        C.AV += 1
+
+        VALS = R.LEDG.CODE<GB.LC.VALUES.RANGE,C.AV>
+
+        LOOP
+            REMOVE V1 FROM VALS SETTING DELIM
+            LOCATE V1 IN STR3<1> BY 'AL' SETTING POS ELSE NULL
+            STR1 = INSERT(STR1,POS,0,0,K1)
+            STR2 = INSERT(STR2,POS,0,0,K2)
+            STR3 = INSERT(STR3,POS,0,0,V1)
+        UNTIL DELIM EQ 0 OR DELIM EQ 2
+        REPEAT
+
+    UNTIL DELIM1 EQ 0 OR DELIM1 EQ 2
+    REPEAT
+
+    LEDG.MAT(V$INDEX,M.KEY1) = STR1
+    LEDG.MAT(V$INDEX,M.KEY2) = STR2
+    LEDG.MAT(V$INDEX,M.VAL) = STR3
+
+    RETURN
+*
+************************************************************************
+*
+OPEN.SPRING.RECORD:
+*
+* The SPRING record resides in the file 'F.GB.SPRING.HANDOFF'.  The key
+* to each record within this file is made up as follows :-
+*
+*   <fixed id><form no><year><period><company>'.'<extension>
+*
+*   Where:-
+*           fixed id       = 'D' (1)
+*           form no        = spring.form.no from the gb.report.control rec. (2)
+*           year           = last digit of current year. (1)
+*           period         = two digit month number. (2)
+*           company        = first two digits of company mnemonic. (2)
+*           extension      = 'X' followed by a two digit number. (3)
+*                            representing the latest generation of
+*                            output.
+*
+* Note: The extension digits are provided in order to request many
+* creation's of the current return without losing the last extract.
+*
+    FORM = REP.CTRL.REC<GB.RC.SPRING.FORM.NO>
+    SPR.REC.ID = SPR.FXID:FORM:SPR.YEAR:SPR.PERIOD:SPR.COMPANY:'.':SPR.EXT
+    EX.NO = 0
+    ER = 0          ;* GB9600735
+
+    LOOP
+
+        EX.NO += 1
+        SPR.REC.IDF = SPR.REC.ID:FMT(EX.NO,'2"0"R')
+
+        READ TMP.REC FROM F.GB.SPRING.HANDOFF, SPR.REC.IDF ELSE
+            ER = 1
+        END
+
+    UNTIL ER
+
+    REPEAT
+*
+* If replace old data is set to 'Y' then dont increment the extension,
+* i.e. overwrite the latest extract
+*
+    IF REPLACE.OLD.DATA EQ 'YES' AND EX.NO NE 1 THEN
+        EX.NO -= 1
+        SPR.REC.IDF = SPR.REC.ID:FMT(EX.NO,'2"0"R')
+    END
+
+    SPR.REC.ID = SPR.REC.IDF
+
+    RETURN
+*
+************************************************************************
+*
+GEN.EXTRACTS:
+*
+* For CRF extracts call RE.RETURN.EXTRACT.RUN for each different extract
+* file
+*
+    SAVE.VAL = R.NEW(RE.RTE.REPORT.NAME)
+
+    NO.OF.EXS = DCOUNT(CRF.EX.FILES,FM)
+
+    FOR EXS = 1 TO NO.OF.EXS
+
+        R.NEW(RE.RTE.REPORT.NAME) = CRF.EX.FILES<EXS>
+        CALL RE.RETURN.EXTRACT.RUN
+
+    NEXT EXS
+
+    R.NEW(RE.RTE.REPORT.NAME) = SAVE.VAL
+
+    RETURN
+*
+************************************************************************
+*
+OUTPUT.RECORD:
+*
+* Output the record to the 'F.GB.SPRING.HANDOFF' file, formating the
+* amounts to the correct level (ie. thouands/millions)
+*
+    LOOP
+        REMOVE S.KEY FROM LEDGER.CODES SETTING DELIM
+        REMOVE S.VAL FROM SPRING.VALS SETTING DELIM
+    UNTIL NOT(S.KEY)
+        GOSUB FORMAT.AMT
+        OUT.REC := FMT(S.KEY,'15L'):S.VAL:FM
+    REPEAT
+
+    WRITE OUT.REC TO F.GB.SPRING.HANDOFF, SPR.REC.ID
+
+    RETURN
+*
+************************************************************************
+*
+FORMAT.AMT:
+*
+* Format the amount to the precision required for the return (i.e. millions/
+* thousands/units),  the calculation rounds upwardly on 5.  The resultant
+* amount is then right formated to ten digits.
+*
+    BEGIN CASE
+
+    CASE DIVISOR EQ 'THOUSANDS'
+        S.VAL = FMT((S.VAL/1000),'10R0Z')
+    CASE DIVISOR EQ 'MILLIONS'
+        S.VAL = FMT((S.VAL/1000000),'10R0Z')
+    CASE OTHERWISE
+        S.VAL = OCONV(ICONV(S.VAL,'MD':LOC.CCY.DEC),'MD':LOC.CCY.DEC:'Z')
+        S.VAL = FMT(S.VAL,'10R')
+
+    END CASE
+
+    RETURN
+*
+************************************************************************
+*
+REVERSE.BAL:
+*
+* Reverse the balance if the BS Line number is greater than 10, ie for
+* assets.  This should realy be parameterised.
+*
+    IF EX.REC<3>[1,2] GE 10 THEN
+        EX.REC<AM.FLD> = EX.REC<AM.FLD> * (-1)
+    END
+
+    RETURN
+*
+************************************************************************
+*
+* Includes the subroutine definitions for MATCH.FIELD
+*
+    $INSERT I_ENQ.MATCH.FIELD
+*
+************************************************************************
+*
+FATAL.ERROR:
+*
+    TEXT = ETEXT
+    CALL FATAL.ERROR('GB.REPORT.REQUEST.RUN')
+*
+************************************************************************
+*
+END

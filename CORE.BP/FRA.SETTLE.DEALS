@@ -1,0 +1,1092 @@
+*-----------------------------------------------------------------------------
+* <Rating>743</Rating>
+*-----------------------------------------------------------------------------
+* Version 28 25/05/01  GLOBUS Release No. G13.1.00 31/10/02
+*
+**********************************************************************
+*
+    SUBROUTINE FRA.SETTLE.DEALS(SETTLEMENT.FRA.ID)
+*
+************************************************************************
+*
+* Program   : FRA.SETTLE.DEALS
+* Date      : November 1990
+* Author    : Adrian Overs
+* Copyright : Electronic Banking Systems Ltd. (C) 1990
+* Function  : To settle FRA deal.
+*           : Deal to settle is passed into the program from the FRA.EOD
+*           : process.
+*
+***********************************************************************
+*
+*  05/02/92 : PIF :GB9200054
+*           : When the settlement rate is input at a later date
+*           : entries to be raised but to SUSPFRACR/SUSPFRADR
+*           : which is picked up from ACCOUNT.CLASS
+*
+* 10/10/96 - GB9601406
+*            Remove references to TRANSACTION.CODE in the BROKER
+*            application. Instead, replace with a call to
+*            CALCULATE.BROKERAGE to return the current transaction code.
+*
+* 30/09/98 - GB9801142
+*            Add new parameter to CALCULATE.BROKERAGE subroutine call.
+*
+* 27/02/01 - GB0100011
+*            Booking of Brokerage to Internal account rectified.
+*
+* 21/04/03 - EN_10001711
+*            As a result of the multithreading of the Batch jobs -
+*            FRA.SOD.MATURITY AND FRA.EOD.MATURITY this routine has
+*            been rewritten.
+*            1. Instead of a list of deals which are to be settled,
+*               the routine now accepts only a single deal. Consequently
+*               the loop and repeat structure has been removed.
+*            2. A work file has been introduced. If the deal is unsettled,
+*               then we write to the temporary work file FRA.SETTLE.WORK
+*               with a null record.
+*            3. A portion of init section and OPF's have been moved to
+*               the routine FRA.EOD.MATURITY.LOAD and a new insert file
+*               has been introduced.
+*
+* 22/01/04 - CI_10016862
+*            Incorrect audit information in FRA deals when the contract matures
+*
+* 02/02/04 - CI_10017080
+*            Posting settlement amt to suspence acct instead of nostro acct
+*
+* 26/04/04 - CI_10019324
+*            Forward entries not removed at SOD for FR contracts.
+*
+* 02/09/05 - EN_10002655
+*            Upfront profit allocation for FRA - SAR-2003-11-19-0006.
+*
+* 03/11/05 - BG_100009619
+*            Mismatch raises for FRA-Hedge after settlement date if Settlement rate
+*            less than Treasury rate.
+*
+* 07/02/06 - CI_10038584
+*            Problem on Backdated deal with start date < Today
+*            1.Backdated deal with SOD.MAT = YES is not generating the
+*              live STMT entry
+*            2.For backdated deals with SOD.MAT = N, system posting the
+*              live STMT entry on SUSPENSE account and not on the settlement
+*              account for the customer.
+*
+* 22/06/06 - BG_100011523
+*            In Multi.Book when the contract is in book company, the entries
+*           booked for settlement of FRA, falls in the main company.
+*
+* 04/07/06 - BG_100011592
+*            POSITION updated incorrectly for 'CAP' and 'ACC' Entries.
+*
+* 08/09/06 - EN_10003047
+*            Allow Hedge deals to be settled as well for Hedge Revaluation.
+*
+* 16/07/07 - BG_100014285
+*            CAL not getting dropped even after the mat date.
+*            The VALUE.DATE of the FORWARDNN entry should hold the TRADE.DATE.
+*
+* 04/10/07 - BG_100015337
+*            FRA mismatch for Hedge type contracts
+*
+* 04/04/08 - EN_10003615
+*            FRA accounting changes to raise balanced entries and
+*            making FRA multibook compliance
+*
+* 15/05/08 - BG_100018458
+*            Market Exchange profit is not getting reversed for the Hedge
+*            Type contract with fields FRP.RECALC.MKT.PL set to 'yes' and
+*            FRP.AMORT.HEDGE EQ to 'NO' in FRA.PARAMETER
+*
+* 13/06/08 - BG_100018743
+*            Self Balancing entry raised for USD 0.01 in STMT.ENTRY due to
+*            unbalanced entries for LCY eqvs
+*
+* 18/06/08 - BG_100018823
+*            Dual updation to position when AMORT.HEDGE set to NO causes
+*            imbalance in the system
+*            (Modification to the fix BG_100011592)
+*
+* 20/08/08 - BG_100019610
+*            Self balancing entries raised for deals with RECALC.MKT.EXCHANGE.PL
+*            due to unbalanced LCY equivalents
+*
+* 11/09/08 - EN_10003822
+*            FRA to update generic balance file EB.CONTRACT.BALANCES
+*            So the consol key to be read from EB.CONTRACT.BALANCES.
+*
+* 09/09/10 - Task 76270
+*            Change the reads to Customer to use the Customer
+*            Service api calls
+*
+***********************************************************************
+*
+    $INSERT I_COMMON
+    $INSERT I_F.ACCOUNT
+    $INSERT I_F.DATES
+    $INSERT I_EQUATE
+    $INSERT I_F.FRA.DEAL
+    $INSERT I_F.STMT.ENTRY
+    $INSERT I_F.FRA.PARAMETER
+    $INSERT I_F.USER
+    $INSERT I_F.TAX
+    $INSERT I_F.FT.COMMISSION.TYPE
+    $INSERT I_F.FT.CHARGE.TYPE
+    $INSERT I_F.ACCOUNT.CLASS
+    $INSERT I_F.BROKER
+    $INSERT I_F.DEALER.DESK   ;* EN_10002655 S/E
+    $INSERT I_FRA.EOD.MATURITY.COMMON   ;* EN_10001711 s/e
+    $INSERT I_FRA.IO.EQUATE
+    $INSERT I_F.EB.CONTRACT.BALANCES
+    $INSERT I_CustomerService_Parent    
+*
+**********************************************************************
+*
+    GOSUB INITIALISE
+    GOSUB PROCESS.DEAL
+
+    RETURN          ;* Exit Program
+*
+**************************************************************************
+*
+
+PROCESS.DEAL:
+
+    Y.BACK.DATED.DEALS = FIELD(SETTLEMENT.FRA.ID,'*',2)     ;* CI_10038584 - S
+    ID.NEW = FIELD(SETTLEMENT.FRA.ID,'*',1)       ;* CI_10038584 - E
+    MAT R.NEW = ''
+    MATREAD R.NEW FROM F.FRA.DEAL,ID.NEW THEN
+        GOSUB INIT.DEAL.DTLS
+        IF R.NEW(FRD.SETTLEMENT.RATE) THEN
+            GOSUB SETTLE.DEAL
+        END ELSE    ;* No settlement rate entered.
+            GOSUB UNSETTLE.DEAL
+        END
+    END   ;* Read.
+
+    IF UNSETTLED.DEAL THEN
+        WRITE '' TO F.FRA.SETTLE.WORK,ID.NEW      ;* EN_10001711 s/e
+    END
+
+    RETURN
+
+REVERSE.LIMIT:
+*
+    COUNTERPARTY = R.NEW(FRD.COUNTERPARTY)
+    LIMIT.REF = FIELD(R.NEW(FRD.LIMIT.REFERENCE),'.',1)
+    SEQ.NO = FIELD(R.NEW(FRD.LIMIT.REFERENCE),'.',2)
+    ID = ID.NEW
+    SETTL.DATE = R.NEW(FRD.START.DATE)
+    CCY = R.NEW(FRD.FRA.CURRENCY)
+    IF ACTION = 'VAL' THEN
+        AMT = R.NEW(FRD.FRA.AMOUNT)
+    END ELSE
+        AMT = R.NEW(FRD.FRA.AMOUNT) * (-1)
+    END
+    D.DESK = R.NEW(FRD.DEALER.DESK)
+    RETN.CODE = ''
+    LIAB.NO = ''
+    customerKey  =  COUNTERPARTY
+    customerParent  = ''
+    CALL CustomerService.getParent(customerKey, customerParent)
+    LIAB.NO = customerParent<Parent.customerLiability>    
+
+    CURR.NO = R.NEW(FRD.CURR.NO)
+    CALL LIMIT.CHECK(LIAB.NO,COUNTERPARTY,LIMIT.REF,SEQ.NO,ID,SETTL.DATE,CCY,AMT,'',D.DESK,'','','','',CURR.NO,'','',ACTION,RETN.CODE)
+
+    RETURN
+
+PROFIT.OR.LOSS:
+
+    PROFIT$F = FALSE
+    IF R.NEW(FRD.SETTLEMENT.AMT) GT 0 THEN
+        PROFIT$F = TRUE
+    END ELSE
+        PROFIT$F = FALSE
+    END
+
+    RETURN
+*
+**************************************************************************
+*
+CHARGE.COM:
+*
+    CCY = R.NEW(FRD.CHG.COM.CCY)
+    IF (OLD.SETTLE) THEN
+        CALL DBR('ACCOUNT.CLASS':@FM:AC.CLS.CATEGORY:@FM,'SUSPFRADR',DR.ACT)
+        DR.ACT = CCY:DR.ACT:'0001'
+    END ELSE
+        DR.ACT = R.NEW(FRD.CHG.COM.ACCT)
+    END
+    IF R.NEW(FRD.CHG.COM.CODE) THEN
+        CODES = R.NEW(FRD.CHG.COM.CODE)
+        AMOUNTS = R.NEW(FRD.CHG.COM.AMT)
+        MOVEMENT.ID = 'COMM.CHG'
+        D$TRANS.CODE = 321    ;* Charges & Commissions
+        ACT.TYPE = 'VAL'
+        LOOP
+            REMOVE AMT FROM AMOUNTS SETTING MORE
+            REMOVE CODE FROM CODES SETTING MORE
+            GOSUB GET.CHG.COM.DTLS
+        WHILE MORE
+        REPEAT
+    END
+
+    IF R.NEW(FRD.TAX.CODE) THEN
+        AF = FRD.CHG.COM.ACCT
+        T.SEQU = FRD.CHG.COM.ACCT
+        CCY = R.NEW(FRD.CHG.COM.CCY)
+        CODES = R.NEW(FRD.TAX.CODE)
+        AMOUNTS = R.NEW(FRD.TAX.AMT)
+        MOVEMENT.ID = 'TAX'
+        D$TRANS.CODE = 323    ;* Taxes
+        C$TRANS.CODE = 323    ;* Taxes
+        ACT.TYPE = 'VAL'
+        LOOP
+            REMOVE AMT FROM AMOUNTS SETTING MORE
+            REMOVE CODE FROM CODES SETTING MORE
+            IF CODE THEN
+                CALL DBR('TAX':@FM:EB.TAX.CATEGORY:@FM:'...D',CODE,CR.ACT)
+                CALL DBR('TAX':@FM:EB.TAX.TR.CODE.CR:@FM:'...D',CODE,C$TRANS.CODE)
+                CR.ACT = CCY:CR.ACT:'0001'
+                ACCOUNT$F = 'STMT'
+                AMT = -AMT
+                LAMT = ''
+                GOSUB DEBIT.ACCOUNT
+                ACCOUNT$F = 'STMT'
+                AMT = ABS(AMT)
+                LAMT = ABS(LAMT)
+                GOSUB CREDIT.ACCOUNT
+            END
+        WHILE MORE
+        REPEAT
+    END
+
+    RETURN
+*
+**************************************************************************
+*
+BROKERAGE:
+*
+    R.BRK.REC = ''
+    MOVEMENT.ID = 'BROKERAGE'
+    Y.DEAL.METH = R.NEW(FRD.BROKER.DEAL.METH)
+    CALL F.READ('F.BROKER',Y.DEAL.METH,R.BRK.REC,F.BROKER,ER)
+
+    IF ER THEN
+        TEXT = ER ; CALL FATAL.ERROR(PROG.ID)
+    END
+
+    APP.CATEG = ''
+    CALL DBR('ACCOUNT.CLASS':FM:AC.CLS.CATEGORY:FM:'.A.S','BROKER',APP.CATEG)
+
+    BRK.SUB.DIV = FMT(R.BRK.REC<FX.BKR.BROKER.SUB.DIV>,'4"0"R')
+    BRK.CREDIT.CCY = R.NEW(FRD.BROKERAGE.CCY)
+    BRK.CCY = R.BRK.REC<FX.BKR.CCY.FOR.PAYMENT>   ;* GB0100011 S
+    BKR.ACC = R.BRK.REC<FX.BKR.PAYMENT.ACCOUNT>
+    LOCATE BRK.CREDIT.CCY IN BRK.CCY<1,1> SETTING POSN ELSE
+        POSN = ''
+    END
+    BRK.CREDIT.ACC = BKR.ACC<1,POSN>
+    IF BRK.CREDIT.ACC ELSE    ;* GB0100011 E
+        BRK.CREDIT.ACC = BRK.CREDIT.CCY:APP.CATEG:BRK.SUB.DIV
+    END   ;* GB0100011 S/E
+*
+* Make a call to CALCULATE.BROKERAGE to obtain the transaction code
+*
+    CALL CALCULATE.BROKERAGE('FR',R.NEW(FRD.BROKER.DEAL.METH),
+    R.NEW(FRD.CATEGORY.CODE),R.NEW(FRD.FRA.CURRENCY),
+    R.NEW(FRD.FRA.AMOUNT),R.NEW(FRD.START.DATE),R.NEW(FRD.MATURITY.DATE),R.NEW(FRD.COUNTERPARTY),'',ENTRY.INFO,'','')
+    BRK.CREDIT.TXN = ENTRY.INFO<AC.STE.TRANSACTION.CODE>
+*
+    BRK.CREDIT.AMT = R.NEW(FRD.BROKERAGE.AMT)
+
+    D$TRANS.CODE = 325        ;* Brokerage
+    C$TRANS.CODE = BRK.CREDIT.TXN
+    ACT.TYPE = 'VAL'
+    CCY = BRK.CREDIT.CCY
+    AMT = -BRK.CREDIT.AMT
+    LAMT = ''
+    DR.ACT = R.FRA.PARAMETER<FRP.BROK.PANDL.CATEG>
+    CALL SC.FORMAT.CCY.AMT(CCY,AMT)
+    ACCOUNT$F = 'CATEG'
+    GOSUB DEBIT.ACCOUNT
+
+    AMT = BRK.CREDIT.AMT
+    CCY = BRK.CREDIT.CCY
+    CR.ACT = BRK.CREDIT.ACC
+    LAMT = ''
+    ACCOUNT$F = 'STMT'
+    GOSUB CREDIT.ACCOUNT
+
+    RETURN
+*
+**************************************************************************
+*
+DEBIT.ACCOUNT:
+*
+    LOCAL.AMOUNT = LAMT
+    FOREIGN.AMOUNT = OCONV(ICONV(AMT ,'MD':DECIMALS:'Z'),'MD':DECIMALS:'Z')
+
+    STMT.ENTRY = ''
+    CCY.HOLD = CCY
+
+    IF ACCOUNT$F = 'STMT' THEN
+        R.ACCOUNT = '' ; CALL F.READ('F.ACCOUNT',DR.ACT,R.ACCOUNT,F.ACCOUNT,'')
+        IF R.ACCOUNT<AC.CURRENCY> EQ 'LUF' AND CCY EQ 'BEF' THEN
+* Allow the posting of LUF to a BEF account.
+            CCY = 'LUF'
+        END ELSE
+            GOSUB DET.POSITION
+        END
+        PROD.CATEG = R.ACCOUNT<AC.CATEGORY>
+        ACT.OFFICER = R.ACCOUNT<AC.ACCOUNT.OFFICER>
+        CUSTOMER = ''
+        STMT.ENTRY<1,AC.STE.ACCOUNT.NUMBER> = DR.ACT
+    END ELSE        ;* 'CATEG'
+        PROD.CATEG = R.NEW(FRD.CATEGORY.CODE)
+        ACT.OFFICER = R.NEW(FRD.MIS.ACCT.OFF)
+        CUSTOMER = R.NEW(FRD.COUNTERPARTY)
+        STMT.ENTRY<1,AC.STE.PL.CATEGORY> = DR.ACT
+        STMT.ENTRY<1,AC.STE.SUPPRESS.POSITION> = 'C'        ;* Force Position
+    END
+    IF CCY = LCCY THEN
+        LOCAL.AMOUNT = FOREIGN.AMOUNT
+        FOREIGN.AMOUNT = ''
+        POSIT.TYPE = ''
+        EX.RATE = ''
+    END ELSE
+        POSIT.TYPE = 'TR'
+        IF NOT(LOCAL.AMOUNT) THEN
+* Calculate LOCAL.AMOUNT & EX.RATE
+            LOCAL.AMOUNT = ''
+            EX.RATE = ''
+            CALL MIDDLE.RATE.CONV.CHECK(FOREIGN.AMOUNT,CCY,EX.RATE,CCY.MKT,LOCAL.AMOUNT,'','')
+        END
+    END
+
+    STMT.ENTRY<1,AC.STE.CUSTOMER.ID> = CUSTOMER
+    STMT.ENTRY<1,AC.STE.COMPANY.CODE> = ID.COMPANY
+    IF R.NEW(FRD.DEPT.CODE) THEN
+        STMT.ENTRY<1,AC.STE.DEPARTMENT.CODE> = R.NEW(FRD.DEPT.CODE)
+    END ELSE
+        STMT.ENTRY<1,AC.STE.DEPARTMENT.CODE> = R.USER<EB.USE.DEPARTMENT.CODE>
+    END
+    STMT.ENTRY<1,AC.STE.AMOUNT.LCY> = LOCAL.AMOUNT
+    STMT.ENTRY<1,AC.STE.AMOUNT.FCY> = FOREIGN.AMOUNT
+    STMT.ENTRY<1,AC.STE.TRANSACTION.CODE> = D$TRANS.CODE
+    STMT.ENTRY<1,AC.STE.ACCOUNT.OFFICER> = ACT.OFFICER
+    STMT.ENTRY<1,AC.STE.PRODUCT.CATEGORY> = PROD.CATEG
+    STMT.ENTRY<1,AC.STE.VALUE.DATE> = R.NEW(FRD.START.DATE)
+    STMT.ENTRY<1,AC.STE.CURRENCY> = CCY
+    STMT.ENTRY<1,AC.STE.EXCHANGE.RATE> = EX.RATE
+    STMT.ENTRY<1,AC.STE.OUR.REFERENCE> = ID.NEW
+    STMT.ENTRY<1,AC.STE.CURRENCY.MARKET> = R.NEW(FRD.CCY.MARKET)
+    STMT.ENTRY<1,AC.STE.TRANS.REFERENCE> = ID.NEW:';':(R.OLD(FRD.CURR.NO)+ 1)
+    STMT.ENTRY<1,AC.STE.SYSTEM.ID> = SYSTEM.ID
+    STMT.ENTRY<1,AC.STE.BOOKING.DATE> = TODAY
+    STMT.ENTRY<1,AC.STE.POSITION.TYPE> = POSIT.TYPE
+
+    ACTG.ENTRYS<-1> = STMT.ENTRY
+
+    IF CCY NE CCY.HOLD THEN   ;* May have been changed by BEF/LUF processing.
+        IF R.NEW(FRD.FRA.TYPE) = 'HEDGE' THEN
+            FOREIGN.AMOUNT = -LOCAL.AMOUNT
+            LOCAL.AMOUNT = -LOCAL.AMOUNT
+        END
+        CCY = CCY.HOLD
+    END
+
+    RETURN
+*
+**************************************************************************
+*
+CREDIT.ACCOUNT:
+*
+    LOCAL.AMOUNT = LAMT
+    FOREIGN.AMOUNT = OCONV(ICONV(AMT ,'MD':DECIMALS:'Z'),'MD':DECIMALS:'Z')
+
+    STMT.ENTRY = ''
+    CCY.HOLD = CCY
+
+    IF ACCOUNT$F = 'STMT' THEN
+        R.ACCOUNT = '' ; CALL F.READ('F.ACCOUNT',CR.ACT,R.ACCOUNT,F.ACCOUNT,'')
+        IF R.ACCOUNT<AC.CURRENCY> EQ 'LUF' AND CCY EQ 'BEF' THEN
+* Allow the posting of LUF to a BEF account.
+            CCY = 'LUF'
+        END ELSE
+            GOSUB DET.POSITION
+        END
+        PROD.CATEG = R.ACCOUNT<AC.CATEGORY>
+        ACT.OFFICER = R.ACCOUNT<AC.ACCOUNT.OFFICER>
+        CUSTOMER = ''
+        STMT.ENTRY<1,AC.STE.ACCOUNT.NUMBER> = CR.ACT
+    END ELSE        ;* 'CATEG'
+        PROD.CATEG = R.NEW(FRD.CATEGORY.CODE)
+        ACT.OFFICER = R.NEW(FRD.MIS.ACCT.OFF)
+        CUSTOMER = R.NEW(FRD.COUNTERPARTY)
+        STMT.ENTRY<1,AC.STE.PL.CATEGORY> = CR.ACT
+        STMT.ENTRY<1,AC.STE.SUPPRESS.POSITION> = 'C'        ;* Force Position
+    END
+    IF CCY = LCCY THEN
+        LOCAL.AMOUNT = FOREIGN.AMOUNT
+        FOREIGN.AMOUNT = ''
+        POSIT.TYPE = ''
+        EX.RATE = ''
+    END ELSE
+        POSIT.TYPE = 'TR'
+        IF NOT(LOCAL.AMOUNT) THEN
+* Calculate LOCAL.AMOUNT & EX.RATE
+            LOCAL.AMOUNT = ''
+            EX.RATE = ''
+            CALL MIDDLE.RATE.CONV.CHECK(FOREIGN.AMOUNT,CCY,EX.RATE,CCY.MKT,LOCAL.AMOUNT,'','')
+        END
+    END
+
+    STMT.ENTRY<1,AC.STE.CUSTOMER.ID> = CUSTOMER
+    STMT.ENTRY<1,AC.STE.COMPANY.CODE> = ID.COMPANY
+    IF R.NEW(FRD.DEPT.CODE) THEN
+        STMT.ENTRY<1,AC.STE.DEPARTMENT.CODE> = R.NEW(FRD.DEPT.CODE)
+    END ELSE
+        STMT.ENTRY<1,AC.STE.DEPARTMENT.CODE> = R.USER<EB.USE.DEPARTMENT.CODE>
+    END
+    STMT.ENTRY<1,AC.STE.AMOUNT.LCY> = LOCAL.AMOUNT
+    STMT.ENTRY<1,AC.STE.AMOUNT.FCY> = FOREIGN.AMOUNT
+    STMT.ENTRY<1,AC.STE.TRANSACTION.CODE> = C$TRANS.CODE
+    STMT.ENTRY<1,AC.STE.PRODUCT.CATEGORY> = PROD.CATEG
+    STMT.ENTRY<1,AC.STE.ACCOUNT.OFFICER> = ACT.OFFICER
+    STMT.ENTRY<1,AC.STE.VALUE.DATE> = R.NEW(FRD.START.DATE)
+    STMT.ENTRY<1,AC.STE.CURRENCY> = CCY
+    STMT.ENTRY<1,AC.STE.EXCHANGE.RATE> = EX.RATE
+    STMT.ENTRY<1,AC.STE.OUR.REFERENCE> = ID.NEW
+    STMT.ENTRY<1,AC.STE.CURRENCY.MARKET> = R.NEW(FRD.CCY.MARKET)
+    STMT.ENTRY<1,AC.STE.TRANS.REFERENCE> = ID.NEW:';':(R.OLD(FRD.CURR.NO)+ 1)
+    STMT.ENTRY<1,AC.STE.SYSTEM.ID> = SYSTEM.ID
+    STMT.ENTRY<1,AC.STE.BOOKING.DATE> = TODAY
+    STMT.ENTRY<1,AC.STE.POSITION.TYPE> = POSIT.TYPE
+
+    ACTG.ENTRYS<-1> = STMT.ENTRY
+
+    IF CCY NE CCY.HOLD THEN   ;* May have been changed by BEF/LUF processing.
+        IF R.NEW(FRD.FRA.TYPE) = 'HEDGE' THEN
+            FOREIGN.AMOUNT = -LOCAL.AMOUNT
+            LOCAL.AMOUNT = -LOCAL.AMOUNT
+        END
+        CCY = CCY.HOLD
+    END
+
+    RETURN
+*
+**************************************************************************
+*
+INITIALISE:
+
+*** * EN_10001711 - A portion of initialisation and OPF's have been
+*** *               moved to the routine FRA.EOD.MATURITY.LOAD.
+*** **********************************************************************
+
+    DIM R.ACCOUNT.ARR(AC.AUDIT.DATE.TIME)
+    MAT R.ACCOUNT.ARR = ''
+
+    C$TRANS.CODE = 329        ;* FRA Settlement
+    D$TRANS.CODE = 329        ;* FRA Settlement
+
+    UNSETTLED.DEAL = ''
+    OLD.SETTLE = FALSE
+
+    LDECIMALS = 'NO.OF.DECIMALS' ; CALL UPD.CCY(LCCY,LDECIMALS)
+
+    MVMT.ID = '' ; CCY.MKT = '' ; DEFAULT.CCY.MARKET = '' ; RETURN.CODE = 0
+    CALL FIND.CCY.MKT(SYSTEM.ID,1,MVMT.ID,CCY.MKT,DEFAULT.CCY.MARKET,RETURN.CODE,E)
+    IF RETURN.CODE > 0 THEN
+        TEXT = '& ERROR IN CALL FIND.CCY.MKT WITH CALL TYPE OF 1':FM:E
+        CALL FATAL.ERROR('FRA.SETTLE.DEALS')
+    END
+
+    SUPP.FLAG = 0   ;* If set to 1, then force to raise position entries.
+
+    RETURN
+*
+**************************************************************************
+*
+CALCULATE.ACCOUNT:
+
+    CURRENCY = R.NEW(FRD.FRA.CURRENCY)
+    CATEGORY = ''
+    CALL DBR('ACCOUNT.CLASS':FM:AC.CLS.CATEGORY:FM:'.A',ACCOUNT.CLASS.ID,CATEGORY)
+    ETEXT = '' ; E = ''
+    CATEGORY = CATEGORY<1,1>
+    DEPARTMENT.CODE = FMT(R.USER<EB.USE.DEPARTMENT.CODE>, "4'0'R" )
+    CALC.ACT = CURRENCY:CATEGORY:DEPARTMENT.CODE
+
+    RETURN
+*
+**************************************************************************
+*
+RAISE.MKT.EXCH.SETTLEMENT.ENTRIES:
+
+    IF R.NEW(FRD.FRA.TYPE) = 'TRADE' THEN
+* On settlement reverse out the MKT.EXCH internal provision a/c entry
+* raised on the trade date.
+        ACCOUNT$F = 'STMT'
+        AMT = R.NEW(FRD.MKT.EXCH.PL.AMT)
+        LAMT = R.NEW(FRD.MKT.EXCH.PL.EQUIV)
+
+        CR.ACT = CCY:R.FRA.PARAMETER<FRP.MKT.EX.PR.CATEG>:REVAL.DEPT
+        IF AMT OR LAMT THEN
+            GOSUB CREDIT.ACCOUNT
+        END
+
+        IF R.FRA.PARAMETER<FRP.RECALC.MKT.PL> THEN
+            GOSUB RAISE.RECALC.MKT.EXCH.ENTRIES
+        END
+
+    END ELSE
+* For HEDGE Deals
+        IF R.FRA.PARAMETER<FRP.RECALC.MKT.PL> THEN
+            GOSUB RAISE.RECALC.MKT.EXCH.ENTRIES
+        END
+    END
+
+    RETURN
+*
+**************************************************************************
+*
+RAISE.RECALC.MKT.EXCH.ENTRIES:
+* As MKT.EXCH.PL is recalculated, reverse out the MKT.EXCH.PL raised on trade date
+* and raise entries for the recalculated MKT.EXCH.PL
+
+    IF R.NEW(FRD.FRA.TYPE) = 'TRADE' THEN
+
+        AMT = -AMT
+        LAMT = -LAMT
+
+        ACCOUNT$F = 'CATEG'
+        DR.ACT = R.FRA.PARAMETER<FRP.MKT.EX.PL.CATEG>
+        IF AMT OR LAMT THEN
+            GOSUB DEBIT.ACCOUNT
+        END
+
+        AMT = R.NEW(FRD.RECALC.MKT.PL.AMT)
+        LAMT = ''
+
+        IF CCY NE LCCY THEN
+            EX.RATE = ''
+            CALL MIDDLE.RATE.CONV.CHECK(AMT,CCY,EX.RATE,CCY.MKT,LAMT,'','')
+        END
+
+        CR.ACT = R.FRA.PARAMETER<FRP.MKT.EX.PL.CATEG>
+        IF AMT OR LAMT THEN
+            GOSUB CREDIT.ACCOUNT
+        END
+
+    END ELSE
+* HEDGE type of deals
+* Reverse the MKT.EXCH provision a/c entries raised on trade date
+        ACCOUNT$F = 'STMT'
+        AMT = R.NEW(FRD.MKT.EXCH.PL.AMT)
+        LAMT = R.NEW(FRD.MKT.EXCH.PL.EQUIV)
+
+        CR.ACT = CCY:R.FRA.PARAMETER<FRP.MKT.EX.PR.CATEG>:REVAL.DEPT
+        IF AMT OR LAMT THEN
+            GOSUB CREDIT.ACCOUNT
+        END
+
+        AMT = -AMT
+        LAMT = -LAMT
+
+        ACCOUNT$F = 'CATEG'
+        DR.ACT = R.FRA.PARAMETER<FRP.MKT.EX.PL.CATEG>
+        IF AMT OR LAMT THEN
+            GOSUB DEBIT.ACCOUNT
+        END
+
+* Raise the recalculated MKT.EXCH stmt entries on the start date.
+        AMT = -R.NEW(FRD.RECALC.MKT.PL.AMT)
+        LAMT = ''
+*Market Exchange profit Recalculation reverse is not required when AMORT.HEDGE is set to 'NO'
+        IF NOT(FULL.SETTLEMENT) THEN
+            IF CCY NE LCCY THEN
+                EX.RATE = ''
+                CALL MIDDLE.RATE.CONV.CHECK(AMT,CCY,EX.RATE,CCY.MKT,LAMT,'','')
+            END
+
+            ACCOUNT$F = 'STMT'
+            DR.ACT = CCY:R.FRA.PARAMETER<FRP.MKT.EX.PR.CATEG>:REVAL.DEPT
+            IF AMT OR LAMT THEN
+                GOSUB DEBIT.ACCOUNT
+            END
+        END
+
+        AMT = -AMT
+        LAMT = -LAMT
+
+        ACCOUNT$F = 'CATEG'
+        CR.ACT = R.FRA.PARAMETER<FRP.MKT.EX.PL.CATEG>
+        IF AMT OR LAMT THEN
+            GOSUB CREDIT.ACCOUNT
+        END
+    END
+
+    RETURN
+
+************************************
+SETUP.MULTIBOOK:
+* As of now this is verified for settlements of Deals only.
+
+    CALL F.READ('F.EB.CONTRACT.BALANCES',ID.NEW,R.ECB,F.EB.CONTRACT.BALANCES,YERR)
+    BEGIN CASE
+    CASE C$MULTI.BOOK AND R.ECB<ECB.CONSOL.KEY> NE ""
+        CCODE = FIELD(R.ECB<ECB.CONSOL.KEY>,".",17)
+        IF CCODE # ID.COMPANY THEN
+            CALL LOAD.COMPANY(CCODE)
+        END
+    CASE C$MULTI.BOOK
+        CCODE = R.NEW(FRD.CO.CODE)
+        IF CCODE # ID.COMPANY THEN
+            CALL LOAD.COMPANY(CCODE)
+        END
+    CASE 1
+        CCODE = ID.COMPANY
+    END CASE
+
+    RETURN
+
+************************************
+INIT.DEAL.DTLS:
+
+    ACTG.ENTRYS = ''
+    CCY = R.NEW(FRD.FRA.CURRENCY)
+    DECIMALS = 'NO.OF.DECIMALS' ; CALL UPD.CCY(CCY,DECIMALS)
+    CCY.MKT = R.NEW(FRD.CCY.MARKET)
+
+    REVAL.DEPT = '' ; R.DEALER.DESK = ""          ;* EN_10002655 /S
+    CALL CACHE.READ('F.DEALER.DESK',R.NEW(FRD.DEALER.DESK),R.DEALER.DESK,"")
+    REVAL.DEPT = R.DEALER.DESK<FX.DD.DEPT>
+    REVAL.DEPT = FMT(REVAL.DEPT,'4"0"R')          ;* EN_10002655 /E
+*
+    BEGIN CASE      ;* CI_10038584 - S
+    CASE Y.BACK.DATED.DEALS
+        OLD.SETTLE = FALSE
+    CASE TODAY GT R.NEW(FRD.START.DATE)
+        IF R.NEW(FRD.START.DATE) GT R.DATES(EB.DAT.LAST.WORKING.DAY) THEN
+            OLD.SETTLE = FALSE
+        END ELSE
+            OLD.SETTLE = TRUE ;* Late rate fixing deals
+        END
+    CASE 1
+        OLD.SETTLE = FALSE
+    END CASE        ;* CI_10038584 - E
+*
+
+    IF R.NEW(FRD.BROK.CHG.BOOKING) = 'B' THEN
+        BRST$F = TRUE
+    END ELSE
+        BRST$F = FALSE
+    END
+    IF R.NEW(FRD.BROK.CHG.BOOKING) = 'C' THEN
+        COST$F = TRUE
+    END ELSE
+        COST$F = FALSE
+    END
+    IF R.NEW(FRD.BROK.CHG.BOOKING) = 'BC' THEN
+        BCST$F = TRUE
+    END ELSE
+        BCST$F = FALSE
+    END
+* Check whether we are in  a MB env.
+    GOSUB SETUP.MULTIBOOK
+
+    RETURN
+
+************************************
+SETTLE.TRADE.DEALS:
+
+    ACCOUNT$F = 'STMT'
+    IF PROFIT$F THEN
+        IF (OLD.SETTLE) THEN
+            CALL DBR('ACCOUNT.CLASS':@FM:AC.CLS.CATEGORY:@FM,'SUSPFRADR',DR.ACT)
+            DR.ACT = CCY:DR.ACT:'0001'
+        END ELSE
+            DR.ACT = R.NEW(FRD.REC.SETTLEMENT.ACT)
+            IF DR.ACT >= 1 AND DR.ACT <= 9 THEN   ;* GB9500590 /S
+                ACCOUNT.CLASS.ID = 'SUSPFXCR'
+                GOSUB CALCULATE.ACCOUNT
+                DR.ACT = CALC.ACT
+            END     ;* GB9500590 /E
+        END
+        IF AMT OR LAMT THEN
+            GOSUB DEBIT.ACCOUNT
+        END
+    END ELSE
+        IF (OLD.SETTLE) THEN
+            CALL DBR('ACCOUNT.CLASS':@FM:AC.CLS.CATEGORY:@FM,'SUSPFRACR',CR.ACT)
+            CR.ACT = CCY:CR.ACT:'0001'
+        END ELSE
+            CR.ACT = R.NEW(FRD.PAY.SETTLEMENT.ACT)
+            IF CR.ACT >= 1 AND CR.ACT <= 9 THEN   ;* GB9500590 /S
+                ACCOUNT.CLASS.ID = 'SUSPFXDR'
+                GOSUB CALCULATE.ACCOUNT
+                CR.ACT = CALC.ACT
+            END     ;* GB9500590 /E
+        END
+        IF AMT OR LAMT THEN
+            GOSUB CREDIT.ACCOUNT
+        END
+    END
+
+    LOCATE R.NEW(FRD.POSITION.TYPE) IN R.FRA.PARAMETER<FRP.POSITION.TYPE,1> SETTING POS ELSE
+        TEXT = 'UNABLE TO FIND POSITION TYPE & IN FRA.POSITION FILE FOR DEAL &':@FM:R.NEW(FRD.POSITION.TYPE):@VM:ID.NEW
+        CALL FATAL.ERROR(PROG.ID)
+    END
+
+    IF R.NEW(FRD.TREASURY.CUSTOMER) THEN          ;* EN_10002655 /S
+        AMT = -Y.FRA.PL.AMT
+        LAMT = -Y.FRA.PL.LAMT
+    END ELSE        ;* EN_10002655 /E
+        AMT = -AMT
+        LAMT = -LAMT
+    END   ;* EN_10002655 S/E
+
+    ACCOUNT$F = 'CATEG'
+    IF PROFIT$F THEN
+        CR.ACT = R.FRA.PARAMETER<FRP.PANDL.RL.PFT,POS>
+        IF AMT OR LAMT THEN
+            GOSUB CREDIT.ACCOUNT
+        END
+    END ELSE
+        DR.ACT = R.FRA.PARAMETER<FRP.PANDL.RL.LOSS,POS>
+        IF AMT OR LAMT THEN
+            GOSUB DEBIT.ACCOUNT
+        END
+    END
+
+    RETURN
+
+************************************
+SETTLE.HEDGE.DEALS:
+* HEDGE Deals
+
+    ACCOUNT$F = 'STMT'
+    GOSUB CHECK.HEDGE.REVAL
+    IF PROFIT$F THEN
+        IF (OLD.SETTLE) THEN
+            CALL DBR('ACCOUNT.CLASS':@FM:AC.CLS.CATEGORY:@FM,'SUSPFRADR',DR.ACT)
+            DR.ACT = CCY:DR.ACT:'0001'
+        END ELSE
+            DR.ACT = R.NEW(FRD.REC.SETTLEMENT.ACT)
+        END
+
+        IF DR.ACT >= 1 AND DR.ACT <= 9 THEN       ;* GB9500590 /S
+            ACCOUNT.CLASS.ID = 'SUSPFXCR'
+            GOSUB CALCULATE.ACCOUNT
+            DR.ACT = CALC.ACT
+        END         ;* GB9500590 /E
+
+        IF AMT OR LAMT THEN
+* Update position from STMT entry for HEDGE deals only if there is amortization
+            IF NOT(FULL.SETTLEMENT) THEN
+                SUPP.FLAG = 1 ;* Force to raise position
+            END
+            GOSUB DEBIT.ACCOUNT
+            SUPP.FLAG = 0
+        END
+        IF FULL.SETTLEMENT = 1 THEN
+            CR.ACT = R.FRA.PARAMETER<FRP.PANDL.RL.PFT.HEDGE>
+            C$TRANS.CODE = 329          ;* FRA Settlement
+*If Market Exchange profit is calculated then pass Recalculated amount
+            IF R.NEW(FRD.TREASURY.CUSTOMER) THEN
+                AMT = -Y.FRA.PL.AMT
+                LAMT = -Y.FRA.PL.LAMT
+            END ELSE
+                AMT = -AMT
+                LAMT = -LAMT
+            END
+            ACCOUNT$F = 'CATEG'
+            IF AMT OR LAMT THEN
+                GOSUB CREDIT.ACCOUNT
+            END
+
+        END ELSE
+
+            DR.CR = DR.CRF
+            IF R.NEW(FRD.TREASURY.CUSTOMER) AND R.NEW(FRD.SETTLEMENT.RATE) LT R.NEW(FRD.TREASURY.RATE) THEN   ;* BG_100009619 S
+                DR.CR = CR.CRF
+            END     ;* BG_100009619 E
+        END
+    END ELSE
+        IF (OLD.SETTLE) THEN
+            CALL DBR('ACCOUNT.CLASS':@FM:AC.CLS.CATEGORY:@FM,'SUSPFRACR',CR.ACT)
+            CR.ACT = CCY:CR.ACT:'0001'
+        END ELSE
+            CR.ACT = R.NEW(FRD.PAY.SETTLEMENT.ACT)
+            IF CR.ACT >= 1 AND CR.ACT <= 9 THEN   ;* GB9500590 /S
+                ACCOUNT.CLASS.ID = 'SUSPFXDR'
+                GOSUB CALCULATE.ACCOUNT
+                CR.ACT = CALC.ACT
+            END     ;* GB9500590 /E
+        END
+        IF AMT OR LAMT THEN
+* Update position from STMT entry for HEDGE deals only if there is amortization
+            IF NOT(FULL.SETTLEMENT) THEN
+                SUPP.FLAG = 1 ;* Force to raise position
+            END
+            GOSUB CREDIT.ACCOUNT
+            SUPP.FLAG = 0
+        END
+
+        IF FULL.SETTLEMENT = 1 THEN
+            DR.ACT = R.FRA.PARAMETER<FRP.PANDL.RL.LOSS.HEDGE>
+            ACCOUNT$F = 'CATEG'
+*If Market Exchange profit is calculated then pass Recalculated amount
+            IF R.NEW(FRD.TREASURY.CUSTOMER) THEN
+                AMT = -Y.FRA.PL.AMT
+                LAMT = -Y.FRA.PL.LAMT
+            END ELSE
+                AMT = -AMT
+                LAMT = -LAMT
+            END
+            D$TRANS.CODE = 329          ;* FRA Settlement
+            IF AMT OR LAMT THEN
+                GOSUB DEBIT.ACCOUNT
+            END
+
+        END ELSE
+            DR.CR = CR.CRF
+        END
+    END
+    IF FULL.SETTLEMENT = 0 THEN
+* Capitalise the Profit/Loss on the deal for future amortisation.
+        LOCAL.AMOUNT = OCONV(ICONV(LAMT * (-1),'MD':LDECIMALS:'Z'),'MD':LDECIMALS:'Z')
+        FOREIGN.AMOUNT = OCONV(ICONV(AMT * (-1),'MD':DECIMALS:'Z'),'MD':DECIMALS:'Z')
+
+        IF FOREIGN.AMOUNT OR LOCAL.AMOUNT THEN
+            CRF.ENTRY = ''
+            CALL FRA.CRF.INTERFACE('I',MAT R.NEW,ID.NEW,FOREIGN.AMOUNT,LOCAL.AMOUNT,'CAP',DR.CR,CRF.ENTRY)
+            ACTG.ENTRYS<-1> = LOWER(CRF.ENTRY)
+        END
+    END
+
+    RETURN
+
+************************************
+UPDATE.DEAL.DTLS:
+* CI_10016862 - S
+    FULL.FNAME = "F.FRA.DEAL"
+    F.FILE = F.FRA.DEAL
+    F(1) = ""
+    TIME.STAMP = TIMEDATE()
+    X = OCONV(DATE(),'D-')
+    T.DATE = X[9,2]:X[1,2]:X[4,2]:TIME.STAMP[1,2]:TIME.STAMP[4,2]
+    R.NEW(FRD.AUDIT.DATE.TIME) = T.DATE
+    R.NEW(FRD.INPUTTER) = ''
+    R.NEW(FRD.AUTHORISER) = ''
+    SAVE.APPLICATION = APPLICATION
+    APPLICATION = "FRA.DEAL"
+    CALL AUTH.AND.HIST.WRITE
+    APPLICATION = SAVE.APPLICATION
+* CI_10016862 - E
+
+    RETURN
+
+************************************
+DO.ACCOUNTING:
+
+    IF R.NEW(FRD.TREASURY.CUSTOMER) THEN          ;* EN_10002655 /S
+        GOSUB RAISE.MKT.EXCH.SETTLEMENT.ENTRIES
+    END   ;* EN_10002655 /E
+
+* CI_10019324 S
+    IF R.NEW(FRD.START.DATE) LE TODAY  AND R.NEW(FRD.SOD.MAT) EQ 'YES' THEN
+        CALL EB.ACCOUNTING(SYSTEM.ID,'REV.AUT','','1')
+    END
+* CI_10019324 E
+    IF ACTG.ENTRYS THEN
+        ACT.TYPE = 'SAO'
+        CALL EB.ACCOUNTING(SYSTEM.ID,ACT.TYPE,ACTG.ENTRYS,'')
+        ACTG.ENTRYS = ''
+    END
+
+    RETURN
+
+************************************
+DECIDE.AMOUNTS:
+* Reverse out contingent Asset/Liability from the CRF.
+    FRA.AMOUNT = R.NEW(FRD.FRA.AMOUNT)
+    DEAL.EQUIV = R.NEW(FRD.DEAL.EQUIV)
+    DR.CR = 'FORWARDCR'
+
+    IF R.NEW(FRD.PURCHASE.SALE) = 'SALE' THEN
+        FRA.AMOUNT = -FRA.AMOUNT
+        DEAL.EQUIV = -DEAL.EQUIV
+        DR.CR = 'FORWARDDB'
+    END
+* Pass the flag 'R' only for TRADE type FRA and Hedge type if AMORT.HEDGE is set to 'NO' otherwise pass the flag as 'I'
+* If flag is R then the contract will be removed from the link file RE.CONSOL.FRA; however for 'I', the contract should not be
+*  added again for MAT entries, restriction is done in FRA.CRF routine.
+
+    ACTION.FLAG = ''
+
+    IF R.NEW(FRD.FRA.TYPE) EQ 'HEDGE' AND R.NEW(FRD.AMORT.HEDGE) EQ '' THEN     ;* has to amort so dont remove the link
+        ACTION.FLAG = 'I'
+    END ELSE
+        ACTION.FLAG = 'R'
+    END
+*
+    CRF.ENTRY = ''
+    CALL FRA.CRF.INTERFACE(ACTION.FLAG,MAT R.NEW,ID.NEW,FRA.AMOUNT,DEAL.EQUIV,'MAT',DR.CR,CRF.ENTRY)
+    ACTG.ENTRYS<-1> = LOWER(CRF.ENTRY)
+*
+    GOSUB PROFIT.OR.LOSS
+
+    AMT = R.NEW(FRD.SETTLEMENT.AMT)
+    LAMT = ''
+    IF CCY NE LCCY THEN
+* The exchange rate may have changed between time of
+* entry and end of day.... So recalculate local amount.
+        EX.RATE = ''
+        CALL MIDDLE.RATE.CONV.CHECK(AMT,CCY,EX.RATE,CCY.MKT,LAMT,'','')
+    END
+    R.NEW(FRD.SETTLEMENT.EQUIV) = LAMT
+    AMT = -AMT
+    IF LAMT THEN
+        LAMT = -LAMT
+    END
+
+    IF R.NEW(FRD.TREASURY.CUSTOMER) THEN          ;* EN_10002655 /S
+        IF R.FRA.PARAMETER<FRP.RECALC.MKT.PL> THEN
+            Y.FRA.PL.AMT = R.NEW(FRD.SETTLEMENT.AMT) - R.NEW(FRD.RECALC.MKT.PL.AMT)
+        END ELSE
+            Y.FRA.PL.AMT = R.NEW(FRD.SETTLEMENT.AMT) - R.NEW(FRD.MKT.EXCH.PL.AMT)
+        END
+
+        Y.FRA.PL.LAMT = ''
+        IF CCY NE LCCY THEN
+            IF R.FRA.PARAMETER<FRP.RECALC.MKT.PL> THEN
+                EX.RATE = '' ; RECALC.MKT.PL.LAMT = ''
+                RECALC.MKT.PL.AMT = R.NEW(FRD.RECALC.MKT.PL.AMT)
+*Calculate Local Currency amount using R.NEW(FRD.RECALC.MKT.PL.AMT) when there is Market Exch Profit Recalculation
+                CALL MIDDLE.RATE.CONV.CHECK(RECALC.MKT.PL.AMT,CCY,EX.RATE,CCY.MKT,RECALC.MKT.PL.LAMT,'','')
+                Y.FRA.PL.LAMT = R.NEW(FRD.SETTLEMENT.EQUIV) - RECALC.MKT.PL.LAMT
+            END ELSE
+                Y.FRA.PL.LAMT = R.NEW(FRD.SETTLEMENT.EQUIV) - R.NEW(FRD.MKT.EXCH.PL.EQUIV)
+            END
+        END
+
+        Y.FRA.PL.AMT = -Y.FRA.PL.AMT
+        IF Y.FRA.PL.LAMT THEN
+            Y.FRA.PL.LAMT = -Y.FRA.PL.LAMT
+        END
+    END   ;* EN_10002655 /S
+
+    RETURN
+
+************************************
+UNSETTLE.DEAL:
+
+    IF R.NEW(FRD.NON.SETL.NARR) THEN
+* Delete Limit Exposure.
+        ACTION = 'DEL'
+        GOSUB REVERSE.LIMIT
+* Accounting entrys must be passed through DATA.CAPTURE
+    END ELSE
+        CALL EXCEPTION.LOG('S',SYSTEM.ID,PROG.ID,'FRA.EOD','300','','FRA.DEAL',ID.NEW,R.NEW(FRD.CURR.NO),"NO RATE SET",R.NEW(FRD.DEPT.CODE))
+        UNSETTLED.DEAL = ID.NEW
+    END
+
+    RETURN
+
+************************************
+SETTLE.DEAL:
+
+    GOSUB SET.CHG.BRK
+* Reverse Limit Exposure.
+    ACTION = 'VAL'
+    GOSUB REVERSE.LIMIT
+    GOSUB DECIDE.AMOUNTS
+
+    IF R.NEW(FRD.FRA.TYPE) = 'TRADE' THEN
+        GOSUB SETTLE.TRADE.DEALS
+    END ELSE
+        GOSUB SETTLE.HEDGE.DEALS
+    END
+    GOSUB DO.ACCOUNTING
+    GOSUB UPDATE.DEAL.DTLS
+
+    RETURN
+
+************************************
+SET.CHG.BRK:
+
+    IF TODAY GE R.NEW(FRD.RATE.FIXING.DATE) THEN
+        IF R.NEW(FRD.CHG.COM.ACCT) THEN
+            IF (COST$F) OR (BCST$F) THEN
+                GOSUB CHARGE.COM
+            END
+        END
+
+        IF R.NEW(FRD.BROKERAGE.AMT) THEN
+            IF (BCST$F) OR (BRST$F) THEN
+                GOSUB BROKERAGE
+            END
+        END
+    END
+
+    RETURN
+
+************************************
+GET.CHG.COM.DTLS:
+    CR.ACT = ''
+    CALL DBR('FT.CHARGE.TYPE':@FM:FT5.CATEGORY.ACCOUNT:@FM,CODE,CR.ACT)
+    IF NOT(CR.ACT) THEN
+        CALL DBR('FT.COMMISSION.TYPE':@FM:FT4.CATEGORY.ACCOUNT:@FM,CODE,CR.ACT)
+        CALL DBR('FT.COMMISSION.TYPE':@FM:FT4.TXN.CODE.CR:@FM,CODE,C$TRANS.CODE)
+    END ELSE
+        CALL DBR('FT.CHARGE.TYPE':@FM:FT5.TXN.CODE.CR:@FM,CODE,C$TRANS.CODE)
+    END
+    IF AMT THEN
+        LAMT = ''
+        ACCOUNT$F = 'STMT'
+        AMT = -AMT
+        LAMT = -LAMT
+        GOSUB DEBIT.ACCOUNT
+        AMT = -AMT
+        LAMT = -LAMT
+        IF CR.ACT[1,3] MATCHES '3A' THEN          ;* Internal Account
+            ACCOUNT$F = 'STMT'
+        END ELSE
+            ACCOUNT$F = 'CATEG'
+        END
+        AMT = ABS(AMT)
+        LAMT = ABS(LAMT)
+        GOSUB CREDIT.ACCOUNT
+    END
+
+    RETURN
+
+************************************
+DET.POSITION:
+
+    IF SUPP.FLAG THEN
+        STMT.ENTRY<1,AC.STE.SUPPRESS.POSITION> = 'C'
+    END ELSE
+        STMT.ENTRY<1,AC.STE.SUPPRESS.POSITION> = 'Y'
+    END
+
+    RETURN
+************************************
+CHECK.HEDGE.REVAL:
+
+    FULL.SETTLEMENT  = 0
+    IF R.NEW(FRD.CALC.OR.BOOK) NE "" THEN
+* AFter start.date contracts with AMORT.HEDGE = 'NO'  wont get selected. So this check is only upto the start.date
+        IF R.NEW(FRD.AMORT.HEDGE) = 'NO' THEN
+            FULL.SETTLEMENT = 1
+        END
+    END
+
+    RETURN
+
+
+END

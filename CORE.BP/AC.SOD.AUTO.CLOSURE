@@ -1,0 +1,383 @@
+*-----------------------------------------------------------------------------
+* <Rating>-105</Rating>
+*-----------------------------------------------------------------------------
+* Version 'n' 01/06/01  GLOBUS Release No. G15.1.00 29/12/04
+
+    SUBROUTINE AC.SOD.AUTO.CLOSURE(YID.ACCT)
+
+*
+************************************************************************
+*
+* This routine is called at EOD for moving the balances from the
+* Account which is marked for closure by raising FT record.This
+* is also called online when the account is marked for online closure.
+*
+************************************************************************
+* Modification Log:                                                    *
+* =================                                                    *
+*
+* 27/11/02 - GLOBUS_CI_10004977
+*           If the account being closed is  a foreign currency, then
+*           check if the currency of the account-to-be closed is present
+*           in PAYMENT.CCY of FT.BC.PARAMETER. if it is then
+*           treat it for local clearing.
+*
+* 09/01/03 - GLOBUS_EN_10001558
+*            Modification done for the enhancement - ONLINE.
+*            ACCOUNT.CLOSURE.
+*
+* 14/02/03 - BG_100003446
+*            FT not raised properly for Online closure.
+*
+* 15/03/04 - CI_10018097
+*             "YSC.ACCT" variable undefined error
+*
+* 29/12/04 - CI_10025922
+*            Changes made not to raise FT in IHLD if Balance in Account is ZERO
+*
+* 02/06/05 - CI_10030768
+*          - Using zero-auth. version of ACCT.CLOSURE, do Online closure,
+*          - with SETTLEMENT.ACCT, FT is raised with TRANSACTION.TYPE = BC
+*          - and is put on IHLD. Modified fix done in CI_10025922
+*
+* 16/03/06 - CI_10039784
+*            if the closure account is autopaying to the settlement account then turn off autopay
+*            get rid of direct reads
+*
+* 15/05/06 - EN_10002924
+*            Use core routine and set the flag ENT.TODAY.UPDATE in
+*            in ACCOUNT.PARAMETER to get OPEN.ACTUAL.BAL and OPEN.CLEARED.BAL
+*            to avoid the usage of OPEN balances fields in ACCOUNT application
+*            and hence allow removal of ACCT.ENT.TODAY .
+*
+* 29/03/07 - CI_10048124
+*            if calling exception when account record has not been read then
+*            initialise curr.no
+*
+* 03/12/08 - BG_100021120
+*            In normal closure, if settlement account is not given then system
+*            raises TELLER.DEFAULT while authorising ACCOUNT.CLOSURE record.
+*            TELLER.DEFAULT is raised for TOTAL.ACC.AMOUNT. After first COB
+*            interest is calculated for the account. So after authorising TELLER
+*            the account balance does not become zero. Hence account is not closed
+*            after second COB.
+*            Changes has been made to overwrite TELLER.DEFAULT in AC.SOD.AUTO.CLOSURE,
+*            with ONLINE.ACTUAL.BAL, using which TELLER is created. Also the value date in
+*            TELLER.DEFAULT is changed to today (to avoid corrections)
+*
+* 17/06/09 - CI_10063816(CSS REF:HD0922674)
+*            Changes done to do teller related processing only when teller is installed.
+*
+* 19/10/09 - CI_10066891
+*            If interest posting id next day then process them now so that the correct balance
+*            can be transferred
+*
+* 23/11/09 - BG_100025879
+*            Before reading Beneficiary Account check whether the closing account has value in that field.
+*
+* 19/05/11 - Enhancement - 182581 / Task- 191536
+*            Moving Balances to ECB from Account Balance Fields.
+*
+* 05/08/11 - ENHANCEMENT 211024 / TASK 211300
+*            For HVT.ACCT get ACCT.ENT.FWD record from AC.HVT.TRIGGER file
+*            so call EB.READ.HVT to the required record
+*
+****************************************************************************
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_AC.SOD.AUTO.CLOSURE.COMMON
+    $INSERT I_F.ACCOUNT.CLOSURE
+    $INSERT I_F.ACCOUNT
+    $INSERT I_F.USER
+    $INSERT I_F.COMPANY
+    $INSERT I_F.ACCOUNT.CLASS
+    $INSERT I_F.ACCOUNT.ACCRUAL
+    $INSERT I_F.FUNDS.TRANSFER
+    $INSERT I_F.FT.LOCAL.CLEARING
+    $INSERT I_F.FT.BC.PARAMETER
+    $INSERT I_F.DATES
+    $INSERT I_F.ACCOUNT.PARAMETER
+    $INSERT I_F.TELLER.DEFAULT
+    $INSERT I_AccountService_OnlineActualBalance
+    $INSERT I_AccountService_OpenClearedBalance
+    $INSERT I_AccountService_OnlineClearedBalance
+
+* Main Process
+
+    DIM R.ACCT.CLOSURE(AC.ACL.AUDIT.DATE.TIME), R.ACCOUNT(AC.AUDIT.DATE.TIME), R.BEN.ACCT(AC.AUDIT.DATE.TIME)
+
+    YERR.ID = ""    ;* Used for excepton call
+    YMESS = ""
+    YSC.ACCT = ""   ;* CI_10018097 S/E
+    YERR = ""        ; YERR.MESSAGE = ""
+    FN.ACCOUNT.CLOSURE = "F.ACCOUNT.CLOSURE"
+    CALL F.MATREAD(FN.ACCOUNT.CLOSURE,YID.ACCT,MAT R.ACCT.CLOSURE,'',F.ACCOUNT.CLOSURE,ER)
+    IF NOT(ER) THEN
+        *
+        * Read the ACCOUNT record and check the balance
+        *
+        FN.ACCOUNT = "F.ACCOUNT"
+        CALL F.MATREAD(FN.ACCOUNT,YID.ACCT,MAT R.ACCOUNT,'',F.ACCOUNT,ER)
+        IF NOT(ER) THEN
+            * Get balances as per the flag
+            ENT.TODAY.UPD = 0
+            IF R.ACCOUNT.PARAMETER<AC.PAR.ENT.TODAY.UPDATE>[1,1] NE "N" THEN
+                ENT.TODAY.UPD = 1
+            END
+            *
+            GOSUB PROCESS.CLOSURE
+            *
+        END ELSE
+            ERR.MESSAGE = "Missing Account  record &":FM:YID.ACCT
+            R.ACCOUNT(AC.CURR.NO) = 0
+            GOSUB UPDATE.EXCEPTION.LOG
+        END
+    END ELSE
+        ERR.MESSAGE = "Missing Account Closure record &":FM:YID.ACCT
+        R.ACCOUNT(AC.CURR.NO) = 0
+        GOSUB UPDATE.EXCEPTION.LOG
+    END
+
+*
+PGM.EXIT:
+*
+    RETURN
+*-------------------------------------------------------------------------------------------------
+PROCESS.CLOSURE:
+******************
+*
+    IF YR.ACCT.ACCRUAL<AC.ACR.APP.POSTING.DAY> = 'NEXT' THEN
+        IC.NEXT.ID = YID.ACCT:"-":R.ACCOUNT(AC.CAP.DATE.CR.INT)<1,1>[2]
+        CALL F.READ("F.INT.FWD.ENTRIES",IC.NEXT.ID,R.INT.FWD,F.INT.FWD.ENTRIES,ER)
+        IF R.INT.FWD THEN
+            CALL IC.POST.NEXT(IC.NEXT.ID)         ;* Post last nights interest amounts
+            CALL F.MATREAD(FN.ACCOUNT,YID.ACCT,MAT R.ACCOUNT,'',F.ACCOUNT,ER)   ;* re read to pick up updated balances
+        END
+    END
+
+    YACCT.EXIST = 1 ;* Check if settlement acct in GLOBUS
+    TT.DEFAULT = 0  ;* This flag is set if no settlement account is given
+    YERR = "" ; MAT R.BEN.ACCT = ""   ; BEN.ID = R.ACCT.CLOSURE(AC.ACL.SETTLEMENT.ACCT)
+    IF BEN.ID = '' AND TELLER.INSTALLED THEN
+        TT.DEFAULT = 1
+    END
+
+    IF BEN.ID THEN
+        CALL F.MATREAD(FN.ACCOUNT,BEN.ID,MAT R.BEN.ACCT,AC.AUDIT.DATE.TIME,F.ACCOUNT,YERR)
+        IF YERR THEN
+            YACCT.EXIST = 0
+            MAT R.BEN.ACCT = ""
+        END
+    END ELSE
+        YACCT.EXIST = 0
+    END
+* Get balances
+    GOSUB GET.ACCOUNT.BALANCES
+    YOPEN.ACTUAL.BAL = YBALANCE
+*
+* Check that all balances are not zero and there are no accruals
+* , there are NO forward entries and the ACTUAL.BAL is the same as the
+* CLEARED bal.
+*
+    YBAL.ZERO = 1
+    FOR YI = AC.OPEN.ACTUAL.BAL TO AC.WORKING.BALANCE
+        BEGIN CASE
+            CASE YI = AC.OPEN.ACTUAL.BAL
+                IF YOPEN.ACTUAL.BAL THEN
+                    YBAL.ZERO = 0
+                END
+            CASE YI = AC.OPEN.CLEARED.BAL
+                IF YOPEN.CLEARED.BAL THEN
+                    YBAL.ZERO = 0
+                END
+            CASE OTHERWISE
+                IF R.ACCOUNT(YI) THEN
+                    YBAL.ZERO = 0
+                END
+        END CASE
+    NEXT YI
+*
+    YACCR.ZERO = 1
+    R.ACCT.ENT.FWD = ''
+
+*Call generic EB.READ.HVT to get the ACCT.ENT.FWD record
+    CALL EB.READ.HVT('ACCT.ENT.FWD',YID.ACCT, R.ACCT.ENT.FWD,ERR)
+
+    IF R.ACCT.ENT.FWD THEN
+        YFWD.ENT = 1
+    END ELSE
+        YFWD.ENT = 0
+    END
+*
+** Check to see if the account is used in securities
+*
+    IF R.ACCOUNT(AC.PORTFOLIO.NO) THEN
+        YSC.ACCT = 1
+    END ELSE
+        YSC.ACCT = 0
+    END
+*
+    CALL CACHE.READ("F.FT.LOCAL.CLEARING", "SYSTEM", R.FT.LOC, ERR)
+    FT.BC.ID = R.FT.LOC<FT.LC.CLEARING.SYSTEM>
+
+    CALL CACHE.READ("F.FT.BC.PARAMETER", FT.BC.ID, R.BC.PARAM, ERR)
+    CR.POS = ""
+    IF R.BC.PARAM THEN
+        LOCATE R.ACCOUNT(AC.CURRENCY) IN R.BC.PARAM<FT.BC.PAYMENT.CCY,1> SETTING CR.POS ELSE
+            CR.POS = ""
+        END
+    END
+    IF CR.POS THEN
+        EU.FLG = 1
+    END ELSE
+        EU.FLG = 0
+    END
+
+    BEGIN CASE
+        CASE YBAL.ZERO  ;* Balances are zero, no FT to generate
+        CASE NOT(YACCR.ZERO)      ;* Accruals are present - strange
+            ERR.MESSAGE = "Accruals present for account &":FM:YID.ACCT
+            GOSUB UPDATE.EXCEPTION.LOG
+        CASE YFWD.ENT   ;* Forward entries cannot close
+            ERR.MESSAGE = "Forward entries exist for account &":FM:YID.ACCT
+            GOSUB UPDATE.EXCEPTION.LOG
+        CASE YSC.ACCT   ;* Used in securities
+            ERR.MESSAGE = "Account & used in SEC.ACC.MASTER &":FM:YID.ACCT:VM:R.ACCOUNT(AC.PORTFOLIO.NO)
+            GOSUB UPDATE.EXCEPTION.LOG
+        CASE onlineActualBal<Balance.onlineActualBal> NE onlineClearedBal<Balance.onlineClearedBal>
+            ERR.MESSAGE = "Forward exposure entries exist for account &":FM:YID.ACCT
+            GOSUB UPDATE.EXCEPTION.LOG
+        CASE R.ACCOUNT(AC.CURRENCY) NE LCCY AND NOT(YACCT.EXIST) AND NOT(EU.FLG)    ;* CI_10004977 s/e
+            ERR.MESSAGE = "Settlement acct & must exist for FCCY acct &":FM:R.ACCT.CLOSURE(AC.ACL.SETTLEMENT.ACCT):VM:YID.ACCT
+            GOSUB UPDATE.EXCEPTION.LOG
+        CASE (onlineActualBal<Balance.onlineActualBal> LT 0 AND NOT(YACCT.EXIST)) AND NOT(TT.DEFAULT)
+            ERR.MESSAGE = "Account & has a debit balance, cannot settle outside bank"
+            GOSUB UPDATE.EXCEPTION.LOG
+        CASE TT.DEFAULT
+            GOSUB PROCESS.TT
+        CASE 1          ;* Okay to proceed
+            GOSUB PROCESS.FT
+    END CASE
+*
+    RETURN
+
+**********************************************************************************************
+PROCESS.TT:
+**********
+**************************************************************************
+** Overwrite the TELLER DEFAULT record at cob to consider for interest,
+** so that when the customer comes in
+** to close his account (via teller), the teller transaction can be
+** defaulted with the amounts required for closure.
+** A record is only generated when no SETTLEMENT account is present.
+*
+    TT.DEF.REC = ""
+    IF onlineActualBal<Balance.onlineActualBal> THEN
+        CALL F.READU(FN.TELLER.DEFAULT,YID.ACCT,TT.DEF.REC,F.TELLER.DEFAULT,TT.DEF.ERR,"E")
+        YCLOSE.AMT = ABS(onlineActualBal<Balance.onlineActualBal>)
+        IF R.ACCOUNT(AC.CURRENCY) = LCCY THEN     ;* Local Foreign
+            TT.DEF.REC<TT.DEF.AMOUNT.LOCAL.1> = YCLOSE.AMT
+        END ELSE
+            TT.DEF.REC<TT.DEF.AMOUNT.FCY.1> = YCLOSE.AMT
+        END
+
+        TT.DEF.REC<TT.DEF.VALUE.DATE.1> = YR.LAST.VALUE.DATE          ;* Reassign value date To avoid correction of interest
+        IF TT.DEF.REC THEN
+            CALL F.WRITE(FN.TELLER.DEFAULT,YID.ACCT, TT.DEF.REC )
+        END
+    END
+*
+    RETURN
+***********************************************************************************************
+PROCESS.FT:
+***********
+
+* Okay to post away the balance via FUNDS.TRANSFER
+*
+* Set the batch flag on so that it does the same eod closure
+* process when the process is called for Online account closure.
+    FT.ID = ''
+    IF onlineActualBal<Balance.onlineActualBal> AND R.ACCT.CLOSURE(AC.ACL.SETTLEMENT.ACCT) THEN
+        * check to see if the closing account has autopay set to the settlement account, and clear it is this is the case
+        PUT.IT.BAK = ''
+        IF R.ACCOUNT(AC.AUTO.PAY.ACCT) = R.ACCT.CLOSURE(AC.ACL.SETTLEMENT.ACCT) THEN
+            PUT.IT.BAK = 1
+            R.ACCOUNT(AC.AUTO.PAY.ACCT) = ''
+            CALL F.MATWRITE(FN.ACCOUNT,YID.ACCT, MAT R.ACCOUNT,'')
+        END
+        CALL AC.FUNDS.TRANSFER(YID.ACCT,       ; * Account being closed
+        MAT R.ACCOUNT,        ;* Account rec to be closed
+        onlineActualBal<Balance.onlineActualBal>,          ;* Amount to be posted
+        R.ACCT.CLOSURE(AC.ACL.SETTLEMENT.ACCT),   ;* Account to post to
+        R.ACCT.CLOSURE(AC.ACL.BC.BANK.SORT.CODE), ;* Sort code
+        MAT R.BEN.ACCT,       ;* Settlement acct rec
+        YR.LAST.VALUE.DATE,   ;* Debit value date
+        FTMKT.CRED, ;* FT credit ccy mkt
+        FTMKT.DEB,  ;* FT debit ccy mkt
+        FT.ID,      ;* Generated Funds transfer
+        ERR.MESSAGE)
+        IF PUT.IT.BAK THEN    ;* set auto pay back
+            CALL F.MATREADU(FN.ACCOUNT,YID.ACCT,MAT R.ACCOUNT,'',F.ACCOUNT,ER,"")
+            R.ACCOUNT(AC.AUTO.PAY.ACCT) = R.ACCT.CLOSURE(AC.ACL.SETTLEMENT.ACCT)
+            CALL F.MATWRITE(FN.ACCOUNT,YID.ACCT,MAT R.ACCOUNT,'')
+        END
+    END
+    IF ERR.MESSAGE THEN
+        YERR.ID = FT.ID
+        YMESS = "Unable to generate closing Funds Transfer"
+        GOSUB UPDATE.EXCEPTION.LOG
+    END
+
+    RETURN
+
+****************************************************************************************************
+GET.ACCOUNT.BALANCES:
+********************
+* Get OPEN.ACTUAL.BAL using the core routine
+    BALANCE.DATE = R.DATES(EB.DAT.LAST.WORKING.DAY)
+    YBALANCE = ""
+    CR.MVMT = ""
+    DR.MVMT = ""
+    ERR = ""
+    MATBUILD R.ACCT FROM R.ACCOUNT
+    CALL EB.GET.ACCT.BALANCE(YID.ACCT,R.ACCT,"BOOKING",BALANCE.DATE,"",YBALANCE,CR.MVMT,DR.MVMT,ERR)
+
+**get balance using service routine.
+    accountKey = YID.ACCT
+    response.Details = ''
+*
+    openClearedBal = ''
+    CALL  AccountService.getOpenClearedBalance(accountKey, openClearedBal, response.Details)
+*
+    onlineClearedBal = ''
+    CALL  AccountService.getOnlineClearedBalance(accountKey, onlineClearedBal,response.Details)
+*
+    onlineActualBal = ''
+    CALL  AccountService.getOnlineActualBalance(accountKey,onlineActualBal, response.Details)
+
+* assign OPEN.CLEARED if flag not set
+    IF ENT.TODAY.UPD THEN
+        YOPEN.CLEARED.BAL = openClearedBal<Balance.openClearedBal>
+    END ELSE
+        YOPEN.CLEARED.BAL = onlineClearedBal<Balance.onlineClearedBal>
+    END
+
+    RETURN
+*******************************************************************************************************
+UPDATE.EXCEPTION.LOG:
+**********************
+*
+* Raise exceptions for error situations
+*
+    IF YERR.ID = "" THEN
+        YERR.ID = YID.ACCT    ;* Otherwise FT error
+        YMESS = "CANNOT SETTLE CLOSED ACCOUNT AUTOMATICALLY"
+    END
+    CALL TXT(ERR.MESSAGE)
+    CALL EXCEPTION.LOG("S", "AC", "AC.SOD.AUTO.CLOSE", "ACCOUNT", "920", YMESS, "F.ACCOUNT", YERR.ID, R.ACCOUNT(AC.CURR.NO), ERR.MESSAGE, R.USER<EB.USE.DEPARTMENT.CODE>)
+*
+    RETURN
+*
+*
+    END
+

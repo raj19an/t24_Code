@@ -1,0 +1,777 @@
+*-----------------------------------------------------------------------------
+* <Rating>1115</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE AC.CP.PROCESS.LINK
+*
+*************************************************************************
+* Purpose:  For each Link,  read the Sweep style, find the CR,DR accounts
+*           involved and their balances and check if sweep is required.
+*           If sweep required, find the sweep amt and do the sweeping
+*           process.
+*           At end, Cycle the frequency and Update Cash Pool.  Also,
+*           update SOD work list required for SOD sweep.
+*
+*************************************************************************
+* MODIFICATION HISTORY
+*
+* 21/07/03 - BG_100004838
+*            1. All the GOSUB st  in routine (AC.CP.GROUP.SELECT) is
+*            changed to CALL st.  This new routine is similar to para
+*            PROCESS.LINK.
+*
+*            2. Forward fix done for PIFs GB0300060,GB0300087,GB0300103
+*            where RERUN sweep need to happen the same way as EOD sweep.
+*
+*            GB0300060,GB0300087 - Adapt to select sweeps by CASH.POOL.LINK
+*            for Reruns - suppress journal update until end.
+*
+*            GB0300103-PROBLEM WHEN RE-RUNNING CASHFLOW SWEEPS is because
+*            the CR and DR Start Balance are read incorrectly from
+*            Sweep Hist record.  This is now corrected.
+*
+* 13/08/03 - BG_100004969
+*            During Multi-Rule Maintenance Sweep, Entries should be posted
+*            when the earliest shortfall has occured (and not on BV date or
+*            Previous Freq date or Last Maint date).
+*
+* 11/03/04 - CI_10018024
+*            EB.SYSTEM.ID changed from CPSW to PO to solve the problem while
+*            showing in Contingent Profit in JOURNAL SUMMARY.
+*
+* 14/09/04 - BG_100007206
+*            Cache Read AC.SWEEP.TYPE.
+*
+* 15/12/04 - EN_10002385
+*            Sweep changes SAR
+*            If RTN.WITH.SW.AMT is set to "YES" then SWEEP.ROUTINE should
+*            be called with 4 parameters.
+*
+* 04/01/05 - BG_100007851
+*            BUG FIX for sweeping changes SAR
+*            1) When Account balance, minimum balance and maximum balance
+*               are same (i.e., having same amount) then sweep should not
+*               take place.
+*            2) When SWEEP.STYLE is 'Two-way' and MIN.TFR.DR and MIN.TFR.CR
+*               is set then according to the satisfying rule, system should
+*               either do a MAINTENANCE sweep or SURPLUS sweep but system
+*               always does MAINTENANCE sweep irrespective of the rule condition.
+*
+* 24/02/05 - EN_10002436
+*            Enabling the concept to return the Back-Value
+*            adjustment funds during SOD.
+*            After BV sweep, call AC.SOD.CASH.POOL to perform SOD with
+*            'BVSOD' in 2nd parameter and sweep details in the 3rd parameter
+*            of SOD.ID. ID of CPSW.SOD.WORK.LIST is changed to CP.LINK*TODAY.
+*
+* 16/03/05 - CI_10028350
+*            When RTN.WITH.SW.AMT='YES', user routine is called with
+*            incorrect parameter values
+*
+* 30/06/05 - EN_10002591
+*            Dissolving the MM creating functionality from Cash Pool
+*
+* 20/01/06 - EN_10002778
+*            Removal of cash pooling routines.Gets the BV amt
+*
+* 11/07/07 - EN_10003443
+*            Ability to sweep funds for a specific balance type
+*            Before calling AC.GET.BALANCE for account number set
+*            the corresponding balance type  to the common variable
+*            CRF.BAL.TYPE
+*
+* 28/08/08 - CI_10057510
+*            System doesnt sweep when INTRA.DAY.SWEEP is verified using a
+*            OFS.MESSAGE.SERVICE as RUNNING.UNDER.BATCH will be set.
+*
+* 30/12/09 - CI_10068508
+*            When a AC.CASH.POOL created with two link accounts, with one of the
+*            link contains a SWEEP routine attached to calculate the Sweep amount.
+*            When a Sweep routine was attached to AC.CASH.POOL, the field RTN.WITH.SW.AMT
+*            is to be  set with the value "YES" to indicate that a SWEEP routine was attached.
+*            While processing the first link(Which doesn't contains the SWEEP routine) during
+*            COB, the system tries to fetch the Sweep routine and results in a CRASH.
+*            So check has been added to call the Sweep routine only to the Link where it has
+*            been attached and not for all the Links in the Cash Pool.
+*
+* 07/07/11 - Enhancement - 195992 / Task - 199622
+*            New module "PO - corporate pooling" is introduced. 
+*            The ID of the AC.ACCOUNT.SWEP.HIST is suffixed with 
+*            "-PO" for Cash pooling history records.
+*
+*************************************************************************
+*
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_CASH.POOL.COMMON
+    $INSERT I_AC.CP.SELECT.SWEEP.COMMON
+    $INSERT I_AC.CP.BACK.VALUE.COMMON
+    $INSERT I_F.COMPANY       ;* EN_10002385 S
+    $INSERT I_F.AC.CASH.POOL  ;* EN_10002385 E
+    $INSERT I_F.AC.SWEEP.TYPE
+    $INSERT I_F.AC.CP.GROUP.PARAM
+    $INSERT I_F.AC.CASH.POOL.LINK
+    $INSERT I_F.AC.ACCOUNT.SWEEP.HIST
+    $INSERT I_F.ACCOUNT
+    $INSERT I_F.STMT.ENTRY
+    $INSERT I_TSA.COMMON
+    $INSERT I_F.TSA.STATUS
+*************************************************************************
+PROCESS.LINK:
+*************************************************************************
+* Loop around the number of accounts to sweep and determine whether a   *
+* sweep is required and that there is enough funds in the DR account to *
+* cover it.  Debitt and credit accounts have been written onto the link *
+* record depending on what sweep type it is. For a two way sweep the    *
+* maintenance side is processed first and if not satisfied then the     *
+* dr + cr accounts are switched around for the surplus check.           *
+*                                                                       *
+*************************************************************************
+*
+    T.LINK = DCOUNT(R.CASH.POOL.LINK<CP.LINK.ACCOUNT.TO>, VM)
+    FOR C.LINK = 1 TO T.LINK
+
+        SWEEP.ERROR = ''
+
+* Check Sweep Type
+*------------------
+        ER = '' ; R.SWEEP.TYPE = ""
+        K.SWEEP.TYPE = R.CASH.POOL.LINK<CP.LINK.SWEEP.TYPE,C.LINK>
+        CALL CACHE.READ(FN.AC.SWEEP.TYPE, K.SWEEP.TYPE,R.SWEEP.TYPE,ER)
+
+
+        IF ER THEN
+            EXCEP.MESSAGE = "SWEEP TYPE " : K.SWEEP.TYPE : " NOT ON AC.SWEEP.TYPE FILE"
+            CALL AC.CP.CALL.EXCEPTION(FN.AC.SWEEP.TYPE, K.SWEEP.TYPE, EXCEP.MESSAGE)
+            SWEEP.ERROR = 1 ; ER = '' ; RETURN
+        END
+
+* EN_10002385 S
+* Check Cash Pool
+*-----------------
+
+        ER = '' ; R.CASH.POOL = ''
+        K.CASH.POOL = R.CASH.POOL.LINK<CP.LINK.DESCRIPTION,C.LINK>[22,99]
+        CALL F.READ(FN.AC.CASH.POOL,K.CASH.POOL,R.CASH.POOL,F.AC.CASH.POOL,ER)
+
+        IF ER THEN
+            EXCEP.MESSAGE = "CASH POOL " : K.CASH.POOL : " NOT ON AC.CASH.POOL FILE"
+            CALL AC.CP.CALL.EXCEPTION(FN.AC.CASH.POOL, K.CASH.POOL, EXCEP.MESSAGE)
+            SWEEP.ERROR = 1 ; ER = '' ; RETURN
+        END
+* EN_10002385 E
+
+* Get Sweep Style and Balance To Use
+*------------------------------------
+        SWEEP.STYLE = R.SWEEP.TYPE<AC.ST.SWEEP.STYLE>
+
+
+* EN_10000804 -s -- 'Value dated' balance specfied in AC.CP.GROUP.PARAM
+* should not be overwritten with the balance type specified in AC.SWEEP.TYPE.
+
+        IF R.GROUP.PARAM<AC.GP.BALANCE.TO.USE> EQ "VALUE.DATED" THEN
+            BALANCE.TYPE = R.GROUP.PARAM<AC.GP.BALANCE.TO.USE>
+        END ELSE
+* EN_10000804 -e
+            IF R.SWEEP.TYPE<AC.ST.BALANCE.TO.USE> = '' THEN
+                BALANCE.TYPE = R.GROUP.PARAM<AC.GP.BALANCE.TO.USE>
+            END ELSE
+                BALANCE.TYPE = R.SWEEP.TYPE<AC.ST.BALANCE.TO.USE>
+            END
+        END         ;* EN_10000804 - s/e
+
+
+* Get CR, DR accounts
+*----------------------
+
+* EN_10000804 - s
+        IF (CPBV$BACK.VALUE.PROCESS) AND (SWEEP.STYLE = "TWO-WAY") THEN
+            IF OLD.SWEEP.AMT.2WAY < 0 THEN
+* Swap the correct Cr and Dr account if sweep type is "TWO-WAY"
+                TEMP.BAL = CPBV$TODAYS.CR.BAL
+                CPBV$TODAYS.CR.BAL = CPBV$TODAYS.DR.BAL
+                CPBV$TODAYS.DR.BAL = TEMP.BAL
+            END
+        END
+* EN_10000804 - e
+
+
+* CR account....
+*---------------
+
+        K.ACCOUNT.CR = R.CASH.POOL.LINK<CP.LINK.ACCOUNT.TO, C.LINK>
+        K.ACCOUNT.DR = R.CASH.POOL.LINK<CP.LINK.ACCOUNT.FROM,C.LINK>
+        SWEEP.ROUTINE = R.CASH.POOL.LINK<CP.LINK.AMT.ROUTINE,C.LINK>
+
+        ER = '' ; R.ACCOUNT.CR = ''
+        CALL F.READ(FN.ACCOUNT, K.ACCOUNT.CR, R.ACCOUNT.CR, F.ACCOUNT, ER)
+        IF ER THEN
+            EXCEP.MESSAGE = "ACCOUNT " : K.ACCOUNT.CR : " NOT ON ACCOUNT FILE"
+            CALL AC.CP.CALL.EXCEPTION(FN.ACCOUNT, K.ACCOUNT.CR, EXCEP.MESSAGE)
+            SWEEP.ERROR = 1 ; ER = '' ; RETURN
+        END
+
+* DR account....
+*---------------
+
+        ER = '' ; R.ACCOUNT.DR = ''
+        CALL F.READ(FN.ACCOUNT, K.ACCOUNT.DR, R.ACCOUNT.DR, F.ACCOUNT, ER)
+        IF ER THEN
+            EXCEP.MESSAGE = "ACCOUNT " : K.ACCOUNT.DR : " NOT ON ACCOUNT FILE"
+            CALL AC.CP.CALL.EXCEPTION(FN.ACCOUNT, K.ACCOUNT.DR, EXCEP.MESSAGE)
+            SWEEP.ERROR = 1 ; ER = '' ; RETURN
+        END
+
+
+        IF SWEEP.ERROR THEN RETURN
+
+
+* Intra Day Sweeps need not run during Batch.  Just cycle the Frequencies
+*-------------------------------------------
+        IF RUNNING.UNDER.BATCH AND R.TSA.STATUS<TS.TSS.CURRENT.SERVICE>[1,3] EQ 'COB' AND R.CASH.POOL.LINK<CP.LINK.SCHEDULE,C.LINK> = 'INTRA' THEN
+            CALL AC.CP.UPDATE.CASH.POOL
+        END ELSE
+* Proceed for the main sweeping process.....
+            GOSUB SWEEPING.PROCESS
+        END
+
+    NEXT C.LINK
+
+    RETURN
+
+*************************************************************************
+SWEEPING.PROCESS:
+*************************************************************************
+
+* Note for EN_10000804:
+* ---------------------
+* During Back Value Sweep process,
+* 1. CR.START.BAL/DR.START.BAL may not show the actual acct.activity balance.  Instead it may
+* show the new start balance calculated from the old start balance & total transactions...
+* These values will not be written in AC.ACCOUNT.SWEEP.HIST and so will not affect anywhere.
+*
+* 2. DR.FUNDS.AVAIL will show the actual acct.activity balance with/without Limit available
+*
+
+* EN_10000804 - s
+* Get the Cap date, if any, from ac.cp.group.param
+
+    K.CAP.DATE = R.GROUP.PARAM<AC.GP.BACK.VALUE.CAP>
+    IF K.CAP.DATE THEN
+        K.CAP.DATE = K.CAP.DATE:"D"
+        CALL CALENDAR.DAY(TODAY, "-", K.CAP.DATE) ;* This is the cap date
+    END
+* EN_10000804 - e
+
+
+
+* Get CR, DR Balances
+*----------------------
+
+    GOSUB GET.THE.BALANCES
+    IF SWEEP.ERROR THEN RETURN
+
+
+* Check for Sweeping process
+*------------------------------
+
+    SWEEP.REQD = ''
+    CALL AC.CP.CHECK.SWEEP.REQD
+
+* EN_10002385 S
+    CALL.AMT.RTN = 0
+    BEGIN CASE
+    CASE SWEEP.STYLE EQ 'SURPLUS'
+        IF FROM.ACC.START.BAL<1> > R.CASH.POOL.LINK<CP.LINK.MAXIMUM.AMT, C.LINK> THEN CALL.AMT.RTN = 1
+    CASE SWEEP.STYLE EQ 'MAINTENANCE'
+        IF TO.ACC.START.BAL<1> < R.CASH.POOL.LINK<CP.LINK.MINIMUM.AMT, C.LINK> THEN CALL.AMT.RTN = 1
+
+* BG_100007851 S
+    CASE SWEEP.STYLE EQ 'TWO-WAY' AND R.CASH.POOL.LINK<CP.LINK.MINIMUM.AMT, C.LINK> AND R.CASH.POOL.LINK<CP.LINK.MAXIMUM.AMT, C.LINK>
+        IF TO.ACC.START.BAL<1> < R.CASH.POOL.LINK<CP.LINK.MINIMUM.AMT, C.LINK> OR TO.ACC.START.BAL<1> > R.CASH.POOL.LINK<CP.LINK.MAXIMUM.AMT, C.LINK> THEN
+            CALL.AMT.RTN = 1
+        END
+* BG_100007851 E
+
+    CASE SWEEP.STYLE NE 'MAINTENANCE' AND SWEEP.STYLE NE 'SURPLUS'
+        CALL.AMT.RTN = 1
+    END CASE
+
+    IF CALL.AMT.RTN THEN
+        IF R.CASH.POOL<AC.CP.RTN.WITH.SW.AMT> = "YES" OR R.SWEEP.TYPE<AC.ST.RTN.WITH.SW.AMT> = "YES" THEN
+* CI_10028350 -s
+* CR,DR accounts may have been swapped for the Sweep type like 'TWO-WAY' during sweeping.
+* So reassgin TO.ACC.START.BAL and FROM.ACC.START.BAL.
+* CR, DR accounts with their balances and Sweep amt will be arrived
+* in AC.CP.CHECK.SWEEP.REQD routine and the same can be used here.
+
+            TO.ACC.START.BAL = '' ; FROM.ACC.START.BAL = ''
+
+            TO.ACC.START.BAL<1> = CR.START.BAL
+            TO.ACC.START.BAL<2> = K.ACCOUNT.CR
+
+            FROM.ACC.START.BAL<1> = DR.START.BAL
+            FROM.ACC.START.BAL<2> = K.ACCOUNT.DR
+
+* Final sweep amt is arrived in AC.CP.CHECK.SURPLUS.REQD in variable, SWEEP.AMT (and not AMT.REQD)
+* CI_10028350 -e
+
+            LINK.ID = R.CASH.POOL<AC.CP.LINKS.PRODUCED>
+
+            IF R.CASH.POOL.LINK<CP.LINK.AMT.ROUTINE, C.LINK> = '' AND R.SWEEP.TYPE<AC.ST.AMT.SWEEP.ROUTINE> <> '' THEN
+                SWEEP.ROUTINE = R.SWEEP.TYPE<AC.ST.AMT.SWEEP.ROUTINE>
+            END ELSE
+                SWEEP.ROUTINE = R.CASH.POOL.LINK<CP.LINK.AMT.ROUTINE, C.LINK>
+            END
+*
+* Set the VALUE.DATE
+*
+            BEGIN CASE
+
+            CASE RV.DATA<1> = 'RERUN.SWEEP' OR RV.DATA<1> = 'REVERSAL'
+                YESTERDAY = TODAY
+                GOSUB GET.REGION        ;* Get the region
+                CALL CDT(YREGION,YESTERDAY,"-1W") ;* Calculate the last business date, may not work on internal format.
+                VALUE.DATE = YESTERDAY
+
+            CASE RV.DATA<1> = 'BACK.VALUE' OR RV.DATA<1> = 'NETTING'
+                VALUE.DATE = TODAY
+
+            CASE CPBV$BACK.VALUE.PROCESS
+                VALUE.DATE = CPBV$CURR.BV.DATE
+
+            CASE OTHERWISE
+                VALUE.DATE = TODAY
+            END CASE
+*
+            IF SWEEP.ROUTINE NE '' THEN
+                CALL @SWEEP.ROUTINE(TO.ACC.START.BAL, FROM.ACC.START.BAL, SWEEP.AMT, LINK.ID, VALUE.DATE)
+            END
+*
+        END
+    END
+* EN_10002385 E
+
+
+* Update Sweep History record during BV process (will not be done in AC.CP.PERFORM.SWEEP)
+*------------------------------------------------
+
+* EN_10000804 -s
+    IF CPBV$BACK.VALUE.PROCESS THEN
+* Store the back value sweep info details that need to be updated in AC.CP.SWEEP.HIST.
+* No back value sweeping required when sweep amount=0.
+        CALL AC.CP.UPDATE.SWEEP.HIST(BV.SWEEP.TYPE, SWEEP.AMT, OLD.SWEEP.AMT, K.ACCOUNT.DR, K.ACCOUNT.CR)
+        IF SWEEP.AMT = 0 THEN RETURN    ;* No back value sweeping required when sweep amount=0
+    END
+* EN_10000804 -e
+
+* Updating the CONCAT file AC.CASH.POOL.OFS and setting MM.BUILD for RV.DATA is removed - EN_10002591 - S/E
+
+* Call AC.CP.PERFORM.SWEEP for raising accounting entries
+*---------------------------------------------------------
+
+* EN_10000804 -s
+    IF (S.MULTI.RULE) AND (SWEEP.AMT > 0) THEN
+* For Multi Rule, the value date is the oldest bv date
+        BV.DATE = ENTRIES.POST.DATE     ;* Earliest shortfall date  - BG_100004969 - s/e
+    END ELSE
+        BV.DATE = ''
+    END
+* EN_10000804 -e
+
+    CALL AC.CP.PERFORM.SWEEP(K.ACCOUNT.CR,
+    K.ACCOUNT.DR,
+    SWEEP.AMT,
+    DR.START.BAL,
+    CR.START.BAL,
+    BALANCE.TYPE,
+    K.CASH.POOL.LINK,
+    R.CASH.POOL.LINK,
+    C.LINK,
+    RV.DATA,        ;* BG_100004838 -s/e - changed parameter MM.BUILD to RV.DATA
+    K.CASH.POOL, BV.DATE)
+
+
+
+* Update the Balances specific for RERUN sweep
+*------------------------------------------------
+
+* BG_100004838 -s
+    IF RERUN.MODE THEN
+
+        NEW.CR.BALANCE = CR.START.BAL + AMT.REQD
+        NEW.DR.BALANCE = DR.START.BAL - AMT.REQD
+
+
+        IF SWEEP.AMT # 0 THEN
+            ACCOUNT.POS = 0
+            LOCATE K.ACCOUNT.CR IN R.ACCOUNTS.SWEPT<1,1> SETTING ACCOUNT.POS THEN
+                R.ACCOUNTS.SWEPT<2,ACCOUNT.POS> = NEW.CR.BALANCE
+            END
+
+            ACCOUNT.POS = 0
+            LOCATE K.ACCOUNT.DR IN R.ACCOUNTS.SWEPT<1,1> SETTING ACCOUNT.POS THEN
+                R.ACCOUNTS.SWEPT<2,ACCOUNT.POS> = NEW.DR.BALANCE
+            END
+        END
+
+    END
+* BG_100004838 -e
+
+
+* Build SOD work list
+*----------------------
+
+    IF RUNNING.UNDER.BATCH AND R.TSA.STATUS<TS.TSS.CURRENT.SERVICE>[1,3] EQ 'COB' AND SWEEP.AMT > 0 THEN
+        GOSUB CHECK.RETURN.SWEEP
+    END
+
+
+
+* At the end of sweeping process, Cycle the Frequencies
+*--------------------------------------------------------
+* EN_10002436 - S
+* Do SOD return for back value dated sweep transactions
+    IF CPBV$BACK.VALUE.PROCESS AND R.SWEEP.TYPE<AC.ST.RETURN.AT.SOD> = "YES" THEN
+        SOD.ID = ''
+        SOD.ID<2> = "BVSOD"
+        SOD.ID<3> = LOWER(R.CPSW.SOD.WORK.LIST)
+        CALL AC.SOD.CASH.POOL(SOD.ID)
+    END
+    IF NOT(CPBV$BACK.VALUE.PROCESS) AND NOT(UPDATE.POOL.FLAG)   THEN  ;*  - EN_10000804 s/e
+* No need to update Cash pool record while processing back value sweep & while processing
+* Month-end Multi-rule Maintenance Links...
+        CALL AC.CP.UPDATE.CASH.POOL
+
+    END   ;* EN_10000804 -s/e
+* EN_10002436 - E
+    RETURN
+
+
+*************************************************************************
+GET.THE.BALANCES:
+*************************************************************************
+
+* Get CR, DR balances
+*----------------------
+
+    BALANCE.AMT = 0
+    DR.START.BAL = 0
+    DEBIT.LIMIT = 0
+
+
+    BEGIN CASE
+    CASE RERUN.MODE ;* BG_100004838 -s
+
+        YYYYMM.KEY = YESTERDAY[1,6]
+
+        K.HISTORY = R.CASH.POOL.LINK<CP.LINK.ACCOUNT.FROM, C.LINK>:'-':YYYYMM.KEY:'-PO'
+
+        K.ACCOUNT = R.CASH.POOL.LINK<CP.LINK.ACCOUNT.FROM, C.LINK>
+
+        CALL F.READ(FN.SWEEP.HIST, K.HISTORY, R.HISTORY, F.SWEEP.HIST,ER)
+        IF ER THEN
+            EXCEP.MESSAGE = "SWEEP.HIST- " : K.HISTORY : " -READ FAILURE"
+            CALL AC.CP.CALL.EXCEPTION(FN.SWEEP.HIST, K.HISTORY, EXCEP.MESSAGE)
+            SWEEP.ERROR = 1 ; ER = '' ; RETURN
+        END
+
+
+        LOCATE YESTERDAY IN R.HISTORY<AC.SW.HIST.SWEEP.DATE,1> SETTING DATE.POS ELSE NULL
+        LOCATE K.CASH.POOL.LINK IN R.HISTORY<AC.SW.HIST.LINK.ID,DATE.POS,1> SETTING C.REF ELSE NULL
+
+* First get the balance details of Credit acct and then the Debit acct balance.
+* This is because, immediately after knowing the Dr balance,
+* if USE.LIMITS is set to 'Y', then Limit availability will be checked
+* and the total Dr funds available will be calculated.
+
+        K.ACCOUNT = K.ACCOUNT.CR
+        BALANCE.CRDR = 'CR'
+        GOSUB GET.HISTORY.BALANCE
+        CR.BALANCE = BALANCE.AMT
+        CR.START.BAL = BALANCE.AMT
+
+        K.ACCOUNT = K.ACCOUNT.DR
+        BALANCE.CRDR = 'DR'
+        GOSUB GET.HISTORY.BALANCE
+        DR.BALANCE = BALANCE.AMT
+        DR.START.BAL = BALANCE.AMT
+
+        DR.BALANCE.AMT = BALANCE.AMT    ;* BG_100004838 - e
+
+
+    CASE S.MULTI.RULE
+
+* Variable S.MULTI.RULE will be set while executing the Multi Rule Maintenance link.  ACCT.ACTIVITY
+* file need to be read to get CR and DB start balance...(special case)
+* So, if not Multi.rule then Go to GET.BALANCE para and get the balance...(normal case)
+
+        R.ACCOUNT = R.ACCOUNT.DR        ;* Get debit balance
+        K.ACCOUNT = K.ACCOUNT.DR        ;* account id - EN_10000804 (s)
+
+
+* If Multi.rule, then get the balance of Cr and DB account by reading ACCT.ACTIVITY
+        C.ACCOUNT = K.ACCOUNT.CR
+        D.ACCOUNT = K.ACCOUNT.DR
+        GOSUB GET.TODAYS.CR.DB.ACCT.BAL
+
+        CR.START.BAL = CPBV$TODAYS.CR.BAL
+        DR.START.BAL = CPBV$TODAYS.DR.BAL
+        DR.BALANCE.AMT = CPBV$TODAYS.DR.BAL
+
+
+    CASE OTHERWISE
+
+        R.ACCOUNT = R.ACCOUNT.CR        ;* Get CR balance
+        K.ACCOUNT = K.ACCOUNT.CR        ;* account id - EN_10000804 (s)
+        CRF.BAL.TYPE =  R.CASH.POOL.LINK<CP.LINK.TO.AC.BAL.TYPE,C.LINK>
+        CALL AC.CP.GET.BALANCE
+        CR.START.BAL = BALANCE.AMT
+
+
+        R.ACCOUNT = R.ACCOUNT.DR        ;* Get debit balance
+        K.ACCOUNT = K.ACCOUNT.DR        ;* account id - EN_10000804 (s)
+        CRF.BAL.TYPE =  R.CASH.POOL.LINK<CP.LINK.FROM.AC.BAL.TYPE,C.LINK>
+        CALL AC.CP.GET.BALANCE
+        DR.START.BAL = BALANCE.AMT
+        DR.BALANCE.AMT = BALANCE.AMT
+    END CASE
+
+
+* Store the Funds Available...
+    IF CPBV$BACK.VALUE.PROCESS OR S.MULTI.RULE THEN
+        DR.FUNDS.AVAIL = CPBV$TODAYS.DR.BAL       ;* Balance in ACCT.ACTIVITY as of today is the available funds
+    END ELSE
+        DR.FUNDS.AVAIL = DR.START.BAL   ;* Available funds according to the balance type specified
+    END
+* EN_10000804 - e
+
+
+    IF R.SWEEP.TYPE<AC.ST.USE.LIMITS>[1,1] = 'Y' THEN
+        CALL AC.CP.GET.LIMIT
+        CALL AC.CP.GET.FUNDS.AVAILABLE  ;* Get the new funds available - EN_10000804 -s/e
+    END
+
+* EN_10002385 S
+    TO.ACC.START.BAL = '' ; FROM.ACC.START.BAL = ''
+    TO.ACC.START.BAL<1> = CR.START.BAL
+    FROM.ACC.START.BAL<1> = DR.START.BAL
+* EN_10002385 E
+
+* Set CR, DR accounts correctly for each Sweep Style
+*-----------------------------------------------------
+
+    BEGIN CASE
+    CASE RERUN.MODE ;* BG_100004838 -s
+        BEGIN CASE
+        CASE SWEEP.STYLE = 'MAINTENANCE'
+            K.CASH.POOL = K.ACCOUNT.CR
+        CASE SWEEP.STYLE = 'SURPLUS'
+            K.CASH.POOL = K.ACCOUNT.DR
+        CASE SWEEP.STYLE = 'TWO-WAY'
+            K.CASH.POOL = K.ACCOUNT.CR
+        CASE SWEEP.STYLE = 'CASHFLOW'
+            K.CASH.POOL = K.ACCOUNT.CR
+        CASE 1
+*                   Use dr acct balance.
+        END CASE    ;* BG_100004838 -e
+
+    CASE OTHERWISE
+
+        BEGIN CASE
+        CASE SWEEP.STYLE = 'MAINTENANCE'
+            R.ACCOUNT = R.ACCOUNT.CR
+            K.ACCOUNT = K.ACCOUNT.CR    ;* account id - EN_10000804 s/e
+* EN_10000804 -s
+* If not Multi.rule, then Cr.start.bal will be the actual start balance to do the sweeping process
+*
+* If Multi.rule (ie., currently processing Multi rule Maintenance Link), then goto get.balance para
+* and read the highest minimum balance from the back value date till today.  The obtained balance
+* will be the start balance to do the sweeping process.  Please note that this balance will be
+* used to find the shortfall amount which is the SWEEP.AMOUNT.  But CR start balance and
+* DR start balance in ac.account.sweep.hist will reflect today's acct.activity balance.
+
+            IF S.MULTI.RULE THEN
+                CALL AC.CP.GET.BALANCE
+                IF BALANCE.AMT = '' THEN BALANCE.AMT = CPBV$TODAYS.CR.BAL       ;* If no shortfall amount is obtained, then todays Cr balance is considered...
+            END ELSE
+                BALANCE.AMT = CR.START.BAL
+            END
+* EN_10000804 -e
+            K.CASH.POOL = K.ACCOUNT.CR
+
+        CASE SWEEP.STYLE = 'SURPLUS'
+*                       Use debit balance - already retrieved
+            K.CASH.POOL = K.ACCOUNT.DR
+
+        CASE SWEEP.STYLE = 'TWO-WAY'
+            R.ACCOUNT = R.ACCOUNT.CR
+            K.ACCOUNT = K.ACCOUNT.CR    ;* account id - EN_10000804 s/e
+            BALANCE.AMT = CR.START.BAL
+            K.CASH.POOL = K.ACCOUNT.CR
+
+
+        CASE SWEEP.STYLE = 'CASHFLOW'
+            K.CASH.POOL = K.ACCOUNT.CR
+            R.ACCOUNT = R.ACCOUNT.CR
+            K.ACCOUNT = K.ACCOUNT.CR    ;* account id - EN_10000804 s/e
+            BALANCE.AMT = CR.START.BAL
+
+        CASE 1
+*                      Use dr acct balance.
+        END CASE
+
+    END CASE
+
+    RETURN
+
+*************************************************************************
+GET.TODAYS.CR.DB.ACCT.BAL:
+*************************************************************************
+* Read todays acct.activity balance for both Cr & Db account.
+
+    CALL AC.CP.GET.ACCT.ACTIVITY.BAL(C.ACCOUNT, TODAY, K.CAP.DATE, CPBV$TODAYS.CR.BAL)    ;* Balance of Cr account
+
+    CALL AC.CP.GET.ACCT.ACTIVITY.BAL(D.ACCOUNT, TODAY, K.CAP.DATE, CPBV$TODAYS.DR.BAL)    ;* Balance of Dr account
+
+
+    RETURN
+
+
+* BG_100004838 -s
+*************************************************************************
+GET.HISTORY.BALANCE:
+*************************************************************************
+*                                                                       *
+* Get the balance either from the history record or from builtup list if*
+* this account as aleady featured as part of the sweep. If an account is*
+* featured for the first time then check for back valued transaction    *
+* amounts.                                                              *
+*                                                                       *
+*************************************************************************
+
+    BALANCE.AMT = 0
+    ACCOUNT.POS = 0
+
+    IF R.ACCOUNTS.SWEPT # '' THEN
+        LOCATE K.ACCOUNT IN R.ACCOUNTS.SWEPT<1,1> SETTING ACCOUNT.POS THEN
+            BALANCE.AMT = R.ACCOUNTS.SWEPT<2,ACCOUNT.POS>
+            IF BALANCE.CRDR = 'DR' THEN
+                DR.BALANCE = BALANCE.AMT
+                DR.START.BAL = BALANCE.AMT
+            END ELSE
+                CR.BALANCE = BALANCE.AMT
+                CR.START.BAL = BALANCE.AMT
+            END
+        END ELSE
+            GOSUB CHECK.ACCTS.IN.SWEEP.HIST
+            R.ACCOUNTS.SWEPT<1,-1> = K.ACCOUNT
+            IF BALANCE.CRDR = 'DR' THEN
+                DR.BALANCE = R.HISTORY<AC.SW.HIST.DR.START.BAL,DATE.POS,C.REF>
+                GOSUB CHECK.FOR.BV
+                DR.BALANCE = DR.BALANCE + BV.AMT
+                BALANCE.AMT = DR.BALANCE
+            END ELSE
+                CR.BALANCE = R.HISTORY<AC.SW.HIST.CR.START.BAL,DATE.POS,C.REF>
+                GOSUB CHECK.FOR.BV
+                CR.BALANCE = CR.BALANCE + BV.AMT
+                BALANCE.AMT = CR.BALANCE
+            END
+            R.ACCOUNTS.SWEPT<2,-1> = BALANCE.AMT
+        END
+    END ELSE
+        GOSUB CHECK.ACCTS.IN.SWEEP.HIST
+        R.ACCOUNTS.SWEPT<1,-1> = K.ACCOUNT
+        IF BALANCE.CRDR = 'DR' THEN
+            DR.BALANCE = R.HISTORY<AC.SW.HIST.DR.START.BAL,DATE.POS,C.REF>
+            GOSUB CHECK.FOR.BV
+            DR.BALANCE = DR.BALANCE + BV.AMT
+            BALANCE.AMT = DR.BALANCE
+        END ELSE
+            CR.BALANCE = R.HISTORY<AC.SW.HIST.CR.START.BAL,DATE.POS,C.REF>
+            GOSUB CHECK.FOR.BV
+            CR.BALANCE = CR.BALANCE + BV.AMT
+            BALANCE.AMT = CR.BALANCE
+
+        END
+        R.ACCOUNTS.SWEPT<2,-1> = BALANCE.AMT
+
+    END
+    RETURN
+
+*************************************************************************
+CHECK.ACCTS.IN.SWEEP.HIST:
+*************************************************************************
+* Read Credit acct and Debit acct from field SWEEP.REF that is in the format "Cr.acct - Drc.acct - Sweep.date".
+
+    CRDR.SWEEP.REF = R.HISTORY<AC.SW.HIST.SWEEP.REF, DATE.POS, C.REF>
+    CR.ACC.IN.SWEEP.REF = FIELD(CRDR.SWEEP.REF, '-', 1)     ;* Cr account
+    DR.ACC.IN.SWEEP.REF = FIELD(CRDR.SWEEP.REF, '-', 2)     ;* Dr account
+
+    IF K.ACCOUNT EQ CR.ACC.IN.SWEEP.REF THEN
+        BALANCE.CRDR = 'CR'
+    END ELSE
+        BALANCE.CRDR = 'DR'
+    END
+    RETURN
+
+
+*************************************************************************
+CHECK.FOR.BV:
+*************************************************************************
+* Check for any adjustments made today for each account with a value    *
+* date <= yesterday. Do not include any cash pool transactions in this  *
+* i.e previous reversls or resweeps.                                    *
+*************************************************************************
+    BV.AMT = 0
+*EN_10002778 +
+    BV.BALANCE = ''
+    CALL AC.CP.GET.ACCT.ACTIVITY.BAL(K.ACCOUNT,YESTERDAY,K.CAP.DATE,BV.BALANCE)
+    BV.AMT = BV.BALANCE
+    RETURN
+* EN_10002778 -
+
+*************************************************************************
+CHECK.RETURN.SWEEP:
+*************************************************************************
+
+
+    IF R.SWEEP.TYPE<AC.ST.RETURN.AT.SOD> = "YES" THEN
+        R.CPSW.SOD.WORK.LIST = ''
+        R.CPSW.SOD.WORK.LIST<CPSW.SOD.SWEEP.AMT> = SWEEP.AMT
+        R.CPSW.SOD.WORK.LIST<CPSW.SOD.START.BAL> = BALANCE.AMT
+        R.CPSW.SOD.WORK.LIST<CPSW.SOD.BAL.TYPE> = BALANCE.TYPE
+        R.CPSW.SOD.WORK.LIST<CPSW.SOD.K.CP.LINK> = K.CASH.POOL.LINK
+        R.CPSW.SOD.WORK.LIST<CPSW.SOD.C.LINK> = C.LINK
+        R.CPSW.SOD.WORK.LIST<CPSW.SOD.CREDIT> = K.ACCOUNT.DR
+        R.CPSW.SOD.WORK.LIST<CPSW.SOD.DEBIT> = K.ACCOUNT.CR
+* EN_10002436 - S
+        R.CPSW.SOD.WORK.LIST<8> = CPBV$BACK.VALUE.PROCESS
+        R.CPSW.SOD.WORK.LIST<9> = CPBV$CURR.BV.DATE
+* Id of the work list is cash pool link id
+        K.CPSW.SOD = K.CASH.POOL.LINK
+* Do not write in SOD work list in case od BV adjustment.
+        IF NOT(CPBV$BACK.VALUE.PROCESS) THEN
+            CALL F.WRITE(FN.CPSW.SOD.WORK.LIST, K.CPSW.SOD:"*":TODAY, R.CPSW.SOD.WORK.LIST)         ;* CI_10002980  S/E
+        END
+* EN_10002436 - E
+    END
+    RETURN
+
+* EN_10002385 S
+***********
+GET.REGION:
+***********
+* get the region for "last working day" stuff
+    YREGION = R.COMPANY(EB.COM.LOCAL.COUNTRY)     ;* in common
+    IF YREGION = "" THEN
+* this seems to be the standard approach to the region retrieval.
+        YREGION = R.COMPANY(EB.COM.LOCAL.REGION)
+    END ELSE
+        YREGION = YREGION:"00"
+    END
+
+    RETURN
+
+* EN_10002385 E
+END
+

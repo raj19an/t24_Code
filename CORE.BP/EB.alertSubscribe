@@ -1,0 +1,486 @@
+*-----------------------------------------------------------------------------
+* <Rating>-313</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE EB.alertSubscribe(appl, transRef, subscribe, daoIds, subscriptionId, reserved1, reserved2)
+*-----------------------------------------------------------------------------
+*
+* EB.alertSubscribe is an API subroutine that does the processsing for the
+* events that are subscribed. It forms an OFS String with the values in the
+* front-end EB.ALERT.REQUEST and updates the specified application on
+* authorising of the EB.ALERT.REQUEST record. EB.alertSubscribe plainly forms
+* OFS String for subscription/unsubscription and insert in the OFS Request
+* Queue to update the respective application.
+*
+* Parameters :
+* IN
+* appl - Application to be updated, Mandatory argument
+* transRef - Id in the application to be updated, Mandatory argument
+* subscribe - yes/no . To subscribe or unsubscribe, Mandatory argument
+* subscriptionId - Id of EB.ALERT.REQUEST, Optional Argument.
+*                  If not given, defaults to ID.NEW
+*
+* OUT
+* daoIds - ID(s) of the DEPT.ACCOUNT.OFFICER. When a DAO subscribes, if a contract
+*       is also subscribed, the related contract record is also updated.
+*       There can be a single/multiple dao's
+*
+* reserved1, reserved2 - parameters for future use
+*
+* To subsribe for an Account/Arrangement, appl should be the respective application,
+*                                        transRef must contain the respective contract ID
+*
+* To subscribe for a DAO, appl should be DEPT.ACCT.OFFICER and transRef should be
+*                                         null and daoIds will contain the DAO ID(s)
+*
+* To subsribe for an Account/Arrangement and a DAO, appl should be DEPT.ACCT.OFFICER
+*                                         transRef must contain the respective contract ID
+*                                         daoIds will contain the DAO ID(s)
+*
+*-----------------------------------------------------------------------------
+* Modification History :
+*-----------------------
+* 10/06/09 - EN_10004137
+*            New template EB.ALERT.REQUEST for front-end Subscription.
+*            SAR Ref : SAR-2008-10-17-0002
+*
+* 03/07/09 - BG_100024345
+*            Additional modifications on SAR-2008-10-17-0002
+*
+* 08/07/09 - BG_100024415
+*            Form String to clear the fields if it is last multi-value
+*            TTS Ref : TTS0908333
+*
+* 10/07/09 - BG_100024450
+*            Minor Enhancements on SAR-2008-10-17-0002
+*            TTS Ref : TTS0908368
+*
+* 28/07/09 - BG_100024664
+*            Request String must be created with zero-authoriser Versions
+*            TTS Ref : TTS0908690
+*
+* 08/09/09 - BG_100025149
+*            Arrangements should be allowed to subscribe non-inheritable events
+*            TTS Ref : TTS0909359
+*
+* 12/01/10 - BG_100026549
+*            Suppress non-inheritable fields in EB.ALERT.REQUEST
+*            TTS Ref : TTS1011475, Defect No. 11834, Task No. 13341
+*
+* 30/05/11 - Enhancement_147214
+*		     Advanced Alerts
+*
+*-----------------------------------------------------------------------------
+*** <region name= insert>
+*** <desc>To include the INSERT Files </desc>
+
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.EB.ALERT.REQUEST
+    $INSERT I_F.ACCOUNT
+    $INSERT I_F.DEPT.ACCT.OFFICER
+    $INSERT I_F.AA.ARRANGEMENT
+    $INSERT I_F.AA.ARRANGEMENT.ACTIVITY
+    $INSERT I_F.AA.ALERTS
+    $INSERT I_F.TEC.ITEMS
+    $INSERT I_F.SEC.ACC.MASTER
+
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= processing>
+*** <desc> Main process logic </desc>
+
+    GOSUB init      ;*To initialise necessary variables
+
+    BEGIN CASE
+        CASE appl EQ 'ACCOUNT'
+            GOSUB subscribeAccount          ;*To subscribe/unsubscribe the Alert for the account
+
+        CASE appl EQ 'DEPT.ACCT.OFFICER'
+            GOSUB subscribeDao    ;*To subscribe/unsubscribe the Alert for the DEPT.ACCT.OFFICER
+
+        CASE appl EQ 'AA.ARRANGEMENT.ACTIVITY'
+            GOSUB subscribeArrangement      ;*To subscribe/unsubscribe the Alert for the Arrangement
+
+        CASE appl EQ 'SEC.ACC.MASTER'
+            GOSUB subscribeSAM    ;*To subscribe/unsubscribe the Alert for the SEC.ACC.MASTER
+
+    END CASE
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= init>
+init:
+*** <desc>To initialise necessary variables </desc>
+
+    IF subscriptionId ELSE    ;* Subscription Id not supplied
+        subscriptionId = ID.NEW         ;* Get the Subscription
+    END
+
+* Initialise variables to hold details necessary to form OFS String
+    ofsVersion = appl : ',SUBSCRIBE'
+    ofsFunct = 'I'
+    process = 'PROCESS'
+    NoAuthorisers = 0         ;* no. of authoriser to be 0
+    gtsControl = 1  ;* GTS control to be 1
+    request =''
+
+
+    fAccount = ''   ;* Initialise a variable to hold the account file path
+    fDao = ''       ;* Initialise a variable to hold the DAO file path
+
+* Try opening the necessary files
+    CALL OPF("F.ACCOUNT", fAccount)
+    CALL OPF("F.DEPT.ACCT.OFFICER", fDao)
+
+    alertArray = '' ;* Initialise a variable to hold alert properties of a contract/DAO
+
+    transRefSave = transRef   ;* Take a copy of contract ref
+    applSave = appl ;* Take a copy of application
+
+    event = R.NEW(EB.AR.EVENT)          ;* Get the alert to be subscribed
+    CALL CACHE.READ("F.TEC.ITEMS", event, rTecItem, terr)   ;* Try reading the details of alert from TEC.ITEMS
+    mvCount = DCOUNT(R.NEW(EB.AR.FIELD),VM)       ;* Count the no. of field multi-values in EB.ALERT.REQUEST - R.NEW
+
+    fldCount = DCOUNT(rTecItem<TEC.IT.FIELD>,VM)  ;* Count the no. of field multi-values in TEC.ITEMS
+
+    eventArray = '' ; * a Variable to hold the multi-value set of EB.ALERT.REQUEST mapped in the order of TEC.ITEMS
+
+    GOSUB formEventArray      ;*Form the array of elements to be updated in the Account,DAO or Arrangement
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= addToRequestQueue>
+addToRequestQueue:
+*** <desc>Add the request formed to the request queue </desc>
+
+    CALL OFS.BULK.QUEUE.MANAGER('OFS', 'INSERT', request, '')         ;* Insert the request to the request-queue
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= subscribeSam>
+subscribeSAM:
+*** <desc>To subscribe/unsubscribe the Alert for the Portfolio </desc>
+
+    alertArray = '' ;* Re-intialise
+    fSecAccMaster = ''        ;*Initialise a variable to hold the SEC.ACC.MASTER file path
+    CALL OPF("F.SEC.ACC.MASTER",fSecAccMaster)
+    CALL F.READ("F.SEC.ACC.MASTER", transRef,R.SAM,fSecAccMaster, ferr)         ;* Try reading the Sam record
+
+    FOR fldCnt = SC.SAM.EVENT TO SC.SAM.REQUEST.ID          ;* Loop for the fields in FIELD multi-value set
+        alertArray<fldCnt> = R.SAM<fldCnt>        ;* Get the EVENT multi-value set from Sam record
+    NEXT fldCnt
+
+    LOCATE subscriptionId IN alertArray<SC.SAM.REQUEST.ID,1> SETTING apos THEN  ;* Check if the Sam has already subscribed the same
+
+        IF subscribe EQ 'YES' THEN      ;* if subscribe
+            alertArray<SC.SAM.VALUE,apos> = LOWER(eventArray<EB.AR.VALUE>)      ;* Reset the value
+        END ELSE
+            mvCnt = DCOUNT(alertArray<SC.SAM.FIELD>,VM)     ;* count the no. of multi-values
+            svCnt = DCOUNT(alertArray<SC.SAM.FIELD,apos>,SM)          ;* count the no. of sub-values
+            alertArray = ''   ;* Clear the array
+        END
+    END ELSE
+        IF subscribe EQ 'YES' THEN      ;* To subscribe
+            * Form the array of alert to be updated in the portfolio
+            alertArray<SC.SAM.EVENT,apos> = event
+            alertArray<SC.SAM.REQUEST.ID,apos> = subscriptionId
+            alertArray<SC.SAM.FIELD,apos> = LOWER(eventArray<EB.AR.FIELD>)
+            alertArray<SC.SAM.OPERAND,apos> = LOWER(eventArray<EB.AR.OPERAND>)
+            alertArray<SC.SAM.VALUE,apos> = LOWER(eventArray<EB.AR.VALUE>)
+        END
+    END
+
+    GOSUB createOfsMesage     ;* Create the OFS Message calling OFS.BUILD.RECORD
+    GOSUB addUnsubscribeRequest         ;*To form the part of the string required to unsubscribe events
+    GOSUB addToRequestQueue   ;*Add the request formed to the request queue
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= subscribeAccount>
+subscribeAccount:
+*** <desc>To subscribe/unsubscribe the Alert for the account </desc>
+
+    alertArray = '' ;* Re-intialise
+
+    CALL F.READ("F.ACCOUNT", transRef, rAccount, fAccount, ferr)      ;* Try reading the Account record
+
+    FOR fldCnt = AC.EVENT TO AC.REQUEST.ID        ;* Loop for the fields in FIELD multi-value set
+        alertArray<fldCnt> = rAccount<fldCnt>     ;* Get the EVENT multi-value set from account record
+    NEXT fldCnt
+
+    LOCATE subscriptionId IN alertArray<AC.REQUEST.ID,1> SETTING apos THEN      ;* Check if the account has already subscribed the same
+
+        IF subscribe EQ 'YES' THEN      ;* if subscribe
+            alertArray<AC.VALUE,apos> = LOWER(eventArray<EB.AR.VALUE>)     ;* Reset the value
+        END ELSE
+            mvCnt = DCOUNT(alertArray<AC.FIELD>,VM)         ;* count the no. of multi-values
+            svCnt = DCOUNT(alertArray<AC.FIELD,apos>,SM)    ;* count the no. of sub-values
+            alertArray = ''   ;* Clear the array
+        END
+    END ELSE
+        IF subscribe EQ 'YES' THEN      ;* To subscribe
+            * Form the array of alert to be updated in the account
+            alertArray<AC.EVENT,apos> = event
+            alertArray<AC.REQUEST.ID,apos> = subscriptionId
+            alertArray<AC.FIELD,apos> = LOWER(eventArray<EB.AR.FIELD>)
+            alertArray<AC.OPERAND,apos> = LOWER(eventArray<EB.AR.OPERAND>)
+            alertArray<AC.VALUE,apos> = LOWER(eventArray<EB.AR.VALUE>)
+        END
+    END
+
+    GOSUB createOfsMesage     ;* Create the OFS Message calling OFS.BUILD.RECORD
+    GOSUB addUnsubscribeRequest         ;*To form the part of the string required to unsubscribe events
+    GOSUB addToRequestQueue   ;*Add the request formed to the request queue
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= subscribeoDao>
+subscribeDao:
+*** <desc>To subscribe/unsubscribe the Alert for the DEPT.ACCT.OFFICER </desc>
+
+    noOfDao = DCOUNT(daoIds, VM)        ;* Count the no. of DAO's
+    FOR daoFldNo = 1 TO noOfDao         ;* For each DAO
+
+        alertArray = ''       ;* Re-intialise
+        dao = daoIds<1,daoFldNo>        ;* Get the DAO Id
+        CALL F.READ("F.DEPT.ACCT.OFFICER", dao, rDao, fDao, ferr)     ;* Try reading the DAO record
+
+        FOR fldCnt = EB.DAO.EVENT TO EB.DAO.REQUEST.ID      ;* Loop for the fields in FIELD multi-value set
+            alertArray<fldCnt> = rDao<fldCnt>     ;* Get the EVENT multi-value set from DAO record
+        NEXT fldCnt
+
+        LOCATE subscriptionId IN alertArray<EB.DAO.REQUEST.ID,1> SETTING apos THEN        ;* Check if the DAO has already subscribed the same
+            IF subscribe EQ 'YES' THEN  ;* if subscribe
+                alertArray<EB.DAO.VALUE,apos> = LOWER(eventArray<EB.AR.VALUE>)       ;* Reset the value
+            END ELSE
+                mvCnt = DCOUNT(alertArray<EB.DAO.FIELD>,VM) ;* count the no. of multi-values
+                svCnt = DCOUNT(alertArray<EB.DAO.FIELD,apos>,SM)      ;* count the no. of sub-values
+                alertArray = ''         ;* Clear the array
+            END
+        END ELSE
+            IF subscribe EQ 'YES' THEN  ;* To subscribe
+                * Form the array of alert to be updated in the DAO
+                alertArray<EB.DAO.EVENT,apos> = event
+                alertArray<EB.DAO.REQUEST.ID, apos> = subscriptionId
+                alertArray<EB.DAO.FIELD,apos> = LOWER(eventArray<EB.AR.FIELD>)
+                alertArray<EB.DAO.OPERAND,apos> = LOWER(eventArray<EB.AR.OPERAND>)
+                alertArray<EB.DAO.VALUE,apos> = LOWER(eventArray<EB.AR.VALUE>)
+            END
+        END
+
+        transRef = dao        ;* set trans ref to DAO ID to form the String
+        GOSUB createOfsMesage ;* Create the OFS Message calling OFS.BUILD.RECORD
+        GOSUB addUnsubscribeRequest     ;*To form the part of the string required to unsubscribe events
+        GOSUB addToRequestQueue         ;*Add the request formed to the request queue
+    NEXT daoFldNo
+
+    transRef = transRefSave   ;* restore the value of contract ref
+    IF transRef THEN          ;* If there is a contract
+        BEGIN CASE
+            CASE transRef[1,2] EQ 'AA'    ;* for an Arrangement
+                appl = 'AA.ARRANGEMENT.ACTIVITY'      ;* set the application name
+                ofsVersion = appl : ',SUBSCRIBE'      ;* set the version
+                GOSUB subscribeArrangement  ;*To subscribe/unsubscribe the Alert for the Arrangement
+
+            CASE INDEX(transRef,'-',1)      ;* for a Sam
+                appl = 'SEC.ACC.MASTER'     ;* set the application name
+                ofsVersion = appl : ',SUBSCRIBE'      ;* set the version
+                GOSUB subscribeSAM          ;*;*To subscribe/unsubscribe the Alert for SAM
+
+            CASE OTHERWISE
+                appl = 'ACCOUNT'  ;* set the application name
+                ofsVersion = appl : ',SUBSCRIBE'      ;* set the version
+                GOSUB subscribeAccount      ;*To subscribe/unsubscribe the Alert for the account
+        END CASE
+    END
+
+    appl = applSave ;* restore the value of application
+    ofsVersion = appl : ',SUBSCRIBE'    ;* set the version
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= subscribeArrangement>
+subscribeArrangement:
+*** <desc>To subscribe/unsubscribe the Alert for the Arrangement </desc>
+
+    CALL AA.GET.ARRANGEMENT.PRODUCT(transRef, TODAY, rArrangement, aaProductId, propertyList)       ;* Get the arrangement product
+
+    CALL AA.GET.ALERTS.EVENTS(aaProductId, transRef, '', '', '', '', alertProdCondition, alertArrgtCondition, alertProperty, returnErr, '', '', '', '')
+
+    productLine = rArrangement<AA.ARR.PRODUCT.LINE>         ;* Get the product Line
+
+    arrgtCond = alertArrgtCondition     ;* Get the arrangement level conditions
+* Convert to find if there is no arrangement condition
+    CONVERT FM TO '' IN  arrgtCond
+    CONVERT VM TO '' IN  arrgtCond
+    CONVERT SM TO '' IN  arrgtCond
+
+    IF arrgtCond EQ '' THEN   ;* no arrangement condition
+        alertCondition = alertProdCondition       ;* Get the product condition
+    END ELSE
+        alertCondition = alertArrgtCondition      ;* Get the arrangement condition
+    END
+
+    FOR fldCnt = AA.ALR.EVENT TO AA.ALR.REQUEST.ID          ;* Loop for the fields in FIELD multi-value set
+        alertArray<fldCnt> = alertCondition<fldCnt>         ;* Get the EVENT multi-value set from Arrangement record
+    NEXT fldCnt
+
+    LOCATE subscriptionId IN alertArray<AA.ALR.REQUEST.ID,1> SETTING aPos THEN  ;* Check if the Arrangement has already subscribed the same
+        IF subscribe EQ 'YES' THEN      ;* if subscribe
+            alertArray<AA.ALR.VALUE,aPos> = LOWER(eventArray<EB.AR.VALUE>) ;* Reset the value
+            alertArray<AA.ALR.SUBSCRIBED,aPos> = subscribe
+        END ELSE
+            alertArray<AA.ALR.SUBSCRIBED,aPos> = subscribe
+        END
+    END ELSE
+        IF subscribe EQ 'YES' THEN      ;* to subscribe
+            LOCATE event IN alertArray<AA.ALR.EVENT,1> SETTING sPos THEN     ;* Try locating the Event
+                IF alertArray<AA.ALR.REQUEST.ID, sPos> EQ '' THEN     ;* To subscribe in a multi-value that is not used for Subscription
+                    pos = sPos
+                    GOSUB formArrAlertArray       ;*Form the array of alert to be updated in the Arrangement
+                END ELSE
+                    pos = DCOUNT(alertArray<AA.ALR.EVENT>,VM)+1       ;* Count and increment to get the new multi-value location
+                    GOSUB formArrAlertArray       ;*Form the array of alert to be updated in the Arrangement
+                END
+            END ELSE
+                pos = DCOUNT(alertArray<AA.ALR.EVENT>,VM)+1 ;* Count and increment to get the new multi-value location
+                GOSUB formArrAlertArray ;*Form the array of alert to be updated in the Arrangement
+            END
+        END
+    END
+
+* Form the string for a new Arrangement Activity
+    rArrangementActivity<AA.ARR.ACT.ARRANGEMENT> = transRef ;* Arragement Id
+    rArrangementActivity<AA.ARR.ACT.ACTIVITY> = productLine : "-SUBSCRIBE-" : alertProperty         ;* Activity
+    rArrangementActivity<AA.ARR.ACT.PROPERTY,1> = alertProperty       ;* Property name
+
+    fldMv = 1       ;* Initialise a variable to iterate the no. of property-field.name-field.value multi-values in the activity record
+    arrMvCnt = DCOUNT(alertArray<AA.ALR.EVENT>, VM)         ;* Count the no. of multi-values
+    FOR arrMv = 1 TO arrMvCnt ;* for each multi-value
+        rArrangementActivity<AA.ARR.ACT.FIELD.NAME,1,fldMv> = "EVENT:":arrMv:":1"         ;* Values for EVENT field
+        rArrangementActivity<AA.ARR.ACT.FIELD.VALUE,1,fldMv> = alertArray<AA.ALR.EVENT,arrMv>
+        fldMv++     ;* increment the property-field.name-field.value counter
+        rArrangementActivity<AA.ARR.ACT.FIELD.NAME,1,fldMv> = "REQUEST.ID:":arrMv:":1"    ;* Values for REQUEST.ID field
+        rArrangementActivity<AA.ARR.ACT.FIELD.VALUE,1,fldMv> = alertArray<AA.ALR.REQUEST.ID,arrMv>
+        fldMv++     ;* increment the property-field.name-field.value counter
+        rArrangementActivity<AA.ARR.ACT.FIELD.NAME,1,fldMv> = "SUBSCRIBED:":arrMv:":1"    ;* Values for REQUEST.ID field
+        rArrangementActivity<AA.ARR.ACT.FIELD.VALUE,1,fldMv> = alertArray<AA.ALR.SUBSCRIBED,arrMv>
+        fldMv++     ;* increment the property-field.name-field.value counter
+        arrSvCnt = DCOUNT(alertArray<AA.ALR.FIELD,arrMv>, SM)         ;* Count the no. of sub-values
+        FOR arrSv = 1 TO arrSvCnt       ;* for each sub-value
+            IF alertArray<AA.ALR.FIELD,arrMv,arrSv> THEN
+                rArrangementActivity<AA.ARR.ACT.FIELD.NAME,1,fldMv> = "FIELD:":arrMv:":":arrSv      ;* Values for VALUE
+                rArrangementActivity<AA.ARR.ACT.FIELD.VALUE,1,fldMv> = alertArray<AA.ALR.FIELD,arrMv,arrSv>
+                fldMv++       ;* increment the property-field.name-field.value counter
+                rArrangementActivity<AA.ARR.ACT.FIELD.NAME,1,fldMv> = "OPERAND:":arrMv:":":arrSv    ;* Values for VALUE
+                rArrangementActivity<AA.ARR.ACT.FIELD.VALUE,1,fldMv> = alertArray<AA.ALR.OPERAND,arrMv,arrSv>
+                fldMv++       ;* increment the property-field.name-field.value counter
+                rArrangementActivity<AA.ARR.ACT.FIELD.NAME,1,fldMv> = "VALUE:":arrMv:":":arrSv      ;* Values for VALUE
+                rArrangementActivity<AA.ARR.ACT.FIELD.VALUE,1,fldMv> = alertArray<AA.ALR.VALUE,arrMv,arrSv>
+                fldMv++       ;* increment the property-field.name-field.value counter
+            END
+        NEXT arrSv
+    NEXT arrMv
+
+    alertArray = '' ;* Re-intialise
+    alertArray = rArrangementActivity   ;* Assign the arrangement record
+
+    transRef = ''   ;* Clear it to generate new ID
+    GOSUB createOfsMesage     ;* Create the OFS Message calling OFS.BUILD.RECORD
+    GOSUB addToRequestQueue   ;*Add the request formed to the request queue
+    transRef = transRefSave   ;* restore the value of contract ref
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= createOfsMesage>
+createOfsMesage:
+*** <desc>Create the OFS Message calling OFS.BUILD.RECORD </desc>
+
+    CALL OFS.BUILD.RECORD(appl, ofsFunct, process, ofsVersion, gtsControl, NoAuthorisers, transRef, alertArray, request)          ;* Form the OFS String
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= addUnsubscribeRequest>
+addUnsubscribeRequest:
+*** <desc>To form the part of the string required to unsubscribe events </desc>
+
+    IF subscribe NE 'YES' THEN          ;* To subscribe
+        FOR sv = 1 TO svCnt-1 ;* for each sub-value
+            request := "FIELD:" :apos: ":" :sv: "=-,"       ;* Append deletion fields to request
+        NEXT sv
+        IF mvCnt GT 1 THEN    ;* More than one multi-value
+            request := 'REQUEST.ID:' :apos: ':1=-'          ;* Append deletion fields to request
+        END ELSE
+            * Only one multi-value so, can't delete but can clear the fields
+            request := "EVENT:" :apos: ":1:=NULL,"
+            request := "FIELD:" :apos: ":1:=NULL,"
+            request := "OPERAND:" :apos: ":1=NULL,"
+            request := "VALUE:" :apos: ":1=NULL,"
+            request := "REQUEST.ID:" :apos: ":1=NULL"
+        END
+    END
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= formArrAlertArray>
+formArrAlertArray:
+*** <desc>Form the array of alert to be updated in the Arrangement </desc>
+
+    alertArray<AA.ALR.EVENT,pos> = event
+    alertArray<AA.ALR.REQUEST.ID, pos> = subscriptionId
+    alertArray<AA.ALR.SUBSCRIBED,pos> = 'YES'
+    alertArray<AA.ALR.FIELD,pos> = LOWER(eventArray<EB.AR.FIELD>)
+    alertArray<AA.ALR.OPERAND,pos> = LOWER(eventArray<EB.AR.OPERAND>)
+    alertArray<AA.ALR.VALUE,pos> = LOWER(eventArray<EB.AR.VALUE>)
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= formEventArray>
+formEventArray:
+*** <desc>Form the array of elements to be updated in the Account,DAO or Arrangement </desc>
+
+    IF subscribe EQ 'YES' THEN          ;* if subscribe
+        fldNo = 1         ;* Initialise a variable to hold the field no. in EB.ALERT.REQUEST
+        FOR tecFld = 1 TO fldCount ; * for each multi-value in TEC.ITEMS
+            IF rTecItem<TEC.IT.INHERIT,tecFld> EQ 'YES' THEN ; * field that has INHERIT YES,i.e., Value given at tuntime
+                * Form an array from EB.ALERT.REQUEST that has field order mapping as that of the TEC.ITEMS
+                eventArray<EB.AR.FIELD,tecFld> = R.NEW(EB.AR.FIELD)<1,fldNo>
+                eventArray<EB.AR.OPERAND,tecFld> = R.NEW(EB.AR.OPERAND)<1,fldNo>
+                eventArray<EB.AR.VALUE,tecFld> = R.NEW(EB.AR.VALUE)<1,fldNo>
+                fldNo++ ; * Increment for the next multi value no.
+            END
+        NEXT tecFld
+    END
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+    END
+

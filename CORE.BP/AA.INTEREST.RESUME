@@ -1,0 +1,548 @@
+*-----------------------------------------------------------------------------
+* <Rating>-304</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE AA.INTEREST.RESUME
+
+*** <region name= Program Description>
+*** <desc> </desc>
+*
+*** This action routine is part of lending resume arrangement. This action
+*** routine will debit all the balances in suspense and credit to the
+*** corresponding balance types.
+*-----------------------------------------------------------------------------
+* @uses I_AA.APP.COMMON varibles AA$ARR.ID, AA$ACCOUNT.DETAILS, AA$PROPERTY.ID
+*                                AA$PROPERTY.CLASS.REC, AA$CURR.ACTION
+* @package retaillending.AA
+* @stereotype subroutine
+* @link AA.ACCOUNT.DETAILS, AA.ACCOUNTING.MANAGER, AA.PROPERTY.BALANCE.NAME
+* @author bbalasubramanian@temenos.com
+*-----------------------------------------------------------------------------
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= Modification History>
+*** <desc> </desc>
+*
+* 27/07/07 - EN_10003465
+*            Ref : SAR-2006-10-02-0013
+*            Arrangement Suspension
+*
+* 24/09/08 - BG_100020025
+*            Ref : TTS0803405
+*            The call to AA.PROCESS.ACCOUNT.DETAILS is removed.
+*
+* 04/12/08 - BG_100021162
+*            Ref: TTS0804608
+*            Initialise the variable ARRANGEMENT.ID to the common variable.
+*
+* 23/10/09 - EN_10004405
+*            Ref : SAR-2008-11-06-0009
+*            Deposits Infrastructure - Review Activities and Actions
+*
+* 20/11/09 - EN_10004427
+*            Ref : SAR-2008-10-30-0001
+*            Name of event types are renamed.
+*            It is now PROPERTY.CLASS-ACTION-PAY.METHOD-ADDITIONAL.INFO
+*
+* 15/01/11 - Task - 129699 / Enhancement 73427
+*            Opposite leg entry need to be raised against CM category.
+*            Though this is an existing issue, it was found only during the SAR testing.
+*
+* 25/04/11 - Task: 197733
+*            Defect: 194247
+*            System is not reversing the suspended entries.
+*
+* 24/05/11 - Task: 213319
+*            Defect : 210330
+*            Pass UPD.MODE as RESUME all ways system will have intelligence to nullify TOT.SUSP.AMT to zero.
+*
+* 05/09/11 - Task 271930
+*            Ref : Defect 265968
+*            Missing fixes for Defect 194247. Current suspension amount reversal to
+*            consider accrual repaid as well
+*
+* 09/09/11 - Task : 272753
+*            Defect 37605
+*            Get details from bills for interest for the past periods and details from
+*            Interest accruals for the current period.
+*
+* 21/12/11 - Task : 327692
+*            Ref : Defect 323329
+*            Variable "R.ACCRUAL.DATA" has been initialised
+*  
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= Inserts>
+*** <desc> </desc>
+
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_AA.APP.COMMON
+    $INSERT I_AA.ACTION.CONTEXT
+    $INSERT I_AA.STANDARD.FIELDS
+    $INSERT I_AA.ACCRUAL.DATA
+    $INSERT I_F.AA.ARRANGEMENT
+    $INSERT I_AA.LOG.COMMON
+    $INSERT I_ACCOUNTING.HANDOFF
+    $INSERT I_F.AA.DEBUG.LOG.DETAILS
+    $INSERT I_F.AA.INTEREST.ACCRUALS
+    $INSERT I_F.AA.BILL.DETAILS
+    $INSERT I_F.AA.PROPERTY
+    $INSERT I_F.AA.ACCOUNT.DETAILS
+    $INSERT I_AA.CONTRACT.DETAILS
+    $INSERT I_F.ACCT.ACTIVITY
+    $INSERT I_F.EB.ACCRUAL.DATA
+
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= Main Process>
+*** <desc> </desc>
+
+    GOSUB SET.ACTIVITY.DETAILS
+
+    GOSUB PROCESS.ACTION
+
+    IF RET.ERROR AND NOT(PROCESS.ERROR) THEN
+        GOSUB HANDLE.ERROR
+    END
+
+    GOSUB UPDATE.LOG
+
+    RETURN
+
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= Activity Details>
+*** <desc>Set common activity details</desc>
+SET.ACTIVITY.DETAILS:
+** This section initialises Arrangement Activity related information
+
+    R.ACTIVITY.STATUS = c_arrActivityStatus["-",1,1]        ;* Arrangement Activity status
+    R.ACTIVITY.FULL.STATUS = c_arrActivityStatus  ;* Arrangement Activity full status
+
+    ARR.ACTIVITY.ID = c_arrActivityId   ;* Arrangement Activity Id
+    R.ACTIVITY = c_arrActivityRec       ;* Arrangement Activity record
+
+    ACTIVITY.ACTION = AA$CURR.ACTION    ;* Activity Action
+
+    EFFECTIVE.DATE = AA$ACTIVITY.EFF.DATE         ;* Arrangement Activity effective date
+
+    ARRANGEMENT.ID = AA$ARR.ID          ;* Arrangement contract Id
+
+    PROPERTY.ID = AA$PROPERTY.ID
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= Process Action>
+*** <desc>Set-up action processing</desc>
+PROCESS.ACTION:
+
+** This section sets up different processing modules for the action routine
+
+    GOSUB INITIALISE
+
+    BEGIN CASE
+        CASE R.ACTIVITY.STATUS = "UNAUTH"
+            ACCT.TYPE = "VAL"
+            GOSUB PROCESS.INPUT.ACTION      ;* Update processing
+        CASE R.ACTIVITY.STATUS = 'DELETE'
+            ACCT.TYPE = "DEL"
+            GOSUB PROCESS.DELETE.ACTION     ;* Deletion processing
+        CASE R.ACTIVITY.STATUS = 'AUTH'
+            ACCT.TYPE = "AUT"
+            GOSUB PROCESS.AUTHORISE.ACTION  ;* Authorisation processing
+        CASE R.ACTIVITY.STATUS = 'REVERSE'
+            ACCT.TYPE = "VAL"
+            GOSUB PROCESS.REVERSE.ACTION    ;* Reversal processing
+    END CASE
+
+    IF NOT(RET.ERROR) AND ACCT.TYPE THEN
+        GOSUB PROCESS.ACCOUNTING        ;* Update accounting
+    END
+
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= Initialise Variables>
+*** <desc> </desc>
+INITIALISE:
+
+    RET.ERROR = ""
+    UPD.MODE = ""
+    SUSPEND.START.DATE = ""
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= Process Input Action>
+*** <desc> </desc>
+PROCESS.INPUT.ACTION:
+
+* Build accounting entries from bills.
+
+    SIGN = "DEBIT"
+
+    GOSUB GET.INTEREST.ACCRUALS
+    GOSUB GET.BILL
+
+* Build entries to suspend DUE amount.
+
+    LOOP
+        REMOVE BILL.REFERENCE FROM BILL.REFERENCES SETTING BILL.POS
+    WHILE BILL.REFERENCE
+        GOSUB GET.BILL.DETAILS
+        GOSUB GET.DUE.AMOUNTS
+        GOSUB GET.BALANCE.NAME
+
+        GOSUB GET.EVENT.TYPES
+        IF PROPERTY.AMOUNT THEN
+            GOSUB BUILD.ENTRIES         ;* Form Accounting Schema
+        END
+    REPEAT
+* Suspend accrue interest amount for the period if property is set to suspend overdue
+
+    CALL AA.GET.PROPERTY.SUSPENSION(ARRANGEMENT.ID, PROPERTY.ID, PROPERTY.SUSPEND, ARRANGEMENT.SUSPEND, RET.ERROR)
+
+    LOCATE "SUSPEND.OVERDUES" IN PROPERTY.SUSPEND<1,1> SETTING SUSP.POS THEN
+        SUSPEND.OVERDUES = 1
+    END ELSE
+        SUSPEND.OVERDUES = ''
+    END
+
+    GOSUB UPDATE.SUSPEND.ACCRUAL.AMOUNT
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= Process Delete Action>
+*** <desc> </desc>
+PROCESS.DELETE.ACTION:
+
+
+    GOSUB PROCESS.INPUT.ACTION
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= Process Authorise Action>
+*** <desc> </desc>
+PROCESS.AUTHORISE.ACTION:
+
+    GOSUB UPDATE.FILES
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= Process Reverse Action>
+*** <desc> </desc>
+PROCESS.REVERSE.ACTION:
+
+* Update details to reverse out the entries
+
+    REVERSAL.MODE = "YES"
+
+    GOSUB PROCESS.INPUT.ACTION
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= Get Interest Accruals>
+*** <desc> </desc>
+GET.INTEREST.ACCRUALS:
+
+    REQUEST.TYPE = "VAL"
+    R.ACCRUAL.DATA = ""
+    CALL AA.GET.INTEREST.ACCRUALS(REQUEST.TYPE, ARRANGEMENT.ID, PROPERTY.ID, EFFECTIVE.DATE, R.ACCRUAL.DATA, R.ACCRUAL.DETAILS,"")
+    R.ADJUST.ACCRUAL.DATA = R.ACCRUAL.DATA
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= Get Bill>
+*** <desc> </desc>
+GET.BILL:
+
+    BILL.STATUS = "DUE":VM:"AGING"
+    PAYMENT.METHOD = "DUE"
+    BILL.TYPE = "PAYMENT"
+
+    CALL AA.GET.BILL(ARRANGEMENT.ID, "", "", "", BILL.TYPE, PAYMENT.METHOD, BILL.STATUS, "", "", "", "", BILL.REFERENCES, RET.ERROR)
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= Get Bill Details>
+*** <desc> </desc>
+GET.BILL.DETAILS:
+
+    BILL.DETAILS = ""
+
+    IF BILL.REFERENCE THEN
+        CALL AA.GET.BILL.DETAILS(ARRANGEMENT.ID, BILL.REFERENCE, BILL.DETAILS, RET.ERROR)
+    END
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= Get Due Amount>
+*** <desc> </desc>
+GET.DUE.AMOUNTS:
+
+    PROCESS.TYPE = "SUSPEND"
+    CALL AA.GET.BILL.PROPERTY.AMOUNT(PROCESS.TYPE, "", PROPERTY.ID, EFFECTIVE.DATE, BILL.DETAILS, PROPERTY.AMOUNT, "", RET.ERROR)
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= Get Balance Name>
+*** <desc> </desc>
+GET.BALANCE.NAME:
+
+* Entries are to be reversed from the corresponding bill status.
+    BALANCE.PREFIX = "DUE"
+
+    IF BILL.DETAILS<AA.BD.BILL.STATUS, 1> = "AGING" THEN
+        BALANCE.PREFIX = BILL.DETAILS<AA.BD.AGING.STATUS, 1>
+    END
+
+    BALANCE.NAME = BALANCE.PREFIX:PROPERTY.ID
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= Get Event Types>
+*** <desc> </desc>
+GET.EVENT.TYPES:
+
+    EVENT.TYPE = ''
+    CALL AA.GET.ACCOUNTING.EVENT.TYPE("", "", "", ACTIVITY.ACTION, "DUE", ADDITIONAL.INFO, EVENT.TYPE, RET.ERROR)
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+** <region name= Build Entries>
+*** <desc> </desc>
+BUILD.ENTRIES:
+
+    IF PROPERTY.AMOUNT THEN
+        EVENT.REC<E_EVENT.TYPE> = EVENT.TYPE
+        EVENT.REC<E_AMOUNT> = PROPERTY.AMOUNT
+        EVENT.REC<E_SIGN> = SIGN
+        EVENT.REC<E_BALANCE.TYPE> = BALANCE.NAME:"SP"
+        EVENT.REC<E_VALUE.DATE> = EFFECTIVE.DATE
+        EVENT.REC<E_REVERSAL.IND> = (REVERSAL.MODE = "YES")
+        EVENT.REC<E_CONTRA.TARGET> = "CM"         ;*Assign the Contra as CM so that opposite entry is raised as PL.
+
+        IF EVENT.REC THEN
+            MULTI.EVENT.ENTRIES<-1> = LOWER(EVENT.REC)
+        END
+    END
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= Update Suspended Accrual Amount>
+*** <desc> </desc>
+UPDATE.SUSPEND.ACCRUAL.AMOUNT:
+
+* Entries are built to post the suspend amount to current month, previous month
+* or previous year accruals.
+
+    GOSUB GET.SUSPEND.AMOUNT
+
+    IF TOT.SUS.AMT THEN
+        GOSUB BUILD.TAKE.OVER.ENTRIES
+    END
+
+    GOSUB UPDATE.FILES
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= Get Suspend Amount>
+*** <desc> </desc>
+GET.SUSPEND.AMOUNT:
+
+* Get the suspended amount from the accruals file.
+
+    LOCATE 'SUSPEND' IN AA$ACCOUNT.DETAILS<AA.AD.SUSP.STATUS, 1> SETTING SUS.POS THEN
+        SUSPEND.START.DATE = AA$ACCOUNT.DETAILS<AA.AD.SUSP.DATE, SUS.POS>
+    END
+
+*Get the interest period when arrangement was suspended
+    LOCATE SUSPEND.START.DATE IN R.ACCRUAL.DETAILS<AA.INT.ACC.PERIOD.START, 1> BY "AR" SETTING ACCR.POS THEN
+        IF R.ACCRUAL.DETAILS<AA.INT.ACC.PERIOD.START, ACCR.POS> EQ R.ACCRUAL.DETAILS<AA.INT.ACC.PERIOD.START, ACCR.POS+1> THEN
+            ACCR.POS += 1
+        END
+    END ELSE
+        IF ACCR.POS GT 1 THEN ;*Just in case
+            ACCR.POS -= 1
+        END
+    END
+
+*Get the interest period when resume is triggered
+    LOCATE EFFECTIVE.DATE IN R.ACCRUAL.DETAILS<AA.INT.ACC.PERIOD.START, 1> BY "AR" SETTING RESUME.POS THEN
+        IF R.ACCRUAL.DETAILS<AA.INT.ACC.PERIOD.START, ACCR.POS> EQ R.ACCRUAL.DETAILS<AA.INT.ACC.PERIOD.START, ACCR.POS+1> THEN
+            RESUME.POS += 1
+        END
+    END ELSE
+        IF RESUME.POS GT 1 THEN         ;*Just in case
+            RESUME.POS -= 1
+        END
+    END
+
+    TOT.MV = DCOUNT(R.ACCRUAL.DETAILS<AA.INT.ACC.PERIOD.START>,VM)
+
+    PERIOD.START.DATE = R.ACCRUAL.DETAILS<AA.INT.ACC.PERIOD.START, RESUME.POS>
+    PERIOD.END.DATE = R.ACCRUAL.DETAILS<AA.INT.ACC.PERIOD.END, RESUME.POS>
+    TOT.SUS.AMT = SUM(R.ACCRUAL.DETAILS<AA.INT.ACC.TOT.SUSP.AMT>[VM,RESUME.POS,TOT.MV-RESUME.POS+1])          ;* Take the Susp amount for the period where RESUME activity happens
+    TOT.RPY.AMT = SUM(R.ACCRUAL.DETAILS<AA.INT.ACC.TOT.RPY.AMT>[VM,RESUME.POS,TOT.MV-RESUME.POS+1]) ;*Consider amount repaid if any
+
+    IF REVERSAL.MODE EQ 'YES' THEN
+        RECORD.START.DATE = ""
+        ACCR.AMT = 0
+        CUR.ACCR.AMT = SUM(R.ACCRUAL.DETAILS<AA.INT.ACC.TOT.ACCR.AMT>[VM,RESUME.POS,TOT.MV-RESUME.POS+1])     ;* Take all accrued amount from the current period
+        COMMITTED.INT = ""
+        CALL AA.ACCRUE.INTEREST(ARRANGEMENT.ID, PROPERTY.ID, "", PERIOD.START.DATE, PERIOD.END.DATE, PERIOD.END.DATE, R.ADJUST.ACCRUAL.DATA, "", COMMITTED.INT, RET.ERROR)          ;*Do accruals
+        TOT.ACCR.AMT = CUR.ACCR.AMT + COMMITTED.INT<2> + COMMITTED.INT<3> + COMMITTED.INT<4>        ;*Calculate entire accrual amount for the period
+        IF NOT(SUSPEND.OVERDUES) AND RESUME.POS EQ ACCR.POS THEN      ;*For Suspend type, we need to ensure that we take only the amounts that is suspended
+            GOSUB GET.ACCRUED.AMOUNT
+        END
+        IF CUR.ACCR.AMT LT TOT.ACCR.AMT THEN      ;*Meaning current interest period is the last multi-value as still some accruals for the current period is yet to happen
+            TOT.SUS.AMT = CUR.ACCR.AMT - ACCR.AMT ;*This is the total suspended amount for this period
+        END ELSE    ;*During reversal of Resume - might have fwd dated periods as well
+            TOT.SUS.AMT = TOT.ACCR.AMT - ACCR.AMT ;*This is the total suspended amount from this period
+        END
+    END
+
+    IF TOT.RPY.AMT AND TOT.SUS.AMT THEN
+        TOT.SUS.AMT -= TOT.RPY.AMT
+    END
+
+    IF TOT.SUS.AMT LT 0 THEN
+        TOT.SUS.AMT = 0
+    END
+
+    RETURN
+*-----------------------------------------------------------------------------
+*** <region name= Remove Accrued part from suspended amount>
+*** <desc>Remove Accrued part from suspended amount</desc>
+GET.ACCRUED.AMOUNT:
+
+    GOSUB BUILD.START.INT.PERIOD        ;*Build Start.int.period to get Adjusment Details.
+
+    CALL AA.ADJUST.INTEREST.ACCRUALS(ARRANGEMENT.ID, PROPERTY.ID, START.INT.PERIOD, PERIOD.START.DATE, R.ADJUST.ACCRUAL.DATA, ADJUST.INT)   ;*Wipe off the accruals from the current period.
+
+*Re-accrue before the Suspend Date
+    ACCRUE.TO.DATE = SUSPEND.START.DATE
+    CALL CDT('',ACCRUE.TO.DATE,"-1C")
+    COMMITTED.INT = ""
+    CALL AA.ACCRUE.INTEREST(ARRANGEMENT.ID, PROPERTY.ID, "", PERIOD.START.DATE, PERIOD.END.DATE, ACCRUE.TO.DATE, R.ADJUST.ACCRUAL.DATA, "", COMMITTED.INT, RET.ERROR)     ;*Do accruals
+
+    ACCR.AMT = COMMITTED.INT<1>         ;*This is the accrued amount for the period without suspension.
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= Build.Start.Int.Period>
+*** <desc>Build Start.int.period to get Adjusment Amount. </desc>
+BUILD.START.INT.PERIOD:
+** Build Start.int.Period from R.ACCRUAL.DETAILS To get Correct Adjustment Amount
+
+    START.INT.PERIOD = ''
+
+    START.INT.PERIOD<EB.ADJ.RECORD.START> = AA$R.ARRANGEMENT<AA.ARR.START.DATE> ;* arrangement start date
+    START.INT.PERIOD<EB.ADJ.ACCR.START> = R.ACCRUAL.DETAILS<AA.INT.ACC.PERIOD.START, RESUME.POS>    ;* current interest period start
+    START.INT.PERIOD<EB.ADJ.ACCR.END> = R.ACCRUAL.DETAILS<AA.INT.ACC.PERIOD.END, RESUME.POS>        ;* current interest period end
+
+    RETURN
+*** </region>
+*-------------------------------------------------------------------------------------------
+*** <region name= Accrual take-over entries>
+*** <desc> </desc>
+BUILD.TAKE.OVER.ENTRIES:
+
+    GOSUB GET.EVENT.TYPES
+    PROPERTY.AMOUNT = TOT.SUS.AMT
+    BALANCE.NAME = "ACC":PROPERTY.ID
+    GOSUB BUILD.ENTRIES       ;* Process the sub-events one by one
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= Update Files>
+*** <desc> </desc>
+UPDATE.FILES:
+
+    IF REVERSAL.MODE NE "YES" THEN
+        TOT.SUS.AMT = R.ACCRUAL.DETAILS<AA.INT.ACC.TOT.SUSP.AMT, RESUME.POS>
+        TOT.SUS.AMT = TOT.SUS.AMT * -1  ;* Clear current period accruals
+    END ELSE
+        UPD.MODE<2> = 1       ;* If its reversal mode need to pass an indicator to re-inistiate TOT.SUSP.AMT field.
+    END
+
+    UPD.MODE<1> = "RESUME"
+
+    CALL AA.UPDATE.INTEREST.ACCRUALS(ACCT.TYPE, ARRANGEMENT.ID, PROPERTY.ID, R.ACCRUAL.DATA, R.ACCRUAL.DETAILS, PERIOD.START.DATE, "", "","", TOT.SUS.AMT,"","","","", UPD.MODE)
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= Process Accounting>
+*** <desc> </desc>
+PROCESS.ACCOUNTING:
+
+    IF ACCT.TYPE EQ "VAL" THEN
+        IF MULTI.EVENT.ENTRIES THEN
+            CALL AA.ACCOUNTING.MANAGER(ACCT.TYPE, "", "", "", MULTI.EVENT.ENTRIES, RET.ERROR)       ;* Main AA Accounting routine
+        END
+    END ELSE
+        CALL AA.ACCOUNTING.MANAGER(ACCT.TYPE, "", "", "", "", RET.ERROR)        ;* Main AA Accounting routine
+    END
+
+    IF RET.ERROR THEN
+        GOSUB HANDLE.ERROR
+    END
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= Handle error>
+*** <desc>Handle error</desc>
+HANDLE.ERROR:
+*
+** This builds up a list of errors in PROCESS.ERROR
+*
+    PROCESS.ERROR<-1> = RET.ERROR
+
+    AF = AA$STD.ACTION
+    ETEXT = RET.ERROR
+    CALL STORE.END.ERROR
+
+    AF = AA$STD.ACTION
+    ETEXT = RET.ERROR
+    CALL STORE.END.ERROR
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= Update Log>
+*** <desc> </desc>
+UPDATE.LOG:
+
+    LOG.INFO = ""
+
+    LOG.INFO<AA.DL.ROUTINE> = "AA.INTEREST.RESUME"
+    LOG.INFO<AA.DL.KEY.NAME,-1> = "TOTAL.SUSPEND.AMOUNT"
+    LOG.INFO<AA.DL.KEY.VALUE,-1> = TOT.SUS.AMT
+
+    CALL AA.LOG.MANAGER("UPDATE", "DEBUG", LOG.INFO, "")
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+    END
+

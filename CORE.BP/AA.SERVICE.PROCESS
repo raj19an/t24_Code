@@ -1,0 +1,473 @@
+*-----------------------------------------------------------------------------
+* <Rating>-184</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE AA.SERVICE.PROCESS(ARRANGEMENT.NO)
+*
+** COB processing routine for AA. This will initiate the
+** ACTION AA.ARRANGEMENT.ACTIVITY.COB.PROCESS through OFS
+** This in turn will read the AA.SCHEDULED.ACTIVITY
+** record to determine a list of activities to be processed
+*
+** 01/08/07 - BG_100014790
+**            For accruals make sure that the effective date
+**            is set to the service date
+**
+** 21/08/07 - BG_100014976
+**            Ensure that the AA.SCHEDULED.ACTIVITY is cycled
+**            if not already. This will handle any potential
+**            error case. Also locate the current product in
+**            accrual activity
+*
+* 25/12/08 - CI_10059680
+*            Ref : HD0831404
+*            Do not process schedules until the new arrangement
+*            is authorised
+*
+* 12/03/09 - BG_100022602
+*            Activity initiation changed to include EOD and SOD
+*
+* 22/09/09 - BG_100025299
+*            COB Crashes in Static changes job while processing closed arrangements.
+*            If AA Archival is run, then closed contracts will be moved to$ARC OR deleted.
+*            But if it is not run, then the system keeps updating Issue bill, Make due
+*            kind of activities for the arrangement and also updates ACCOUNT.ACT file.
+*            Hence when static changes are triggered for contracts where account is closed
+*            COB crash happens.
+*
+* 02/12/09 - BG_100025976
+*            Ref : TTS0910819
+*            Don't trigger the scheduled activites except close arrangement activity for
+*            arrangement if the arrangement status is "PENDING.CLOSURE" or "MATURE".
+*
+* 01/02/11 - Task : 137797
+*            Do not process arrangement with status "AUTH-FWD"
+*            Ref: HD1052583/133898
+*
+* 03/02/11 - Task 81377
+*            Skip arrangement which is in unauth stage of arrangement restore.
+*
+* 30/12/10 - Task 73530
+*            Enhancement - 29284
+*            Trigger the rate change activity when there is a change in key
+*
+* 25/02/11 - Task : 72668
+*            Enhancement : 56316
+*            Managing COB Sequencing for multiple product lines
+*
+*21/02/11 -  Task :158355
+*            Do not process arrangement with satus "AUTH-FWD" with service date greater than arrangement date.
+*
+*16/04/11 - Task : 192768
+*			Initialise R&R variables
+*
+* 12/04/11 - Task: 190589
+*            Ref: 190551
+*            Get product id and property list by calling AA.GET.ARRANGEMENT.PRODUCT. This routine is the centralised
+*            routine to return correct product and property list. Logic related to identifying the product and properties
+*            that belong to the product should be handled in AA.GET.ARRANGEMENT.PRODUCT only.
+*-----------------------------------------------------------------------------
+*
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_AA.SERVICE.COMMON
+    $INSERT I_BATCH.FILES
+    $INSERT I_F.AA.SCHEDULED.ACTIVITY
+    $INSERT I_F.AA.ARRANGEMENT
+    $INSERT I_F.AA.ACCRUAL.FREQUENCY
+    $INSERT I_F.AA.ARRANGEMENT.ACTIVITY
+    $INSERT I_AA.APP.COMMON
+    $INSERT I_AA.LOG.COMMON
+    $INSERT I_F.AA.ACTIVITY.HISTORY
+    $INSERT I_AA.RR.CONTROL
+*
+
+    GOSUB INITIALISE
+    CALL OCOMO("Processing ":ARRANGEMENT.NO:" for ":AA$SERVICE.DATE)
+    GOSUB CHECK.PROCESSING.REQD
+
+    IF COMO.TEXT THEN
+        CALL OCOMO(COMO.TEXT)
+    END
+
+    IF NOT(PROCESS.ERR) THEN
+        GOSUB BUILD.OFS.REQUEST
+    END
+
+    IF PROCESS.ERR THEN
+        GOSUB FATAL.ERROR
+    END
+*
+    RETURN
+*
+*-----------------------------------------------------------------------------
+INITIALISE:
+*
+** If we are in a new control list we need to reload common
+*
+    IF FIELD(CONTROL.LIST<1,1>,'*',3,1) NE AA$SERVICE.DATE THEN ;* control list has the date in the 3rd position.
+        CALL AA.SERVICE.PROCESS.LOAD.COMMON
+    END
+*
+** Read the arrangement record
+*
+    AA$ARR.ID = ARRANGEMENT.NO          ;* Used in logging
+    AA$TXN.REFERENCE = ARRANGEMENT.NO:"-":AA$SERVICE.DATE
+    ARRANGEMENT.REC = ''
+    PROCESS.ERR = ''
+    CALL F.READ("F.AA.ARRANGEMENT", ARRANGEMENT.NO, ARRANGEMENT.REC, F$AA.ARRANGEMENT, PROCESS.ERR)
+*
+** Store the product activity details and use this for checking
+** when we've processes one activity we'll flag it as upadted
+** so that we don't attempt to process again
+*
+    ACTIVITY.LIST = AA$PRODUCT.LINE.ACTIVITY
+    SOMETHING.TO.PROCESS = ''
+    COMO.TEXT = ''
+*
+    RETURN
+*
+*-----------------------------------------------------------------------------
+CHECK.PROCESSING.REQD:
+
+* High level identification, if schedule has to be processed or not. If required
+* print a message
+
+    BEGIN CASE
+        CASE ARRANGEMENT.REC<AA.ARR.ARR.STATUS> = 'UNAUTH'
+            COMO.TEXT = ARRANGEMENT.NO:" Skipped Arrangement not Authorised Yet"
+
+        CASE ARRANGEMENT.REC<AA.ARR.ARR.STATUS> = 'RESTORE-UNAUTH'
+            COMO.TEXT = ARRANGEMENT.NO:" Skipped Arrangement not Authorised Yet"
+
+        CASE ARRANGEMENT.REC<AA.ARR.ARR.STATUS> = 'CLOSE'
+            COMO.TEXT = ARRANGEMENT.NO:" Skipped Arrangement as Status is CLOSE"
+
+        CASE ARRANGEMENT.REC<AA.ARR.ARR.STATUS> = 'AUTH-FWD' AND AA$SERVICE.DATE LT ARRANGEMENT.REC<AA.ARR.START.DATE>      ;*Skips for forwarded arrangement
+            COMO.TEXT = ARRANGEMENT.NO:" Skipped forward dated Arrangement"
+
+        CASE 1
+            SOMETHING.TO.PROCESS = 1
+    END CASE
+
+    RETURN
+*-----------------------------------------------------------------------------
+BUILD.OFS.REQUEST:
+*
+** Keep checking the scheduled activity record until there is nothing left t0
+** process today for the current BATCH
+** stop when there are not
+*
+    LOOP
+    WHILE SOMETHING.TO.PROCESS
+        GOSUB CONSTRUCT.MESSAGE
+    REPEAT
+*
+    RETURN
+*
+*-----------------------------------------------------------------------------
+CONSTRUCT.MESSAGE:
+*
+** Now compare the sorted list of activities with the scheduled activities to
+** see if we need to run the next activity in the sequence for today
+** if so add it to the ofs queue
+** we'll only run the next as the next activity itself could generate
+** another activity for today. On return from executing the activity
+** we will check again to see if there is another to process
+*
+    LOCATE ARRANGEMENT.REC<AA.ARR.PRODUCT.LINE> IN ACTIVITY.LIST<1,1> SETTING PROD.LINE.POS THEN
+        ACTIVITY.IDX = ''
+        PROCESS.ACTIVITY = '' ;* Set to true if we find an activity
+        LOOP
+            ACTIVITY.IDX += 1
+            IF ACTIVITY.LIST<3,PROD.LINE.POS,ACTIVITY.IDX> = "" THEN
+                SOMETHING.TO.PROCESS = ''         ;* We've got to the end of the list
+            END
+        WHILE SOMETHING.TO.PROCESS AND NOT(PROCESS.ACTIVITY)
+            ACTIVITY.NAME = ACTIVITY.LIST<3,PROD.LINE.POS,ACTIVITY.IDX>
+            ACTIVITY.TYPE = ACTIVITY.LIST<4,PROD.LINE.POS,ACTIVITY.IDX>
+            PROCESSED = ACTIVITY.LIST<5,PROD.LINE.POS,ACTIVITY.IDX>
+            BEGIN CASE
+                CASE PROCESSED    ;* Ignore it done it already
+                CASE ACTIVITY.TYPE = 'ACCRUAL'
+                    GOSUB CHECK.ACCRUAL
+                CASE 1
+                    GOSUB CHECK.SCHEDULED.ACTIVITY
+                    * Do not check for Rate Change if the Activity is already Scheduled.
+                    IF NOT(PROCESS.ACTIVITY) AND ACTIVITY.TYPE = 'RATE.CHANGE' AND AA$RATE.CHANGE THEN
+                        GOSUB CHECK.RATE.CHANGE
+                    END
+            END CASE
+            IF PROCESS.ACTIVITY THEN
+                GOSUB ADD.ACTIVITY.REQUEST
+                ACTIVITY.LIST<5,PROD.LINE.POS,ACTIVITY.IDX> = "Processed"
+                GOSUB CYCLE.SCHEDULED.ACTIVITY
+            END
+        REPEAT
+    END ELSE
+        SOMETHING.TO.PROCESS = ''       ;* Strange nothing to do
+    END
+*
+    RETURN
+*
+*-----------------------------------------------------------------------------
+CHECK.RATE.CHANGE:
+
+* Get the Key Details from AA.INTEREST.ACCRUALS
+    INT.KEYS = 'GET.INT'
+    PROPERTY = ACTIVITY.NAME["-",3,1]
+    CALL AA.GET.INTEREST.ACCRUALS('CURRENT',ARRANGEMENT.NO,PROPERTY,AA$SERVICE.DATE,'','',INT.KEYS)
+
+    ACTION.NAME = ACTIVITY.NAME["-",2,1]
+
+    BEGIN CASE
+        CASE INT.KEYS<1> = 'FLOATING' AND ACTION.NAME = 'CHANGE'
+            GOSUB CHECK.BI.CHANGE
+        CASE INT.KEYS<1> = 'PERIODIC' AND ACTION.NAME = 'PERIODIC.RESET'
+            GOSUB CHECK.PI.CHANGE
+    END CASE
+
+    RETURN
+    RETURN
+
+*** <region name= Check BASIC.RATE.CHANGE>
+*** <desc> Check BASIC.RATE.CHANGE to trigger XX-CHANGE-INTEREST activity </desc>
+CHECK.BI.CHANGE:
+* Check if there is a BI change on this Date
+    LOCATE AA$SERVICE.DATE IN R$BI.DATES<1> BY 'AR' SETTING BI.POS THEN
+        NO.BI.KEY = DCOUNT(INT.KEYS<2>,VM)
+        FOR BI.CNT = 1 TO NO.BI.KEY
+            * Check if Arrangement Floating key is changed in BI Table
+            AA.BI.KEY = INT.KEYS<2,BI.CNT>:ARRANGEMENT.REC<AA.ARR.CURRENCY>
+            GOSUB CHECK.BI.KEY
+        NEXT BI.CNT
+    END
+    RETURN
+*** </region>
+
+*** <region name= Key Changed in BI>
+*** <desc>Is the Arrangement Floating Key changed in BI ? </desc>
+CHECK.BI.KEY:
+
+    LOCATE AA.BI.KEY IN R$BI.KEYS<BI.POS,1> SETTING BI.POS THEN
+        ACTIVITY.EFF.DATE = AA$SERVICE.DATE
+        IF ACTIVITY.EFF.DATE LT ARRANGEMENT.REC<AA.ARR.START.DATE> THEN
+            ACTIVITY.EFF.DATE = ARRANGEMENT.REC<AA.ARR.START.DATE>
+        END
+        PROCESS.ACTIVITY = 1
+    END
+    RETURN
+*** </region>
+
+*** <region name= Check PERIODIC.INTEREST change>
+*** <desc>Trigger XX-PERIODIC.RESET-INTEREST activity during Periodic rate change </desc>
+CHECK.PI.CHANGE:
+
+    LOCATE AA$SERVICE.DATE IN R$PI.DATES<1> BY 'AR' SETTING PI.POS THEN
+        NO.PI.KEY = DCOUNT(INT.KEYS<2>,VM)
+        FOR PI.CNT = 1 TO NO.PI.KEY
+            AA.PI.KEY = INT.KEYS<2,PI.CNT>:ARRANGEMENT.REC<AA.ARR.CURRENCY>
+            GOSUB CHECK.PI.KEY
+        NEXT PI.CNT
+    END
+    RETURN
+*** </region>
+
+*** <region name= Check PI Key>
+*** <desc>Is the Arrangement Periodic Key changed in PI table ? </desc>
+CHECK.PI.KEY:
+
+    LOCATE AA.PI.KEY IN R$PI.KEYS<PI.POS,1> SETTING PI.POS THEN
+        CALL AA.READ.ACTIVITY.HISTORY(ARRANGEMENT.NO,'',AA$SERVICE.DATE,R.ACTIVITY.HISTORY)
+        * Locate the PERIODIC.RESET activity after the AA$SERVICE.DATE and trigger the activity on that date.
+        LOCATE ACTIVITY.NAME IN R.ACTIVITY.HISTORY<AA.AH.ACTIVITY.ID,1> SETTING ACTPOS THEN
+            LOCATE AA$SERVICE.DATE IN R.ACTIVITY.HISTORY<AA.AH.ACT.DATE,ACTPOS,1> BY 'DR' SETTING DTPOS ELSE
+                IF DTPOS GT 1 THEN
+                    DTPOS = DTPOS -1
+                END
+            END
+            ACTIVITY.EFF.DATE = R.ACTIVITY.HISTORY<AA.AH.ACT.DATE,ACTPOS,DTPOS>
+            IF ACTIVITY.EFF.DATE GE AA$SERVICE.DATE THEN
+                PROCESS.ACTIVITY = 1
+            END
+        END
+    END
+    RETURN
+*** </region>
+
+CHECK.ACCRUAL:
+*
+** Compare the product to the accrual record
+** Check that the property is relevant to the product
+*
+    ACTIVITY.EFF.DATE = AA$SERVICE.DATE ;* Accrual is always up to the cob date
+    PROCESS.ACTIVITY = ''
+    PROPERTY = ACTIVITY.NAME["-",3,1]
+
+    DO.ACCRUAL = ""
+    PROPERTY.LIST = ""
+
+    CALL AA.GET.ARRANGEMENT.PRODUCT(ARRANGEMENT.NO, ACTIVITY.EFF.DATE, "", PRODUCT, PROPERTY.LIST)
+    LOCATE PROPERTY IN PROPERTY.LIST<1, 1> SETTING VALID.PROPERTY THEN
+        GOSUB CHECK.ACCRUAL.FREQUENCY
+    END
+
+    IF DO.ACCRUAL = "YES" THEN
+        PROCESS.ACTIVITY = 1
+    END
+*
+    RETURN
+*
+*----------------------------------------------------------------------------
+CHECK.ACCRUAL.FREQUENCY:
+*
+    LOCATE PRODUCT IN AA$ACCRUAL.DETAIL<AA.ACC.FQU.PRODUCT,1> SETTING PROD.POS THEN
+        LOCATE PROPERTY IN AA$ACCRUAL.DETAIL<AA.ACC.FQU.PROD.PROP, PROD.POS, 1> SETTING PROP.POS THEN
+            IF ARRANGEMENT.REC<AA.ARR.CURRENCY> = LCCY THEN
+                DO.ACCRUAL = AA$ACCRUAL.DETAIL<AA.ACC.FQU.PRD.PROP.LCY, PROD.POS, PROP.POS>
+            END ELSE
+                DO.ACCRUAL = AA$ACCRUAL.DETAIL<AA.ACC.FQU.PRD.PROP.FCY, PROD.POS, PROP.POS>
+            END
+        END
+    END
+*
+** No product specific property so look for general property
+*
+    IF DO.ACCRUAL = '' THEN
+        LOCATE PROPERTY IN AA$ACCRUAL.DETAIL<AA.ACC.FQU.PROPERTY,1> SETTING PROP.POS THEN
+            IF ARRANGEMENT.REC<AA.ARR.CURRENCY> = LCCY THEN
+                DO.ACCRUAL = AA$ACCRUAL.DETAIL<AA.ACC.FQU.PROPERTY.LCY, PROP.POS>
+            END ELSE
+                DO.ACCRUAL = AA$ACCRUAL.DETAIL<AA.ACC.FQU.PROPERTY.FCY, PROP.POS>
+            END
+        END
+    END
+*
+** If nothing for the property then lookfor default
+*
+    IF DO.ACCRUAL = '' THEN
+        IF ARRANGEMENT.REC<AA.ARR.CURRENCY> = LCCY THEN
+            DO.ACCRUAL = AA$ACCRUAL.DETAIL<AA.ACC.FQU.DEFAULT.LCY>
+        END ELSE
+            DO.ACCRUAL = AA$ACCRUAL.DETAIL<AA.ACC.FQU.DEFAULT.FCY>
+        END
+    END
+*
+    RETURN
+*
+*-----------------------------------------------------------------------------
+CHECK.SCHEDULED.ACTIVITY:
+*
+** Look up activity in the scheduled activity
+** @TODO - Allow for SOD and EOD operation to be defined
+**         so a single activity can run in the SD process
+**         Need to see if AA$SERVICE.DATE is the last date
+**         to run and if we are SOD look AA.ACTIVITY to see
+**         if we should run at SOD or not
+*
+    GOSUB GET.NEXT.DATE
+    IF ACTIVITY.RUN.DATE = AA$SERVICE.DATE THEN
+        PROCESS.ACTIVITY = 1
+    END
+*
+    RETURN
+*
+*-----------------------------------------------------------------------------
+GET.NEXT.DATE:
+*
+    ACTIVITY.RUN.DATE = '' ; ACTIVITY.EFF.DATE = ''
+    CALL AA.GET.SCHEDULED.ACTIVITY.DATE(ARRANGEMENT.NO, ACTIVITY.NAME, "NEXT", ACTIVITY.RUN.DATE, ACTIVITY.EFF.DATE, "")
+*
+    RETURN
+*
+*-----------------------------------------------------------------------------
+ADD.ACTIVITY.REQUEST:
+*
+** Build an OFS requesst for AA.ARRANEGMENT.ACTIVITY for the activity in question
+** and add it to the OFS processing queue
+** Clear the PRODUCT.ID field for accrual and let it default
+*
+** If the arrangement status is pending closure then check the run activity is closer acity or not.
+** If the activity is closure activity then only run. other wise don't run any activites.
+*
+    IF ARRANGEMENT.REC<AA.ARR.ARR.STATUS> EQ 'PENDING.CLOSURE'  OR ARRANGEMENT.REC<AA.ARR.ARR.STATUS> EQ 'MATURE' THEN
+        ACTIVITY.ACTION = FIELD(ACTIVITY.NAME,AA$SEP,2)
+        IF ACTIVITY.ACTION NE "CLOSE" THEN
+            RETURN
+        END
+    END
+
+    GOSUB GET.INITIATION.TYPE ;* Set the Initiation type correctly as EOD/SOD
+
+    APP.NAME = "AA.ARRANGEMENT.ACTIVITY"
+    VERSION.NAME = ""
+    AAA.REC = ""
+    AAA.REC<AA.ARR.ACT.ACTIVITY> = ACTIVITY.NAME
+    AAA.REC<AA.ARR.ACT.ARRANGEMENT> = ARRANGEMENT.NO
+    AAA.REC<AA.ARR.ACT.EFFECTIVE.DATE> = ACTIVITY.EFF.DATE
+    AAA.REC<AA.ARR.ACT.INITIATION.TYPE> = INITIATION.TYPE
+
+    IF ACTIVITY.TYPE = 'ACCRUAL' THEN
+        APP.ID = ARRANGEMENT.NO:"-":PROPERTY:"-ACCRUAL"
+        AAA.REC<AA.ARR.ACT.PRODUCT> = "NULL"
+    END ELSE
+        APP.ID = ''
+        CALL AA.GET.ARRANGEMENT.ACTIVITY.ID("TRANS", APP.ID)
+    END
+*
+    RESPONSE = ''
+    GTS.CONTROL = ''          ;* Get errors to abort but OFS to put txn in hld
+
+**initialse R&R variables so that its not carry forwarded to next activity .Need to find beeter palce to do it
+    aaRR_AAAMasterId = ""
+    aaRR_AAAMasterRec = ""
+
+    CALL AA.NEW.TRANSACTION(APP.NAME, "I", "PROCESS", VERSION.NAME, GTS.CONTROL, "0", APP.ID, AAA.REC, RESPONSE)
+*
+** @TODO - look at response error and set error flag
+** FATAL ERROR to ensure that the entire contract is rolled back
+*
+    IF RESPONSE = "ERROR" THEN
+        PROCESS.ERR = "OFS MESSAGE ERROR"
+    END
+*
+    RETURN
+*
+*** <region name= Initiation type>
+*** <desc> </desc>
+GET.INITIATION.TYPE:
+
+    INITIATION.TYPE = 'SCHEDULED*SOD'   ;* Assume as SOD - bcoz thats most likely to occur
+
+    IF AA$RUN.MODE = 'COB-EOD' THEN     ;* EOD processing...something special
+        INITIATION.TYPE = 'SCHEDULED*EOD'         ;* Change it back to EOD
+    END
+    RETURN
+*** </region>
+
+
+*--------------------------------------------------------------------------
+CYCLE.SCHEDULED.ACTIVITY:
+*
+** Check to see if the scheduled activity record has been cycled by the arrangement
+** if not set the next date to null
+** For accruals there is no scheduled record
+*
+    IF NOT(ACTIVITY.TYPE = 'ACCRUAL' OR ACTIVITY.TYPE = 'RATE.CHANGE') THEN
+        GOSUB GET.NEXT.DATE
+        IF ACTIVITY.RUN.DATE = AA$SERVICE.DATE THEN         ;* Not cycled
+            CALL AA.SET.SCHEDULED.ACTIVITY(ARRANGEMENT.NO, ACTIVITY.NAME, "", "CYCLE", "")
+        END
+    END
+*
+    RETURN
+*
+*--------------------------------------------------------------------------
+FATAL.ERROR:
+*
+    TEXT = PROCESS.ERR
+    CALL FATAL.ERROR("AA.SERVICE.COMMON")
+*
+    RETURN
+*
+    END
+

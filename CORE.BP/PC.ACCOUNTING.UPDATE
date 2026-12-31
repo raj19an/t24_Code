@@ -1,0 +1,292 @@
+*-----------------------------------------------------------------------------
+* <Rating>46</Rating>
+*-----------------------------------------------------------------------------
+
+
+    SUBROUTINE PC.ACCOUNTING.UPDATE(ENTRIES)
+
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+
+    $INSERT I_F.STMT.ENTRY
+    $INSERT I_F.CATEG.ENTRY
+    $INSERT I_F.PC.PERIOD
+    $INSERT I_F.PC.PERIOD.XREF
+    $INSERT I_F.PC.STMT.ADJUSTMENT
+    $INSERT I_F.PC.CATEG.ADJUSTMENT
+    $INSERT I_F.DATES         ;* GB0002246
+    $INSERT I_F.COMPANY
+
+* Modifications:
+*---------------
+*
+* 29/07/05 - BG_100009139
+*            Added MB code.
+*            In a MB env, only the lead companies are allowed to input
+*            in the field COMPANY in PC.PERIOD. For book company entries get the
+*            lead company.code and check whether it's PC period is still open.
+*            Ref: SAR-2005-06-14-0011
+*
+* 08/01/09 - CI_10059939
+*            if the PC.PERIOD is not found for the entry, then ID for PC.STMT.ADJUSTMENT
+*            is updated with 99999999.
+*
+* 21/01/11 - Defect: 42594 / Task: 123845
+*            Improvements to CAP for High Water Benchmark.
+*            Performance changes.
+*
+*--------------------------------------------------------------------------------
+*
+* This routine is called from EB.ACCOUNTING to raise entries in the
+* Post Closing database files : PC.STMT.ADJUSTMENT & PC.CATEG.ADJUSTMENT
+* and update the periods affected by this posting in STMT/CATEG entry
+
+* These entries will remain in these files until such time a Dry-Run
+* is requested . When this occurs , the stmt,categ entry record affected
+* will be stamped as processed , thus making the records stored in
+* the above files unavailable for further processing .
+* The routine to initiate the update to the PC database is
+* PC.UPDATE.REQUEST
+
+    GOSUB INITIALISE
+
+    GOSUB OPEN.RELEVANT.FILES
+
+    GOSUB PROCESS.ENTRIES
+
+    RETURN          ;* to calling program
+
+INITIALISE:
+
+    COMPANY.CODE = ID.COMPANY ;* curr company
+    NO.OF.ENTRIES = DCOUNT(ENTRIES,@FM)
+    DIM YR.ENTRY(59) ; MAT YR.ENTRY = '' ; RESET.CO = ''
+    RETURN
+
+OPEN.RELEVANT.FILES:
+
+    F.PC.PERIOD = ''
+    
+    F.PC.PERIOD.XREF = ''
+    
+    F.PC.STMT.ADJUSTMENT = ''
+    
+    F.PC.CATEG.ADJUSTMENT = ''
+    
+    F.STMT.ENTRY = ''
+    
+    F.CATEG.ENTRY = ''
+    
+    RETURN
+
+PROCESS.ENTRIES:
+
+    IF NO.OF.ENTRIES THEN
+        FOR CNT = 1 TO NO.OF.ENTRIES
+
+            CURR.ENT = RAISE(ENTRIES<CNT>)
+            ACCT.NO = CURR.ENT<AC.STE.ACCOUNT.NUMBER>
+            PL.CAT = CURR.ENT<AC.STE.PL.CATEGORY>
+            ACCTING.DATE = CURR.ENT<AC.STE.ACCOUNTING.DATE>
+
+            IF ACCTING.DATE THEN        ;* trigger detected
+
+                GOSUB CHECK.COMPANY
+                GOSUB SPLIT.ENTRY.ARRAY
+                GOSUB GET.XREF.RECORD
+                IF ERTXT THEN
+                    CONTINUE
+                END
+                GOSUB GET.OPEN.PERIODS
+                GOSUB DET.STMT.ID.AND.CAT
+
+                BEGIN CASE
+                CASE ACC.CAT = 1        ;* accounts based
+                    GOSUB WRITE.ACCT.POSTING
+                    GOSUB WRITE.STMT.ENTRY
+
+                CASE ACC.CAT = 2        ;* profit loss based
+                    GOSUB WRITE.PL.POSTING
+                    GOSUB WRITE.CATEG.ENTRY
+                END CASE
+
+            END
+        NEXT CNT
+    END
+
+    IF RESET.CO THEN
+        CALL LOAD.COMPANY(COMPANY.CODE)
+    END
+
+    RETURN
+
+CHECK.COMPANY:
+
+    ENTRY.CO.CODE = CURR.ENT<AC.STE.COMPANY.CODE>
+
+    IF ENTRY.CO.CODE NE COMPANY.CODE THEN
+        CALL LOAD.COMPANY(ENTRY.CO.CODE)
+        GOSUB OPEN.RELEVANT.FILES
+        RESET.CO = 1
+    END
+
+    RETURN
+
+SPLIT.ENTRY.ARRAY:
+
+    PASSD = 0
+    LOOP
+    UNTIL PASSD = 1 DO
+        MATPARSE YR.ENTRY FROM CURR.ENT,@FM
+        CHK = INMAT()
+        IF NOT(CHK) THEN      ;* redim array
+            DIM YR.ENTRY(DCOUNT(CURR.ENT,@FM))
+            MAT YR.ENTRY = ''
+        END ELSE
+            PASSD = 1
+        END
+    REPEAT
+
+    RETURN
+
+GET.XREF.RECORD:
+
+    ERTXT = '' ; XREF.REC = ''
+    CALL F.READ('F.PC.PERIOD.XREF',
+    ENTRY.CO.CODE,
+    XREF.REC,
+    F.PC.PERIOD.XREF,
+    ERTXT)
+
+    RETURN
+
+GET.OPEN.PERIODS:
+
+    PERIOD.ARRAY = '' ; YUP = '' ; START.PERIOD = ''
+    LOCATE ACCTING.DATE IN XREF.REC<PC.XREF.PERIOD.END,1> SETTING YUP THEN      ;* possibility of an exact match
+        GOSUB SETUP.PERIOD.AFFECTED
+    END ELSE
+        LOCATE ACCTING.DATE IN XREF.REC<PC.XREF.PERIOD.END,1> BY 'AL' SETTING YUP ELSE    ;* next period if no match
+            GOSUB SETUP.PERIOD.AFFECTED
+        END
+    END
+
+    RETURN
+
+SETUP.PERIOD.AFFECTED:
+
+    IF YUP LE DCOUNT(XREF.REC<PC.XREF.PERIOD.END>,@VM) THEN
+        FOR PER.CNT = YUP TO DCOUNT(XREF.REC<PC.XREF.PERIOD.END>,@VM)
+            PC.PER.ID = XREF.REC<PC.XREF.PERIOD.END,PER.CNT>
+            GOSUB CHECK.PERIOD.RECORD
+            IF FAILED THEN
+                CONTINUE
+            END ELSE
+*
+* GB0002246
+* Ignore PC.Period GE current period.end.date
+*
+                IF PC.PER.ID LT R.DATES(EB.DAT.PERIOD.END) THEN
+                    PERIOD.ARRAY<1,-1> = PC.PER.ID
+                END
+            END
+        NEXT PER.CNT
+    END
+    IF PERIOD.ARRAY THEN
+        START.PERIOD = PERIOD.ARRAY<1,1>
+    END ELSE
+        START.PERIOD = '99999999'
+    END
+
+    RETURN
+
+CHECK.PERIOD.RECORD:
+
+    FAILED = '' ; ERTXT = '' ; FAIL.INFO = '' ; PC.PER.REC = ''
+    CALL F.READ('F.PC.PERIOD',PC.PER.ID,PC.PER.REC,F.PC.PERIOD,ERTXT)
+    IF ERTXT THEN
+        FAIL.INFO<1> = 'PC.ACCOUNTING.UPDATE'
+        FAIL.INFO<2> = 'DATABASE INCONSISTENCY WAS DETECTED'
+        FAIL.INFO<3> = 'PERIOD.XREF FILE HAS A PERIOD WHICH IS MISSING IN PC.PERIOD.FILE - ID :':PC.PER.ID
+        CALL FATAL.ERROR(FAIL.INFO)
+    END ELSE
+        IF PC.PER.REC<PC.PER.PERIOD.STATUS> = 'CLOSED' THEN
+            FAILED = 1        ;* period is closed
+        END ELSE
+* incase of book company in MB env, use the lead.comp.code for checking in pc.period
+            LEAD.CO.CODE = ENTRY.CO.CODE
+            IF C$MULTI.BOOK THEN
+                ERR = '' ; R.COMP = ''
+                CALL CACHE.READ('F.COMPANY',ENTRY.CO.CODE,R.COMP,ERR)
+                LEAD.CO.CODE = R.COMP<EB.COM.FINANCIAL.COM>
+            END
+
+            LOCATE LEAD.CO.CODE IN PC.PER.REC<PC.PER.COMPANY,1> SETTING FNDIT THEN
+                IF PC.PER.REC<PC.PER.COMP.STATUS,FNDIT> = 'CLOSED' THEN
+                    FAILED = 1          ;* company is closed
+                END
+            END ELSE
+                FAILED = 1
+            END
+        END
+    END
+
+    RETURN
+
+
+DET.STMT.ID.AND.CAT:
+
+    STMT.ID = YR.ENTRY(AC.STE.STMT.NO)
+    ACC.CAT = ''
+    IF ACCT.NO THEN
+        ACC.CAT = 1 ;* accounts entry
+    END ELSE
+        IF PL.CAT THEN
+            ACC.CAT = 2       ;* profit loss entry
+        END
+    END
+
+    RETURN
+
+WRITE.ACCT.POSTING:
+
+    STMT.ADJ.REC = ''
+    STMT.ADJ.ID = ACCT.NO:'-':START.PERIOD:'-':STMT.ID
+    STMT.ADJ.REC<PCS.STMT.ENTRY.ID> = STMT.ID
+    CALL F.WRITE('F.PC.STMT.ADJUSTMENT',STMT.ADJ.ID,STMT.ADJ.REC)
+
+    RETURN
+
+WRITE.PL.POSTING:
+
+    CATEG.ADJ.REC = ''
+    CATEG.ADJ.ID = PL.CAT:'-':START.PERIOD:'-':STMT.ID
+    CATEG.ADJ.REC<PCC.CATEG.ENTRY.ID> = STMT.ID
+    CALL F.WRITE('F.PC.CATEG.ADJUSTMENT',CATEG.ADJ.ID,CATEG.ADJ.REC)
+
+    RETURN
+
+WRITE.STMT.ENTRY:
+
+    IF PERIOD.ARRAY THEN
+        YR.STMT.REC = '' ; YR.STMT.ID = STMT.ID
+        YR.STMT.REC = CURR.ENT
+        YR.STMT.REC<AC.STE.PC.PERIOD.END> = PERIOD.ARRAY
+        CALL F.WRITE('F.STMT.ENTRY',YR.STMT.ID,YR.STMT.REC)
+    END
+
+    RETURN
+
+WRITE.CATEG.ENTRY:
+
+    IF PERIOD.ARRAY THEN
+        YR.CATEG.REC = '' ; YR.CATEG.ID = STMT.ID
+        YR.CATEG.REC = CURR.ENT
+        YR.CATEG.REC<AC.CAT.PC.PERIOD.END> = PERIOD.ARRAY
+        CALL F.WRITE('F.CATEG.ENTRY',YR.CATEG.ID,YR.CATEG.REC)
+    END
+
+    RETURN
+
+END
+

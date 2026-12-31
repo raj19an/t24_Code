@@ -1,0 +1,502 @@
+* Version 2 16/05/01  GLOBUS Release No. G12.0.00 29/06/01
+*-----------------------------------------------------------------------------
+* <Rating>996</Rating>
+*-----------------------------------------------------------------------------
+      SUBROUTINE RP.OVERRIDE
+*----------------------------------------------------------------------
+* Routine to process the overrides for a REPO contract.
+*----------------------------------------------------------------------
+* M O D I F I C A T I O N S
+*----------------------------------------------------------------------
+* 23/09/02 - GLOBUS_EN_10000956 - REPO Price Fields
+*            Modified how the principal amount is compared with the
+*            trades as we now store the prices on the REPO record.
+*
+* 19/05/03 - GLOBUS_EN_10001738 - G14.0.00
+*            Sell/Buy Back and Buy/Sell Back Repos.
+*
+* 27/06/03 - GLOBUS_BG_100004627 - Netting of REPO Settlement
+*            Add an override to warn user that the Delivery instructions will be netted
+*
+* 14/08/03 - GLOBUS_BG_100004974
+*            Generate an override if the sum of TOTAL.SETTLEMNT
+*            differs from PRINCIPAL.AMOUNT.1
+*
+* 16/09/03 - EN_10001950
+*            Cross-currency Repo Enhancement.
+*
+* 23/09/03 - EN_10001997
+*           Margin Calls for REPO - Enhancement.
+*
+* 29/10/03 - BG_100005537
+*            Various netting related bugs
+*
+* 10/12/03 - CI_10015666
+*            Unable to commit a TRILATERAL repo
+*
+*  24/12/03 - CI_10016088
+*           One more override "PRINCIPAL.AMOUNT.2 differs from FWD.SETTLEMENT"
+*           is added to warn the user if FWD.SETTLEMNT differs from PRINCIPAL.AMOUNT2
+*
+*  11/03/04 - CI_10018051
+*           - Fatal error when open repo is netted.
+*
+* 16/07/04 - CI_10021393
+*            Incorrect override in the case of a OPEN REPO and
+*            also wrong field updation on amending a contract
+*
+* 12/08/04 - GLOBUS_BG_100007090
+*            Missing override for open repos.
+*
+* 17/09/04 - GLOBUS_EN_10002339
+*            SBL Trade capture
+*            New overrides for bank portfolio and margin suffix.
+*            Remove working day checks as it wasn't used.
+*            Add field numbers for overrides.
+*
+* 04/11/04 - GLOBUS_BG_100007538
+*            SBL trade capture.
+*            Add additional override when cancelling a margin call
+*
+* 29/11/04 - GLOBUS_EN_10002363
+*            Override not displayed for buy/sell backs or sell/buy backs
+*
+* 21/03/05 - GLOBUS_BG_100008411
+*            No override produced for maturity date if far leg is not generated
+*            at time of input
+*
+* 01/07/05 - GLOBUS_BG_100009019
+*            No netting overrides should be raised when using a margin
+*            call or cancelling a margin/maturity call.
+*
+* 21/02/06 - GLOBUS_BG_100010351
+*            Move error message for cash repos where principal.1 exceeds
+*            security totals to an override.
+*
+* 23/05/06 - GLOBUS_BG_10011308
+*            REPO Parameter records to be read using EB.READ.PARAMETER
+*
+* 25/10/06 - GLOBUS_BG_100012307
+*            With SBL it is now possible to enter a margin call that
+*            results in a sign change on the contract on a value date
+*            as all margin calls are applied when made.
+*----------------------------------------------------------------------
+$INSERT I_COMMON
+$INSERT I_EQUATE
+$INSERT I_RP.COMMON
+$INSERT I_F.REPO
+$INSERT I_F.SECURITY.MASTER         ;* EN_10001950 S-E
+$INSERT I_F.SEC.ACC.MASTER          ;* EN_10002339
+$INSERT I_F.REPO.PARAMETER          ;* EN_10002339
+$INSERT I_F.SECURITY.TRANSFER       ;* BG_100012307
+
+      GOSUB INITIALISE
+
+      GOSUB PROCESS.OVERRIDES
+
+      RETURN
+
+*-----------------------------------------------------------------------
+* S U B R O U T I N E S
+*-----------------------------------------------------------------------
+PROCESS.OVERRIDES:
+
+* No sc details supplied requires override
+      IF R.NEW(RP.NEW.SEC.CODE) = '' AND R.NEW(RP.OLD.SEC.CODE) = '' THEN
+         AF = RP.NEW.SEC.CODE   ; AV = 1 ;* EN_10002339
+         TEXT = 'Security information not defined'
+         GOSUB DO.OVERRIDE
+      END ELSE
+* Otherwise check the value of the securities defined matches the prin 1 amount
+         TOTAL.VALUE = 0
+         OLD.OR.NEW = 'NEW'
+         NO.OF.SC = DCOUNT(R.NEW(RP.NEW.SEC.CODE), VM)
+         IF NO.OF.SC = 0 THEN
+            OLD.OR.NEW = 'OLD'
+            NO.OF.SC = DCOUNT(R.NEW(RP.OLD.SEC.CODE), VM)
+         END
+         TOTAL.VALUE.CASH = 0  ;* EN_10001950 S-E
+
+         FOR I = 1 TO NO.OF.SC
+            SC.VALUE = 0
+            CASH.VALUE = 0    ;* EN_10001950 S-E
+            CALL RP.VALUE.SC(I, OLD.OR.NEW, SC.VALUE, CASH.VALUE)     ;* EN_10001950 S-E
+            TOTAL.VALUE += SC.VALUE
+            TOTAL.VALUE.CASH += CASH.VALUE        ;* BG_100005537
+            Y.ACC.INT = ''    ;* BG_100005537
+
+            IF OLD.OR.NEW = 'NEW' THEN  ;* GLOBUS_EN_10000956 S
+               Y.ACC.INT = R.NEW(RP.ACCRUED.INT.AMT)<1,I>  ;* BG_100005537
+               TOTAL.VALUE += R.NEW(RP.ACCRUED.INT.AMT)<1,I>
+            END ELSE
+               Y.ACC.INT = R.NEW(RP.OLD.ACC.INT.AMT)<1,I>  ;* BG_100005537
+               TOTAL.VALUE += R.NEW(RP.OLD.ACC.INT.AMT)<1,I>
+            END     ;* GLOBUS_EN_10000956 E
+* EN_10001950 S
+            ERR = ''
+            CALL F.READ(FN.SECURITY.MASTER, R.NEW(RP.NEW.SEC.CODE)<1,I>, R.SECURITY.MASTER, F.SECURITY.MASTER, ERR)
+            IF R.SECURITY.MASTER<SC.SCM.SECURITY.CURRENCY> NE R.NEW(RP.CURRENCY) THEN
+               AMT.TO.CONV = Y.ACC.INT ;* BG_100005537
+               GOSUB CONVERT.TO.CASH.CCY
+               TOTAL.VALUE.CASH += AMT.TO.CONV
+* EN_10001997 START
+* If the Local ccy is used, then no need for ccy conversion hence update
+* TOTAL.VALUE with TOTAL.VALUE.CASH
+            END ELSE
+               TOTAL.VALUE.CASH += Y.ACC.INT     ;* BG_100005537
+* EN_10001997 END
+            END
+* EN_10001950 E
+            AF = RP.MATURITY.DATE       ;* BG_100008411 s
+            IF R.NEW(AF) THEN
+* there's a maturity date so we may have to do the override ourselves
+* rather than have security.transfer do it if the far leg is not generated now
+               FAR.LEG.REQD = 0
+               IF R.NEW(RP.MATURITY.DATE) LT TODAY THEN
+* back dated trade maturing before day will generate the far leg
+                  FAR.LEG.REQD = 1
+               END ELSE
+* work out when the far leg will be generated
+                  MAT.DATE = ''
+                  YVAL.DATE = R.NEW(AF):VM:1
+                  DAYS.DEL = R.NEW(RP.DAYS.DELIVERY)
+                  CALL RP.CALC.DATE(MAT.DATE,YVAL.DATE,DAYS.DEL)
+                  IF MAT.DATE LE TODAY THEN
+* generation date le today so far leg will be generated.
+                     FAR.LEG.REQD = 1
+                  END
+               END
+               IF NOT(FAR.LEG.REQD) THEN
+* no far leg at this time, so do the override ourselves
+                  DATE.TO.CHECK = R.NEW(AF)
+                  GOSUB CHECK.HOLIDAY
+               END
+            END     ;* BG_100008411 e
+         NEXT I
+
+         AF = RP.PRINCIPAL.AMOUNT.1      ;* EN_10002339
+         DIFF = ABS(R.NEW(RP.PRINCIPAL.AMOUNT.1) - TOTAL.VALUE.CASH)   ;* EN_10001950 S-E
+         CALL EB.ROUND.AMOUNT(R.NEW(RP.CURRENCY), DIFF, '1', '')
+         DIFF := ' ' : R.NEW(RP.CURRENCY)
+         IF TOTAL.VALUE.CASH < R.NEW(RP.PRINCIPAL.AMOUNT.1) THEN       ;* EN_10001950 S-E
+            TEXT = 'Value of security < principal by ' : DIFF
+            GOSUB DO.OVERRIDE
+         END
+      END
+
+      AF = RP.MATURITY.DATE     ;* EN_10002339
+      IF RP$CPN.STRADDLE EQ 1 THEN        ;* EN_10001738 S
+         TEXT = 'RP.CONTRACT.STRADDLED.CPN'
+         GOSUB DO.OVERRIDE
+      END
+      IF RP$CPN.STRADDLE GT 1 THEN
+         TEXT = 'RP.CONTRACT.STRADDLED.MORE.CPN'
+         GOSUB DO.OVERRIDE
+      END   ;* EN_10001738 E
+
+      AF = RP.GROUP.STATUS      ;* EN_10002339
+      IF R.NEW(RP.GROUP.STATUS) = 'NET' THEN        ;* BG_100004627 S ; *CI_10018051 S/E ; * BG_100007090
+      IF R.NEW(RP.MGN.CALL.EFF.DATE) = '' AND R.NEW(RP.CANCEL.MAT.CALL) NE 'YES' THEN   ;* BG_10009019
+* not a margin call, and not cancelling a margin call or maturity call.
+         IF R.OLD(1) AND R.NEW(RP.CONTRACT.STATUS) EQ 'INI' THEN   ;* BG_100005537 +
+            TEXT = 'RP-DELIVERED.ALREADY'
+            GOSUB DO.OVERRIDE
+         END ELSE          ;* BG_100005537 -
+            TEXT = 'RP-NETTING.SETTLEMENTS'
+            GOSUB DO.OVERRIDE
+            IF R.NEW(RP.MATURITY.DATE) THEN   ;* BG_100007088
+               MAT.DATE = R.NEW(RP.MATURITY.DATE)
+               TODAY.DATE = TODAY
+               DAYS.DEL = R.NEW(RP.DAYS.DELIVERY)
+               NO.DAYS = 'C'       ;* Calendar
+               CALL CDD('', TODAY.DATE, MAT.DATE, NO.DAYS)
+               IF NO.DAYS > 0 AND NO.DAYS < DAYS.DEL THEN
+                  TEXT = 'RP-DELIVERY.POSSIBLY.SENT'
+                  GOSUB DO.OVERRIDE
+               END
+            END ;* BG_100007088
+         END     ;* BG_100005537
+      END         ;* BG_100009019
+   END ELSE        ;* BG_100005537 +
+      IF R.OLD(1) AND R.NEW(RP.GROUP.STATUS) = 'NET' THEN ;* CI_10021393 S/E
+         TEXT = 'RP-NETTED.ALREADY'
+         GOSUB DO.OVERRIDE
+      END         ;* BG_100005537 -
+   END   ;* BG_100004627 E
+
+* BG_100004974 START
+   AF = RP.PRINCIPAL.AMOUNT.1          ;* EN_10002339
+   IF R.NEW(RP.PRINCIPAL.AMOUNT.1) <> SUM(R.NEW(RP.TOTAL.SETTLEMNT)) THEN
+      IF R.NEW(RP.DEAL.TYPE) NE 'TRILATERAL' OR (R.NEW(RP.DEAL.TYPE) = 'TRILATERAL' AND R.NEW(RP.NEW.SEC.CODE) NE '') THEN      ;* CI_10015666 ; * EN_10002363
+      TEXT = 'RP-PRIN.NOT.EQUALS.TOT.SETT'
+      GOSUB DO.OVERRIDE
+   END         ;* CI_10015666
+   END
+* BG_100004974 END
+* CI_10016088 S
+   AF = RP.PRINCIPAL.AMOUNT.2          ;* EN_10002339
+   IF R.NEW(RP.PRINCIPAL.AMOUNT.2) THEN          ;* CI_10021393 - S
+      IF R.NEW(RP.PRINCIPAL.AMOUNT.2) <> SUM(R.NEW(RP.FWD.SETTLEMNT)) THEN
+         TEXT = 'RP-PRIN2.NOT.EQUALS.FWD.SETT'
+         GOSUB DO.OVERRIDE
+      END
+   END   ;* CI_10021393 - E
+* CI_10016088 E
+
+   AF = RP.BANK.PORTFOLIO    ;* EN_10002339 s
+   R.SEC.ACC.MASTER = ''
+   YERR = ''
+   SEC.ACC.MASTER.ID = R.NEW(AF)
+   IF SEC.ACC.MASTER.ID NE '' THEN
+      CALL F.READ(FN.SEC.ACC.MASTER,SEC.ACC.MASTER.ID,R.SEC.ACC.MASTER,F.SEC.ACC.MASTER,YERR)
+      IF R.SEC.ACC.MASTER<SC.SAM.DEALER.BOOK> = '' THEN
+         TEXT = 'RP-NOT.A.DEALER.BOOK'
+         GOSUB DO.OVERRIDE
+      END
+   END   ;* EN_10002339 e
+
+   AF = RP.MARGIN.PORTFOLIO  ;* EN_10002339 s
+   IF R.NEW(AF) NE '' THEN
+      PORT.SUFFIX = FIELD(R.NEW(AF),'-',2)
+      LOCATE PORT.SUFFIX IN R.REPO.PARAMETER<RP.PAR.REPO.MARGIN.SUF,1> SETTING DUMMY ELSE
+         LOCATE PORT.SUFFIX IN R.REPO.PARAMETER<RP.PAR.RESO.MARGIN.SUF,1> SETTING DUMMY ELSE
+            TEXT = 'RP-PORT.SFX.NOT.IN.RT'
+            GOSUB DO.OVERRIDE
+         END
+      END
+   END   ;* EN_10002339 e
+
+   AF = RP.CANCEL.MAT.CALL   ;* BG_100007538 s
+   IF R.NEW(AF) = 'YES' AND (RP$MARGIN.MAT.IDS<1> NE '' OR RP$MARGIN.MAT.IDS<2> NE '' OR RP$MARGIN.MAT.IDS<3> NE '') THEN
+* cancelling a cash/security margin call, when was the call date? It may have already settled.
+      MGN.CALL.EFF.DATE = ''
+      OLD.NO = R.OLD(RP.CURR.NO)
+      LOOP
+      UNTIL MGN.CALL.EFF.DATE NE '' OR OLD.NO = 0
+         IF OLD.NO = R.OLD(RP.CURR.NO) THEN
+            MATBUILD R.RP.HIS FROM R.OLD
+         END ELSE
+            HIS.ID = ID.NEW:';':OLD.NO
+            CALL F.READ('F.REPO$HIS',HIS.ID,R.RP.HIS,F.REPO$HIS,'')
+         END
+         MGN.CALL.EFF.DATE = R.RP.HIS<RP.MGN.CALL.EFF.DATE>
+         IF MGN.CALL.EFF.DATE LE TODAY THEN
+            TEXT = 'RP-MGN.CALL.MAY.HAVE.SETTLED'
+            GOSUB DO.OVERRIDE
+         END
+         OLD.NO = OLD.NO - 1
+      REPEAT
+   END   ;* BG_100007528 e
+
+* If CALCULATION.LINK field is set to "YES" & it is a CASH REPO then we
+* need to check that the total of the securities being REPO's exceeds the
+* amount of the cash
+   IF R.NEW(RP.CALCULATION.LINK) = 'YES' AND R.NEW(RP.TRANS.TYPE) = 'CASH' THEN          ;* BG_100010350 s
+      TOTAL.SECURITY.CASH = SUM(R.NEW(RP.GROSS.AMOUNT)) + SUM(R.NEW(RP.ACCRUED.INT.AMT))
+      TOTAL.CASH = R.NEW(RP.PRINCIPAL.AMOUNT.1) + R.NEW(RP.INIT.MARGIN.AMT)
+      IF TOTAL.SECURITY.CASH < TOTAL.CASH THEN
+         IF R.NEW(RP.DEAL.TYPE) = 'BILATERAL' OR (R.NEW(RP.DEAL.TYPE) = 'TRILATERAL' AND R.NEW(RP.NEW.SEC.CODE) NE '') THEN
+            AF = RP.PRINCIPAL.AMOUNT.1
+            TEXT ='RP-PRIN.EXCEEDS.SEC.TOTALS'
+            GOSUB DO.OVERRIDE
+         END
+      END
+   END   ;* BG_100010350 e
+
+* check the value date margin call balances
+   IF R.NEW(RP.RT.DEAL.TYPE) = 'STOCK.BORROW.LEND' OR R.NEW(RP.RT.DEAL.TYPE) = 'INTERNAL' THEN     ;* BG_100012307 s
+      GOSUB CHECK.SBL.VALUE.DATE.BALANCES
+   END   ;* BG_100012307 e
+
+   RETURN
+
+*----------------------------------------------------------------------
+DO.OVERRIDE:
+
+      CALL STORE.OVERRIDE(CURR.NO)
+      IF TEXT = 'NO' THEN
+         GOTO PROGRAM.ABORT
+      END
+
+      RETURN
+
+*----------------------------------------------------------------------
+INITIALISE:
+
+      R.NEW(RP.OVERRIDE) = ''
+      CURR.NO = 0
+      CALL STORE.OVERRIDE(CURR.NO)
+
+      FN.SECURITY.MASTER = 'F.SECURITY.MASTER'
+      F.SECURITY.MASTER = ''
+      CALL OPF(FN.SECURITY.MASTER, F.SECURITY.MASTER)
+
+      FN.PRICE.TYPE = 'F.PRICE.TYPE'
+      F.PRICE.TYPE = ''
+      CALL OPF(FN.PRICE.TYPE, F.PRICE.TYPE)
+
+      FN.SEC.ACC.MASTER = 'F.SEC.ACC.MASTER'        ;* EN_10002339 s
+      F.SEC.ACC.MASTER = ''
+      CALL OPF(FN.SEC.ACC.MASTER,F.SEC.ACC.MASTER)  ;* EN_10002339 e
+
+      FN.REPO.PARAMETER = 'F.REPO.PARAMETER'
+      F.REPO.PARAMETER = ''
+      CALL OPF(FN.REPO.PARAMETER,F.REPO.PARAMETER)
+
+      CALL EB.READ.PARAMETER(FN.REPO.PARAMETER,'N','',R.REPO.PARAMETER,'',F.REPO.PARAMETER,YERR)
+
+      FN.SECURITY.TRANSFER = 'F.SECURITY.TRANSFER'  ;* BG_100012307 s
+      F.SECURITY.TRANSFER = ''
+      CALL OPF(FN.SECURITY.TRANSFER, F.SECURITY.TRANSFER)     ;* BG_100012307 e
+
+      RETURN
+
+*----------------------------------------------------------------------
+* EN_10001950 S
+CONVERT.TO.CASH.CCY:
+
+      IF AF = RP.FX.RATE THEN
+         FX.RATE = COMI
+      END ELSE
+         FX.RATE =  R.NEW(RP.FX.RATE)<1,I>
+      END
+
+      VALUE.OF.SC.CASH = ''
+      CALL EXCHRATE('1', R.SECURITY.MASTER<SC.SCM.PRICE.CURRENCY>, AMT.TO.CONV, R.NEW(RP.CURRENCY), VALUE.OF.SC.CASH, '', FX.RATE, '', '', '')
+      AMT.TO.CONV = VALUE.OF.SC.CASH
+
+      RETURN
+* EN_10001950 E
+*----------------------------------------------------------------------
+CHECK.HOLIDAY:
+* check a date for holiday's BG_100008411 s
+
+      COUNTRY.CODE = R.SECURITY.MASTER<SC.SCM.SECURITY.DOMICILE>
+      RETURN.CD = '' ; RETURN.DATE = '' ; DISPLACEMENT.DAYS = ''
+      CALL WORKING.DAY("",DATE.TO.CHECK,"","","",COUNTRY.CODE,'00',RETURN.DATE,RETURN.CD,DISPLACEMENT.DAYS)
+      IF RETURN.CD = 'ERR' THEN
+         TEXT = 'Unable to check HOLIDAY for date : ' : DATE.TO.CHECK: ' Country : ' : COUNTRY.CODE
+         GOSUB DO.OVERRIDE
+      END ELSE
+         IF ABS(DISPLACEMENT.DAYS) THEN
+            CONVERSION = 'D4E'
+            PRIME.DATE = ''
+            CALL DIETER.DATE(DATE.TO.CHECK,PRIME.DATE,CONVERSION)
+            DATE.ENTER = PRIME.DATE
+            PRIME.DATE = ''
+            CALL DIETER.DATE(RETURN.DATE,PRIME.DATE,CONVERSION)
+            RET.DATE = PRIME.DATE
+            TEXT = '"':DATE.ENTER:'" IS A HOLIDAY - NEXT WORK DAY "':RET.DATE:'"'
+            GOSUB DO.OVERRIDE
+         END
+      END
+
+      RETURN          ;* BG_100008411 e
+*------------------------------------------------------------------------
+CHECK.SBL.VALUE.DATE.BALANCES:
+* check the value date balances for SBL contracts
+* BG_100012307 new subroutine
+
+      VALUE.BALANCE.LIST = ''
+* build details of the contract as is, initial leg plus margin calls
+      ST.CONTRACT.LIST = R.NEW(RP.ST.CONTRACT.ID)
+      LOOP
+         REMOVE ST.CONTRACT.ID FROM ST.CONTRACT.LIST SETTING MORE.ST
+      WHILE ST.CONTRACT.ID:MORE.ST
+         CALL F.READ(FN.SECURITY.TRANSFER,ST.CONTRACT.ID, R.SECURITY.TRANSFER, F.SECURITY.TRANSFER, ERR)
+         IF ERR = '' THEN
+            VALUE.DATE = R.SECURITY.TRANSFER<SC.STR.VALUE.DATE>
+            TRANSACTION.TYPE = R.SECURITY.TRANSFER<SC.STR.TRANSACTION.TYPE>
+            NOMINAL = R.SECURITY.TRANSFER<SC.STR.NO.NOMINAL>
+            SECURITY.NO = R.SECURITY.TRANSFER<SC.STR.SECURITY.NO>
+            IF TRANSACTION.TYPE = VALUE.BALANCE.LIST<4> OR VALUE.BALANCE.LIST<4> = '' THEN
+               YSIGN = 1
+               VALUE.BALANCE.LIST<4> = TRANSACTION.TYPE
+            END ELSE
+               YSIGN = -1
+            END
+            GOSUB UPDATE.VALUE.BALANCE ; * Update value date balance list
+         END
+      REPEAT
+
+* now add details of the current call
+      VALUE.DATE = R.NEW(RP.MGN.CALL.EFF.DATE)
+      SEC.LIST = R.NEW(RP.NEW.SEC.CODE)
+      NOM.LIST = R.NEW(RP.NEW.NOMINAL)
+* for all the old securities that may have been substituted add these
+* to be checked as well. Their nominal will be zero.
+      OLD.SEC.LIST = R.NEW(RP.OLD.SEC.CODE)
+      LOOP
+         REMOVE OLD.SEC FROM OLD.SEC.LIST SETTING MORE.OLD
+      WHILE OLD.SEC:MORE.OLD
+         LOCATE OLD.SEC IN R.NEW(RP.NEW.SEC.CODE)<1,1> SETTING OPOS ELSE
+            SEC.LIST<1,-1> = OLD.SEC
+         END
+      REPEAT
+* add the unauthorised call details into the array
+      LOOP
+         REMOVE SECURITY.NO FROM SEC.LIST SETTING MORE.SEC
+         REMOVE YNOM FROM NOM.LIST SETTING DUMMY
+      WHILE SECURITY.NO:MORE.SEC
+         LOCATE SECURITY.NO IN R.OLD(RP.NEW.SEC.CODE)<1,1> SETTING POS THEN
+            NOMINAL = YNOM - R.OLD(RP.NEW.NOMINAL)<1,POS>
+         END ELSE
+            NOMINAL = YNOM
+         END
+         YSIGN = 1
+         GOSUB UPDATE.VALUE.BALANCE ; * Update value date balance list
+      REPEAT
+
+* Now go through the list of securities & value dates
+      NO.SEC = DCOUNT(VALUE.BALANCE.LIST,VM)
+      FOR SEC.NO = 1 TO NO.SEC
+         NO.VDATES = DCOUNT(VALUE.BALANCE.LIST<2,SEC.NO>,SM)
+         VD.BALANCE = 0
+         FOR DATE.NO = 1 TO NO.VDATES
+            VD.BALANCE += VALUE.BALANCE.LIST<3,SEC.NO,DATE.NO>
+            IF VD.BALANCE < 0 THEN
+               LOCATE VALUE.BALANCE.LIST<1,SEC.NO> IN R.NEW(RP.NEW.SEC.CODE) SETTING POS THEN
+                  AF = RP.NEW.SEC.CODE ; AV = POS
+               END ELSE
+                  AF = RP.MGN.CALL.EFF.DATE ; AV = ''
+               END
+               TEXT = "RP-VALUE.DATE.BALANCE.ERROR":FM:VALUE.BALANCE.LIST<3,SEC.NO,DATE.NO>
+               GOSUB DO.OVERRIDE
+            END
+         NEXT DATE.NO
+      NEXT SEC.NO
+
+      RETURN
+
+*------------------------------------------------------------------------
+PROGRAM.ABORT:
+* If the user said no, get the hell out...
+
+      RETURN TO PROGRAM.ABORT
+
+      RETURN
+
+*-----------------------------------------------------------------------------
+*** <region name= UPDATE.VALUE.BALANCE>
+UPDATE.VALUE.BALANCE:
+*** <desc>Update value date balance list</desc>
+      LOCATE SECURITY.NO IN VALUE.BALANCE.LIST<1,1> SETTING SPOS ELSE
+         VALUE.BALANCE.LIST = INSERT(VALUE.BALANCE.LIST,1,SPOS;SECURITY.NO)
+         VALUE.BALANCE.LIST = INSERT(VALUE.BALANCE.LIST,2,SPOS;'')
+         VALUE.BALANCE.LIST = INSERT(VALUE.BALANCE.LIST,3,SPOS;'')
+      END
+      FND = @TRUE
+      LOCATE VALUE.DATE IN VALUE.BALANCE.LIST<2,SPOS,1> BY "AR" SETTING POS ELSE
+         FND = @FALSE
+      END
+      NOMINAL = NOMINAL * YSIGN
+      IF FND THEN
+         VALUE.BALANCE.LIST<3,SPOS,POS> += NOMINAL
+      END ELSE
+         VALUE.BALANCE.LIST = INSERT(VALUE.BALANCE.LIST,2,SPOS,POS;VALUE.DATE)
+         VALUE.BALANCE.LIST = INSERT(VALUE.BALANCE.LIST,3,SPOS,POS;NOMINAL)
+      END
+
+      RETURN
+*** </region>
+   END

@@ -1,0 +1,1070 @@
+*-----------------------------------------------------------------------------
+* <Rating>2650</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE SC.SEC.ARCHIVAL(SEC.POS.KEY)
+*-----------------------------------------------------------------------------
+* Multi-threaded job that runs as a T24 service.
+* Batch : SC.ARCHIVAL
+* Main routine that handles the Archival of TRN.CON.DATE and all other
+* related files in Securities.
+*-----------------------------------------------------------------------------
+* 29/09/05 - EN_10002638
+*            Archiving of TRN.CON.DATE.New program introduced.
+*
+* 17/10/05 - CI_10035692
+*            Fatal error while running SC.ARCHIVAL process.
+*
+* 28/08/06 - GLOBUS_EN_10003050
+*            Removal of -777 & -999 SECURITY.POSITION records
+*
+* 07/02/07 - GLOBUS_EN_10003190
+*            remove pos.con.del
+*
+* 03/04/07 - GLOBUS_EN_10003309
+*            Securities archiving as a service
+*
+* 11/07/07 - GLOBUS_BG_100014262 dgearing@temenos.com
+*            new application sc.sec.trade.cust.detail to be archived
+*
+* 26/10/07 - CI_10052164
+*            The files SC.SETTLE.TXNS need to be marked as obsolete
+*
+* 30/12/08 - BG_100021475
+*            Mutual Fund Security Position should not be picked for processing.
+*
+* 02/02/10 - Defect - 14437, Task - 15242
+*            Archival of broker/depo transactions under SC.SEC.ARCHIVAL record.
+*
+* 11/03/10 - Defect - 29579, task - 30036
+*            Null record is created in DIARY.DATES archive file.
+*
+* 04/05/10 - Defect:44593, Task:45722
+*            Fatal error in sc archival while purging the trade uses routing depo
+*
+* 06/05/10 - Defect - 45004, Task - 46771
+*            Fatal error in SC.SEC.ARCHIVAL while purging reverse transactions
+*
+* 23/07/10 - Defect:69282, Task:70161
+*            Archival of reversed trade corrupts SEC.POS.BASE file.
+*
+* 18/08/10 - Defect:74272, Task:77723
+*            Archival of diary live record also updates the same in diary exception file.
+*
+* 20/08/10 - Defect:75304, Task:78480
+*            Multiple customers open order not archived.
+*
+* 29/09/10 - DEFECT - 88760 TASK 92615
+*            SC.SEC.ARCHIVAL not archives SC.EXE.SEC.ORDERS
+*
+* 12/10/10 - DEFECT 93567 TASK 96914
+*            Archival service does not archive SEC.TRADE.ADJUST and SEC.TRADE.ENTRIES files
+*
+* 28/12/10 - DEFECT 92235 TASK 123403
+*            Cash dividends and coupon transactions not archived.
+*
+* 02/02/11 - Defect : 155510
+*            For optional event; Cash Entitlement will not be archived since
+*            DIARY is getting archived before the process of Cash Entitlement archival.
+*
+* 15/06/11 - DEFECT:221036 TASK:227328
+*            SC.SEC.ARCHIVAL does not archive all FXXX.SEC.OPEN.ORDER$HIS
+*-----------------------------------------------------------------------------
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.DIARY
+    $INSERT I_F.SEC.TRADE
+    $INSERT I_F.ENTITLEMENT
+    $INSERT I_F.SC.PARAMETER
+    $INSERT I_F.SC.TRANS.TYPE
+    $INSERT I_F.SECURITY.TRANS
+    $INSERT I_F.SECURITY.POSITION
+    $INSERT I_F.SECURITY.TRANSFER
+    $INSERT I_F.POSITION.TRANSFER
+    $INSERT I_F.TRN.CON.TRADE.DATE
+    $INSERT I_F.TRN.CON.VALUE.DATE
+    $INSERT I_F.SC.SEC.TRADE.CUST.DETAIL          ;* BG_100014262
+    $INSERT I_SC.SEC.ARCHIVAL.COMMON
+    $INSERT I_BATCH.FILES
+    $INSERT I_F.SEC.OPEN.ORDER
+
+    IF CONTROL.LIST<1,1> = "ORDER" THEN
+        HIS.ID = ''
+        R.SEC.OPEN.ORDER$HIS = ''
+        F.SEC.OPEN.ORDER$HIS = ''
+        HIS.ERR = ''
+        HIS.ID = SEC.POS.KEY
+        CALL F.READ('F.SEC.OPEN.ORDER$HIS',HIS.ID,R.SEC.OPEN.ORDER$HIS,F.SEC.OPEN.ORDER$HIS,HIS.ERR)
+        SM.ID = R.SEC.OPEN.ORDER$HIS<SC.SOO.SECURITY.NO>
+    END
+    IF MF.INSTALLED THEN
+        IF CONTROL.LIST<1,1> = "STOCK" THEN
+            SM.ID = FIELDS(SEC.POS.KEY,'.',2,1)
+        END
+        IF CONTROL.LIST<1,1> = "CASH" THEN
+            DIARY.ID =  '' ; R.DIARY = '' ; DIA.ERR = '' ; F.DIARY = ''
+            DIARY.ID = SEC.POS.KEY
+            CHK.HIST.DIARY.ID = DCOUNT(SEC.POS.KEY,';')
+            IF CHK.HIST.DIARY.ID > 1 THEN
+                TABLE.SUFFIX  = '$HIS'
+            END ELSE
+                TABLE.SUFFIX = ''
+            END
+            FN.DIARY = 'F.DIARY':TABLE.SUFFIX
+            CALL F.READ(FN.DIARY,DIARY.ID,R.DIARY,F.DIARY,DIA.ERR)
+            SM.ID = R.DIARY<SC.DIA.SECURITY.NO>
+        END
+        MF.ERROR = '' ; R.MF.FUND.MASTER = ''
+        CALL F.READ(FN.MF.FUND.MASTER,SM.ID,R.MF.FUND.MASTER,FV.MF.FUND.MASTER,MF.ERROR)
+        IF NOT(MF.ERROR) THEN
+            RETURN
+        END
+    END
+
+    BEGIN CASE
+        CASE CONTROL.LIST<1,1> = "STOCK"
+            GOSUB INITIALISE
+            GOSUB PROCESS
+        CASE CONTROL.LIST<1,1> = "CASH"
+            CALL SC.CASH.ARCHIVAL(SEC.POS.KEY)
+        CASE CONTROL.LIST<1,1> = "ORDER"
+            IF R.SEC.OPEN.ORDER$HIS<SC.SOO.VALUE.DATE> LT PURGE.DATE THEN
+                GOSUB PURGE.AND.ARCHIVE.ORDER
+            END
+    END CASE
+
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+INITIALISE:
+
+    IF NOT(PURGE.DATE) THEN
+        PURGE.DATE = R.SC.PARAMETER<SC.PARAM.LAST.ARCH.DATE>
+    END
+    IF COST.BASIS = "VALUE.DATE" THEN
+        CONCAT.DATETIME = SC.TCV.DATETIME
+        CONCAT.SEC.TRANS.KEY = SC.TCV.SEC.TRANS.KEY
+    END ELSE
+        CONCAT.DATETIME = SC.TCT.DATETIME
+        CONCAT.SEC.TRANS.KEY = SC.TCT.SEC.TRANS.KEY
+    END
+
+    PORTFOLIO.ID = FIELD(SEC.POS.KEY,'.',1)
+
+* Customer positions will only get updated in TRN.CON.TRADE.DATE or TRN.CON.VALUE.DATE
+* Hence only those are read from the concat file.
+
+    R.TRN.CON.CONCAT.DATE = '' ; CONCAT.DATE.ERR = ''
+    CALL F.READ(FN.TRN.CON.CONCAT.DATE,SEC.POS.KEY,R.TRN.CON.CONCAT.DATE,FV.TRN.CON.CONCAT.DATE,CONCAT.DATE.ERR)
+    IF NOT(R.TRN.CON.CONCAT.DATE) THEN
+        E = 'SC-REC.NOT.FOUND.ON.FILE':FM:SEC.POS.KEY:VM:FN.TRN.CON.CONCAT.DATE
+        GOSUB FATAL.ERR
+    END
+
+    R.TRN.CON.DATE = '' ; ER = ''
+    CALL SC.READ.TRN.CON.DATE(SEC.POS.KEY,R.TRN.CON.DATE,ER)
+    IF ER THEN
+        E = 'SC-REC.NOT.FOUND.ON.FILE':FM:SEC.POS.KEY:VM:FN.TRN.CON.DATE
+        GOSUB FATAL.ERR
+    END
+
+* Archiving process will only be run during online,when COB is not running.Hence SECURITY.POSITION.ORG file
+* will not get updated and hence there is no need to process the file.
+
+    SP.ID = SEC.POS.KEY
+    LOCK.RECORD = 0 ; PROCESS.MAIN.SP = 1
+    GOSUB READ.SEC.POSITION
+    IF SP.RECORD THEN
+        R.ORIG.SECURITY.POSITION = SP.RECORD
+        SP.RECORD = '' ; SP.RECORD.ORG = ''
+    END ELSE
+        E = 'SC-REC.NOT.FOUND.ON.FILE':FM:SEC.POS.KEY:VM:FN.SECURITY.POSITION
+        GOSUB FATAL.ERR
+    END
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+PROCESS:
+* R.NEW.TRN.CON.DATE and R.NEW.TRN.CON.CONCAT.DATE - contains transactions until the purge date
+* to be updated in the $ARC files.
+
+    END.LOOP = '' ; R.NEW.TRN.CON.DATE = '' ; R.NEW.TRN.CON.CONCAT.DATE = '' ; XX = 0
+    R.TRN.CON.DATE.INS = '' ; TXNS.ARCHIVED = 0
+    LAST.TXN.TRADE.DATE = '' ; LAST.TXN.VALUE.DATE = ''
+    UPD.SEC.POS.BASE = 0
+    LOOP
+        IF R.TRN.CON.CONCAT.DATE<2,1> = '' THEN
+            END.LOOP = 1
+        END
+        SEC.TRANS.ID = R.TRN.CON.CONCAT.DATE<2,1>
+        IF SEC.TRANS.ID THEN
+            R.SEC.TRANS = '' ; SEC.TRANS.ERR = ''
+            CALL F.READ(FN.SECURITY.TRANS,SEC.TRANS.ID,R.SEC.TRANS,FV.SECURITY.TRANS,SEC.TRANS.ERR)
+            IF NOT(R.SEC.TRANS) THEN
+                E = 'SC-REC.NOT.FOUND.ON.FILE':FM:SEC.TRANS.ID:VM:FN.SECURITY.TRANS
+                GOSUB FATAL.ERR
+            END
+
+            TRADE.DATE = R.SEC.TRANS<SC.SCT.TRADE.DATE>
+            VALUE.DATE = R.SEC.TRANS<SC.SCT.VALUE.DATE>
+            DATE.UPDATED = R.SEC.TRANS<SC.SCT.DATE.UPDATED>
+
+            * Exit the loop if there is a transaction other than those given in the below condition.
+            * The archiving process for this Security position stops here and wont proceed further.
+            IF SEC.TRANS.ID[1,4] MATCHES 'SCTR':VM:'SECT':VM:'POST':VM:'DIAR':VM:'SCCO':VM:'SCST' THEN        ;* BG_100014262
+                * ok, process these record keys
+            END ELSE
+                * don't want to process these keys, so end loop
+                END.LOOP = 1
+            END
+
+            * Exit the loop if Trade date or Value date is after the Purge date.
+            IF COST.BASIS = "VALUE.DATE" THEN
+                IF (VALUE.DATE >= PURGE.DATE) THEN
+                    END.LOOP = 1
+                END
+            END ELSE
+                IF (TRADE.DATE >= PURGE.DATE) THEN
+                    END.LOOP = 1
+                END
+            END
+
+            * Exit the loop if the transaction is still not completely settled.
+            IF FIELD(SEC.TRANS.ID,'.',2) EQ '1' THEN
+                UNSETTLED.NOMINAL = R.SEC.TRANS<SC.SCT.UNSETTLED.NOMINAL>
+                UNSETT.NOM.CR = R.SEC.TRANS<SC.SCT.UNSETT.NOM.CR>
+            END ELSE
+                * Check Security.Trans.1 record to determine if the transaction is completely settled or not.
+                FIRST.SEC.TRANS.ID = FIELD(SEC.TRANS.ID,'.',1) : '.1'
+                R.FIRST.SEC.TRANS = '' ; SEC.TRANS.ERR = ''
+                CALL F.READ(FN.SECURITY.TRANS,FIRST.SEC.TRANS.ID,R.FIRST.SEC.TRANS,FV.SECURITY.TRANS,SEC.TRANS.ERR)
+                UNSETTLED.NOMINAL = R.FIRST.SEC.TRANS<SC.SCT.UNSETTLED.NOMINAL>
+                UNSETT.NOM.CR = R.FIRST.SEC.TRANS<SC.SCT.UNSETT.NOM.CR>
+            END
+            IF UNSETTLED.NOMINAL OR SUM(UNSETT.NOM.CR) NE 0 THEN
+                END.LOOP = 1
+            END
+            * Exit the loop if the Diary transaction being processed has unauthorised entitlements.
+            * Concat file SC.CON.ENTITLEMENT holds the unauthorised entitlements for a DIARY Id.
+            IF SEC.TRANS.ID[1,4] = 'DIAR' THEN
+                DIARY.ID = '' ; R.SC.CON.ENTITLEMENT = '' ; YERR = ''
+                DIARY.ID = FIELD(FIELD(SEC.TRANS.ID,'.',1),'*',1)
+                CALL F.READ(FN.SC.CON.ENTITLEMENT,DIARY.ID,R.SC.CON.ENTITLEMENT,FV.SC.CON.ENTITLEMENT,YERR)
+                IF R.SC.CON.ENTITLEMENT THEN
+                    END.LOOP = 1
+                END
+            END
+        END
+
+        * Update FINAL.SEC.TRANS.ID with the Security Trans Id processed finally in the loop.
+        * This will be used for checking in DELETE.REVERSED.TXNS para below.
+
+        IF END.LOOP = 1 THEN
+            FINAL.SEC.TRANS.ID = SEC.TRANS.ID
+        END
+    UNTIL END.LOOP = 1 DO
+
+        TXNS.ARCHIVED += 1
+        UPD.SEC.POS.BASE = 1
+        LAST.TXN.TRADE.DATE = TRADE.DATE ; LAST.TXN.VALUE.DATE = VALUE.DATE
+
+        IF (R.SEC.TRANS<SC.SCT.REVERSAL.DATE>) OR (FIELD(R.SEC.TRANS<SC.SCT.PARENT.TXN.ID>,'\',2) EQ 'INTERNAL') THEN
+            GOSUB PURGE.TRN.CON.DATE    ;* Purge records from TRN.CON.DATE
+            GOSUB PURGE.TRANSACTION.DATA          ;* Purge records from corresponding transaction files / other related files
+            CONTINUE
+        END
+
+        DR.CODE = '' ; CR.CODE = '' ; TRANS.KEY = ''
+        TRANS.CODE = R.SEC.TRANS<SC.SCT.TRANS.TYPE>
+
+        R.SC.TRA.CODE = '' ; YERR = ''
+        CALL CACHE.READ('F.SC.TRA.CODE',TRANS.CODE,R.SC.TRA.CODE,YERR)
+        TRANS.KEY = R.SC.TRA.CODE<1>
+
+        R.SC.TRANS.TYPE = '' ; YERR = ''
+        CALL CACHE.READ('F.SC.TRANS.TYPE',TRANS.KEY,R.SC.TRANS.TYPE,YERR)
+        DR.CODE = R.SC.TRANS.TYPE<SC.TRN.SECURITY.DR.CODE>
+        CR.CODE = R.SC.TRANS.TYPE<SC.TRN.SECURITY.CR.CODE>
+
+        GOSUB UPDATE.SEC.POS  ;* Update Security Position balances.
+
+        LOCAL2 = 'REBUILD'
+        APPLICATION = 'CD.TRADE'
+        SETTLEMENT = 'CONTRACTUAL'
+
+        CALL SC.POS.UPDATE('AUT', SEC.TRANS.ID, R.SEC.TRANS, DR.CODE, CR.CODE, SETTLEMENT)
+        LOCAL2 = '' ; APPLICATION = ''
+
+        GOSUB PURGE.TRN.CON.CONCAT.DATE ;* Purge records from TRN.CON.TRADE.DATE / VALUE.DATE
+
+        GOSUB PURGE.TRN.CON.DATE        ;* Purge records from TRN.CON.DATE
+
+        GOSUB PURGE.TRANSACTION.DATA    ;* Purge records from corresponding transaction files / other related files
+
+    REPEAT          ;*  Next SECURITY.TRANS Key
+
+    GOSUB DELETE.REVERSED.TXNS
+    GOSUB ARCHIVE.PROCESS
+
+    RETURN          ;* End of Program.Return to calling program.
+
+*-----------------------------------------------------------------------------
+ARCHIVE.PROCESS:
+
+    IF TXNS.ARCHIVED > 0 THEN
+
+        * Update TRN.CON.DATE, TRN.CON.TRADE.DATE / TRN.CON.VALUE.DATE and corresponding $ARC files.
+
+        IF R.TRN.CON.CONCAT.DATE THEN
+            CALL F.WRITE(FN.TRN.CON.CONCAT.DATE,SEC.POS.KEY,R.TRN.CON.CONCAT.DATE)
+        END
+        IF R.NEW.TRN.CON.CONCAT.DATE THEN
+            CALL F.WRITE(FN.TRN.CON.CONCAT.DATE.ARC,SEC.POS.KEY,R.NEW.TRN.CON.CONCAT.DATE)
+        END
+        IF R.TRN.CON.DATE THEN
+            CALL F.WRITE(FN.TRN.CON.DATE,SEC.POS.KEY,R.TRN.CON.DATE)
+        END ELSE
+            CALL F.DELETE(FN.TRN.CON.DATE,SEC.POS.KEY)
+            CALL F.DELETE(FN.TRN.CON.CONCAT.DATE,SEC.POS.KEY)
+        END
+        CALL F.WRITE(FN.TRN.CON.DATE.ARC,SEC.POS.KEY,R.NEW.TRN.CON.DATE)
+
+        IF UPD.SEC.POS.BASE THEN
+            * Read SECURITY.POSITION record.This would now contain the base position until the purge date
+            * and hence would be updated in SEC.POS.BASE file.
+
+            SP.ID = SEC.POS.KEY ; R.SECURITY.POSITION = ''
+            LOCK.RECORD = 1 ; PROCESS.MAIN.SP = 1
+            GOSUB READ.SEC.POSITION
+            R.SECURITY.POSITION = SP.RECORD
+            SP.RECORD.ORG = ''
+
+            * Restore the Original Security position record back on to the file.
+
+            SP.ID = SEC.POS.KEY
+            SP.RECORD = R.ORIG.SECURITY.POSITION
+            SP.RECORD.ORG = ''
+            LOCK.AND.READ = 1
+            GOSUB WRITE.SEC.POSITION
+
+            * Update SEC.POS.BASE file with the position that is rebuilt until the purge date.
+
+            R.SECURITY.POSITION<SC.SCP.DATE.LAST.TRADED> = LAST.TXN.TRADE.DATE
+            R.SECURITY.POSITION<SC.SCP.LAST.SETT.DATE> = LAST.TXN.VALUE.DATE
+            R.SECURITY.POSITION<SC.SCP.VALUE.DATED.POSN> = R.SECURITY.POSITION<SC.SCP.CLOSING.BAL.NO.NOM>
+            R.SECURITY.POSITION<SC.SCP.VALUE.DATED.COST> = R.SECURITY.POSITION<SC.SCP.COST.INVST.SEC.CCY>
+            R.SECURITY.POSITION<SC.SCP.VALUE.DAT.COST.REF> = R.SECURITY.POSITION<SC.SCP.COST.INVST.REF.CCY>
+            R.SECURITY.POSITION<SC.SCP.VALUE.DAT.COST.BSE> = R.SECURITY.POSITION<SC.SCP.COST.INVST.BSE.CCY>
+            R.SECURITY.POSITION<SC.SCP.VAL.DAT.BOOK.COST> = R.SECURITY.POSITION<SC.SCP.BOOK.COST.SEC.CCY>
+            R.SECURITY.POSITION<SC.SCP.VAL.DAT.BKCOST.REF> = R.SECURITY.POSITION<SC.SCP.BOOK.COST.REF.CCY>
+            R.SECURITY.POSITION<SC.SCP.VAL.DAT.BKCOST.BSE> = R.SECURITY.POSITION<SC.SCP.BOOK.COST.BSE.CCY>
+            R.SECURITY.POSITION<SC.SCP.VALUE.DT.OPEN.BAL> = R.SECURITY.POSITION<SC.SCP.CLOSING.BAL.NO.NOM>
+            R.SECURITY.POSITION<SC.SCP.TRADE.DT.OPEN.BAL> = R.SECURITY.POSITION<SC.SCP.CLOSING.BAL.NO.NOM>
+
+            CALL F.WRITE(FN.SEC.POS.BASE,SEC.POS.KEY,R.SECURITY.POSITION)
+        END
+    END
+    RETURN
+
+*-----------------------------------------------------------------------------
+UPDATE.SEC.POS:
+
+    XX = XX + 1
+    SP.ID = SEC.POS.KEY ; R.SEC.POS = ''
+    LOCK.RECORD = 1 ; PROCESS.MAIN.SP = 1
+    GOSUB READ.SEC.POSITION
+    R.SEC.POS = SP.RECORD
+    SP.RECORD.ORG = ''
+
+    IF XX = 1 THEN
+        R.SEC.POS.BASE = '' ; YERR = ''
+        CALL F.READ(FN.SEC.POS.BASE,SEC.POS.KEY,R.SEC.POS.BASE,FV.SEC.POS.BASE,YERR)
+        IF R.SEC.POS.BASE THEN
+            R.SEC.POS<SC.SCP.CLOSING.BAL.NO.NOM> = R.SEC.POS.BASE<SC.SCP.CLOSING.BAL.NO.NOM>
+            R.SEC.POS<SC.SCP.VALUE.DT.LONG.POS> = R.SEC.POS.BASE<SC.SCP.VALUE.DT.LONG.POS>
+            R.SEC.POS<SC.SCP.VALUE.DT.SHORT.POS> = R.SEC.POS.BASE<SC.SCP.VALUE.DT.SHORT.POS>
+            R.SEC.POS<SC.SCP.TRADE.DT.OPEN.BAL> = R.SEC.POS<SC.SCP.TRADE.DT.OPEN.BAL>
+            R.SEC.POS<SC.SCP.UNSETTLED.NOM.CR> = R.SEC.POS<SC.SCP.UNSETTLED.NOM.CR>
+            R.SEC.POS<SC.SCP.UNSETTLED.NOM.DR> = R.SEC.POS<SC.SCP.UNSETTLED.NOM.DR>
+            FOR XXX = SC.SCP.COST.INVST.SEC.CCY TO SC.SCP.INCOME.CURR.PERIOD
+                R.SEC.POS<XXX> = R.SEC.POS.BASE<XXX>
+            NEXT XXX
+            FOR XXX = SC.SCP.GROSS.COST.SEC.CCY TO SC.SCP.YTD.INVST.REF.CCY
+                R.SEC.POS<XXX> = R.SEC.POS.BASE<XXX>
+            NEXT XXX
+            FOR XXX = SC.SCP.BOOK.COST.SEC.CCY TO SC.SCP.GR.BK.COST.BSE.CCY
+                R.SEC.POS<XXX> = R.SEC.POS.BASE<XXX>
+            NEXT XXX
+        END ELSE
+            R.SEC.POS<SC.SCP.CLOSING.BAL.NO.NOM> = 0
+            R.SEC.POS<SC.SCP.VALUE.DT.LONG.POS> = 0
+            R.SEC.POS<SC.SCP.VALUE.DT.SHORT.POS> = 0
+            R.SEC.POS<SC.SCP.TRADE.DT.OPEN.BAL> = 0
+            R.SEC.POS<SC.SCP.UNSETTLED.NOM.CR> = 0
+            R.SEC.POS<SC.SCP.UNSETTLED.NOM.DR> = 0
+            FOR XXX = SC.SCP.COST.INVST.SEC.CCY TO SC.SCP.INCOME.CURR.PERIOD
+                R.SEC.POS<XXX> = 0
+            NEXT XXX
+            FOR XXX = SC.SCP.GROSS.COST.SEC.CCY TO SC.SCP.YTD.INVST.REF.CCY
+                R.SEC.POS<XXX> = 0
+            NEXT XXX
+            FOR XXX = SC.SCP.BOOK.COST.SEC.CCY TO SC.SCP.GR.BK.COST.BSE.CCY
+                R.SEC.POS<XXX> = 0
+            NEXT XXX
+        END
+    END
+
+    IF R.SEC.TRANS<SC.SCT.TRANS.TYPE> = CR.CODE AND XX # 1 THEN
+        * Calling SC.WRITE.POSITION here to just release the record.Hence setting SP.RECORD and SP.RECORD.ORG to null.
+        SP.ID = SEC.POS.KEY ; LOCK.AND.READ = 1 ; SP.RECORD = '' ; SP.RECORD.ORG = ''
+        GOSUB WRITE.SEC.POSITION
+        RETURN
+    END ELSE
+        IF R.SEC.TRANS<SC.SCT.TRANS.TYPE> # CR.CODE AND (R.SEC.TRANS<SC.SCT.CONTRA.TRANS> NE 'YES') THEN
+            R.SEC.POS<SC.SCP.CLOSING.BAL.NO.NOM> = R.SEC.POS<SC.SCP.CLOSING.BAL.NO.NOM> - R.SEC.TRANS<SC.SCT.NO.NOMINAL.TOTAL>
+        END
+    END
+
+    SP.ID = SEC.POS.KEY
+    SP.RECORD = R.SEC.POS
+    SP.RECORD.ORG = ''
+    LOCK.AND.READ = 1
+    GOSUB WRITE.SEC.POSITION
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+READ.SEC.POSITION:
+
+    REV1 = '' ; REV2 = '' ; REV3 = '' ; REV4 = ''
+    READ.ERROR = '' ; SP.RECORD = '' ; SP.RECORD.ORG = ''
+
+    CALL SC.READ.POSITION(SP.ID,LOCK.RECORD,PROCESS.MAIN.SP,REV1,REV2,SP.RECORD,SP.RECORD.ORG,READ.ERROR,REV3,REV4)
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+WRITE.SEC.POSITION:
+
+    REV1 = '' ; REV2 = '' ; REV3 = '' ; REV4 = ''
+    MSG = ''
+    CALL SC.WRITE.POSITION(SP.ID,SP.RECORD,SP.RECORD.ORG,LOCK.AND.READ,REV1,REV2,MSG,REV3,REV4)
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+PURGE.TRN.CON.CONCAT.DATE:
+
+    TRN.CON.CONCAT.DATE.TIME = ''
+    TRN.CON.CONCAT.DATE.TIME = R.TRN.CON.CONCAT.DATE<CONCAT.DATETIME,1>
+    DEL R.TRN.CON.CONCAT.DATE<CONCAT.DATETIME,1>
+    DEL R.TRN.CON.CONCAT.DATE<CONCAT.SEC.TRANS.KEY,1>
+    IF TRN.CON.CONCAT.DATE.TIME THEN
+        LOCATE TRN.CON.CONCAT.DATE.TIME IN R.NEW.TRN.CON.CONCAT.DATE<CONCAT.DATETIME,1> BY 'AL' SETTING NEW.POS ELSE
+            R.NEW.TRN.CON.CONCAT.DATE = INSERT(R.NEW.TRN.CON.CONCAT.DATE,CONCAT.DATETIME,NEW.POS;TRN.CON.CONCAT.DATE.TIME)
+            R.NEW.TRN.CON.CONCAT.DATE = INSERT(R.NEW.TRN.CON.CONCAT.DATE,CONCAT.SEC.TRANS.KEY,NEW.POS;SEC.TRANS.ID)
+        END
+    END
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+PURGE.TRN.CON.DATE:
+
+    NEW.POS = ''
+    TRN.CON.DATE.RECORD = SEC.POS.KEY:'.':TRADE.DATE:'.':VALUE.DATE:'.':DATE.UPDATED:'.':SEC.TRANS.ID
+    LOCATE TRN.CON.DATE.RECORD IN R.TRN.CON.DATE BY 'AL' SETTING NEW.POS THEN
+        R.NEW.TRN.CON.DATE<-1> = R.TRN.CON.DATE<NEW.POS>
+        DEL R.TRN.CON.DATE<NEW.POS>
+    END
+    RETURN
+
+*-----------------------------------------------------------------------------
+DELETE.REVERSED.TXNS:
+* Delete transactions which are reversed. These transactions will not be in TRN.CON.TRADE.DATE / TRN.CON.VALUE.DATE
+
+    IF R.TRN.CON.DATE.INS THEN
+        R.TRN.CON.DATE = R.TRN.CON.DATE.INS :FM: R.TRN.CON.DATE
+    END
+    R.TRN.CON.DATE.INS = ''
+    END.REV.LOOP = ''
+    LOOP
+        K.REV.SEC.TRANS = R.TRN.CON.DATE<1>
+        DOT.POS = COUNT(K.REV.SEC.TRANS,'.')
+        REV.SEC.TRANS.ID = FIELD(K.REV.SEC.TRANS,'.',DOT.POS,2)
+        R.REV.SEC.TRANS = '' ; ETEXT = ''
+        CALL F.READ(FN.SECURITY.TRANS,REV.SEC.TRANS.ID,R.REV.SEC.TRANS,FV.SECURITY.TRANS,ETEXT)
+        R.TRADE.DATE = R.REV.SEC.TRANS<SC.SCT.TRADE.DATE>
+        R.VALUE.DATE = R.REV.SEC.TRANS<SC.SCT.VALUE.DATE>
+        R.DATE.UPDATED = R.REV.SEC.TRANS<SC.SCT.DATE.UPDATED>
+        IF COST.BASIS = "VALUE.DATE" THEN
+            IF (R.VALUE.DATE >= PURGE.DATE) AND (R.TRADE.DATE >= PURGE.DATE) THEN
+                END.REV.LOOP = 1
+            END
+        END ELSE
+            IF (R.TRADE.DATE >= PURGE.DATE) THEN
+                END.REV.LOOP = 1
+            END
+        END
+        IF K.REV.SEC.TRANS = '' THEN
+            END.REV.LOOP = 1
+        END
+    UNTIL END.REV.LOOP = 1 DO
+        TXNS.ARCHIVED += 1
+        IF R.REV.SEC.TRANS<SC.SCT.REVERSAL.DATE> THEN
+            SEC.TRANS.ID = REV.SEC.TRANS.ID
+            R.SEC.TRANS = R.REV.SEC.TRANS
+            GOSUB PURGE.TRANSACTION.DATA
+            R.NEW.TRN.CON.DATE<-1> = K.REV.SEC.TRANS
+            DEL R.TRN.CON.DATE<1>
+        END ELSE
+            IF R.TRN.CON.DATE.INS THEN
+                R.TRN.CON.DATE.INS = R.TRN.CON.DATE.INS :FM: K.REV.SEC.TRANS
+            END ELSE
+                R.TRN.CON.DATE.INS = K.REV.SEC.TRANS
+            END
+            DEL R.TRN.CON.DATE<1>
+        END
+    REPEAT
+    IF R.TRN.CON.DATE.INS THEN
+        R.TRN.CON.DATE = INSERT(R.TRN.CON.DATE,1;R.TRN.CON.DATE.INS)
+    END
+    RETURN
+
+*-----------------------------------------------------------------------------
+PURGE.TRANSACTION.DATA:
+* Purge all transaction files and other related files and update the $ARC files.
+
+    BEGIN CASE
+        CASE SEC.TRANS.ID[1,4] = 'SCTR'
+            APPL = 'SEC.TRADE'
+            SEC.HOLD.SETTLE.FIELD = SC.SBS.SEC.HOLD.SETTLE
+            CASH.HOLD.SETTLE.FIELD = SC.SBS.CASH.HOLD.SETTLE
+
+        CASE SEC.TRANS.ID[1,4] = 'SECT'
+            APPL = 'SECURITY.TRANSFER'
+            SEC.HOLD.SETTLE.FIELD = SC.STR.SEC.HOLD.SETTLE
+            CASH.HOLD.SETTLE.FIELD = SC.STR.CASH.HOLD.SETTLE
+
+        CASE SEC.TRANS.ID[1,4] = 'POST'
+            APPL = 'POSITION.TRANSFER'
+            SEC.HOLD.SETTLE.FIELD = SC.PST.SEC.HOLD.SETTLE
+            CASH.HOLD.SETTLE.FIELD = ''
+
+        CASE SEC.TRANS.ID[1,4] = 'DIAR'
+            APPL = 'DIARY'
+            SEC.HOLD.SETTLE.FIELD = SC.DIA.SEC.HOLD.SETTLE
+            CASH.HOLD.SETTLE.FIELD = SC.DIA.CASH.HOLD.SETTLE
+
+        CASE SEC.TRANS.ID[1,4] = 'SCCO'
+            APPL = 'SC.BOOK.COST'
+
+        CASE SEC.TRANS.ID[1,6] = 'SCSTCD'   ;* BG_100014262 s
+            APPL = 'SC.SEC.TRADE.CUST.DETAIL'
+            SEC.HOLD.SETTLE.FIELD = SC.STD.SEC.HOLD.SETTLE
+            CASE.HOLD.SETTLE.FIELD = SC.STD.CASH.HOLD.SETTLE    ;* BG_100014262 e
+
+    END CASE
+
+    APPL.FILES = '' ; APPL.POS = ''
+    LOCATE APPL IN SC.APPLICATIONS<1> SETTING APPL.POS THEN
+        APPL.FILES = SC.APPL.FILES<APPL.POS>
+    END
+
+    R.APPL = ''
+    APPL.FILES.COUNT = DCOUNT(APPL.FILES,',')
+    FOR CNT = 1 TO APPL.FILES.COUNT
+        SC.FILE = FIELD(APPL.FILES,',',CNT,1)
+        * Purge records from all application files when Security.Trans.1 is processed.The only exception
+        * to this case is ENTITLEMENT where it could be different.
+        IF (SC.FILE EQ APPL AND FIELD(SEC.TRANS.ID,'.',2) EQ '1') OR (SC.FILE EQ 'ENTITLEMENT') THEN
+            GOSUB PURGE.APPL.FILES
+        END ELSE
+            GOSUB PURGE.OTHER.FILES
+        END
+    NEXT CNT
+
+    IF FIELD(SEC.TRANS.ID,'.',2) EQ '1' THEN
+        COMMON.FILES.COUNT = DCOUNT(SC.COMMON.FILES,',')
+        FOR CNT = 1 TO COMMON.FILES.COUNT
+            SC.FILE = FIELD(SC.COMMON.FILES,',',CNT,1)
+            GOSUB PURGE.OTHER.FILES
+        NEXT CNT
+    END
+
+    GOSUB PURGE.SECURITY.TRANS
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+PURGE.APPL.FILES:
+* Purge records from application files. For ex: If APPL is 'SEC.TRADE',
+* then purge and archive reccords from SEC.TRADE,SEC.TRADE$NAU and SEC.TRADE$HIS files.
+
+    IF SC.FILE EQ 'DIARY' THEN
+        RECORD.ID = FIELD(R.SEC.TRANS<SC.SCT.REF.NO.SEQUENCE>,'.',1)
+    END ELSE
+        IF SC.FILE MATCHES('SEC.OPEN.ORDER':VM:'SC.EXE.SEC.ORDERS') ELSE
+            RECORD.ID = R.SEC.TRANS<SC.SCT.REF.NO.SEQUENCE>
+        END
+    END
+
+    FN.SC.FILE = 'F.':SC.FILE
+    GOSUB CHECK.AND.PURGE.RECORD
+    R.APPL = R.SC.RECORD      ;* Store the Application's record which will be of use later in the loop.
+
+    FN.SC.FILE = 'F.':SC.FILE:'$NAU'
+    GOSUB CHECK.AND.PURGE.RECORD
+
+    GOSUB PURGE.HIST.RECS
+
+    IF SC.FILE MATCHES ('SEC.TRADE':VM:'SECURITY.TRANSFER':VM:'POSITION.TRANSFER':VM:'ENTITLEMENT':VM:'SC.SEC.TRADE.CUST.DETAIL') THEN      ;* BG_100014262
+        GOSUB CHECK.SETTLEMENT
+    END
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+PURGE.OTHER.FILES:
+
+    FN.SC.FILE = 'F.':SC.FILE
+* Assign the record id everytime as it could have changed during the process.
+    IF SC.FILE = 'DIARY' THEN
+        RECORD.ID = FIELD(R.SEC.TRANS<SC.SCT.REF.NO.SEQUENCE>,'.',1)
+    END ELSE
+        RECORD.ID = R.SEC.TRANS<SC.SCT.REF.NO.SEQUENCE>
+    END
+    GOSUB READ.SC.RECORD
+
+    IF APPL = SC.FILE AND NOT(R.APPL) THEN
+        R.APPL = R.SC.RECORD
+    END
+* Store the diary record into temporary variable so that respective security trans
+* records are purged, If ENT.SEC.TRANS.REF file is not available.
+    BEGIN CASE
+        CASE R.SC.RECORD AND SC.FILE = 'DIARY'
+            R.DIARY = R.SC.RECORD
+
+    END CASE
+
+    IF R.SC.RECORD THEN
+        GOSUB PURGE.AND.ARCHIVE.RECORD
+    END ELSE
+        GOSUB GET.RECORD.ID.AND.PURGE
+    END
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+PURGE.SETTLEMENT.FILES:
+* Purge all Settlement related files.
+
+    IF SC.FILE = 'ENTITLEMENT' THEN
+        APPL = 'ENTITLEMENT'  ;* Set APPL to instruct that the settlement is for an entitlement.
+    END
+    SETT.FILES.COUNT = DCOUNT(SC.SETTLEMENT.FILES,',')
+    FOR SETT.CNT = 1 TO SETT.FILES.COUNT
+        SC.FILE = FIELD(SC.SETTLEMENT.FILES,',',SETT.CNT,1)
+
+        BEGIN CASE
+            CASE SC.FILE = 'SC.SETTLEMENT'
+                FN.SC.FILE = 'F.':SC.FILE
+                RECORD.ID = R.SEC.TRANS<SC.SCT.REF.NO.SEQUENCE>
+                GOSUB CHECK.AND.PURGE.RECORD
+                IF APPL = 'ENTITLEMENT' THEN
+                    IF R.SC.RECORD THEN
+                        GOSUB PURGE.HIST.RECS
+                    END ELSE
+                        * There could be more than one settlement record for entitlements which deal with more than one security.
+                        * In this case, the id of the settlement record would be Entitlement Id suffixed with sequence no.
+                        ID.SEQU = 0
+                        LOOP
+                            ID.SEQU += 1
+                            RECORD.ID = R.SEC.TRANS<SC.SCT.REF.NO.SEQUENCE>:'.':ID.SEQU
+                            GOSUB READ.SC.RECORD
+                        UNTIL R.SC.RECORD = '' DO
+                            GOSUB PURGE.AND.ARCHIVE.RECORD
+                            GOSUB PURGE.HIST.RECS
+                        REPEAT
+                    END
+                END ELSE
+                    GOSUB PURGE.HIST.RECS
+                END
+
+            CASE OTHERWISE
+                IF APPL = 'ENTITLEMENT' THEN
+                    RECORD.ID = R.SEC.TRANS<SC.SCT.REF.NO.SEQUENCE>
+                    GOSUB CHECK.AND.PURGE.RECORD
+                    IF NOT(R.SC.RECORD) THEN
+                        ID.SEQU = 0
+                        LOOP
+                            ID.SEQU += 1
+                            RECORD.ID = R.SEC.TRANS<SC.SCT.REF.NO.SEQUENCE>:'.':ID.SEQU
+                            GOSUB READ.SC.RECORD
+                        UNTIL R.SC.RECORD = '' DO
+                            GOSUB PURGE.AND.ARCHIVE.RECORD
+                        REPEAT
+                    END
+                END ELSE
+                    GOSUB PURGE.OTHER.FILES
+                END
+
+        END CASE
+
+    NEXT SETT.CNT
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+PURGE.HIST.RECS:
+* Purge history records.
+
+    FN.SC.FILE = 'F.':SC.FILE:'$HIS'
+    REC.ID = RECORD.ID
+    CTR = 0
+    LOOP
+        CTR += 1
+        RECORD.ID = REC.ID:';':CTR
+        GOSUB READ.SC.RECORD
+    UNTIL R.SC.RECORD = '' DO
+        GOSUB PURGE.AND.ARCHIVE.RECORD
+    REPEAT
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+PURGE.SECURITY.TRANS:
+* Purging of security trans record pertaining to the respective application.
+
+    IF SEC.TRANS.ID[1,4] = 'DIAR' THEN
+        GOSUB ARCH.DIARY.TRANS.REC
+        RETURN
+    END
+
+    DEL.CUST.TRANS = 1
+    LOOP
+        GOSUB READ.SECURITY.TRANS
+    WHILE R.SEC.TRANS
+        SEC.TRANS.CNT = FIELD(SEC.TRANS.ID,'.',2)
+        SECURITY.ACCT  = FIELD(R.SEC.TRANS<SC.SCT.SECURITY.ACCOUNT>,'-',2)
+        IF SECURITY.ACCT EQ '999' OR SECURITY.ACCT EQ '777' OR DEL.CUST.TRANS THEN
+            GOSUB DELETE.SECURITY.TRANS
+            DEL.CUST.TRANS = 0
+        END
+        SEC.TRANS.CNT += 1
+        SEC.TRANS.ID = FIELD(SEC.TRANS.ID,'.',1):'.':SEC.TRANS.CNT
+    REPEAT
+
+    RETURN
+
+*----------------------------------------------------------------------------------
+READ.SECURITY.TRANS:
+* Read security trans record.
+
+    R.SEC.TRANS = ''
+    SECURITY.TRANS.YERR = ''
+    CALL F.READ(FN.SECURITY.TRANS,SEC.TRANS.ID,R.SEC.TRANS,FV.SECURITY.TRANS,SECURITY.TRANS.YERR)
+
+    RETURN
+*----------------------------------------------------------------------------------
+DELETE.SECURITY.TRANS:
+* Purge the security trans record.
+
+    CALL F.DELETE(FN.SECURITY.TRANS,SEC.TRANS.ID)
+    CALL F.WRITE(FN.SECURITY.TRANS.ARC,SEC.TRANS.ID,R.SEC.TRANS)
+
+    RETURN
+*----------------------------------------------------------------------------------
+ARCH.DIARY.TRANS.REC:
+* Purging of security trans records pertaining to the Diary and Entitlement application.
+
+    GOSUB READ.SECURITY.TRANS
+    ENTITLEMENT.ID = R.SEC.TRANS<SC.SCT.REF.NO.SEQUENCE>
+    CUST.TRANS = ''
+    CUST.TRANS.KEY = SEC.TRANS.ID
+    READ.ER = ''
+    R.SEC.TRANS.FOR.ENT = ''
+    CALL F.READ(FN.ENT.SEC.TRANS.REF, ENTITLEMENT.ID, R.SEC.TRANS.FOR.ENT, F.ENT.SEC.TRANS.REF, READ.ER)
+
+    IF READ.ER THEN
+        SEC.TRANS.CNT = R.DIARY<SC.DIA.SEC.TRANS.ID>
+        FOR I = 1 TO SEC.TRANS.CNT
+            SEC.TRANS.ID = FIELD(SEC.TRANS.ID,'.',1):'.':I
+            GOSUB READ.SECURITY.TRANS
+            IF NOT(SECURITY.TRANS.YERR) AND (ENTITLEMENT.ID EQ R.SEC.TRANS<SC.SCT.REF.NO.SEQUENCE>) THEN
+                IF R.SEC.TRANS.FOR.ENT THEN
+                    R.SEC.TRANS.FOR.ENT := FM:SEC.TRANS.ID
+                END ELSE
+                    R.SEC.TRANS.FOR.ENT = SEC.TRANS.ID
+                END
+            END
+        NEXT I
+    END
+    LOOP
+        REMOVE SEC.TRANS.ID FROM R.SEC.TRANS.FOR.ENT SETTING MORE
+        IF SEC.TRANS.ID = CUST.TRANS.KEY THEN
+            CUST.TRANS = 1
+        END ELSE
+            CUST.TRANS = 0
+        END
+        GOSUB READ.SECURITY.TRANS
+    WHILE SEC.TRANS.ID:MORE
+        SECURITY.ACCT  = FIELD(R.SEC.TRANS<SC.SCT.SECURITY.ACCOUNT>,'-',2)
+        IF SECURITY.ACCT EQ '999' OR SECURITY.ACCT EQ '777' OR CUST.TRANS THEN
+            GOSUB DELETE.SECURITY.TRANS
+        END
+    REPEAT
+
+    RETURN
+*-----------------------------------------------------------------------------
+CHECK.SETTLEMENT:
+* Check if the transaction is processed under Actual settlement.
+* Field SEC.HOLD.SETTLE or CASH.HOLD.SETTLE in the application will be set to 'YES' in this case.
+
+    SEC.HOLD.SETTLE = '' ; CASH.HOLD.SETTLE = ''
+    IF SEC.HOLD.SETTLE.FIELD THEN
+        SEC.HOLD.SETTLE = R.APPL<SEC.HOLD.SETTLE.FIELD>
+    END
+
+    IF CASH.HOLD.SETTLE.FIELD THEN
+        CASH.HOLD.SETTLE = R.APPL<CASH.HOLD.SETTLE.FIELD>
+    END
+
+    IF (SEC.HOLD.SETTLE EQ 'YES') OR (CASH.HOLD.SETTLE EQ 'YES') THEN
+        GOSUB PURGE.SETTLEMENT.FILES
+    END
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+CHECK.AND.PURGE.RECORD:
+
+
+    GOSUB READ.SC.RECORD
+
+* Store the diary record in temporary variable so that respective security trans
+* records are purged, If ENT.SEC.TRANS.REF file is not available.
+    BEGIN CASE
+        CASE R.SC.RECORD AND SC.FILE = 'DIARY'
+            R.DIARY = R.SC.RECORD
+
+    END CASE
+
+    IF R.SC.RECORD THEN
+        GOSUB PURGE.AND.ARCHIVE.RECORD
+    END
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+READ.SC.RECORD:
+
+    FV.SC.FILE = '' ; R.SC.RECORD = '' ; SC.ERR = ''
+    CALL F.READ(FN.SC.FILE,RECORD.ID,R.SC.RECORD,FV.SC.FILE,SC.ERR)
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+READ.SC.DIA.ARC.RECORD:
+* Read the diary archival file, If diary record is already purged.
+
+    FN.DIARY.ARC = 'F.':SC.FILE:'$ARC'
+    F.DIARY.ARC = ''
+    R.SC.RECORD = ''
+    SC.ERR.ARC = ''
+    CALL F.READ(FN.DIARY.ARC,RECORD.ID,R.SC.RECORD,F.DIARY.ARC,SC.ERR.ARC)
+
+    RETURN
+*-----------------------------------------------------------------------------
+PURGE.AND.ARCHIVE.RECORD:
+
+    IF SC.FILE EQ 'CONCAT.DIARY' OR SC.FILE EQ 'DIARY' THEN
+        RETURN
+    END
+    FN.ARC.FILE = FN.SC.FILE:'$ARC'
+    CALL F.DELETE(FN.SC.FILE,RECORD.ID)
+    CALL F.WRITE(FN.ARC.FILE,RECORD.ID,R.SC.RECORD)
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+GET.RECORD.ID.AND.PURGE:
+* Form the record id for files which have record id different from transaction id.
+* Purge the files then.
+
+    BEGIN CASE
+
+        CASE SC.FILE EQ 'SEC.TRADES.TODAY'
+            RECORD.ID = ID.COMPANY :'*':R.SEC.TRANS<SC.SCT.REF.NO.SEQUENCE>
+            GOSUB CHECK.AND.PURGE.RECORD
+
+        CASE SC.FILE EQ 'SEC.TRADE.ADJUST'
+            RECORD.ID = R.SEC.TRANS<SC.SCT.REF.NO.SEQUENCE>:'.':R.SEC.TRANS<SC.SCT.SECURITY.ACCOUNT>
+            GOSUB CHECK.AND.PURGE.RECORD
+
+            * From the SECURITY.TRANS record of CUSTOMER, get BROKER ids and purge for all the brokers.
+            NO.OF.BROKERS = '';  BR.POS = ''
+            NO.OF.BROKERS = DCOUNT(R.SEC.TRANS<SC.SCT.BROKER>,VM)
+            FOR BR.POS = 1 TO NO.OF.BROKERS
+                RECORD.ID = R.SEC.TRANS<SC.SCT.REF.NO.SEQUENCE>:'.':R.SEC.TRANS<SC.SCT.BROKER,BR.POS>
+                GOSUB CHECK.AND.PURGE.RECORD
+            NEXT BR.POS
+            IF R.SEC.TRANS<SC.SCT.BROKER.TYPE> EQ 'BROKER' THEN
+                RECORD.ID = R.SEC.TRANS<SC.SCT.REF.NO.SEQUENCE>:'.':R.SEC.TRANS<SC.SCT.CUST.BROKER.NUMBER>
+                GOSUB CHECK.AND.PURGE.RECORD
+            END
+
+        CASE SC.FILE EQ 'SEC.OPEN.ORDER'
+            IF R.APPL THEN
+                ORDER.NOS = R.APPL<SC.SBS.CU.ORDER.NOS>
+                ORDER.CNT = DCOUNT(ORDER.NOS,@VM)
+                FOR ORDER.CNTR = 1 TO ORDER.CNT
+                    RECORD.ID = ORDER.NOS<1,ORDER.CNTR>
+                    GOSUB PURGE.APPL.FILES
+                    RECORD.ID = ORDER.NOS<1,ORDER.CNTR>
+                    SC.FILE = 'SC.EXE.SEC.ORDERS'
+                    GOSUB PURGE.APPL.FILES
+                NEXT ORDER.CNTR
+            END
+
+        CASE SC.FILE EQ 'ENTITLEMENT.BROKER'
+            IF R.APPL THEN
+                ENT.BRK.IDS =  R.APPL<SC.ENT.BR.ENT.KEY>
+                ENT.BRK.CNT = DCOUNT(ENT.BRK.IDS,@VM)
+                FOR ENT.BRK.CNTR = 1 TO ENT.BRK.CNT
+                    RECORD.ID = ENT.BRK.IDS<1,ENT.BRK.CNTR>
+                    GOSUB CHECK.AND.PURGE.RECORD
+                NEXT ENT.BRK.CNTR
+            END
+
+        CASE SC.FILE EQ 'SEC.DEL.CONTROL'
+            ST.BRK.IDS = R.SEC.TRANS<SC.SCT.BROKER>
+            ST.BRK.CNT = DCOUNT(ST.BRK.IDS,@VM)
+            FOR ST.BRK.NO = 1 TO ST.BRK.CNT
+                RECORD.ID = R.SEC.TRANS<SC.SCT.SECURITY.NUMBER>:'.':R.SEC.TRANS<SC.SCT.DEPOSITORY>:'.':FIELD(SEC.TRANS.ID,'.',1):'.':ST.BRK.IDS<1,ST.BRK.NO>
+                FN.SC.FILE = 'F.':SC.FILE
+                GOSUB CHECK.AND.PURGE.RECORD
+
+                FN.SC.FILE = 'F.':SC.FILE:'$NAU'
+                GOSUB CHECK.AND.PURGE.RECORD
+
+                GOSUB PURGE.HIST.RECS
+            NEXT ST.BRK.NO
+        CASE SC.FILE EQ 'SEC.TRANS.INFO'
+            RECORD.ID = APPL:'*':R.SEC.TRANS<SC.SCT.REF.NO.SEQUENCE>
+            GOSUB CHECK.AND.PURGE.RECORD
+
+        CASE SC.FILE EQ 'SC.EX.DATE.MTR'
+            RECORD.ID = SEC.TRANS.ID
+            GOSUB CHECK.AND.PURGE.RECORD
+
+        CASE SC.FILE EQ 'SC.BROKER.UNCONF'
+            ST.BRK.IDS = R.SEC.TRANS<SC.SCT.BROKER>
+            ST.BRK.CNT = DCOUNT(ST.BRK.IDS,@VM)
+            FOR ST.BRK.NO = 1 TO ST.BRK.CNT
+                RECORD.ID = ST.BRK.IDS<1,ST.BRK.CNT>
+                GOSUB PURGE.BROKER.UNCONF
+            NEXT ST.BRK.NO
+
+        CASE SC.FILE EQ 'DIARY.DATES' AND SEC.TRANS.ID[1,4] EQ 'DIAR'
+            RECORD.ID = R.SEC.TRANS<SC.SCT.SECURITY.NUMBER>:'*':ID.COMPANY
+            GOSUB PURGE.DIARY.DATES
+
+        CASE SC.FILE EQ 'SEC.TRADE.ENTRIES'
+            * For SEC.TRADE.ENTRIES file, since only id is available without any data in it, record id alone is purged
+            * by calling PURGE.AND.ARCHIVE.RECORD
+            RECORD.ID = R.SEC.TRANS<SC.SCT.REF.NO.SEQUENCE>
+            GOSUB PURGE.AND.ARCHIVE.RECORD
+    END CASE
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+PURGE.BROKER.UNCONF:
+*-------------------
+    R.SC.BROKER.UNCONF = '' ; YERR1 = ''
+    CALL F.READ('F.SC.BROKER.UNCONF',RECORD.ID,R.SC.BROKER.UNCONF,'',YERR1)
+    UNCONF.REC.CNT = DCOUNT(R.SC.BROKER.UNCONF,@FM)
+    UNCONF.TRADE.IDS = ''
+
+    FOR REC.POS = 1 TO UNCONF.REC.CNT
+        UNCONF.TRADE.IDS<-1> = R.SC.BROKER.UNCONF<REC.POS,1>
+    NEXT REC.POS
+
+    LOCATE FIELD(SEC.TRANS.ID,'.',1) IN UNCONF.TRADE.IDS<1> SETTING UNCONF.POS THEN
+        SC.BROKER.UNCONF.REC = R.SC.BROKER.UNCONF<UNCONF.POS>
+        DEL R.SC.BROKER.UNCONF<UNCONF.POS>
+        CALL F.WRITE('F.SC.BROKER.UNCONF',RECORD.ID,R.SC.BROKER.UNCONF)
+    END
+
+    R.SC.BROKER.UNCONF.ARC = '' ; YERR2 = ''
+    CALL F.READ('F.SC.BROKER.UNCONF$ARC',RECORD.ID,R.SC.BROKER.UNCONF.ARC,'',YERR2)
+    UNCONF.REC.ARC.CNT = DCOUNT(R.SC.BROKER.UNCONF.ARC,@FM)
+    UNCONF.TRADE.ARC.IDS = ''
+
+    FOR REC.POS = 1 TO UNCONF.REC.ARC.CNT
+        UNCONF.TRADE.ARC.IDS<-1> = R.SC.BROKER.UNCONF.ARC<REC.POS,1>
+    NEXT REC.POS
+
+    LOCATE FIELD(SEC.TRANS.ID,'.',1) IN UNCONF.TRADE.ARC.IDS<1> BY 'AL' SETTING UNCONF.ARC.POS ELSE
+        R.SC.BROKER.UNCONF.ARC = INSERT(R.SC.BROKER.UNCONF.ARC,UNCONF.ARC.POS,0,0,SC.BROKER.UNCONF.REC)
+        CALL F.WRITE('F.SC.BROKER.UNCONF$ARC',RECORD.ID,R.SC.BROKER.UNCONF.ARC)
+    END
+    RETURN
+*-----------------------------------------------------------------------------
+PURGE.DIARY.DATES:
+*-----------------
+    R.DIARY.DATES = '' ; YERR3 = ''
+    CALL F.READ('F.DIARY.DATES',RECORD.ID,R.DIARY.DATES,'',YERR3)
+    DIARY.DATES.CNT = DCOUNT(R.DIARY.DATES,@FM)
+    DIARY.IDS = ''
+
+    FOR DIARY.POS = 1 TO DIARY.DATES.CNT
+        DIARY.IDS<-1> = R.DIARY.DATES<DIARY.POS,3>
+    NEXT DIARY.POS
+
+    LOCATE FIELD(FIELD(SEC.TRANS.ID,'.',1),'*',1) IN DIARY.IDS<1> SETTING DATES.POS THEN
+        DIARY.DATES.ARC.REC = R.DIARY.DATES<DATES.POS>
+        DEL R.DIARY.DATES<DATES.POS>
+        IF R.DIARY.DATES THEN
+            CALL F.WRITE('F.DIARY.DATES',RECORD.ID,R.DIARY.DATES)
+        END ELSE
+            CALL F.DELETE('F.DIARY.DATES',RECORD.ID)
+        END
+    END ELSE
+        DIARY.DATES.ARC.REC = ''
+    END
+
+    R.DIARY.DATES.ARC = '' ; YERR4 = ''
+    CALL F.READ('F.DIARY.DATES$ARC',RECORD.ID,R.DIARY.DATES.ARC,'',YERR4)
+    DIARY.DATES.ARC.CNT = DCOUNT(R.DIARY.DATES.ARC,@FM)
+    DIARY.ARC.IDS = ''
+
+    FOR DIARY.ARC.POS = 1 TO DIARY.DATES.ARC.CNT
+        DIARY.ARC.IDS<-1> = R.DIARY.DATES.ARC<DIARY.ARC.POS,3>
+    NEXT DIARY.ARC.POS
+
+    LOCATE FIELD(FIELD(SEC.TRANS.ID,'.',1),'*',1) IN DIARY.ARC.IDS<1> SETTING DATES.ARC.POS ELSE
+        IF DIARY.DATES.ARC.REC THEN
+            R.DIARY.DATES.ARC<-1> = DIARY.DATES.ARC.REC
+            CALL F.WRITE('F.DIARY.DATES$ARC',RECORD.ID,R.DIARY.DATES.ARC)
+        END
+    END
+    RETURN
+
+***********************
+PURGE.AND.ARCHIVE.ORDER:
+***********************
+    CALL F.WRITE('F.SEC.OPEN.ORDER$HIS$ARC',HIS.ID,R.SEC.OPEN.ORDER$HIS)
+    CALL F.DELETE('F.SEC.OPEN.ORDER$HIS',HIS.ID)
+    RETURN
+*-----------------------------------------------------------------------------
+FATAL.ERR:
+
+    TEXT = E
+    CALL FATAL.ERROR('SC.SEC.ARCHIVAL')
+
+    RETURN
+    END
+

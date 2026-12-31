@@ -1,0 +1,188 @@
+*-----------------------------------------------------------------------------
+* <Rating>-82</Rating>
+*-----------------------------------------------------------------------------
+* Version 4 31/05/01  GLOBUS Release No. G12.0.00 29/06/01
+*-------------------------------------------------------------------------
+
+    SUBROUTINE LD.EOD.ISSUE.REIMB.ACCRUAL(LD.ID)
+*------------------------------------------------------------------------
+*
+** This end of day routine will perform accrual / amortisation of issue
+** and reimbursement price discount or premium. The accrual will be
+** performed based on the Frequency in the company record
+*
+* 18/01/02 - EN_10000389
+*            Transaction codes made user inputtable.Hard Coding
+*            of transaction codes removed.
+*
+* 27/03/02 - EN_10000583
+*            Routine modified to cater for multi-threading.
+*            Moved initialisation and selection part of seperate
+*            JOB.NAME.LOAD & JOB.NAME.SELECT pgms.
+*
+* 04/03/05 - EN_10002441
+*            NonStop processing for LD.
+*
+* 13/09/06 - EN_10003056
+*            Changes done to use EB.CONTRACT.BALANCES file instead
+*            RE.LD.ACC.BAL balance file.
+*
+* 21/05/08 - BG_100018522
+*            reduce compiler ratings
+*
+* 08/09/09 - CI_10066178
+*            Do not update STMT.NO in LMM.ACCOUNT.BALANCES record as they will be maintained
+*            in ECB
+*
+*------------------------------------------------------------------------
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.LMM.INSTALL.CONDS
+    $INSERT I_F.LD.LOANS.AND.DEPOSITS
+    $INSERT I_F.LMM.ACCOUNT.BALANCES
+    $INSERT I_BATCH.FILES
+    $INSERT I_F.DATES
+    $INSERT I_LD.EOD.ISSUE.REIMB.ACCRUAL.COMMON
+    $INSERT I_LD.TXN.CODES    ;* EN_10000389 - S/E
+*------------------------------------------------------------------------
+    GOSUB NS.CHECK  ;* EN_10002441
+    IF NS.CONTRACT THEN
+        RETURN
+    END
+    GOSUB PROCESS.CONTRACTS
+    RETURN
+*------------------------------------------------------------------------
+PROCESS.CONTRACTS:
+*=================
+** Perform the accrual for each deal
+*
+    GOSUB READ.DEAL.RECORDS
+    GOSUB PERFORM.ACCRUAL
+*
+    RETURN
+*
+*----------------------------------------------------------------------------
+NS.CHECK:
+*========
+
+    CONTRACT.ID = LD.ID
+    CALL NS.CONTRACT.CHECK(CONTRACT.ID, NS.CONTRACT)
+*
+    RETURN
+*----------------------------------------------------------------------------
+
+READ.DEAL.RECORDS:
+*================
+*
+    LD.REC = ''
+    CALL F.READ('F.LD.LOANS.AND.DEPOSITS', LD.ID, LD.REC, F.LD.LOANS.AND.DEPOSITS, '')
+*
+    ACCBAL.REC = ''
+    CALL F.READU('F.LMM.ACCOUNT.BALANCES', LD.ID:'00', ACCBAL.REC, F.LMM.ACCOUNT.BALANCES, '', '')
+*
+    R.ECB = '' ; YERR = ''
+    CALL F.READ(FN.EB.CONTRACT.BALANCES, LD.ID, R.ECB, F.EB.CONTRACT.BALANCES, YERR)
+*
+    LOAN.OR.DEPOSIT = ''
+    CALL LD.CONTYPE(LD.REC<LD.CATEGORY>, LOAN.OR.DEPOSIT, '', '', '')
+*
+    RETURN
+*
+*--------------------------------------------------------------------
+PERFORM.ACCRUAL:
+*==============
+** Decide if contract needs to be accrued, is so perform the accrual
+** processing, raise any accounting entries required, and then
+** write back the account balances record, if no accrual is required
+** then release the record
+*
+    IF LD.REC<LD.STATUS> = 'CUR' THEN   ;* Only current deals
+*
+        IF LD.REC<LD.CURRENCY> = LCCY THEN
+            ACCR.TO.DATE = LOCAL.ACCR.END
+        END ELSE
+            ACCR.TO.DATE = FOR.ACCR.END
+        END
+        ACCRUAL.ENTRIES = ''
+*
+        IF LD.REC<LD.ISSUE.ACCRUAL> MATCHES 'LINEAR':VM:'ACTUARIAL' THEN
+            ISSUE.OR.REIMB = 'ISSUE'
+            ISSUE.REIMB.AMT = ACCBAL.REC<LD27.ISSUE.AMOUNT>
+            IF LOAN.OR.DEPOSIT = 'LOAN' THEN
+                ISSUE.REIMB.AMT = ISSUE.REIMB.AMT * -1      ;* The accrual routine will change the sign
+            END
+            GOSUB CALL.ACCRUAL
+        END
+*
+        IF LD.REC<LD.REIMBURSE.ACCRUAL> MATCHES 'LINEAR':VM:'ACTUARIAL' THEN
+            ISSUE.OR.REIMB = 'REIMB'
+            ISSUE.REIMB.AMT = ACCBAL.REC<LD27.REIMBURSE.AMOUNT>
+            IF LOAN.OR.DEPOSIT = 'DEPOSIT' THEN
+                ISSUE.REIMB.AMT = ISSUE.REIMB.AMT * -1      ;* The accrual routine will change the sign
+            END
+            GOSUB CALL.ACCRUAL
+        END
+*
+
+
+        GOSUB CHECK.ASSET.REFER         ;* BG_100018522 S/E
+
+*
+        GOSUB CALL.ACCOUNTING
+*
+    END ELSE
+        CALL F.RELEASE('F.LMM.ACCOUNT.BALANCES', LD.ID:'00', F.LMM.ACCOUNT.BALANCES)
+    END
+*
+    RETURN
+*
+CHECK.ASSET.REFER:
+*================
+    IF LD.REC<LD.ASSET.REFERENCE> THEN
+        IF PREV.NE.YES THEN
+            SAVE.PREV.CONDS = PREV.CONDS.REC
+            PREV.CONDS.REC = INSTALL.REC          ;* first day use current
+        END
+        ISSUE.OR.REIMB = 'LEASE'
+        ISSUE.REIMB.AMT = ACCBAL.REC<LD27.CAPITAL.AMOUNT>
+        GOSUB CALL.ACCRUAL
+*
+        IF LD.REC<LD.FIN.CHG.CALC.TYPE> THEN
+            ISSUE.OR.REIMB = 'DEPR'
+            ISSUE.REIMB.AMT = ACCBAL.REC<LD27.DEP.AMOUNT>
+            GOSUB CALL.ACCRUAL
+        END
+        IF PREV.NE.YES THEN
+            PREV.CONDS.REC = SAVE.PREV.CONDS
+        END
+    END
+    RETURN
+*------------------------------------------------------------------------------
+CALL.ACCRUAL:
+*===========-
+** Call the accrual processing routine which will return the entries
+*
+    YR.ENTRIES = ''
+    CALL LD.ISSUE.REIMB.ACCRUAL(LD.ID, LD.REC, LD.REC, R.ECB, ACCBAL.REC, ACCR.TO.DATE, '', PREV.CONDS.REC, YR.ENTRIES, ISSUE.OR.REIMB, ISSUE.REIMB.AMT)
+    IF YR.ENTRIES THEN
+        ACCRUAL.ENTRIES<-1> = YR.ENTRIES
+    END
+*
+    RETURN
+*
+*---------------------------------------------------------------------------
+CALL.ACCOUNTING:
+*==============
+*
+    IF ACCRUAL.ENTRIES THEN
+        MAT R.NEW = ''
+        ID.NEW = LD.ID
+        V = 11      ;* Set so that we can get the ids back
+        CALL EB.ACCOUNTING('LD', 'SAO', ACCRUAL.ENTRIES, '')
+    END
+*
+    CALL F.WRITE('F.LMM.ACCOUNT.BALANCES', LD.ID:'00', ACCBAL.REC)
+*
+    RETURN
+*
+END

@@ -1,0 +1,333 @@
+*
+*-----------------------------------------------------------------------------
+* <Rating>55</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE DE.OUTWARD(QUEUE.ID)
+*
+*******************************
+* Record routine of Formatting Service.
+*
+* This service formats the messages in respective carrier and
+* also sends the formatted message to the interface, if any.
+*
+* If no interface, then F.DE.O.PRI.<carrier> and F.DE.O.MSG.<carrier>
+* are updated so that DE.O.CC.PRINT / DE.O.CC.SWIFT can take
+* it up further to send the msg to the carrier.
+*
+*******************************
+* MODIFICATION HISTORY:
+*
+* 11/08/05 - EN_10002614
+*            FORMATTING SERVICE - PART 2 - FORMAT MSG VIA SERVICE AND SEND TO INTERFACE
+*
+* 05/09/06 - CI_10043842
+*            Account statement for ACK is not done properly when it has
+*            several pages .
+*
+* 28/11/07 - BG_100016086
+*            Changes made to capture delivery messages in SEAT.SCRIPT.FORMAT.OUTPUT.
+*
+* 17/07/08 - CI_10056788
+*            When generating a 940 message that contains more than one page & which is
+*            to be sent to more than 1 SWIFT address, the DE.O.HEADER record is updated wrongly.
+*
+* 30/09/08 - EN_10003848
+*            Check whether the SMS carrier has put the message into HOLD due to
+*            Blackout period.
+*            Ref:SAR-2008-05-02-0005
+*
+* 03/11/08 - CI_10058604
+*            Formatting service EMAIL.OUT hangs as it gets into infinite loop when a previously
+*            processed message gets into repair.This is because, the CARRIER variable would be
+*            assigned the value of the formatting routine in DE.O.FORMAT.MESSAGE.
+*
+* 07/10/09 - CI_10066623
+*            Load the company of the delivery message as the ID.COMPANY could be
+*            different from the company in which the message has been generated.
+*
+* 25/06/10 - Task 61746
+*            Ref : 61042
+*            Swift takes long time resulting in timeout during formatting of a message with
+*            multiple carriers
+*
+* 10/11/11 - Task 234844
+*            Enhancement 130337
+*            Incoming swift message will get reformatted through Vrepair software before processing
+*            for supporting STP process.
+*
+*******************************
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_DEOCOM
+    $INSERT I_DE.FORMATTING.SERVICE.COMMON
+
+    $INSERT I_F.DE.HEADER
+    $INSERT I_F.SPF
+    $INSERT I_BATCH.FILES
+********************************
+*
+* Initialise all the variables and get the message reference
+
+    GOSUB DETERMINE.STMT.OR.MESSAGE
+
+    IF STMT THEN
+        GOSUB GET.MESSAGE.REF.STMT
+    END ELSE
+        GOSUB GET.MESSAGE.REF
+    END
+
+    GOSUB READ.FILES
+
+    GOSUB LOAD.COMPANY        ;* load the company of the delivery message
+
+    GOSUB PROCESS.MESSAGES
+
+    RETURN
+
+
+GET.MESSAGE.REF:
+*===============
+
+    MSG.REF = QUEUE.ID
+
+    IF MSG.REF THEN
+        R.KEY = FIELD(MSG.REF,'.',1)
+        AV = FIELD(MSG.REF,'.',2)
+    END
+
+    RETURN
+
+READ.FILES:
+*==========
+* Lock DE.O.HEADER record.  Should not be processed by any other carrier Formatting Service simultaneously.
+
+    ERR = '' ; RETRY = '' ; R.DE.O.HEADER = ''
+    CALL F.READU(FN.DE.O.HEADER.FILE, R.KEY, R.DE.O.HEADER, F.DE.O.HEADER, ERR, RETRY)
+
+    IF R.DE.O.HEADER THEN
+        MATPARSE R.HEAD FROM R.DE.O.HEADER
+    END
+
+    RETURN
+
+SET.AV:
+*======
+* Loop through the Header record to find the Correct multivalue set being processed
+* by checking the message disposition and the carrier.CARRIER variable is initialised in .LOAD.
+
+    LOOP
+        MSG.DISP= R.HEAD(DE.HDR.MSG.DISP)<1,AV>   ;* get the message disposiiton
+        MSG.CARRIER.ADDR =R.HEAD(DE.HDR.CARRIER.ADDRESS.NO)<1,AV>     ;* get the carrier address
+        MSG.CARRIER=FIELD(MSG.CARRIER.ADDR,'.',1) ;* get the carrier
+    UNTIL MSG.DISP EQ '' AND CARRIER EQ MSG.CARRIER         ;* same carrier and not yet processed
+        AV+=1       ;* increment the AV
+    REPEAT
+
+    RETURN
+
+FORMAT.MESSAGE:
+****************
+
+    company = R.HEAD(DE.HDR.COMPANY.CODE)
+    messageText = R.HEAD(DE.HDR.MESSAGE.TYPE)
+    msgType = CARRIER
+    direction = 'OUTWARD'     ;* Now for inward types
+    repairRequired = 'NO'
+
+    CALL PaymentEnhancementService.isRepairRequired(company, msgType, direction, messageText, messageId, repairRequired)
+
+* Call Formatting routine
+
+    BEGIN CASE
+    CASE repairRequired = 'NO'          ;* No STP setup hence call to format routine
+        CALL DE.O.FORMAT.MESSAGE
+
+    CASE repairRequired = 'YES' AND msgType = 'SWIFT'       ;* STP setup and call the format routine only if it is a request and not to call it again for response
+        CALL DE.O.FORMAT.MESSAGE
+        GOSUB WRITE.BEF.IMAGE.FILES
+        R.HEAD(DE.HDR.STP.STATUS)<1,AV> = 'WAITING-STP'
+        CALL PaymentEnhancementService.doRepair(msgType,messageText,R.MSG,QUEUE.ID)
+
+    CASE 1
+        NULL
+
+    END CASE
+
+* Message may be put into HOLD esp. by SMS carrier after checking up Blackout period.
+    IF R.HEAD(DE.HDR.MSG.STATUS)<1,AV>[1,4] = 'HOLD' THEN
+        RETURN      ;* Just return now, DE.O.HEADER will be updated in the flow of process
+    END
+
+* Update DISP
+    R.HEAD(DE.HDR.DISPOSITION) = 'FORMATTED'      ;* Header Disp is always 'FORMATTED' at this stage.  But MSG.DISP can be 'FORMATTED' / 'REPAIR' / 'HOLD' etc
+
+    RETURN
+
+
+SEND.TO.INTERFACE:
+******************
+
+
+    IF R.HEAD(DE.HDR.MSG.DISP)<1,AV> = "FORMATTED" THEN
+
+        IF R.HEAD(DE.HDR.STP.STATUS)<1,AV> NE 'WAITING-STP' OR R.HEAD(DE.HDR.STP.STATUS)<1,AV> EQ 'FORMATTED-STP' THEN
+
+            IF GENERIC.SERVICE = '1' THEN
+                LAST.FRAME = AV
+                STARTING.POS = AV - R.HEAD(DE.HDR.FRAME.NO)<1,AV> + 1
+                FOR FC = STARTING.POS TO LAST.FRAME
+                    IF STMT THEN
+                        QUEUE.ID = R.KEY
+                    END ELSE
+                        QUEUE.ID = FIELD(QUEUE.ID,'.',1)
+                    END
+                    QUEUE.ID = QUEUE.ID:'.':FC
+                    CALL DE.CC.GENERIC.SERVICE(QUEUE.ID)
+                NEXT FC
+            END
+        END
+    END
+
+    RETURN
+
+UPDATE.FILES:
+*************
+
+    MATBUILD R.DE.O.HEADER FROM R.HEAD
+    CALL F.WRITE(FN.DE.O.HEADER.FILE, R.KEY, R.DE.O.HEADER)
+
+
+    RETURN
+
+
+GET.CARRIER:
+*************
+* Get the carrier
+    T.BATCH.NAME = BATCH.INFO<1>        ;* Get the Batch name (Formatting Service name)
+    CARRIER.QUEUE = FIELD(T.BATCH.NAME, '/', 2)   ;* Remove company mnemonic, if any...
+
+    IF CARRIER.QUEUE = '' THEN
+        CARRIER = FIELD(T.BATCH.NAME, '.', 1)
+    END ELSE
+        CARRIER = FIELD(CARRIER.QUEUE,'.',1)
+    END
+
+    RETURN
+
+LOAD.COMPANY:
+****************
+* Load the company of the delivery message
+
+    IF ID.COMPANY NE R.HEAD(DE.HDR.COMPANY.CODE) THEN       ;* if the company of the delivery message is different
+        NEW.ID.COMPANY = R.HEAD(DE.HDR.COMPANY.CODE)
+        CALL LOAD.COMPANY(NEW.ID.COMPANY)         ;* load the company
+    END
+
+    RETURN
+
+CAPTURE.MESSAGE:
+****************
+
+    LOCATE 'SE' IN R.SPF.SYSTEM<SPF.PRODUCTS,1> SETTING PROD.POS THEN
+        BEGIN CASE
+        CASE R.SPF.SYSTEM<SPF.OP.CONSOLE> EQ "RECORD"
+            CALL SEAT.CREATE.FO.VAL.RECORD(R.DE.O.HEADER,R.KEY)
+        CASE R.SPF.SYSTEM<SPF.OP.CONSOLE> EQ "TEST"
+            CALL SEAT.UPDATE.FO.VAL.TEST(R.DE.O.HEADER,R.KEY)
+        END CASE
+    END
+
+    RETURN
+
+GET.MESSAGE.REF.STMT:
+********************
+
+* Initialise the variable and determine R.KEY
+
+    STMT.TYPES = "940":VM:"941":VM:"942":VM:"950"
+
+    MSG.REF = FIELD(QUEUE.ID , ":",1)
+
+    IF MSG.REF THEN
+        R.KEY = MSG.REF
+    END
+
+    RETURN
+
+
+DETERMINE.STMT.OR.MESSAGE:
+*************************
+    ACTIVATION.COUNT = 0
+    STMT = ''
+
+    ACTIVATION.COUNT = COUNT(QUEUE.ID,":")
+
+    IF ACTIVATION.COUNT > 0 THEN
+        STMT = 1
+    END
+
+    RETURN
+
+PROCESS.MESSAGES:
+****************
+
+* In this para, we loop the delivery message to the number of carriers and send for formatting and then to the interface
+
+    GOSUB GET.CARRIER
+    IF STMT THEN
+        POS.COUNT = 0
+        POS.COUNT = INDEX(QUEUE.ID,":",1)
+        POS.ARRAY = QUEUE.ID[POS.COUNT+1,99999]
+        CONVERT ":" TO FM IN POS.ARRAY
+        NO.OF.CARRIERS = ACTIVATION.COUNT
+        AV = POS.ARRAY<1>
+        FOR CARR.LOOP = 1 TO NO.OF.CARRIERS
+            GOSUB FORMAT.MESSAGE
+            GOSUB SEND.TO.INTERFACE
+            GOSUB SET.NEXT.FRAME
+        NEXT CARR.LOOP
+    END ELSE
+        IF R.HEAD(DE.HDR.STP.STATUS)<1,AV> EQ '' THEN
+            GOSUB SET.AV
+            GOSUB FORMAT.MESSAGE
+        END
+        GOSUB SEND.TO.INTERFACE
+    END
+
+    GOSUB UPDATE.FILES
+    GOSUB CAPTURE.MESSAGE
+
+    RETURN
+
+
+SET.NEXT.FRAME:
+**************
+
+    NEXT.POSITION = POS.ARRAY <CARR.LOOP+1>
+    IF NOT(NEXT.POSITION) THEN RETURN
+    OLD.POSITION = POS.ARRAY <CARR.LOOP>
+    NEXT.FRAME = AV + (NEXT.POSITION - OLD.POSITION)
+    AV = NEXT.FRAME
+
+    RETURN
+
+WRITE.BEF.IMAGE.FILES:
+**********************
+
+    MSG.ERR = '' ; R.MSG = ''
+
+    Q.ID =  R.KEY:'.':AV
+    CALL F.READ(FN.DE.O.MSG.CARRIER, Q.ID, R.MSG, F.DE.O.MSG.CARRIER, MSG.ERR)
+
+    V$DATE = R.KEY[2,8]
+    Q.ID = R.KEY:'.':AV:'-STP'
+    CALL F.WRITE(FN.DE.O.HISTORY, Q.ID, R.MSG)
+
+    Q.ID = R.KEY:'.':AV:'-':V$DATE:"-STP"
+    
+    CALL F.WRITE(FN.DE.O.HISTORY.QUEUE, Q.ID, V$DATE)
+
+    RETURN
+
+END
+

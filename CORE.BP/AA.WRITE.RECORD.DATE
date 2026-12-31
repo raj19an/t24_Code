@@ -1,0 +1,642 @@
+*-----------------------------------------------------------------------------
+* <Rating>-95</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE AA.WRITE.RECORD.DATE(AA.PRODUCT.ARR, AA.PROPERTY.CLASS, FILE.ID, UPDATE.CACHE, VAL.ERROR)
+
+*** <region name= PROGRAM DESCRIPTION>
+***
+*
+* I strip out the date from the id and write it to the date file.
+*
+* STAGE - Stage of the current transaction
+* PROPERTY.CLASS - The name of CLASS to which the record is to be written.
+* FILE.ID   - The id that contains the date needs that I need to write
+* UPDATE.CACHE - Set this flag to write the record into cache, otherwise do a physical write (as of now applicable only for arr/sim files)
+*             out.
+*
+*** </region>
+
+*** <region name= MODIFICATION DESCRIPTION>
+***
+*
+* 14/03/06 - EN_10002867
+*            New routine...
+*
+* 06/02/07 - BG_100012936
+*            Allow reversal function for Products currently. Needs to be extended to Arr in the future
+*
+* 11/09/07 - BG_100015148
+*            Deletion of AAA record does not delete DATED.XREF file
+*
+* 31/08/07 - EN_10003493
+*            Store unauthorised reversal ids, manage reversal and next sequence number for
+*            arrangement
+*
+* 22/04/08 - EN_10003638
+*            Simulation engine - Capture changes
+*            Ref: SAR-2008-01-31-0014
+*
+* 22/10/08 - EN_10003895
+*            Arrangement/Simulation level dated xref record updates are cached
+*            within the template processing and a write to disk will be performed
+*            only once during the AAA post. This is done to improve the overall
+*            AA performance.
+*            Ref: SAR-2008-08-29-0003
+*
+* 23/09/09 - EN_10004363
+*            Ref : SAR-2008-09-17-0007
+*            If OFS$DEL.GROUP.TAB variable is set update 6 position with DELETE option.
+*            This variable only set when we are deleting the property condition at arrangement level.
+*
+* 16/11/09 - EN_10004429
+*            Ref :SAR-2009-03-04-0011
+*            1. Update Relative date in 7th position
+*            2. Using c_aaFwdDelPropCond variable mark property conditions as delete.
+*
+* 18/11/09 - BG_100024215
+*            Ref: TTS0907592
+*            The product level records are read for each arrangement that is processed.
+*
+* 22/10/10 - Task 38536 // Enhancement : 19426
+*            Instead of calling AA caching routines ,call core routines
+*            so that data can be accessed more efficiently.
+*
+* 24/03/11 - Defect: 76991
+*            Task: 178020
+*            Handle reversal of change product activity.
+*
+* 12/04/11 - Task: 187707
+*            Defect: 98190
+*            If DELETE flag is not set then insert NULL positions to maintain DATED.XREF properly.
+*
+* 29/07/11 - 252547
+*            Ref : 236953
+*            Rename the AA$DEL.PROP.COND common to c_aaFwdDelPropCond.
+*
+* 20/08/11 - Task : 262738
+*            Ref : 249135
+*            Dont update the DATED.XREF file if the condition is really deleted from the disk.
+*            For Example: If we have deleted the forward dated condition and put the record in HLD, and retrive the
+*            record from HLD during commit system will have that forward dated condition in the disk, this type of scenarios
+*            dont update the dated.xref file.
+*
+* 18/08/11 - DEFECT:- 261357
+*            TASK:- 263236
+*	         Arrangement/Simulation level dated xref record updates are cache within the template 
+*            processing and a write to disk will be performed only once during the AAA post. 
+*		     This is done to improve the overall AA performance.
+*
+* 30/08/11 - Task :268886
+*            Defect : 263527
+*            Index position is changed while setting delete flag to update deleted condition into Dated XREF.
+*
+* 19/09/11 - 278924
+*            Ref : 273332
+*            Structure of the common variable c_aaFwdDelPropCond is changed.
+*
+*********************************************************************************************
+*** </region>
+
+*** <region name= INSERTS>
+***
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+*
+    $INSERT I_AA.APP.COMMON
+    $INSERT I_AA.ID.COMPONENT
+    $INSERT I_AA.ACTION.CONTEXT
+    $INSERT I_GTS.COMMON
+    $INSERT I_AA.STANDARD.FIELDS
+    $INSERT I_AA.CONTRACT.DETAILS
+    $INSERT I_AA.FORWARD.COMMON
+    
+    COMMON /AAWR/AA$WRITE.REC
+*** </region>
+
+*** <region name= PROCESS LOGIC>
+***
+    GOSUB INIT
+*
+    IF VAL.ERROR OR EXIT.FLAG THEN
+        RETURN
+    END
+
+    GOSUB READ.DATED.XREF.FILE
+
+    BEGIN CASE
+    CASE AA.PRODUCT.ARR MATCHES AA$ARRANGEMENT:VM:AA$SIMULATION AND WRITE.RECORD          ;* do physical write of the dated xref record read from cache, no need to process the dated xref file again
+
+    CASE AA.PRODUCT.ARR MATCHES AA$ARRANGEMENT:VM:AA$SIMULATION
+        GOSUB UPDATE.ARR.RECORD
+
+    CASE 1
+        GOSUB UPATE.NON.ARR.RECORD
+
+    END CASE
+*
+    GOSUB WRITE.DATED.XREF.UPDATES      ;* Based on the cache, either write the updated dated xref to cache/disk
+
+    RETURN
+*
+*************************************************************************
+*
+*** </region>
+
+*** <region name= UPDATE ARRANGEMENT>
+***
+UPDATE.ARR.RECORD:
+*
+    DEL.FUTURE.DATES = ""     ;* flag to indicate system needs to delete the future dated date in 6th and 7th lines
+
+    UPDATE.NEXT.SEQ = ''      ;* Set flag to indicate that the next sequence should be updated
+    BEGIN CASE
+    CASE c_arrActivityStatus = 'AUTH-REV'
+        FLD.POS = 2
+        GOSUB HANDLE.DELETION
+        FLD.POS = 4
+        DEL.FUTURE.DATES = 1
+        GOSUB HANDLE.DELETION
+
+    CASE c_arrActivityStatus = "AUTH"   ;* Zero auth would have function as I. Careful
+        FLD.POS = 2 ;* This is the position where Authorised property dates are stored
+        GOSUB UPDATE.ARR.XREF ;* Update the Auth date position
+        FLD.POS = 3
+        GOSUB HANDLE.DELETION ;* Now delete the date from the Unauthorised position
+
+    CASE c_arrActivityStatus = "DELETE-REV"
+        FLD.POS = 4
+        GOSUB HANDLE.DELETION
+
+    CASE c_arrActivityStatus = "DELETE"
+        FLD.POS = 3
+        UPDATE.NEXT.SEQ = 1
+        DEL.FUTURE.DATES = 1
+        GOSUB HANDLE.DELETION
+
+    CASE c_arrActivityStatus = "REVERSE"
+        FLD.POS = 4
+        GOSUB UPDATE.ARR.XREF
+
+    CASE c_arrActivityStatus["-",1,1] = 'UNAUTH'
+
+        IF V$FUNCTION = 'D' AND R.NEW(V-8)[2,4] = 'HLD' ELSE
+            UPDATE.NEXT.SEQ = 1
+            FLD.POS = 3       ;* This is the position where Unauthorised property dates are stored
+            GOSUB UPDATE.ARR.XREF       ;* Update the Unauth date position
+        END
+    END CASE
+
+
+*
+    RETURN
+*
+*************************************************************************
+*
+*** </region>
+
+*** <region name= Handle Deletions here>
+***
+HANDLE.DELETION:
+
+    LOCATE PROPERTY.ID IN DATE.RECORD<1, 1> SETTING PROPERTY.POS THEN ;* Locate to get the property...
+        LOCATE ID.DATE IN DATE.RECORD<FLD.POS, PROPERTY.POS, 1> BY 'DR' SETTING DATE.POS THEN       ;* Locate to get the date...
+            GOSUB HANDLE.REMOVALS       ;* Remove the date from the position
+            DO.WRITE = 1      ;* This has to be updated
+        END
+    END
+    RETURN
+*** </region>
+*** <region name= Update Arrangement xref record>
+***
+UPDATE.ARR.XREF:
+
+    LOCATE PROPERTY.ID IN DATE.RECORD<1, 1> SETTING PROPERTY.POS THEN ;* Locate to get the property...
+        LOCATE ID.DATE IN DATE.RECORD<FLD.POS, PROPERTY.POS, 1> BY 'DR' SETTING DATE.POS THEN       ;* Locate to get the exact / nearest date...
+            CALL F.RELEASE(FN.FILE.NAME.DATE, DT.FILE.ID, F.FILE.NAME.DATE)     ;* If the date is already present we need not write it, just release the lock...
+            DO.WRITE = ''
+        END ELSE    ;* If the date is not found then write it...
+            INS ID.DATE BEFORE DATE.RECORD<FLD.POS, PROPERTY.POS, DATE.POS>     ;* Insert the date into the correct position...
+            IF FLD.POS EQ '3' THEN
+                INS DELETE.FLAG BEFORE DATE.RECORD<DEL.FLG.FLD, PROPERTY.POS, DATE.POS>
+                INS RELATIVE.DATE BEFORE DATE.RECORD<REL.DTE.FLD, PROPERTY.POS, DATE.POS>
+            END
+
+            IF FLD.POS EQ '3' AND DELETE.FLAG THEN
+                TOT.DATES = DCOUNT(DATE.RECORD<FLD.POS, PROPERTY.POS>, SM)
+
+                GOSUB CHECK.AUTH.DATES
+                FOR PROP.I = 1 TO TOT.DATES-1
+                    IF FIELD(DATE.RECORD<FLD.POS, PROPERTY.POS, PROP.I>, '.', 1) EQ FIELD(ID.DATE, '.', 1) THEN
+                        DELETE.FLAG = "DELETE":"*":DATE.RECORD<FLD.POS, PROPERTY.POS, PROP.I>
+                        IF NOT(DATE.RECORD<DEL.FLG.FLD, PROPERTY.POS, PROP.I>) THEN
+                            INS DELETE.FLAG BEFORE DATE.RECORD<DEL.FLG.FLD,PROPERTY.POS, PROP.I>    ;* Insert DELETE flag for deleted dated record position...
+                        END
+                    END
+                NEXT PROP.I
+            END
+        END
+    END ELSE        ;* If the property is not found then...
+        INS PROPERTY.ID BEFORE DATE.RECORD<1, PROPERTY.POS> ;* Insert the property into the correct position...
+        INS ID.DATE BEFORE DATE.RECORD<FLD.POS, PROPERTY.POS, -1>     ;* Insert the date into the correct position...
+        INS DELETE.FLAG BEFORE DATE.RECORD<DEL.FLG.FLD, PROPERTY.POS, -1>
+        INS RELATIVE.DATE BEFORE DATE.RECORD<REL.DTE.FLD, PROPERTY.POS, -1>
+    END
+*
+** Update the sequence number for the current date to hold the latest
+*
+    IF UPDATE.NEXT.SEQ THEN
+        GOSUB ADD.NEW.SEQUENCE
+    END
+
+    RETURN
+*** </region>
+
+CHECK.AUTH.DATES:
+
+** If deleted date present in auth stages also mark those auth dates also delete.
+
+    IF DATE.RECORD<2,PROPERTY.POS> THEN
+        AUTH.DATES = RAISE(DATE.RECORD<2,PROPERTY.POS>)
+        CNT = 1
+        LOOP
+            U.DATE = AUTH.DATES<1,CNT>
+        WHILE U.DATE
+            IF FIELD(U.DATE, '.', 1) EQ FIELD(ID.DATE, '.', 1) THEN
+                DELETE.FLAG = "DELETE":"*":AUTH.DATES<1,CNT>
+                INS DELETE.FLAG BEFORE DATE.RECORD<DEL.FLG.FLD,PROPERTY.POS, CNT>         ;* Insert DELETE flag
+            END
+
+            CNT +=1
+        REPEAT
+    END
+
+    RETURN
+
+*** <region name= Add New Sequence>
+*** <desc>Add new date and sequence number to the dated record</desc>
+ADD.NEW.SEQUENCE:
+
+    LOCATE ID.DATE IN DATE.RECORD<NEXT.SEQ.FLD,PROPERTY.POS,1> BY "DR" SETTING NEXT.POS ELSE
+        BEGIN CASE
+        CASE DATE.RECORD<NEXT.SEQ.FLD,PROPERTY.POS> = ''
+            DATE.RECORD<NEXT.SEQ.FLD,PROPERTY.POS,1> = ID.DATE
+        CASE ID.DATE[".",1,1] = DATE.RECORD<NEXT.SEQ.FLD,PROPERTY.POS,NEXT.POS>[".",1,1]
+            DATE.RECORD<NEXT.SEQ.FLD,PROPERTY.POS,NEXT.POS> = ID.DATE ;* Replace with the latest
+        CASE NEXT.POS = 1
+            INS ID.DATE BEFORE DATE.RECORD<NEXT.SEQ.FLD,PROPERTY.POS,NEXT.POS>  ;* Latest date insert it
+        CASE ID.DATE[".",1,1] = DATE.RECORD<NEXT.SEQ.FLD,PROPERTY.POS,NEXT.POS-1>['.',1,1]          ;* Date is an earlier version so nothing to store
+        CASE 1
+            INS ID.DATE BEFORE DATE.RECORD<NEXT.SEQ.FLD,PROPERTY.POS,NEXT.POS>
+        END CASE
+
+    END
+    RETURN
+
+*** </region>
+
+DELETE.SEQUENCE:
+*
+** Search for the sequence number in the authorised and unauthorised list
+** of record ids
+** If there is an id for the same date then take the greater of the remaining ids
+** We only need to do this if the date and sequence we are removing is the next
+** sequence
+*
+    LOCATE ID.DATE IN DATE.RECORD<NEXT.SEQ.FLD, PROPERTY.POS, 1> BY "DR" SETTING NEXT.POS THEN
+*
+        LOCATE ID.DATE IN DATE.RECORD<FLD.POS, PROPERTY.POS, 1> BY "DR" SETTING NAU.POS ELSE
+            NULL
+        END
+        LAST.NAU.ID = DATE.RECORD<FLD.POS, PROPERTY.POS, NAU.POS>
+        IF NAU.POS GT 1 THEN
+            NEXT.NAU.ID = DATE.RECORD<FLD.POS, PROPERTY.POS, NAU.POS-1>
+        END ELSE
+            NEXT.NAU.ID = ''
+        END
+*
+        LOCATE ID.DATE IN DATE.RECORD<2, PROPERTY.POS, 1> BY "DR" SETTING AUT.POS ELSE
+            NULL
+        END
+        LAST.AUT.ID = DATE.RECORD<2, PROPERTY.POS, AUT.POS>
+        IF NAU.POS GT 1 THEN
+            NEXT.AUT.ID = DATE.RECORD<2, PROPERTY.POS, AUT.POS-1>
+        END ELSE
+            NEXT.AUT.ID = ''
+        END
+*
+        BEGIN CASE
+        CASE LAST.NAU.ID AND LAST.AUT.ID AND LAST.NAU.ID GT LAST.AUT.ID AND LAST.NAU.ID[".",1,1] = ID.DATE[".",1,1]
+            DATE.RECORD<NEXT.SEQ.FLD, PROPERTY.POS, NEXT.POS> = LAST.NAU.ID
+        CASE LAST.AUT.ID AND LAST.NAU.ID AND LAST.AUT.ID GT LAST.NAU.ID AND LAST.AUT.ID[".",1,1] = ID.DATE[".",1,1]
+            DATE.RECORD<NEXT.SEQ.FLD, PROPERTY.POS, NEXT.POS> = LAST.AUT.ID
+        CASE LAST.NAU.ID[".",1,1] = ID.DATE[".",1,1]
+            DATE.RECORD<NEXT.SEQ.FLD, PROPERTY.POS, NEXT.POS> = LAST.NAU.ID
+        CASE LAST.AUT.ID[".",1,1] = ID.DATE[".",1,1]
+            DATE.RECORD<NEXT.SEQ.FLD, PROPERTY.POS, NEXT.POS> = LAST.AUT.ID
+        CASE NEXT.NAU.ID AND NEXT.AUT.ID AND NEXT.NAU.ID GT NEXT.AUT.ID AND NEXT.NAU.ID[".",1,1] = ID.DATE[".",1,1]
+            DATE.RECORD<NEXT.SEQ.FLD, PROPERTY.POS, NEXT.POS> = NEXT.NAU.ID
+        CASE NEXT.AUT.ID AND NEXT.AUT.ID[".",1,1] = ID.DATE[".",1,1]
+            DATE.RECORD<NEXT.SEQ.FLD, PROPERTY.POS, NEXT.POS> = NEXT.AUT.ID
+        CASE NEXT.NAU.ID[".",1,1] = ID.DATE[".",1,1]
+            DATE.RECORD<NEXT.SEQ.FLD, PROPERTY.POS, NEXT.POS> = NEXT.NAU.ID
+        CASE NEXT.AUT.ID[".",1,1] = ID.DATE[".",1,1]
+            DATE.RECORD<NEXT.SEQ.FLD, PROPERTY.POS, NEXT.POS> = NEXT.AUT.ID
+        CASE 1      ;* Must be the only date left for this sequence so we should remove it
+            DEL DATE.RECORD<NEXT.SEQ.FLD, PROPERTY.POS, NEXT.POS>
+        END CASE
+
+    END
+*
+    RETURN
+*
+*** <region name= Delete contents here>
+***
+HANDLE.REMOVALS:
+
+    TOT.UNAUTH.DATES = DCOUNT(DATE.RECORD<FLD.POS,PROPERTY.POS>,SM)   ;* This is the total Unauth dates for this property
+    TOT.AUTH.DATES = DCOUNT(DATE.RECORD<2,PROPERTY.POS>,SM) ;* Total Authorised dates for this property
+
+    IF UPDATE.NEXT.SEQ THEN
+        GOSUB DELETE.SEQUENCE
+    END
+
+    DEL DATE.RECORD<FLD.POS,PROPERTY.POS,DATE.POS>          ;* Delete it. Or make it NULL??
+    IF DEL.FUTURE.DATES THEN  ;* Make sure to delete forward dated dates
+        DEL DATE.RECORD<DEL.FLG.FLD, PROPERTY.POS, DATE.POS>
+        DEL DATE.RECORD<REL.DTE.FLD, PROPERTY.POS, DATE.POS>
+    END
+
+    IF TOT.UNAUTH.DATES = 1 AND NOT(TOT.AUTH.DATES) THEN    ;* Careful before removing the property. Check if there are no Auth dates
+        DEL DATE.RECORD<FLD.POS,PROPERTY.POS>
+        DEL DATE.RECORD<DEL.FLG.FLD, PROPERTY.POS>
+        DEL DATE.RECORD<REL.DTE.FLD, PROPERTY.POS>
+
+        IF UPDATE.NEXT.SEQ THEN
+            DEL DATE.RECORD<NEXT.SEQ.FLD, PROPERTY.POS>
+        END
+
+        TOT.PROP = DCOUNT(DATE.RECORD<1>, VM)
+        IF NOT(TOT.PROP) AND AA$NEW.ARRANGEMENT THEN        ;* delete property record and date sequences from work file for new arrangements
+            DEL DATE.RECORD<1,PROPERTY.POS>       ;* Allright, there is only one unauth date-which is delete now. No Auth dates found. Delete the property from the list
+            DEL DATE.RECORD<NEXT.SEQ.FLD>
+            DEL DATE.RECORD<FLD.POS>
+            DEL DATE.RECORD<DEL.FLG.FLD>
+            DEL DATE.RECORD<REL.DTE.FLD>
+            DEL DATE.RECORD<1>
+        END
+    END
+    RETURN
+*** </region>
+
+*** <region name= UPDATE NON ARRANGEMENT>
+***
+UPATE.NON.ARR.RECORD:
+*
+    IF R.NEW(V-8)[1,3] = 'RNA' THEN
+        GOSUB PROCESS.NON.ARR.REVERSAL  ;* Reversal - Remove date
+    END ELSE
+        GOSUB PROCESS.NON.ARR.UPDATE    ;* Input - Update date
+    END
+
+
+*
+    RETURN
+*
+*************************************************************************
+*
+PROCESS.NON.ARR.UPDATE:
+
+    LOCATE ID.DATE IN DATE.RECORD<1,1> BY 'DR' SETTING DATE.POS THEN  ;* Locate to get the exact / nearest date...
+        DO.WRITE = ''
+        CALL F.RELEASE(FN.FILE.NAME.DATE, DT.FILE.ID, F.FILE.NAME.DATE)         ;* If the date is already present we need not write it, just release the lock...
+    END ELSE        ;* If the date is not found then write it...
+        INS ID.DATE BEFORE DATE.RECORD<1,DATE.POS>          ;* Insert the date into the correct position...
+    END
+
+    RETURN
+
+
+PROCESS.NON.ARR.REVERSAL:
+
+    LOCATE ID.DATE IN DATE.RECORD<1,1> BY 'DR' SETTING DATE.POS THEN  ;* Locate to get the exact / nearest date...
+        DEL DATE.RECORD<1,DATE.POS>     ;* Delete the content
+    END
+
+    RETURN
+
+*** </region>
+
+*** <region name= INIT>
+***
+INIT:
+*
+    VAL.ERROR = ''
+    EXIT.FLAG = ''
+    
+*
+    DO.WRITE = 1
+
+    BEGIN CASE
+    CASE AA.PRODUCT.ARR EQ AA$ARRANGEMENT
+        ARR.DATED.XREF.CACHE.NAME = "aaArrDatedXref"
+
+    CASE AA.PRODUCT.ARR EQ AA$SIMULATION
+        ARR.DATED.XREF.CACHE.NAME = "aaSimDatedXref"
+
+    CASE AA.PRODUCT.ARR EQ AA$PUBLISH
+        PRD.DATED.XREF.CACHE.NAME = "aaPrdDatedXref"
+
+    END CASE
+
+    WRITE.RECORD = '1'
+    
+    BEGIN CASE
+    CASE AA.PRODUCT.ARR EQ AA$PRODUCT
+
+    CASE AA.PRODUCT.ARR MATCHES AA$ARRANGEMENT:VM:AA$SIMULATION
+        IF UPDATE.CACHE THEN
+        WRITE.RECORD = ''
+            AA$WRITE.REC = 1
+        END ELSE
+            IF AA$WRITE.REC ELSE
+                EXIT.FLAG = 1
+    END
+        END
+    END CASE
+
+    IF NOT(FILE.ID) THEN
+        VAL.ERROR = 'AA-INVALID.FILE.ID'
+        RETURN
+    END
+
+    IF NOT(AA.PRODUCT.ARR) THEN
+        VAL.ERROR = 'AA-INVALID.STAGE.PROPERTY.CLASS'
+        RETURN
+    END
+*
+    AA$XREF.ID.REQD = 1       ;* We need name of the dated.xrf file name
+    CALL AA.BUILD.PROPERTY.FILENAME(AA.PRODUCT.ARR, AA.PROPERTY.CLASS, AA.PROPERTY.FILE.NAME, VAL.ERROR)
+    IF VAL.ERROR THEN
+        RETURN
+    END
+*
+    IF AA.PRODUCT.ARR MATCHES AA$ARRANGEMENT:VM:AA$SIMULATION THEN
+        ID.COMPONENT = AA$ARR.PC.ID     ;* Arrangement details are already available in commons. Use that
+        IF WRITE.RECORD THEN  ;* we have come from AAA.POST to do a physical write, don't rely upon AA$ARR.PC.ID, take it from FILE.ID
+            ID.COMPONENT = FILE.ID
+        END
+    END ELSE
+        FULL.ID = FILE.ID
+        ID.COMPONENT = ''     ;* Will be returned with a list of components
+        CALL AA.PROPERTY.DECOMPOSE.ID(AA.PROPERTY.CLASS, AA.PRODUCT.ARR, FULL.ID, ID.COMPONENT, VAL.ERROR)
+    END
+
+*
+    IF WRITE.RECORD THEN
+        FN.FILE.NAME.DATE = AA.PROPERTY.FILE.NAME
+        F.FILE.NAME.DATE = ''
+        CALL OPF(FN.FILE.NAME.DATE, F.FILE.NAME.DATE)
+    END
+
+    DATE.RECORD = ''
+*
+    IF AA.PRODUCT.ARR MATCHES AA$ARRANGEMENT:VM:AA$SIMULATION THEN
+        DT.FILE.ID = ID.COMPONENT<AA.IDC.ARR.NO>
+        PROPERTY.ID = ID.COMPONENT<AA.IDC.PROPERTY>
+        ID.DATE = ID.COMPONENT<AA.IDC.EFF.DATE>   ;* Store sequence with id
+    END ELSE
+        DT.FILE.ID = ID.COMPONENT<AA.IDC.DESIGNER.ID>
+        ID.DATE = ID.COMPONENT<AA.IDC.EFF.DATE>
+    END
+*
+    NEXT.SEQ.FLD = 5
+
+    DEL.FLG.FLD = 6 ;* This field will hold the dynamic deleted product condition date in DELETE*DATE format.
+    REL.DTE.FLD = 7 ;* This field will hold the forward dated condition date both from arrangement level and product level in R_XXX or D_XXX format.
+
+
+    DELETE.FLAG = "0"
+    DEL.FLAG = OFS$DEL.GROUP.TAB
+
+    RELATIVE.DATE = ""
+
+    IF c_arrActivityStatus["-",1,1] = 'UNAUTH' AND APPLICATION[1,7] MATCHES "AA.ARR.":VM:"AA.SIM." THEN
+        RELATIVE.DATE = R.NEW(AA$STD.ID.COMP.END):"*":ID.DATE         ;* Relative date for forward dated conditions.
+        IF NOT(FIELD(RELATIVE.DATE, '*', 1)) THEN
+            RELATIVE.DATE = "0"
+        END
+
+    END
+
+    DEL.PROP.CONDS = ""
+
+** Variable c_aaFwdDelPropCond will hold the deleted property conditions and property dates, based on these values
+** mark that property condition as DELETE.
+
+    DI = 1
+    LOOP
+        DEL.PROPERTY = c_aaFwdDelPropCond<1,DI>
+        DEL.DATE = c_aaFwdDelPropCond<2,DI>
+    WHILE DEL.PROPERTY 
+        IF DEL.PROPERTY EQ PROPERTY.ID AND DEL.DATE[1,8] EQ ID.DATE[1,8] THEN
+            DEL.PROP.CONDS = 1
+        END
+
+        DI += 1
+    REPEAT
+
+    IF DEL.FLAG OR DEL.PROP.CONDS THEN
+        DELETE.FLAG = "DELETE":"*":ID.DATE
+    END
+
+    RETURN
+*
+*** </region>
+*************************************************************************
+*** <region name= READ.DATED.XREF.FILE>
+*** <desc>Read the dated xref from either disk or from cache</desc>
+READ.DATED.XREF.FILE:
+
+    IF WRITE.RECORD THEN
+        CALL F.READU(FN.FILE.NAME.DATE, DT.FILE.ID, DATE.RECORD, F.FILE.NAME.DATE, "", "")
+    END
+
+    IF AA.PRODUCT.ARR MATCHES AA$ARRANGEMENT:VM:AA$SIMULATION THEN
+        GOSUB GET.DATED.XREF.CACHE
+    END
+
+    RETURN
+*** </region>
+*************************************************************************
+
+*** <region name= GET.DATED.XREF.FROM.CACHE>
+*** <desc>Get dated xref from cache</desc>
+GET.DATED.XREF.CACHE:
+
+    DATE.RECORD = ''          ;* reset the record, get.cache will return the updated cached record
+    LOOKUP.ERR = ''
+    CALL System.getCache(ARR.DATED.XREF.CACHE.NAME,DT.FILE.ID,DATE.RECORD)
+
+
+    RETURN
+*** </region>
+*************************************************************************
+
+*** <region name= WRITE.DATED.XREF.UPDATES>
+*** <desc> Process the updated dated xref record</desc>
+WRITE.DATED.XREF.UPDATES:
+
+    IF DO.WRITE THEN
+        BEGIN CASE
+        CASE WRITE.RECORD     ;* do physical write of dated xref record
+            GOSUB UPDATE.DATED.XREF.FILE
+
+        CASE 1      ;* store the updates in cache - done for arr/sim levels only
+            GOSUB UPDATE.DATED.XREF.CACHE
+        END CASE
+
+    END ELSE
+        IF WRITE.RECORD THEN
+            CALL F.RELEASE(FN.FILE.NAME.DATE, DT.FILE.ID, F.FILE.NAME.DATE)
+        END
+    END
+
+    RETURN
+*** </region>
+*************************************************************************
+
+*** <region name= UPDATE.DATED.XREF.FILE>
+*** <desc>Do a physical write / delete of dated xref file</desc>
+UPDATE.DATED.XREF.FILE:
+
+    IF NOT(DATE.RECORD<1>) THEN         ;* there are no properties
+        CALL F.DELETE(FN.FILE.NAME.DATE, DT.FILE.ID)        ;* Delete the record itself
+    END ELSE
+        CALL F.WRITE(FN.FILE.NAME.DATE, DT.FILE.ID, DATE.RECORD)      ;* And write it out...
+    END
+
+    IF AA.PRODUCT.ARR MATCHES AA$ARRANGEMENT:VM:AA$SIMULATION THEN    ;* record written to disk, flush the cache
+        CALL System.deleteBucket(ARR.DATED.XREF.CACHE.NAME,"")
+    END
+
+    IF AA.PRODUCT.ARR MATCHES AA$PUBLISH THEN
+        lookupId = AA.PROPERTY.FILE.NAME:"_":DT.FILE.ID
+        CALL System.putCache(PRD.DATED.XREF.CACHE.NAME,lookUpId,DATE.RECORD,"")
+    END
+
+    RETURN
+*** </region>
+*************************************************************************
+
+*** <region name= UPDATE.DATED.XREF.CACHE>
+*** <desc>Store the updated dated xref file in cache</desc>
+UPDATE.DATED.XREF.CACHE:
+
+    CALL System.putCache(ARR.DATED.XREF.CACHE.NAME,DT.FILE.ID,DATE.RECORD,"")   ;* set the cache
+
+    RETURN
+*** </region>
+*************************************************************************
+
+END
+

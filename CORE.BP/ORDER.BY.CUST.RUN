@@ -1,0 +1,688 @@
+* Version 3 02/06/00  GLOBUS Release No. 200508 30/06/05
+*-----------------------------------------------------------------------------
+* <Rating>94</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE ORDER.BY.CUST.RUN(ID.THREAD1)
+*-----------------------------------------------------------------------------
+*** <region name= MODIFICATION HISTORY>
+*** <desc>Modification History</desc>
+*-----------------------------------------------------------------------------
+* 20/04/07 - GLOBUS_EN_10003311
+*            SAR-2007-02-22-0004
+*            Creation
+*
+* 15/06/07 - GLOBUS_BG_100014262
+*            Correct LOCATEs, add new field theor.nom
+*
+* 02/08/07 - EN_10003435
+*            Introduction of new order types
+*            SAR-2006-11-28-0001
+*
+* 22/08/07 - GLOBUS_BG_100014855
+*            Don't build an OBC detail record if OBC$NO.HOLDINGS is true
+*
+* 19/09/07 - GLOBUS_BG_100015226 cgraf@temenos.com
+*            The purchase side of a nominal order must not generate a rounding
+*            record write
+*
+* 08/10/07 - EN_10003532
+*            Switch Orders
+*
+* 29/10/07 - GLOBUS_BG_100015609
+*            Switch Order Bug fixes
+*
+* 28/01/08 - GLOBUS_CI_10053465
+*            Incorrect OBC.CUST.DETAIL.RECORD created for CASH Order type.
+*
+* 29/01/08 - CI_10053467
+*            Changes to allow AUTO.SELECT as 'YES' for n*n Switch Orders
+*
+* 20/11/08 - CI_10058948 - aleggett@temenos.com
+*            Populate TRADE.CCY, ORDER.TYPE, LIMIT.PRICE and LIMIT.EXP.DATE on
+*            SC.SOO.CUST.DETAIL. (Ref: HD0827773)
+*
+* 03/04/09 - GLOBUS_CI_10061869 - dgearing@temenos.com
+*            When a portfolio has the same security held at multiple depositories
+*            but the position is zero buy orders for zero are generated when they
+*            should not.
+*            Switch orders should only generate one but but could have many sells
+*            if the portfolio holds the same security at many depositories.
+*            Save.order variable not set when multiple pass is made for target
+*            orders so prevent it nulling out a valid value.
+*
+* 05/06/09 - GLOBUS_CI_10063474 - cgraf@temenos.com
+*            When settlement.ccy and security.ccy are different the exchange rate
+*            is being set incorrectly before the call to EXCHRATE therefore calculating
+*            the LAST.PRICE incorrectly before the call to OBC.BUILD.ARBITRAGE
+*
+* 20/10/09 - 5872: Code RELEASE statements to address locking issues - dgearing@temenos.com
+*            Locks remain in sc.obc.cust.detail$nau that were applied by sc.get.next.appl.id
+*            and as this is written directly to a live record this needs to be
+*            released manually.
+*
+* 08/11/10 - DEFECT:102173 TASK:105775
+*            Trading units of SECURIY.MASTER takes precedence of ORDER.BY.CUST while calculating nominals.
+*
+* 02/02/11 - DEFECT-114332 TASK - 140779
+*            Third Party Custody
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= INSERTS>
+*** <desc>Inserts </desc>
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_BATCH.FILES
+    $INSERT I_AM.SC.MOVEMENT.COMMON
+    $INSERT I_ORDER.BY.CUST.COMMON
+    $INSERT I_ORDER.BY.CUST.VARS.COMMON
+    $INSERT I_F.ORDER.BY.CUST
+    $INSERT I_F.SC.OBC.CUST.DETAIL
+    $INSERT I_F.SC.SOO.CUST.DETAIL
+    $INSERT I_F.SC.TRANS.TYPE
+    $INSERT I_F.SECURITY.MASTER
+    $INSERT I_F.USER
+    $INSERT I_F.AM.SC.BROKER.MOVEMENT
+    $INSERT I_F.AM.SC.MOVEMENT.ROUNDING
+    $INSERT I_F.SC.ORDER.TYPE
+*** </region>
+*-----------------------------------------------------------------------------
+
+    GOSUB INITIALISE
+
+*EN_10003532 S
+    THREAD.COUNT = DCOUNT(ID.THREAD2,"*")
+    SAVE.ORDER = ''
+
+    FOR I = 1 TO THREAD.COUNT
+        ID.THREAD = FIELD(ID.THREAD2,"*",I,1)
+        K.SC.OBC.CUST.DETAIL = ''
+        IF WORK.FUNC = 'AUTHORISE' THEN
+            K.SC.OBC.CUST.DETAIL = FIELD(ID.THREAD,"_",1)
+        END
+
+        IF WORK.FUNC1 = 'INPUT' OR WORK.FUNC1 = 'CHANGE' THEN
+            GOSUB SET.VARIABLES
+        END
+        * INPUT updates
+        IF WORK.FUNC1 = 'INPUT' OR WORK.FUNC1 = 'CHANGE' THEN
+            GOSUB BUILD.FROM.OBC.RECORD
+        END ELSE
+            * AUTHORISE updates
+            GOSUB GENERATE.SC.SOO.CUST.DETAIL     ;* Generate SC.SOO.CUST.DETAIL records
+            GOSUB MOVE.SC.OBC.CUST.DETAIL.TO.HISTORY        ;* Record SC.SOO.CUST.DETAIL key on SC.OBC.CUST.DETAIL record & move record to history
+        END
+    NEXT I
+
+
+    IF WORK.FUNC1 = 'INPUT' OR WORK.FUNC1 = 'CHANGE' THEN
+        GOSUB BUILD.PURCHASE.FROM.OBC.RECORD
+        IF NOT(OBC$NO.HOLDINGS) THEN
+            GOSUB GENERATE.SC.OBC.CUST.DETAIL
+        END
+    END
+*EN_10003532 E
+    RETURN
+
+*-----------------------------------------------------------------------------
+*** <region name= INITIALISE>
+*** <desc>Initialisation </desc>
+INITIALISE:
+
+    K.AM.SC.MOVEMENT.POST = FIELD(ID.THREAD1,"_",3)         ;*EN_10003532
+    K.ORDER.BY.CUST = K.AM.SC.MOVEMENT.POST
+    R.AM.SC.MOVEMENT.POST = ''
+    YERR = ''
+    CALL F.READ(FN.AM.SC.MOVEMENT.POST,K.AM.SC.MOVEMENT.POST,R.AM.SC.MOVEMENT.POST,F.AM.SC.MOVEMENT.POST,YERR)
+
+    WORK.FUNC       = R.AM.SC.MOVEMENT.POST<1>
+    WORK.FUNC1      = FIELD(WORK.FUNC,'.',1)
+    WORK.FUNC2      = FIELD(WORK.FUNC,'.',2)
+    ID.THREAD2 = FIELD(ID.THREAD1,"_",1)          ;*EN_10003532
+
+* Must read ORDER.BY.CUST record in at all stages as required for limit order fields.
+    GOSUB READ.OBC.RECORD
+    MATPARSE R.NEW FROM R.ORDER.BY.CUST
+
+    OBC$NO.HOLDINGS = @FALSE  ;* BG_100014855
+
+    SWITCH.TRANS.TYPE = ""    ;* BG_100015226
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+*** <region name= SET.VARIABLES>
+*** <desc>Set variables </desc>
+SET.VARIABLES:
+*EN_10003532 S
+    IF SAVE.ORDER THEN
+        ORDER.TYPE = SAVE.ORDER
+    END ELSE
+        ORDER.TYPE = R.NEW(SC.ORD.ORDER.TYPE)
+    END
+    SEC.NO = FIELD(ID.THREAD,'.',2)
+*EN_10003532 E
+    BEGIN CASE
+        CASE R.NEW(SC.ORD.ORDER.TYPE)[1,4] = "SELL"   ;* EN_10003435
+            SECURITY.NO = SC.ORD.SECURITY.NO.DB
+            LOCATE SEC.NO IN R.NEW(SECURITY.NO)<1,1> SETTING MV.POS ELSE
+                MV.POS = 0
+            END
+            SECURITY.LIST = R.NEW(SC.ORD.SECURITY.NO.DB)<1,MV.POS>
+            TRADING.UNITS = R.NEW(SC.ORD.TRADE.UNITS.DB)<1,MV.POS>       ;*EN_10003532
+            TRANSACTION.TYPE = SC.ORD.TRANS.TYPE.DB
+            SETTLE.CCY = SC.ORD.SETTLE.CCY.DB
+            MKT.PRICE = SC.ORD.MARKET.PRICE
+            IF R.NEW(SC.ORD.LIMIT.PRICE.DB)<1,MV.POS> THEN
+                MKT.PRICE = SC.ORD.LIMIT.PRICE.DB
+            END
+            X.RATE = SC.ORD.EXCH.RATE.DB
+
+        CASE R.NEW(SC.ORD.ORDER.TYPE)[1,8] = "PURCHASE"         ;* EN_10003435
+            SECURITY.NO = SC.ORD.SECURITY.NO.CR
+            LOCATE SEC.NO IN R.NEW(SECURITY.NO)<1,1> SETTING MV.POS ELSE
+                MV.POS = 0
+            END
+            SECURITY.LIST = R.NEW(SC.ORD.SECURITY.NO.CR)<1,MV.POS>        ;*EN_10003532
+            TRADING.UNITS = R.NEW(SC.ORD.TRADE.UNITS.DB)<1,MV.POS>
+            TRANSACTION.TYPE = SC.ORD.TRANS.TYPE.CR
+            SETTLE.CCY = SC.ORD.SETTLE.CCY.CR
+            MKT.PRICE = SC.ORD.MARKET.PRICE.CR
+            IF R.NEW(SC.ORD.LIMIT.PRICE.CR)<1,MV.POS> THEN
+                MKT.PRICE = SC.ORD.LIMIT.PRICE.CR
+            END
+            X.RATE = SC.ORD.EXCH.RATE.DB
+
+        CASE R.NEW(SC.ORD.ORDER.TYPE) = "SWITCH"
+            * Do sale side first to generate cash, then do purch
+            SECURITY.NO = SC.ORD.SECURITY.NO.DB
+            LOCATE SEC.NO IN R.NEW(SECURITY.NO)<1,1> SETTING MV.POS ELSE
+                MV.POS = 0
+            END
+            SECURITY.LIST = R.NEW(SC.ORD.SECURITY.NO.DB)<1,MV.POS>        ;*EN_10003532
+            TRADING.UNITS = R.NEW(SC.ORD.TRADE.UNITS.DB)<1,MV.POS>
+            TRANSACTION.TYPE = SC.ORD.TRANS.TYPE.DB
+            SETTLE.CCY = SC.ORD.SETTLE.CCY.DB
+            MKT.PRICE = SC.ORD.MARKET.PRICE
+            IF R.NEW(SC.ORD.LIMIT.PRICE.DB)<1,MV.POS> THEN
+                MKT.PRICE = SC.ORD.LIMIT.PRICE.DB
+            END
+            X.RATE = SC.ORD.EXCH.RATE.DB
+
+        CASE R.NEW(SC.ORD.ORDER.TYPE) = "TARGET"
+            SECURITY.NO = SC.ORD.SECURITY.NO.CR
+            LOCATE SEC.NO IN R.NEW(SECURITY.NO)<1,1> SETTING MV.POS ELSE
+                MV.POS = 0
+            END
+            SECURITY.LIST = R.NEW(SC.ORD.SECURITY.NO.CR)<1,MV.POS>        ;*EN_10003532
+            TRADING.UNITS = R.NEW(SC.ORD.TRADE.UNITS.DB)<1,MV.POS>
+            TRANSACTION.TYPE = SC.ORD.TRANS.TYPE.DB
+            SETTLE.CCY = SC.ORD.SETTLE.CCY.CR
+            MKT.PRICE = SC.ORD.MARKET.PRICE.CR
+            IF R.NEW(SC.ORD.LIMIT.PRICE.CR)<1,MV.POS> THEN
+                MKT.PRICE = SC.ORD.LIMIT.PRICE.CR
+            END
+            X.RATE = SC.ORD.EXCH.RATE.CR
+
+        CASE R.NEW(SC.ORD.ORDER.TYPE) = "CASH"
+            SECURITY.NO = SC.ORD.SECURITY.NO.DB
+            MV.POS = 1
+            SECURITY.LIST = R.NEW(SC.ORD.SECURITY.NO.DB)
+            TRADING.UNITS = R.NEW(SC.ORD.TRADE.UNITS.DB)
+            TRANSACTION.TYPE = SC.ORD.TRANS.TYPE.DB
+            SETTLE.CCY = SC.ORD.SETTLE.CCY.DB
+            MKT.PRICE = SC.ORD.MARKET.PRICE
+            X.RATE = SC.ORD.EXCH.RATE.DB
+
+    END CASE
+
+    R.SECURITY.MASTER = ''
+    YERR = ''
+    CALL F.READ(FN.SECURITY.MASTER,SECURITY.LIST,R.SECURITY.MASTER,F.SECURITY.MASTER,YERR)
+
+    R.SC.TRA.CODE = ''
+    YERR = '' ; SC.TRA.CODE.ID = R.NEW(TRANSACTION.TYPE)
+    CALL CACHE.READ('F.SC.TRA.CODE',SC.TRA.CODE.ID,R.SC.TRA.CODE,YERR)
+
+    R.SC.TRANS.TYPE = ''
+    YERR = '' ; SC.TRANS.TYPE.ID = R.SC.TRA.CODE<1>
+    CALL CACHE.READ('F.SC.TRANS.TYPE',SC.TRANS.TYPE.ID,R.SC.TRANS.TYPE,YERR)
+    DR.CODE = R.SC.TRANS.TYPE<SC.TRN.SECURITY.DR.CODE>
+    CR.CODE = R.SC.TRANS.TYPE<SC.TRN.SECURITY.CR.CODE>
+
+    AMT1 = R.NEW(MKT.PRICE)<1,MV.POS>   ;*EN_10003532
+    SEC.CURR = R.SECURITY.MASTER<SC.SCM.SECURITY.CURRENCY>  ;* BG_100003196
+    UNPAID.AMOUNT = R.SECURITY.MASTER<SC.SCM.UNPAID.AMOUNT> ;* BG_100003196
+    CCY1 = SEC.CURR
+    CCY2 = R.NEW(SETTLE.CCY)<1,MV.POS>  ;*EN_10003532
+    AMT2 = '' ; EX.RATE = R.NEW(X.RATE)<1,MV.POS>
+    IF CCY1 <> CCY2 THEN      ;* CI_10006004 S/E
+        Y1 = '' ; Y2 = '' ; Y3 = '' ; ETEXT = '' ; RT.CODE = ''
+        CCY.MKT =1
+        CALL EXCHRATE(CCY.MKT,CCY1,AMT1,CCY2,AMT2,Y1, EX.RATE,Y2,Y3,RT.CODE)
+
+        UNPAID.CCY2 = ''
+        IF UNPAID.AMOUNT THEN ;* BG_100003196 s
+            CALL EXCHRATE(CCY.MKT,CCY1,UNPAID.AMOUNT,CCY2,UNPAID.CCY2,'',EX.RATE,'','','')
+            UNPAID.AMOUNT = UNPAID.CCY2
+        END         ;* BG_100003196 e
+    END ELSE        ;* CI_10006004 S
+        AMT2 = AMT1
+    END
+    LAST.PRICE = AMT2
+
+    RETURN
+*** </region>
+
+*------------------------------------------------------------------------
+*** <region name= ADD.SC.OBC.CUST.DETAIL.AUDIT.FIELDS>
+*** <desc>Add audit fields for newly created SC.OBC.CUST.DETAIL record</desc>
+ADD.SC.OBC.CUST.DETAIL.AUDIT.FIELDS:
+
+    R.SC.OBC.CUST.DETAIL<SC.OCD.RECORD.STATUS> = ""         ;* Live record
+    R.SC.OBC.CUST.DETAIL<SC.OCD.CURR.NO>       = "1"
+    R.SC.OBC.CUST.DETAIL<SC.OCD.INPUTTER>      = TNO:"_":OPERATOR     ;* New record during INPUT process
+    GOSUB BUILD.TIMESTAMP     ;*Build audit timestamp (X)
+    R.SC.OBC.CUST.DETAIL<SC.OCD.DATE.TIME>     = X
+    R.SC.OBC.CUST.DETAIL<SC.OCD.CO.CODE>       = ID.COMPANY
+    R.SC.OBC.CUST.DETAIL<SC.OCD.DEPT.CODE>     = R.USER<EB.USE.DEPARTMENT.CODE>
+    RETURN
+*** </region>
+
+*------------------------------------------------------------------------
+*** <region name= UPDATE.SC.OBC.CUST.DETAIL.AUDIT.FIELDS>
+*** <desc>Update audit fields for SC.OBC.CUST.DETAIL when record is moved to history</desc>
+UPDATE.SC.OBC.CUST.DETAIL.AUDIT.FIELDS:
+
+    R.SC.OBC.CUST.DETAIL<SC.OCD.RECORD.STATUS> = ""         ;* Moving to history
+    GOSUB BUILD.TIMESTAMP     ;*Build audit timestamp (X)
+    R.SC.OBC.CUST.DETAIL<SC.OCD.DATE.TIME>     = X
+    R.SC.OBC.CUST.DETAIL<SC.OCD.AUTHORISER>    = TNO:"_":OPERATOR     ;* Called during AUTHORISE process
+    R.SC.OBC.CUST.DETAIL<SC.OCD.CO.CODE>       = ID.COMPANY
+    R.SC.OBC.CUST.DETAIL<SC.OCD.DEPT.CODE>     = R.USER<EB.USE.DEPARTMENT.CODE>
+    RETURN
+*** </region>
+
+*------------------------------------------------------------------------
+*** <region name= ADD.SC.SOO.CUST.DETAIL.AUDIT.FIELDS>
+*** <desc>Add new set of audit fields for generated SC.SOO.CUST.DETAIL record</desc>
+ADD.SC.SOO.CUST.DETAIL.AUDIT.FIELDS:
+
+    R.SC.SOO.CUST.DETAIL<SC.SCD.RECORD.STATUS> = "IHLD"     ;* Held
+    R.SC.SOO.CUST.DETAIL<SC.SCD.CURR.NO>       = "1"        ;* New record generated
+    R.SC.SOO.CUST.DETAIL<SC.SCD.INPUTTER>      = TNO:"_":OPERATOR
+    GOSUB BUILD.TIMESTAMP     ;*Build audit timestamp (X)
+    R.SC.SOO.CUST.DETAIL<SC.SCD.DATE.TIME>     = X
+    R.SC.SOO.CUST.DETAIL<SC.SCD.CO.CODE>       = ID.COMPANY
+    R.SC.SOO.CUST.DETAIL<SC.SCD.DEPT.CODE>     = R.USER<EB.USE.DEPARTMENT.CODE>
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+*** <region name= BUILD.TIMESTAMP>
+BUILD.TIMESTAMP:
+*** <desc>Build audit timestamp </desc>
+    TIME.STAMP = TIMEDATE()
+    X = OCONV(DATE(),"D-")
+    X = X[9,2]:X[1,2]:X[4,2]:TIME.STAMP[1,2]:TIME.STAMP[4,2]
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+*** <region name= GENERATE.THREAD.KEY>
+*** <desc>Generate thread key </desc>
+GENERATE.THREAD.KEY:
+
+    THREAD.KEY = K.ORDER.BY.CUST:"_O_"
+    THREAD.KEY := R.SC.OBC.CUST.DETAIL<SC.OCD.SECURITY.NO>:"_"
+    THREAD.KEY := R.SC.OBC.CUST.DETAIL<SC.OCD.DEPOSITORY>:"_"
+    THREAD.KEY := R.SC.OBC.CUST.DETAIL<SC.OCD.TRANSACTION.CODE>
+
+    RETURN
+
+*** </region>
+
+*-----------------------------------------------------------------------------
+*** <region name= UPDATE.BROKER.MOVEMENT>
+UPDATE.BROKER.MOVEMENT:
+*** <desc>Update the Broker Movement application to increase thread use.</desc>
+
+    ID.AM.SC.BROKER.MOVEMENT = THREAD.KEY
+    ID.AM.SC.BROKER.MOVEMENT := "_":TNO
+    R.AM.SC.BROKER.MOVEMENT = ''
+    YERR = ''
+    CALL F.READ(FN.AM.SC.BROKER.MOVEMENT,ID.AM.SC.BROKER.MOVEMENT,R.AM.SC.BROKER.MOVEMENT,F.AM.SC.BROKER.MOVEMENT,YERR)
+    R.AM.SC.BROKER.MOVEMENT<SC.BM.NOMINAL> += R.SC.OBC.CUST.DETAIL<SC.OCD.NOMINAL>
+    CALL F.WRITE(FN.AM.SC.BROKER.MOVEMENT,ID.AM.SC.BROKER.MOVEMENT,R.AM.SC.BROKER.MOVEMENT)
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+*** <region name= BUILD.FROM.OBC.RECORD>
+*** <desc>Build record from scratch </desc>
+BUILD.FROM.OBC.RECORD:
+
+    IF ORDER.TYPE = 'SWITCH' THEN
+        OBC$SWITCH.FLG = 1
+    END ELSE
+        OBC$SWITCH.FLG = 0
+    END
+    OBC$PROCESS.SAMS = FIELD(ID.THREAD,'_',1)
+    OBC$SECURITY.LIST = SECURITY.LIST
+    OBC$TRADING.UNITS = TRADING.UNITS
+    OBC$TRANSACTION.TYPE = TRANSACTION.TYPE
+    OBC$CR.CODE = CR.CODE
+    OBC$SETTLE.CCY = SETTLE.CCY
+    IF OBC$SWITCH.FLG THEN
+        OBC$NO.SELECT = 1
+    END ELSE
+        OBC$NO.SELECT = 0
+    END
+    OBC$DR.CODE = DR.CODE
+    OBC$R.SECURITY.MASTER = LOWER(R.SECURITY.MASTER)
+    OBC$SECURITY.NO = SECURITY.NO
+    OBC$PROCESS.SCACS = OBC$PROCESS.SAMS
+    OBC$LAST.PRICE = LAST.PRICE
+    OBC$CALL.FROM.RETAIN.SAM = ''
+    OBC$AV.POS = MV.POS
+
+    CALL F.READ(FN.AM.SC.MOVEMENT.TOTS,K.ORDER.BY.CUST,R.AM.SC.MOVEMENT.TOTS,F.AM.SC.MOVEMENT.TOTS,YERR)
+    OBC$TOT.VALUATION = R.AM.SC.MOVEMENT.TOTS<1>  ;* Total valuation amount or total holding amount
+    IF ORDER.TYPE = 'SWITCH' THEN
+        SAVE.ORDER = R.NEW(SC.ORD.ORDER.TYPE)     ;*EN_10003532
+        R.NEW(SC.ORD.ORDER.TYPE) = 'SELL'
+    END
+
+    OBC$EXTRA.NOM = "NO ROUNDING"
+    CALL OBC.BUILD.ARBITRAGE
+
+    IF SAVE.ORDER THEN
+        * only re-instate if it set in the first place!
+        R.NEW(SC.ORD.ORDER.TYPE) = SAVE.ORDER     ;*EN_10003532
+    END
+    NOMINAL = OBC$NOMINAL
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+*EN_10003532 S
+BUILD.PURCHASE.FROM.OBC.RECORD:
+
+    NOMINAL = R.NEW(SC.ORD.NOMINAL)     ;*EN_10003532
+    IF ORDER.TYPE = 'SWITCH' AND NOMINAL THEN
+        * only go ahead with the buy side if there was some security sold.
+        SAVE.ORDER.TYPE = R.NEW(SC.ORD.ORDER.TYPE)          ;*EN_10003532
+        R.NEW(SC.ORD.ORDER.TYPE) = 'PURCHASE'
+        OBC$TRANSACTION.TYPE = SC.ORD.TRANS.TYPE.CR
+        OBC$DEFAULTED.FIELD  = ''
+
+        SEC.COUNT = DCOUNT(R.NEW(SC.ORD.SECURITY.NO.CR),VM)
+        I= ''
+        FOR I = 1 TO SEC.COUNT
+            OBC$AV.POS = I
+            OBC$PROCESS.SCACS = ID.THREAD2
+            CALL OBC.STOCK.SWITCH.PURCH
+        NEXT I
+
+    END
+*EN_10003532 E
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+*** <region name= GENERATE.SC.OBC.CUST.DETAIL>
+GENERATE.SC.OBC.CUST.DETAIL:
+*** <desc>Generate an OBC Cust Detail record </desc>
+
+*EN_10003532 S
+    SEC.COUNT = DCOUNT(R.NEW(SC.ORD.SECURITY.NO),VM)
+    FOR K = 1 TO SEC.COUNT
+        * for each security there could be many portfolios
+        * if the portfolio holds the same security in many depositories
+        * then we'll have many sub values, must extract each one to
+        * create the necessary detail.
+        SAM.COUNT = DCOUNT(R.NEW(SC.ORD.SEC.ACC.NO)<1,K>,SM)
+        FOR J = 1 TO SAM.COUNT
+            NOMINAL = R.NEW(SC.ORD.NOMINAL)<1,K,J>
+            IF NOMINAL NE '' THEN
+                R.SC.OBC.CUST.DETAIL = ''
+                CALL SC.GET.NEXT.APPL.ID('SC.OBC.CUST.DETAIL',K.SC.OBC.CUST.DETAIL)
+                R.SC.OBC.CUST.DETAIL<SC.OCD.SECURITY.NO> = R.NEW(SC.ORD.SECURITY.NO)<1,K>
+                R.SC.OBC.CUST.DETAIL<SC.OCD.DEPOSITORY> = R.NEW(SC.ORD.DEPOSITORY)<1,K,J>
+                R.SC.OBC.CUST.DETAIL<SC.OCD.TRANSACTION.CODE> = R.NEW(SC.ORD.TRANS.TYPE)<1,K,J>
+                R.SC.OBC.CUST.DETAIL<SC.OCD.CUSTOMER.NO> = FIELD(R.NEW(SC.ORD.SEC.ACC.NO)<1,K,J>,'-',1)
+                R.SC.OBC.CUST.DETAIL<SC.OCD.SECURITY.ACCOUNT> = R.NEW(SC.ORD.SEC.ACC.NO)<1,K,J>
+                R.SC.OBC.CUST.DETAIL<SC.OCD.THEOR.NOM> = R.NEW(SC.ORD.THEOR.NOM)<1,K,J>   ;* BG_100014262
+                R.SC.OBC.CUST.DETAIL<SC.OCD.NOMINAL> = NOMINAL
+                R.SC.OBC.CUST.DETAIL<SC.OCD.VALUE> = R.NEW(SC.ORD.VALUE)<1,K,J>
+                R.SC.OBC.CUST.DETAIL<SC.OCD.MARKET.VALUE> = R.NEW(SC.ORD.MARKET.VALUE)<1,K,J>
+                R.SC.OBC.CUST.DETAIL<SC.OCD.PORT.PERCENT> = R.NEW(SC.ORD.PORT.PERCENT)<1,K,J>
+                R.SC.OBC.CUST.DETAIL<SC.OCD.TRADE.CCY> = R.NEW(SC.ORD.TRADE.CCY)
+                R.SC.OBC.CUST.DETAIL<SC.OCD.EXT.CUSTODIAN> = R.NEW(SC.ORD.EXT.CUSTODIAN)<1,K,J>
+                SWITCH.TRANS.TYPE = R.NEW(SC.ORD.TRANS.TYPE)<1,K,J>   ;* BG_100015226
+                GOSUB ADDITIONAL.CUST.DET.INFO
+            END
+        NEXT J
+    NEXT K
+*EN_10003532 E
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+*** <region name= GENERATE.SC.SOO.CUST.DETAIL>
+*** <desc>Build SC.SOO.CUST.DETAIL from SC.OBC.CUST.DETAIL </desc>
+GENERATE.SC.SOO.CUST.DETAIL:
+* build from SC.OBC.CUST.DETAIL
+
+    K.SC.SOO.CUST.DETAIL = '' ;* Only set if Nominal > 0
+    IF WORK.FUNC = 'INPUT.AUTHORISE' OR WORK.FUNC = 'CHANGE.AUTHORISE' THEN
+        * performance, no read required as the record and key have been assigned
+        * from the sc.obc.cust.detail generation
+    END ELSE
+        R.SC.OBC.CUST.DETAIL = ''
+        YERR = ''
+        RETRY = ''
+        CALL F.READU(FN.SC.OBC.CUST.DETAIL,K.SC.OBC.CUST.DETAIL,R.SC.OBC.CUST.DETAIL,F.SC.OBC.CUST.DETAIL,YERR,RETRY)
+    END
+    THREAD.KEY = R.SC.OBC.CUST.DETAIL<SC.OCD.THREAD.KEY>
+    IF R.SC.OBC.CUST.DETAIL<SC.OCD.NOMINAL> > 0 THEN        ;* Don't create SOO detail for zero-nom records
+        GOSUB UPDATE.BROKER.MOVEMENT    ;* Using Nominal on R.SC.OBC.CUST.DETAIL
+        CALL SC.GET.NEXT.APPL.ID('SC.SOO.CUST.DETAIL',K.SC.SOO.CUST.DETAIL)
+        R.SC.SOO.CUST.DETAIL = ''
+        R.SC.SOO.CUST.DETAIL<SC.SCD.SECURITY.NO>        = R.SC.OBC.CUST.DETAIL<SC.OCD.SECURITY.NO>
+        R.SC.SOO.CUST.DETAIL<SC.SCD.TRANSACTION.CODE>   = R.SC.OBC.CUST.DETAIL<SC.OCD.TRANSACTION.CODE>
+        R.SC.SOO.CUST.DETAIL<SC.SCD.CUST.NUMBER>        = R.SC.OBC.CUST.DETAIL<SC.OCD.CUSTOMER.NO>
+        R.SC.SOO.CUST.DETAIL<SC.SCD.SECURITY.ACCNT>     = R.SC.OBC.CUST.DETAIL<SC.OCD.SECURITY.ACCOUNT>
+        R.SC.SOO.CUST.DETAIL<SC.SCD.NO.NOMINAL>         = R.SC.OBC.CUST.DETAIL<SC.OCD.NOMINAL>
+        R.SC.SOO.CUST.DETAIL<SC.SCD.ORIGINAL.NOM>       = R.SC.SOO.CUST.DETAIL<SC.SCD.NO.NOMINAL>
+        R.SC.SOO.CUST.DETAIL<SC.SCD.SERVICE.REF>        = R.SC.OBC.CUST.DETAIL<SC.OCD.SERVICE.REF>
+        R.SC.SOO.CUST.DETAIL<SC.SCD.THREAD.KEY>         = R.SC.OBC.CUST.DETAIL<SC.OCD.THREAD.KEY>
+        R.SC.SOO.CUST.DETAIL<SC.SCD.OBC.CUST.DETAIL.ID> = K.SC.OBC.CUST.DETAIL
+        R.SC.SOO.CUST.DETAIL<SC.SCD.TRADE.CCY>          = R.ORDER.BY.CUST<SC.ORD.TRADE.CCY>
+        R.SC.SOO.CUST.DETAIL<SC.SCD.ORDER.TYPE>         = R.ORDER.BY.CUST<SC.ORD.SOO.ORDER.TYPE>
+        R.SC.SOO.CUST.DETAIL<SC.SCD.SUB.ACCOUNT>        = R.SC.OBC.CUST.DETAIL<SC.OCD.EXT.CUSTODIAN>
+        R.SC.SOO.CUST.DETAIL<SC.SCD.EXT.CUSTODIAN>      = R.SC.OBC.CUST.DETAIL<SC.OCD.EXT.CUSTODIAN>
+        GOSUB POPULATE.LIMIT.ORDER.FIELDS
+
+        IF SOO.API.FLAG THEN
+            * if the api is defined then call it, the passed variables are not the ones
+            * used in the code as we don't want the users messing with them
+            * only update the local reference fields from the returned array.
+            PASS.VAR1 = R.ORDER.BY.CUST
+            PASS.VAR2 = R.SC.OBC.CUST.DETAIL
+            PASS.VAR3 = R.SC.SOO.CUST.DETAIL
+            CALL @SOO.SERVICE.API(PASS.VAR1,PASS.VAR2,PASS.VAR3)
+            R.SC.SOO.CUST.DETAIL<SC.SCD.LOCAL.REF> = PASS.VAR3<SC.SCD.LOCAL.REF>
+        END
+
+        GOSUB ADD.SC.SOO.CUST.DETAIL.AUDIT.FIELDS
+        CALL F.WRITE(FN.SC.SOO.CUST.DETAIL$NAU,K.SC.SOO.CUST.DETAIL,R.SC.SOO.CUST.DETAIL)
+    END
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+*** <region name= POPULATE.LIMIT.ORDER.FIELDS>
+POPULATE.LIMIT.ORDER.FIELDS:
+
+    TRANS.TYPE = R.SC.SOO.CUST.DETAIL<SC.SCD.TRANSACTION.CODE>
+    CRED.DEB = ''
+    ERR = ''; SEC.POS = ''
+    CALL SC.GET.TRANS.TYPE(TRANS.TYPE, CRED.DEB, ERR)
+    GOSUB CHECK.LIMIT.ORDER
+
+    BEGIN CASE
+        CASE CRED.DEB = "DEBIT"
+            LOCATE SEC.NO IN R.ORDER.BY.CUST<SC.ORD.SECURITY.NO.DB,1> SETTING SEC.POS ELSE
+                SEC.POS = ''
+            END
+            IF LIMIT.PRICE EQ "YES" THEN
+                R.SC.SOO.CUST.DETAIL<SC.SCD.LIMIT.PRICE> = R.ORDER.BY.CUST<SC.ORD.LIMIT.PRICE.DB,SEC.POS>
+                R.SC.SOO.CUST.DETAIL<SC.SCD.LIMIT.EXP.DATE> = R.ORDER.BY.CUST<SC.ORD.EXPIRY.DATE.DB,SEC.POS>
+            END
+
+        CASE CRED.DEB = "CREDIT"
+            LOCATE SEC.NO IN R.ORDER.BY.CUST<SC.ORD.SECURITY.NO.CR,1> SETTING SEC.POS ELSE
+                SEC.POS = ''
+            END
+            IF LIMIT.PRICE EQ "YES" THEN
+                R.SC.SOO.CUST.DETAIL<SC.SCD.LIMIT.PRICE> = R.ORDER.BY.CUST<SC.ORD.LIMIT.PRICE.CR,SEC.POS>
+                R.SC.SOO.CUST.DETAIL<SC.SCD.LIMIT.EXP.DATE> = R.ORDER.BY.CUST<SC.ORD.EXPIRY.DATE.CR,SEC.POS>
+            END
+    END CASE
+
+    RETURN
+
+*** </region>
+
+*-----------------------------------------------------------------------------
+*** <region name= CHECK.LIMIT.ORDER>
+CHECK.LIMIT.ORDER:
+
+    R.ORD.TYPE = ''
+    LIMIT.PRICE = ''
+    YERR = ''
+    SC.ORDER.TYPE.ID = R.ORDER.BY.CUST<SC.ORD.SOO.ORDER.TYPE>
+    CALL CACHE.READ('F.SC.ORDER.TYPE',SC.ORDER.TYPE.ID,R.ORD.TYPE,YERR)
+    LIMIT.PRICE = R.ORD.TYPE<SC.ORT.LIMIT.PRICE>
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= MOVE.SC.OBC.CUST.DETAIL.TO.HISTORY>
+MOVE.SC.OBC.CUST.DETAIL.TO.HISTORY:
+*** <desc>Record SC.SOO.CUST.DETAIL key on SC.OBC.CUST.DETAIL record, and move the latter to history </desc>
+
+    R.SC.OBC.CUST.DETAIL<SC.OCD.SOO.CUST.DETAIL.ID> = K.SC.SOO.CUST.DETAIL
+    K.SC.OBC.CUST.DETAIL$HIS = K.SC.OBC.CUST.DETAIL : ";" : R.SC.OBC.CUST.DETAIL<SC.OCD.CURR.NO>
+    GOSUB UPDATE.SC.OBC.CUST.DETAIL.AUDIT.FIELDS
+    CALL F.WRITE(FN.SC.OBC.CUST.DETAIL$HIS,K.SC.OBC.CUST.DETAIL$HIS,R.SC.OBC.CUST.DETAIL)
+    IF WORK.FUNC NE 'INPUT.AUTHORISE' AND WORK.FUNC NE 'CHANGE.AUTHORISE' THEN
+        * performance, the write to live was never made to save us I/O so no delete
+        * required
+        CALL F.DELETE(FN.SC.OBC.CUST.DETAIL,K.SC.OBC.CUST.DETAIL)
+    END
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+*** <region name= UPDATE.ROUNDING.WORKFILE>
+UPDATE.ROUNDING.WORKFILE:
+*** <desc>Update rounding workfile </desc>
+
+    R.AM.SC.MOVEMENT.ROUNDING    = ''
+    K.AM.SC.MOVEMENT.ROUNDING = K.ORDER.BY.CUST:'*':TNO
+    LOCATE K.AM.SC.MOVEMENT.ROUNDING IN AM.SC.ROUNDING.RECORD.WRITTEN<1> SETTING POS THEN ;* BG_100014262
+        YERR = ''
+        CALL F.READ(FN.AM.SC.MOVEMENT.ROUNDING,K.AM.SC.MOVEMENT.ROUNDING,R.AM.SC.MOVEMENT.ROUNDING,F.AM.SC.MOVEMENT.ROUNDING,YERR)
+    END ELSE
+        AM.SC.ROUNDING.RECORD.WRITTEN<-1> = K.AM.SC.MOVEMENT.ROUNDING
+    END
+    R.AM.SC.MOVEMENT.ROUNDING<SC.MR.ORDER.BY.CUST.ID>   = K.ORDER.BY.CUST
+    R.AM.SC.MOVEMENT.ROUNDING<SC.MR.THREAD.KEY>         = R.SC.OBC.CUST.DETAIL<SC.OCD.THREAD.KEY>
+    R.AM.SC.MOVEMENT.ROUNDING<SC.MR.OBC.CUST.DETAIL.ID,-1> = K.SC.OBC.CUST.DETAIL
+    R.AM.SC.MOVEMENT.ROUNDING<SC.MR.NOMINAL,-1>            = R.SC.OBC.CUST.DETAIL<SC.OCD.NOMINAL>
+    R.AM.SC.MOVEMENT.ROUNDING<SC.MR.VALUE,-1>              = R.SC.OBC.CUST.DETAIL<SC.OCD.VALUE>
+    K.AM.SC.MOVEMENT.ROUNDING = K.ORDER.BY.CUST:'*':TNO
+    CALL F.WRITE(FN.AM.SC.MOVEMENT.ROUNDING,K.AM.SC.MOVEMENT.ROUNDING,R.AM.SC.MOVEMENT.ROUNDING)
+    K.AM.SC.MOVEMENT.ROUNDING = K.ORDER.BY.CUST
+    LOCATE K.AM.SC.MOVEMENT.ROUNDING IN AM.SC.ROUNDING.RECORD.WRITTEN<1> SETTING POS ELSE ;* BG_100014262
+        R.AM.SC.MOVEMENT.ROUNDING = ""
+        YERR = ''
+        RETRY = "I"
+        CALL F.WRITE(FN.AM.SC.MOVEMENT.ROUNDING,K.AM.SC.MOVEMENT.ROUNDING,R.AM.SC.MOVEMENT.ROUNDING)
+        AM.SC.ROUNDING.RECORD.WRITTEN<-1> = K.AM.SC.MOVEMENT.ROUNDING
+    END
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+*** <region name= READ.OBC.RECORD>
+READ.OBC.RECORD:
+*** <desc>Read ORDER.BY.CUST record from $NAU or live file</desc>
+
+    IF WORK.FUNC1 = 'AUTHORISE' OR WORK.FUNC2 = 'AUTHORISE' THEN
+        CALL F.READ(FN.ORDER.BY.CUST,K.ORDER.BY.CUST,R.ORDER.BY.CUST,F.ORDER.BY.CUST,YERR)
+    END ELSE
+        CALL F.READ(FN.ORDER.BY.CUST$NAU,K.ORDER.BY.CUST,R.ORDER.BY.CUST,F.ORDER.BY.CUST$NAU,YERR)
+    END
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+*** <region name= ADDITIONAL.CUST.DET.INFO>
+ADDITIONAL.CUST.DET.INFO:
+*** <desc> </desc>
+
+    R.SC.OBC.CUST.DETAIL<SC.OCD.SERVICE.REF> = K.ORDER.BY.CUST
+    GOSUB GENERATE.THREAD.KEY
+    R.SC.OBC.CUST.DETAIL<SC.OCD.THREAD.KEY> = THREAD.KEY
+
+    IF OBC.API.FLAG THEN
+        * if the api is defined then call it, the passed variables are not the ones
+        * used in the code as we don't want the users messing with them
+        * only update the local reference fields from the returned array.
+        PASS.VAR1 = R.ORDER.BY.CUST
+        PASS.VAR2 = R.SC.OBC.CUST.DETAIL
+        CALL @OBC.SERVICE.API(PASS.VAR1,PASS.VAR2)
+        R.SC.OBC.CUST.DETAIL<SC.OCD.LOCAL.REF> = PASS.VAR2<SC.OCD.LOCAL.REF>
+    END
+
+    GOSUB ADD.SC.OBC.CUST.DETAIL.AUDIT.FIELDS
+
+    IF WORK.FUNC = 'INPUT.AUTHORISE' OR WORK.FUNC = 'CHANGE.AUTHORISE' THEN
+        GOSUB GENERATE.SC.SOO.CUST.DETAIL         ;* Generate SC.SOO.CUST.DETAIL records
+        GOSUB MOVE.SC.OBC.CUST.DETAIL.TO.HISTORY  ;* Record SC.SOO.CUST.DETAIL key on SC.OBC.CUST.DETAIL record & move record to history
+    END ELSE
+        BEGIN CASE  ;* BG_100015226 S
+            CASE ORDER.TYPE = "SWITCH"
+                IF R.NEW(SC.ORD.ORDER.NOMINAL) NE '' AND SWITCH.TRANS.TYPE EQ R.NEW(SC.ORD.TRANS.TYPE.DB) THEN
+                    * we only update if is was a nominal based order and we're not using zero authoriser
+                    * versions where we raise an override to say we won't do it!
+                    * We only want to update the rounding workfile for the SEL portion of the switch
+                    GOSUB UPDATE.ROUNDING.WORKFILE
+                END
+            CASE 1
+                IF R.NEW(SC.ORD.ORDER.NOMINAL) NE '' THEN
+                    * we only update if is was a nominal based order and we're not using zero authoriser
+                    * versions where we raise an override to say we won't do it!
+                    GOSUB UPDATE.ROUNDING.WORKFILE
+                END
+        END CASE    ;* BG_100015226 E
+        CALL F.WRITE(FN.SC.OBC.CUST.DETAIL,K.SC.OBC.CUST.DETAIL,R.SC.OBC.CUST.DETAIL)
+    END
+* Write was to live/or moved to $his but lock is retained on unauth record.
+* So release it.
+    CALL F.RELEASE(FN.SC.OBC.CUST.DETAIL$NAU,K.SC.OBC.CUST.DETAIL,F.SC.OBC.CUST.DETAIL$NAU) ; * $nau files are not in common,
+
+    RETURN
+*** </region>
+
+    END
+

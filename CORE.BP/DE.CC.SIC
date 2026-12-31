@@ -1,0 +1,1886 @@
+* Version 13 07/06/01  GLOBUS Release No. G12.0.00 29/06/01
+*-----------------------------------------------------------------------------
+* <Rating>16090</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE DE.CC.SIC
+*
+* DE.CC.SIC - Selects next message in priority order for outward
+* transmission to SIC.  For each message sent, the SPAC response
+* will be received and validated, dealing with any errors
+*
+* 21/04/92 - GB9200262
+*            Merge HYPO pifs HY9200682, HY920062 HY9200606. Journal
+*            incoming delivery, use the locking record and not DE.PARM
+*            to hold the sequence numbers, update the header info with
+*            data from the message.
+*
+* 10-02-94 - GB9400073
+*            Use new routine DE.UPDATE.FICHE.FILES to update standard
+*            fiche files
+*            Delivery fiche files are redundant
+*
+* 19/03/97 - GB9700330
+*            Remove DE.O.MSG.COUNT and DE.I.MSG.COUNT files - these are
+*            now obsolete
+*
+* 22/07/97 - GB9700841
+*            Date check to ensure century compliance
+*
+* 04/08/97 - GB9700885
+*            call DE.GET.KEY to return unique key which includes @USERNO
+*
+* 07/03/00 - GB9901561
+*            To solve the problem of checking the crash time
+*            against the Delivery key.
+*
+* 19/03/04 - EN_10002211
+*            Code review changes - Financials
+*            Release DE.MSG.AUDIT with the id AUDIT.KEY and
+*            release BATCH.DETAILS file with the id R.KEY.
+*
+* 24/05/04 - EN_10002277
+*            Enhancement -- Remove mapping phantom and handle mapping
+*            process directly from handoff routine, i.e., make part of
+*            the contract/transaction online processing.
+*            - Routines APPLICAITON.HANDOFF, DE.O.MAP.MESSAGES have undergone
+*              changes and new subroutines introduced
+*            - Change in F.DE.O.PRI/F.DE.I.PRI file structure to have the list of all
+*              delivery ids prefixed with the priority like U-D... or N-D...
+*              (no more separate records for U,N,P priority)
+*            - Change in F.DE.O.REPAIR file to have the list of all delivery ref
+*              under repair (no more separate record with id = 'Repair')
+*
+* 25/08/04 - BG_100007070
+*            Pass on the phantom name while calling the routine,
+*            DE.COMMON.INITIALISATION.  Its used to read the records
+*            of F.DE.PHANTOM.
+*
+* 21/08/06 - EN_10003048
+*            DE.O.HISTORY.QUEUE file re-structure
+*----------------------------------------------------------------------
+*
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_SUBNAMES
+    $INSERT I_F.DE.PARM
+    $INSERT I_F.DE.HEADER
+    $INSERT I_F.DE.SYSLOG
+    $INSERT I_F.DATES
+    $INSERT I_F.DE.MSG.AUDIT
+    $INSERT I_DE.EQUATES
+    $INSERT I_SCREEN.VARIABLES
+    $INSERT I_F.SPF
+    $INSERT I_F.DE.MESSAGE
+    $INSERT I_DE.SWITCHES.AND.CARRIERS
+    $INSERT I_F.DE.PHANTOM.LOG
+*
+    EQU FROM.LINE TO 6
+    EQU TYPE.LINE TO 1
+    EQU TO.LINE TO 8
+    EQU PRTY.LINE TO 9
+    COMMON/SYSLOG/F.DE.SYSLOG,DE.DUMMY1,R.SYSLOG(DE.SYS.DIM),V$DEBUG
+*
+    DIM R.PARM(DE.PAR.DIM+9), R.HEAD(DE.HDR.DIM+9), R.AUDIT(DE.ADT.DIM+9), C.AUDIT(DE.ADT.DIM+9)
+* GB9400073
+    DIM HOLD.R.HEAD(DE.HDR.DIM+9)
+    ANSWER = ''
+    IN.INC = 0
+    NXT.MSG = ''
+    ER = ''
+    REPLY.AWAITED = FALSE
+    ADD.TO.REPAIR.FLAG = FALSE
+    ADD.TO.TESTKEY.FLAG = FALSE
+    AWAITING.STARTUP.RESPONSE = 0
+    PRTY.KEY = ''
+    CHK.ERR.CT = 0
+    CHK.ERR.MAX = 3
+    OUTGOING.COUNT = 0
+    OUT.SEQ.KEY = "OUT-SIC"
+    IN.SEQ.KEY = "IN-SIC"
+*
+    INTERACTIVE = ''
+    INTERACTIVE = 'DE.CC.SIC' ;* BG_100007070 -s/e
+    CALL DE.COMMON.INITIALISATION(INTERACTIVE)
+*
+    CRLF = CHARX(013):CHARX(010)
+    CRCR = CHARX(013):CHARX(013)
+    CR = CHARX(013)
+    LF = CHARX(010)
+    R.SYSLOG(DE.SYS.CARRIER) = 'SIC'
+    R.SYSLOG(DE.SYS.TEXT) = ''
+    R.SYSLOG(DE.SYS.IN.OUT) = 'O'
+    PROGRAM.TERMINATING = FALSE
+    NO.RECS = 0
+    NO.OF.CHECKSUM.ERRORS = 0
+    CARRIER.DOWN = FALSE
+    CUR.MSG = ''
+    MISN = ''
+    I.LOGIN = ''
+    SIC.MESSAGE = ''
+    SIC.DATE = 'N'
+    UPPER.CASE = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'
+    LOWER.CASE = 'abcdefghijklmnopqrstuvwxyz'
+*
+* RCV.TIME.OUT is the time to wait before terminating the program because
+* no response was received.
+*
+    RCV.TIME.OUT = 30
+*
+* Open the parameter file
+*
+    F.DE.PARM = '' ; CALL OPF('F.DE.PARM',F.DE.PARM)
+    F.DE.PHANTOM.LOG = '' ; CALL OPF('F.DE.PHANTOM.LOG',F.DE.PHANTOM.LOG)
+*
+* Check that shutdown carrier control on parameter file is blank or 'C'
+*
+    GOSUB READ.PARM
+    LOCATE 'SIC' IN R.PARM(DE.PAR.OUTWARD.CARRIERS)<1,1> SETTING CARRIER.POS ELSE
+        CALL DE.S.CNT.MSG('PROGRAM CANNOT BE RUN - CARRIER NOT AVAILABLE',TRUE)
+        RETURN
+    END
+*
+** Check that the SPAC directory is okay
+*
+    SPAC.LOCN = R.PARM(DE.PAR.SWIFT.LINECOMM)
+    F.VOC = ''
+    OPEN '','VOC' TO F.VOC ELSE
+        CALL DE.WRITE.SYSLOG(201,'Swift outward message handler error opening VOC file.')
+        TERM.REASON = 'VOC ERROR'
+        RETURN
+    END
+
+    R.VOC = ''
+    R.VOC<1> = 'F'
+    R.VOC<2> = SPAC.LOCN
+    R.VOC<3> = 'D_VOC'
+    WRITE R.VOC TO F.VOC,'SPAC'
+
+    OPEN "","SPAC" TO F.SPAC ELSE
+        CALL DE.WRITE.SYSLOG(201,'Swift outward message handler error opening SPAC file.')
+        TERM.REASON = 'SPAC ERROR'
+        RETURN
+    END
+*
+    IF R.PARM(DE.PAR.SHUT.OUT.CARR)<1,CARRIER.POS> THEN
+        IF R.PARM(DE.PAR.SHUT.OUT.CARR)<1,CARRIER.POS> <> 'C' THEN
+            IF R.PARM(DE.PAR.SHUT.OUT.CARR)<1,CARRIER.POS> = 'A'
+            THEN
+                CALL DE.S.CNT.MSG('PROGRAM CANNOT BE RUN - ALREADY ACTIVE',TRUE)
+                RETURN
+            END
+            ELSE
+                CALL DE.S.MSG('PROGRAM CANNOT BE RUN - CARRIER SHUTDOWN',TRUE)
+                IF R.PARM(DE.PAR.SHUT.OUT.CARR)<1,CARRIER.POS> <> 'E' THEN
+                    GOSUB READ.LOCK.PARM
+                    R.PARM(DE.PAR.SHUT.OUT.CARR)<1,CARRIER.POS> = 'C'
+                    MATWRITE R.PARM TO F.DE.PARM,'SYSTEM.STATUS'
+                END
+            END
+        END
+    END
+*
+* Update status on parameter file to 'A' - active
+*
+    GOSUB READ.LOCK.PARM
+    R.PARM(DE.PAR.SHUT.OUT.CARR)<1,CARRIER.POS> = 'A'
+    MATWRITE R.PARM TO F.DE.PARM,'SYSTEM.STATUS'
+*
+* Decide if program is running under UNIX
+*
+    READ R.SPF.SYSTEM FROM F.SPF,"SYSTEM" ELSE R.SPF.SYSTEM = ""
+    IF R.SPF.SYSTEM<SPF.OPERATING.SYSTEM>[1,4] = 'UNIX' THEN RUNNING.UNDER.UNIX = TRUE ELSE RUNNING.UNDER.UNIX = FALSE
+*
+* Setup field debug to determine whether to display messages
+*
+    IF INTERACTIVE AND R.PARM(DE.PAR.DEBUG) = 'Y'
+    THEN V$DEBUG = TRUE
+    ELSE V$DEBUG = FALSE
+*
+* Open files
+*
+* GB9400073
+*      F.FICHE.DE.HEADER = '';CALL OPF('F.FICHE.DE.HEADER',F.FICHE.DE.HEADER)
+*      F.FICHE.DE.MSG = ''; CALL OPF('F.FICHE.DE.MSG',F.FICHE.DE.MSG)
+    FN.DE.O.PRI.SIC = 'F.DE.O.PRI.SIC' ; F.DE.O.PRI.SIC = '' ; CALL OPF(FN.DE.O.PRI.SIC,F.DE.O.PRI.SIC)
+    F.DE.O.MSG.SIC = '' ; CALL OPF('F.DE.O.MSG.SIC',F.DE.O.MSG.SIC)
+    F.DE.O.HEADER = '' ; CALL OPF('F.DE.O.HEADER',F.DE.O.HEADER)
+    F.DE.SYSLOG = '' ; CALL OPF('F.DE.SYSLOG',F.DE.SYSLOG)
+    F.DE.O.REPAIR = '' ; CALL OPF('F.DE.O.REPAIR',F.DE.O.REPAIR)
+    F.DE.I.MSG = '' ; CALL OPF('F.DE.I.MSG',F.DE.I.MSG)
+    F.DE.I.HEADER = '' ; CALL OPF('F.DE.I.HEADER',F.DE.I.HEADER)
+    F.DE.MESSAGE = '' ; CALL OPF('F.DE.MESSAGE',F.DE.MESSAGE)
+    F.DE.I.PRI = '' ; CALL OPF('F.DE.I.PRI',F.DE.I.PRI)
+    F.DE.SWIFT.ADDRESS = '' ; CALL OPF('F.DE.SWIFT.ADDRESS',F.DE.SWIFT.ADDRESS)
+    F.DE.SENT.SIC = '' ; CALL OPF('F.DE.SENT.SIC',F.DE.SENT.SIC)
+    F.DE.MSG.AUDIT = '' ; CALL OPF('F.DE.MSG.AUDIT',F.DE.MSG.AUDIT)
+    F.DE.O.BATCH.DETAILS = '' ; CALL OPF('F.DE.O.BATCH.DETAILS',F.DE.O.BATCH.DETAILS)
+    F.DE.O.BATCH.DETAILS.ARCH = '' ; CALL OPF('F.DE.O.BATCH.DETAILS.ARCH',F.DE.O.BATCH.DETAILS.ARCH)
+    F.DE.I.TESTKEY = '' ; CALL OPF('F.DE.I.TESTKEY',F.DE.I.TESTKEY)
+    F.DE.I.REPAIR = '' ; CALL OPF('F.DE.I.REPAIR',F.DE.I.REPAIR)
+*
+* Only open history files if maintain history is specified on the
+* parameter file
+*
+    IF R.PARM(DE.PAR.MAINTAIN.HISTORY) = 'Y' THEN
+        F.DE.O.HISTORY = '' ; CALL OPF('F.DE.O.HISTORY',F.DE.O.HISTORY)
+        F.DE.O.HISTORY.QUEUE = '' ; CALL OPF('F.DE.O.HISTORY.QUEUE',F.DE.O.HISTORY.QUEUE)
+        F.DE.O.HEADER.ARCH = '' ; CALL OPF('F.DE.O.HEADER.ARCH',F.DE.O.HEADER.ARCH)
+        F.DE.I.HISTORY = '' ; CALL OPF('F.DE.I.HISTORY',F.DE.I.HISTORY)
+        F.DE.I.HISTORY.QUEUE = '' ; CALL OPF('F.DE.I.HISTORY.QUEUE',F.DE.I.HISTORY.QUEUE)
+        F.DE.I.HEADER.ARCH = '' ; CALL OPF('F.DE.I.HEADER.ARCH',F.DE.I.HEADER.ARCH)
+    END
+*
+    OPEN "","&UFD&" TO F.UFD ELSE
+        CALL DE.WRITE.SYSLOG(201,'SIC message handler, no open file UFD.')
+        GOTO V$EXIT
+    END
+*
+    F.JOURNAL = '' ; CALL OPF('F.JOURNAL',F.JOURNAL)
+    OPEN "","SPAC" TO F.SPAC ELSE
+        CALL DE.WRITE.SYSLOG(201,'SIC message handler error opening SPAC directory.')
+        GOTO V$EXIT
+    END
+*
+    CALL DE.WRITE.SYSLOG(200,'SIC message handler started.')
+*
+* Read the SPF to see if there is a crash time.  If there is, every
+* record will have to be checked against the time for PDE
+*
+    READ R.SPF.SYSTEM FROM F.SPF,"SYSTEM" ELSE R.SPF.SYSTEM = ""
+    CRASH.TIME = R.SPF.SYSTEM<SPF.RECV.DATE.TIME>
+*
+* Set operation mode to "B" - batch, in case any called subroutines use
+* F.READ, F.WRITE, etc.
+*
+    R.SPF.SYSTEM<SPF.OP.MODE> = 'B'
+*
+    EXECUTE 'COMO ON DE.CC.SIC'
+    GOSUB STARTUP.SEQUENCE
+    IF PROGRAM.TERMINATING THEN
+        DELETE F.SPAC,"I_O_LOGINN"
+        GOTO V$EXIT
+    END
+*
+* Main processing loop. Gives priority to outward traffic.
+*
+    LOOP
+        LOOP
+            GOSUB CHECK.SYSTEM.SHUTDOWN
+            TERM.REASON = "Normal"
+            GOSUB UPDATE.PHANTOM.LOG
+            IF STOP.STATUS = 'U' THEN
+                TERM.REASON = 'Normal'
+                GOTO V$EXIT
+            END
+* The selection from DE.O.PRI.CARR is modified now. The system will select a set of keys in the PRTY.KEY
+* First this list will get processed and after the list is fully processed, it will move on to other
+* priorities.
+            IF NOT(SAVE.R.KEY) THEN
+                CALL DE.CHECK.FOR.MSG.TO.SEND(FN.DE.O.PRI.SIC,R.KEY,PRTY.KEY)
+                SAVE.R.KEY = R.KEY
+            END
+*
+            R.KEY = FIELD(SAVE.R.KEY<1>,"-",2)    ;* Populate the first del key in to R.KEY
+*
+* Save the key from the call so that when deleting the message from
+* the queue it can be checked.
+*
+            R.KEY.TO.BE.CHECKED = R.KEY
+            IF SAVE.R.KEY THEN
+                SAVE.R.KEY = DELETE(SAVE.R.KEY,1,0,0)       ;* Delete the selected key from array list, but it will be deleted physically later in this process
+            END
+*
+        WHILE R.KEY
+            IDS.TO.BE.PROCESSED = ''
+            IDS.TO.BE.PROCESSED = R.KEY
+            IF V$DEBUG THEN PRINT "R.KEY = ":R.KEY
+            IF R.KEY[1,1] = 'D' THEN MESSAGE.IS.A.BATCH = 0 ELSE MESSAGE.IS.A.BATCH = 1
+            IF MESSAGE.IS.A.BATCH THEN GOSUB OUTWARD.BATCH
+            IF PROGRAM.TERMINATING THEN GOTO V$EXIT
+            GOSUB MSG.TO.SEND
+            IF PROGRAM.TERMINATING THEN GOTO V$EXIT
+            IF REPLY.AWAITED THEN
+                CALL !SLEEP$(1800)      ;* 1,8 Secs.
+                GOSUB GET.A.RESPONSE    ;* No need if msg already sent.
+                IF PROGRAM.TERMINATING THEN GOTO V$EXIT
+            END
+            OUTGOING.COUNT += 1
+            IF OUTGOING.COUNT GT 5 THEN
+                GOSUB RECEIVE.SIC
+                IF PROGRAM.TERMINATING THEN GOTO V$EXIT
+                OUTGOING.COUNT = 0
+            END
+        REPEAT
+    WHILE STOP.STATUS = 'A'
+        GOSUB RECEIVE.SIC
+        IF PROGRAM.TERMINATING THEN GOTO V$EXIT
+*
+    REPEAT
+*
+* Program exit point. Send shutdown message to SPAC if carrier is OK.
+* Reset active flag on parameter file, log termination and exit.
+*
+    V$EXIT:
+    IF CARRIER.DOWN THEN CALL DE.WRITE.SYSLOG(204,'SIC message handler. Carrier has gone down.')
+    GOSUB READ.LOCK.PARM
+    R.PARM(DE.PAR.SHUT.OUT.CARR)<1,CARRIER.POS> = 'C'
+    MATWRITE R.PARM TO F.DE.PARM,'SYSTEM.STATUS'
+    IF TERM.REASON = '' THEN TERM.REASON = "Normal"
+    GOSUB UPDATE.PHANTOM.LOG
+    CALL DE.WRITE.SYSLOG(299,'SIC message handler stopped.')
+    IF INTERACTIVE THEN CALL DE.SQ.CNT.MSG('',FALSE)
+*
+* Set operating mode batch to "O" - online
+*
+    R.SPF.SYSTEM<SPF.OP.MODE> = 'O'
+    IF V$DEBUG THEN EXECUTE 'COMO OFF'
+*
+* RELEASE BATCH.DETAILS FILE
+*
+    RELEASE F.DE.O.BATCH.DETAILS, R.KEY ;* EN_10002211 S/E
+
+* RELEASE MSG.AUDIT FILE
+    RELEASE F.DE.MSG.AUDIT, AUDIT.KEY   ;* EN_10002211 S/E
+*
+    RETURN
+*************************************************************************
+RECEIVE.SIC:
+    IF I.LOGIN = '' THEN
+        GOSUB STARTUP.SPAC
+        I.LOGIN = 'OK'
+    END
+    GOSUB CHECK.FOR.INCOMING.MESSAGE
+    RETURN
+*************************************************************************
+*
+*** OUTGOING MESSAGES ROUTINES
+*
+*************************************************************************
+*************************************************************************
+*
+OUTWARD.BATCH:
+*
+* Message is a SIC batch. Loop through each message in the batch.
+*
+    BATCH.ALREADY.SENT = 0
+2000:
+    READU BATCH.DETAILS FROM F.DE.O.BATCH.DETAILS,R.KEY LOCKED
+        CALLED.LCK = 1
+        TEXT = 'FILE=F.DE.O.BATCH.DETAILS ID=':R.KEY
+        CALL LCK1
+        GOTO 2000
+    END ELSE BATCH.DETAILS = ''
+    IF BATCH.DETAILS THEN
+        MSGS.IN.BATCH = COUNT(BATCH.DETAILS<2>,VM) + (BATCH.DETAILS<2> NE '')
+        IDS.TO.BE.PROCESSED = BATCH.DETAILS<2>
+    END ELSE
+        PROGRAM.TERMINATING = TRUE
+        TERM.REASON = "ERR 241 B MISS"
+        CALL DE.WRITE.SYSLOG(241,'SIC message handler. Batch details missing for batch no. &.^':R.KEY)
+    END
+    RETURN
+*
+*************************************************************************
+*
+MSG.TO.SEND:
+*
+* Send a message to the Prosic SPAC.
+*
+* Read the header and message records
+*
+    PDE.FLAG = FALSE
+    FOR MSG.NUM = 1 TO COUNT(IDS.TO.BE.PROCESSED<1>,VM) + 1
+        HDR.KEY = FIELD(IDS.TO.BE.PROCESSED<1,MSG.NUM>,'.',1)
+        AV = FIELD(IDS.TO.BE.PROCESSED<1,MSG.NUM>,'.',2)
+        GOSUB READ.LOCK.HEADER
+        IF V$DEBUG THEN CRT '' ; CRT'HDR.KEY=':HDR.KEY:' AV=':AV
+*
+*
+* Remove error message from header record if there has been a prior error
+* in carrier control
+*
+        R.HEAD(DE.HDR.MSG.ERROR.CODE)<1,AV> = ''
+        IF R.HEAD(DE.HDR.POS.DUP.ENTRY)<1,AV> OR R.HEAD(DE.HDR.APP.PDE) THEN PDE.FLAG = TRUE
+        MATWRITE R.HEAD TO F.DE.O.HEADER,HDR.KEY
+    NEXT MSG.NUM
+    READ R.MSG FROM F.DE.O.MSG.SIC,R.KEY ELSE NULL
+*
+* If crash time is after the time from the key, message must be flagged
+* as a PDE.  However, if message exists on F.DE.SENT.SIC, the
+* message should not be sent as it has already been received
+* sucessfully.
+*
+* For batches, if any of the messages are before the crash time, the
+* batch is marked as PDE.  If all the messages have been sent before
+* (i.e. all exist on F.DE.SENT.SIC), the batch is not sent.
+*
+    MESSAGE.ALREADY.SENT = TRUE
+    FOR MSG.NUM = 1 TO COUNT(IDS.TO.BE.PROCESSED<1>,VM) + 1
+        HDR.TIME = IDS.TO.BE.PROCESSED<1,MSG.NUM>[2,8]:IDS.TO.BE.PROCESSED<1,MSG.NUM>[15,5]         ;** GB9901561
+        IF CRASH.TIME > HDR.TIME THEN PDE.FLAG = TRUE
+        SENT.CHECK = IDS.TO.BE.PROCESSED<1,MSG.NUM>
+        READ R.SENT FROM F.DE.SENT.SIC,SENT.CHECK ELSE R.SENT = ''
+        IF R.SENT<1> THEN
+            PDE.FLAG = TRUE
+        END ELSE
+            MESSAGE.ALREADY.SENT = FALSE
+        END
+    NEXT MSG.NUM
+    IF PDE.FLAG = FALSE THEN MESSAGE.ALREADY.SENT = FALSE
+    IF MESSAGE.ALREADY.SENT THEN
+        GOSUB MSG.ALREADY.SENT
+    END ELSE
+        GOSUB SEND.MSG
+    END
+    RETURN
+*
+*************************************************************************
+*
+MSG.ALREADY.SENT:
+*
+* Message already sent.  Update the header record
+*
+    CRT 'Message already sent.'
+    FOR MSG.NUM = 1 TO COUNT(IDS.TO.BE.PROCESSED<1>,VM) + 1
+        HDR.KEY = FIELD(IDS.TO.BE.PROCESSED<1,MSG.NUM>,'.',1)
+        AV = FIELD(IDS.TO.BE.PROCESSED<1,MSG.NUM>,'.',2)
+        GOSUB READ.LOCK.HEADER
+        PRTY.KEY = R.HEAD(DE.HDR.MSG.PRIORITY)<1,AV>
+        R.HEAD(DE.HDR.MSG.DISP)<1,AV> = 'ACK'
+        R.HEAD(DE.HDR.SEND.STAMP)<1,AV> = 'BEFORE CRASH AT ':OCONV(CRASH.TIME[9,5],'MTS')
+        R.HEAD(DE.HDR.CAR.SEQ.NO)<1,AV> = R.SENT<1>
+***      R.HEAD(DE.HDR.SWITCH.ID)<1,AV> = "SPAC"
+*
+        DELETE F.DE.O.MSG.SIC,HDR.KEY:'.':AV
+*
+* Copy header record to fiche file if fiching is required.
+* Note for batched messages only the 1st header record is stored.
+*
+* GB9400073
+        IF R.SPF.SYSTEM<SPF.MICROFICHE.OUTPUT> = 'Y' THEN   ;* Fiche output?
+            IF MSG.NUM = 1 THEN         ;* 1st one only for batched messgs
+*               MATWRITE R.HEAD TO F.FICHE.DE.HEADER,HDR.KEY
+                MAT HOLD.R.HEAD = MAT R.HEAD
+            END
+        END
+*
+* Add message details to history file if appropiate
+*
+        IF R.PARM(DE.PAR.MAINTAIN.HISTORY) = 'Y' THEN MATWRITE R.HEAD TO F.DE.O.HEADER.ARCH,HDR.KEY
+        MATWRITE R.HEAD TO F.DE.O.HEADER,HDR.KEY
+*
+* Delete the message the ACK relates to from the outbound message file
+*
+        DELETE F.DE.O.MSG.SIC,HDR.KEY:'.':AV
+    NEXT MSG.NUM
+    GOSUB UPDATE.HISTORY
+*
+* Write AUDIT FILE record for this message.
+*
+    AUDIT.KEY = DE.SWT.PROSIC : '.O.':R.SENT<1>[1,6]
+    MAT R.AUDIT = ""
+    FOR MSG.NUM = 1 TO COUNT(IDS.TO.BE.PROCESSED<1>,VM) + 1
+        HDR.KEY = FIELD(IDS.TO.BE.PROCESSED<1,MSG.NUM>,'.',1)
+        AV = FIELD(IDS.TO.BE.PROCESSED<1,MSG.NUM>,'.',2)
+        R.AUDIT(DE.ADT.HEADER.FILE.KEY)<1,-1> = HDR.KEY
+        R.AUDIT(DE.ADT.HEADER.FILE.MV.OFFSET)<1,-1> = AV
+    NEXT MSG.NUM
+    R.AUDIT(DE.ADT.DATE.TIME.STAMP) = OCONV(TIME(),'MTS')
+    R.AUDIT(DE.ADT.CARRIER) = DE.CAR.SIC
+    MATWRITE R.AUDIT TO F.DE.MSG.AUDIT,AUDIT.KEY
+*
+* If message is a batch delete the formatted batch message and add
+* the batch details record to the archived batch details file.
+*
+    IF MESSAGE.IS.A.BATCH THEN
+        DELETE F.DE.O.MSG.SIC,R.KEY
+        WRITE BATCH.DETAILS TO F.DE.O.BATCH.DETAILS.ARCH,R.KEY
+        DELETE F.DE.O.BATCH.DETAILS,R.KEY
+    END
+*
+* Copy SIC message to fiche file f.fiche.de.msg if fiching required.
+*
+* GB9400073
+    IF R.SPF.SYSTEM<SPF.MICROFICHE.OUTPUT> = 'Y' THEN       ;* Fiche output?
+*
+* Add header and trailer to SIC message (replacing MISN with XXXXX and
+* checksum with XXXX, to simulate how message would have been sent out)
+*
+        SIC.MESSAGE = R.MSG
+        CONVERT LOWER.CASE TO UPPER.CASE IN R.MSG
+*         WRITE SIC.MESSAGE TO F.FICHE.DE.MSG,IDS.TO.BE.PROCESSED<1,1>
+        CALL DE.UPDATE.FICHE.FILES(IDS.TO.BE.PROCESSED<1,1>,MAT HOLD.R.HEAD,SIC.MESSAGE)
+    END
+*
+* Remove key from priority file
+*
+    PRINT "PRTY.KEY = ":PRTY.KEY
+    ADD.OR.DEL = 1
+    CARR.QUEUE.NAME = FN.DE.O.PRI.SIC
+    CALL DE.UPDATE.PRI.QUEUE(CARR.QUEUE.NAME,R.KEY.TO.BE.CHECKED,ADD.OR.DEL)
+    SIC.DATE = 'N'
+    RETURN
+*
+*************************************************************************
+*
+SEND.MSG:
+*
+* Message should be sent out
+*
+    IF V$DEBUG THEN
+        CRT 'Message to send.'
+        IF ANSWER = 'N' THEN
+            PROGRAM.TERMINATING = TRUE
+            RETURN
+        END
+    END
+*
+    REPLY.AWAITED = TRUE
+*
+* Allocate the next MSN number
+*
+***!   GOSUB READ.PARM
+***!      GOSUB READ.LOCK.PARM
+***!      MISN = FMT(R.PARM(DE.PAR.DMNL.MF.SEQUENCE),'6"0"R')
+    GOSUB READ.OUT.COUNT
+    MISN = FMT(OUT.COUNT,"6'0'R")
+*
+    AUDIT.KEY = DE.SWT.PROSIC : '.O.':MISN
+LCK25: MATREADU R.AUDIT FROM F.DE.MSG.AUDIT, AUDIT.KEY LOCKED
+        TEXT = 'F.DE.MSG.AUDIT, ':AUDIT.KEY
+        CALL LCK1
+        GOTO LCK25
+    END ELSE
+        MAT R.AUDIT = TRUE
+    END
+    IF NOT(R.AUDIT(DE.ADT.RECORD.ARCHIVED))
+    THEN
+        KEYCHECK = ''
+        AVCHECK = ''
+        FOR MSG.NUM = 1 TO COUNT(IDS.TO.BE.PROCESSED<1>,VM) + 1
+            KEYCHECK<1,-1> = FIELD(IDS.TO.BE.PROCESSED<1,MSG.NUM>,'.',1)
+            AVCHECK<1,-1> = FIELD(IDS.TO.BE.PROCESSED<1,MSG.NUM>,'.',2)
+        NEXT MSG.NUM
+        IF KEYCHECK <> R.AUDIT(DE.ADT.HEADER.FILE.KEY) OR AVCHECK <> R.AUDIT(DE.ADT.HEADER.FILE.MV.OFFSET) THEN
+            CALL DE.WRITE.SYSLOG(203,'SIC message handler. Unarchived audit file record & encountered.^':AUDIT.KEY)
+            TERM.REASON = 'ERR 203 AUDIT'
+            PROGRAM.TERMINATING = TRUE
+            RELEASE F.DE.MSG.AUDIT,AUDIT.KEY
+            RETURN
+        END
+    END
+    MAT R.AUDIT = ''
+*
+* Update header record with MISN
+*
+    FOR MSG.NUM = 1 TO COUNT(IDS.TO.BE.PROCESSED<1>,VM) + 1
+        HDR.KEY = FIELD(IDS.TO.BE.PROCESSED<1,MSG.NUM>,'.',1)
+        AV = FIELD(IDS.TO.BE.PROCESSED<1,MSG.NUM>,'.',2)
+        GOSUB READ.LOCK.HEADER
+        PRTY.KEY = R.HEAD(DE.HDR.MSG.PRIORITY)<1,AV>
+        R.HEAD(DE.HDR.CAR.SEQ.NO)<1,AV> = MISN
+***      R.HEAD(DE.HDR.SWITCH.ID)<1,AV> = "SPAC"
+        MATWRITE R.HEAD TO F.DE.O.HEADER,HDR.KEY
+*
+* Copy header record to fiche file if fiching is required.
+* Note for batched messages only the 1st header record is stored.
+*
+* GB9400073
+        IF R.SPF.SYSTEM<SPF.MICROFICHE.OUTPUT> = 'Y' THEN   ;* Fiche output?
+            IF MSG.NUM = 1 THEN         ;* 1st one only for batched messgs
+*               MATWRITE R.HEAD TO F.FICHE.DE.HEADER,HDR.KEY
+                MAT HOLD.R.HEAD = MAT R.HEAD
+            END
+        END
+*
+* Write AUDIT FILE record for this msg.
+*
+        R.AUDIT(DE.ADT.HEADER.FILE.KEY)<1,-1> = HDR.KEY
+        R.AUDIT(DE.ADT.HEADER.FILE.MV.OFFSET)<1,-1> = AV
+    NEXT MSG.NUM
+    R.AUDIT(DE.ADT.DATE.TIME.STAMP) = OCONV(TIME(),'MTS')
+    R.AUDIT(DE.ADT.CARRIER) = DE.CAR.SIC
+    MATWRITE R.AUDIT TO F.DE.MSG.AUDIT, AUDIT.KEY
+*
+* Add MISN to beginning of message
+*
+    CONVERT LOWER.CASE TO UPPER.CASE IN R.MSG
+    SIC.MESSAGE = R.MSG
+*
+    SEQ.NR = MISN
+*
+* Increment MISN and update on parameter file
+*
+    GOSUB INCREMENT.MISN
+*
+* Copy SIC message to fiche file f.fiche.de.msg if fiching required.
+* GB9400073
+    IF R.SPF.SYSTEM<SPF.MICROFICHE.OUTPUT> = 'Y' THEN       ;* Fiche output?
+*         WRITE SIC.MESSAGE TO F.FICHE.DE.MSG,IDS.TO.BE.PROCESSED<1,1>
+        CALL DE.UPDATE.FICHE.FILES(IDS.TO.BE.PROCESSED<1,1>,MAT HOLD.R.HEAD,SIC.MESSAGE)
+    END
+*
+* Send message as several 80 char lines.
+*
+    SPAC.TYPE = "MS"
+    SPAC.ORDER.STAT = 1
+    SPAC.XMIT.STAT = 1
+    APPL.TYPE = "I"
+    MSG.DIRECTION = "O"
+    DIETER.DT = ' '
+    PRIME.DT = DATE()
+    CALL DIETER.DATE(DIETER.DT,PRIME.DT,'')
+    SPAC.DATE = DIETER.DT
+    SPAC.TIME = TIME ()
+    MSG.TYPE = R.HEAD(DE.HDR.MESSAGE.TYPE)
+    SOURCE.ID = R.HEAD(DE.HDR.FROM.ADDRESS)<1,AV>[1,12]
+    TRN = R.HEAD(DE.HDR.TRANS.REF)
+    DESTINATION.ID = R.HEAD(DE.HDR.TO.ADDRESS)<1,AV>[1,12]
+    SPAC.ACK = "ACK"
+    IF PDE.FLAG THEN SPAC.DUP = 'D' ELSE SPAC.DUP = ' '
+    GOSUB CALC.SPAC.HEADER
+    BUFFER = SPAC.HEADER:SIC.MESSAGE:LF
+    SPAC.KEY = "I_O_":SEQ.NR
+    V$KEY = AMLC.O.COUNT.CHARS
+    GOSUB CALL.AMLC
+    SPAC.KEY := "_AR"
+    IF PROGRAM.TERMINATING THEN RETURN
+*
+    RETURN
+*
+*************************************************************************
+*
+SWITCH.ACK:
+*
+*    MESSAGE RECEIVED OK (01)
+*
+    REPLY.AWAITED = FALSE
+    IF V$DEBUG THEN CRT '01'
+*
+* Received response is a success
+*
+    SWITCH.ACK.NAK = 'ACK'
+    SWITCH.ERR.CODE = ''
+*
+* Read an audit file record
+*
+    ALT.KEY = CUR.MSG[108,6]
+    AUDIT.KEY = DE.SWT.PROSIC : '.O.':FIELD(SPAC.KEY,'_',3)
+LCK27: MATREADU R.AUDIT FROM F.DE.MSG.AUDIT, AUDIT.KEY LOCKED
+        TEXT = 'F.DE.MSG.AUDIT, ':AUDIT.KEY
+        CALL LCK1
+        GOTO LCK27
+    END ELSE
+        MAT R.AUDIT = ''
+        TERM.REASON = 'ERR 203 AUDIT'
+        PROGRAM.TERMINATING = TRUE
+        CALL DE.WRITE.SYSLOG(203,'SIC message handler. Switch ACK/NAK received for MISN= & but audit file record & missing.^':FIELD(SPAC.KEY,'_',2):'@':AUDIT.KEY)
+        IDS.TO.BE.PROCESSED = ''
+        RELEASE F.DE.MSG.AUDIT,AUDIT.KEY
+        RETURN
+    END
+    IDS.TO.BE.PROCESSED = ''
+    KEYLIST = ''
+    AVLIST = ''
+    KEYLIST = R.AUDIT(DE.ADT.HEADER.FILE.KEY)
+    AVLIST = R.AUDIT(DE.ADT.HEADER.FILE.MV.OFFSET)
+*
+* CHECK HEADERS
+*
+    FOR MSG.NUM = 1 TO COUNT(KEYLIST<1>,VM) + (KEYLIST<1> NE '')
+        HDR.KEY = KEYLIST<1,MSG.NUM>
+        MATREAD R.HEAD FROM F.DE.O.HEADER,HDR.KEY ELSE
+            MAT R.HEAD = ''
+            IF CUR.MSG = "" THEN CUR.MSG = " "
+            IF V$DEBUG THEN PRINT "HEADER ":HDR.KEY:" NOT FOUND CUR.MSG = ":CUR.MSG
+            CALL DE.WRITE.SYSLOG(210,'SIC message handler. Message & not on header file  &.^':HDR.KEY:'@':CUR.MSG)
+            TERM.REASON = 'ERR 210 HEADER'
+            PROGRAM.TERMINATING = TRUE
+            RETURN
+        END
+        IDS.TO.BE.PROCESSED<1,-1> = HDR.KEY:'.':AVLIST<1,MSG.NUM>
+*
+* Decide if message is a batch and set R.KEY
+*
+        R.KEY = IDS.TO.BE.PROCESSED<1,1>
+        PRTY.KEY = R.HEAD(DE.HDR.MSG.PRIORITY)<1,AVLIST<1,MSG.NUM>>
+    NEXT MSG.NUM
+    R.AUDIT(DE.ADT.SWITCH.ACK.NAK)=SWITCH.ACK.NAK
+    R.AUDIT(DE.ADT.SWITCH.ERR.CODE)=SWITCH.ERR.CODE
+*
+* Add the ALT.KEY received from SPAC to the audit file for later use
+*
+    R.AUDIT(DE.ADT.CARRIER.SEQ.NUM) = ALT.KEY
+    MATWRITE R.AUDIT TO F.DE.MSG.AUDIT, AUDIT.KEY
+    IF PROGRAM.TERMINATING THEN RETURN
+*
+* Update delivery header file
+*
+    FOR MSG.NUM = 1 TO COUNT(IDS.TO.BE.PROCESSED<1>,VM) + 1
+        HDR.KEY = FIELD(IDS.TO.BE.PROCESSED<1,MSG.NUM>,'.',1)
+        AV = FIELD(IDS.TO.BE.PROCESSED<1,MSG.NUM>,'.',2)
+        GOSUB READ.LOCK.HEADER
+        PRTY.KEY = R.HEAD(DE.HDR.MSG.PRIORITY)<1,AV>
+        R.HEAD(DE.HDR.MSG.DISP)<1,AV> = 'ACK'
+        R.HEAD(DE.HDR.MSG.ERROR.CODE)<1,AV> = ''
+        DIETER.DT = ''
+        PRIME.DT = DATE()
+        CALL DIETER.DATE(DIETER.DT,PRIME.DT,'')
+        R.HEAD(DE.HDR.SEND.STAMP)<1,AV> = DIETER.DT:' ':OCONV(TIME(),'MTS')
+        R.HEAD(DE.HDR.CAR.SEQ.NO)<1,AV> = R.HEAD(DE.HDR.CAR.SEQ.NO)<1,AV>:'*':ALT.KEY
+        R.HEAD(DE.HDR.DEL.RCV.STAMP)<1,AV> = OCONV(TIME(),'MTS')
+***      R.HEAD(DE.HDR.SWITCH.ID)<1,AV> = "SPAC"
+*
+* Determine if message is batch
+*
+        MESSAGE.IS.A.BATCH = 0
+        BATCH.NO = ''
+*
+* Update the sent file with the delivery key.message number
+*
+***!         WRITE R.HEAD(DE.HDR.CAR.SEQ.NO)<1,AV> TO F.DE.SENT.SIC,IDS.TO.BE.PROCESSED<1,MSG.NUM>
+        R.SPF.SYSTEM<SPF.OP.MODE> = 'O'
+        CALL F.WRITE("F.DE.SENT.SIC",IDS.TO.BE.PROCESSED<1,MSG.NUM>,R.HEAD(DE.HDR.CAR.SEQ.NO)<1,AV>)
+        CALL JOURNAL.UPDATE(IDS.TO.BE.PROCESSED<1,MSG.NUM>)
+        R.SPF.SYSTEM<SPF.OP.MODE> = 'B'
+        DELETE F.DE.O.MSG.SIC,HDR.KEY:'.':AV
+*
+* Write header to header archive file if history maintenance is required
+*
+        IF R.PARM(DE.PAR.MAINTAIN.HISTORY) = 'Y' THEN MATWRITE R.HEAD TO F.DE.O.HEADER.ARCH,HDR.KEY
+        MATWRITE R.HEAD TO F.DE.O.HEADER,HDR.KEY
+    NEXT MSG.NUM
+*
+* Write an image of batch details to the batch details archive file if
+* history maintenance is required.
+*
+    IF R.PARM(DE.PAR.MAINTAIN.HISTORY) = 'Y' AND MESSAGE.IS.A.BATCH = 1 THEN
+        TEMP.BATCH.DETAILS = ''
+        READ TEMP.BATCH.DETAILS FROM F.DE.O.BATCH.DETAILS,BATCH.NO ELSE TEMP.BATCH.DETAILS = ''
+        IF TEMP.BATCH.DETAILS THEN
+            TEMP.BATCH.DETAILS<1> = 'ACK'
+            WRITE TEMP.BATCH.DETAILS TO F.DE.O.BATCH.DETAILS.ARCH,BATCH.NO
+        END
+    END
+    GOSUB UPDATE.HISTORY
+*
+* Remove message key from priority file
+*
+    IF V$DEBUG THEN PRINT "DELETING Q ENTRY"
+    GOSUB DELETE.Q.ENTRY
+    IF V$DEBUG THEN PRINT "DONE OK"
+*
+* Delete the file from the SPAC directory
+*
+    DELETE F.SPAC,SPAC.KEY
+*
+    RETURN
+*
+*
+*
+*************************************************************************
+*
+SWITCH.NAK:
+*
+    REPLY.AWAITED = FALSE
+    IF V$DEBUG THEN CRT '07'
+    SWITCH.ACK.NAK = 'NAK'
+    SWITCH.ERR.CODE = CUR.MSG[105,99]
+*
+* Read an audit file record
+*
+    ALT.KEY = FIELD(SPAC.KEY,'_',3)
+    AUDIT.KEY = DE.SWT.PROSIC : '.O.':ALT.KEY
+LCK29: MATREADU R.AUDIT FROM F.DE.MSG.AUDIT, AUDIT.KEY LOCKED
+        TEXT = 'F.DE.MSG.AUDIT, ':AUDIT.KEY
+        CALL LCK1
+        GOTO LCK29
+    END ELSE
+        MAT R.AUDIT = ''
+        TERM.REASON = 'ERR 203 AUDIT'
+        PROGRAM.TERMINATING = TRUE
+        CALL DE.WRITE.SYSLOG(203,'SIC message handler. Switch ACK/NAK received for MISN= & but audit file record & missing.^':FIELD(SPAC.KEY,'_',3):'@':AUDIT.KEY)
+        IDS.TO.BE.PROCESSED = ''
+        RELEASE F.DE.MSG.AUDIT,AUDIT.KEY
+        RETURN
+    END
+    IDS.TO.BE.PROCESSED = ''
+    KEYLIST = ''
+    AVLIST = ''
+    KEYLIST = R.AUDIT(DE.ADT.HEADER.FILE.KEY)
+    AVLIST = R.AUDIT(DE.ADT.HEADER.FILE.MV.OFFSET)
+*
+* CHECK HEADERS
+*
+    FOR MSG.NUM = 1 TO COUNT(KEYLIST<1>,VM) + (KEYLIST<1> NE '')
+        HDR.KEY = KEYLIST<1,MSG.NUM>
+        MATREAD R.HEAD FROM F.DE.O.HEADER,HDR.KEY ELSE
+            MAT R.HEAD = ''
+            IF CUR.MSG = "" THEN CUR.MSG = " "
+            IF V$DEBUG THEN PRINT "HEADER ":HDR.KEY:" NOT FOUND CUR.MSG = ":CUR.MSG
+            CALL DE.WRITE.SYSLOG(210,'SIC message handler. Message & not on header file  &.^':HDR.KEY:'@':CUR.MSG)
+            TERM.REASON = 'ERR 210 HEADER'
+            PROGRAM.TERMINATING = TRUE
+            RETURN
+        END
+        IDS.TO.BE.PROCESSED<1,-1> = HDR.KEY:'.':AVLIST<1,MSG.NUM>
+*
+* Decide if message is a batch and set R.KEY
+*
+        R.KEY = IDS.TO.BE.PROCESSED<1,1>
+        PRTY.KEY = R.HEAD(DE.HDR.MSG.PRIORITY)<1,AVLIST<1,MSG.NUM>>
+    NEXT MSG.NUM
+    R.AUDIT(DE.ADT.SWITCH.ACK.NAK)=SWITCH.ACK.NAK
+    R.AUDIT(DE.ADT.SWITCH.ERR.CODE)=SWITCH.ERR.CODE
+    MATWRITE R.AUDIT TO F.DE.MSG.AUDIT, AUDIT.KEY
+    CALL DE.WRITE.SYSLOG(211,'SIC message handler. Format error NAK received. Failing message: Key= & MISN= &^':R.KEY:'@':PRV.MISN)
+    IF PROGRAM.TERMINATING THEN RETURN
+    ERR.MSG = SWITCH.ERR.CODE
+    GOSUB SEND.FOR.O.REPAIR
+    GOSUB DELETE.Q.ENTRY
+*
+* Delete the file from the SPAC directory
+*
+    DELETE F.SPAC,SPAC.KEY
+    TERM.REASON = 'ERR 211 SWITCH'
+    PROGRAM.TERMINATING = TRUE
+*
+*
+    RETURN
+*
+*************************************************************************
+*
+SWITCH.NAK.SEQ:
+*
+*    SEQUENCE NUMBER ERROR (05) This we can recover from and so do.
+*
+*
+    REPLY.AWAITED = FALSE
+    IF V$DEBUG THEN CRT '05'
+    IF MISN = 999999
+    THEN AUDIT.KEY.FROM.NUM = 0
+    ELSE AUDIT.KEY.FROM.NUM = MISN + 1
+    MISN = CUR.MSG[108,6]
+    MISN = SEQ.NR
+    AUDIT.KEY.TO.NUM = MISN
+    AUDIT.KEY.PREFIX = DE.SWT.SWIFT : '.O.'
+    GOSUB CHECK.AUDIT.RECORDS
+    IF NOT(ALL.ARCHIVED)
+    THEN
+        CALL DE.WRITE.SYSLOG(203,'SPAC message handler. Unarchived audit file record & encountered resetting MISN from & to &+1 after SEQ error.^':C.AUDIT.KEY:'@':AUDIT.KEY.FROM.NUM:'@':MISN)
+        TERM.REASON = 'ERR 203 AUDIT'
+        PROGRAM.TERMINATING = TRUE
+        RETURN
+    END
+    SWITCH.ACK.NAK = 'NAK'
+    SWITCH.ERR.CODE = 'SEQ'
+***!      GOSUB READ.LOCK.PARM
+    GOSUB READ.OUT.COUNT
+    GOSUB INCREMENT.MISN
+*
+* Read an audit file record
+*
+    ALT.KEY = CUR.MSG[108,6]
+    AUDIT.KEY = DE.SWT.SWIFT : '.O.':ALT.KEY
+LCK26: MATREADU R.AUDIT FROM F.DE.MSG.AUDIT, AUDIT.KEY LOCKED
+        TEXT = 'F.DE.MSG.AUDIT, ':AUDIT.KEY
+        CALL LCK1
+        GOTO LCK26
+    END ELSE
+        MAT R.AUDIT = ''
+        TERM.REASON = 'ERR 203 AUDIT'
+        PROGRAM.TERMINATING = TRUE
+        CALL DE.WRITE.SYSLOG(203,'SPAC message handler. Carrier ACK/NAK received for MISN= & but audit file record & missing.^':ALT.KEY:'@':AUDIT.KEY)
+        IDS.TO.BE.PROCESSED = ''
+        RELEASE F.DE.MSG.AUDIT,AUDIT.KEY
+        RETURN
+    END
+    IDS.TO.BE.PROCESSED = ''
+    KEYLIST = ''
+    AVLIST = ''
+    KEYLIST = R.AUDIT(DE.ADT.HEADER.FILE.KEY)
+    AVLIST = R.AUDIT(DE.ADT.HEADER.FILE.MV.OFFSET)
+*
+* CHECK HEADERS
+*
+    FOR MSG.NUM = 1 TO COUNT(KEYLIST<1>,VM) + (KEYLIST<1> NE '')
+        HDR.KEY = KEYLIST<1,MSG.NUM>
+        MATREAD R.HEAD FROM F.DE.O.HEADER,HDR.KEY ELSE
+            MAT R.HEAD = ''
+            IF CUR.MSG = "" THEN CUR.MSG = " "
+            IF V$DEBUG THEN PRINT "HEADER ":HDR.KEY:" NOT FOUND CUR.MSG = ":CUR.MSG
+            CALL DE.WRITE.SYSLOG(210,'SPAC message handler. Message & not on header file  &.^':HDR.KEY:'@':CUR.MSG)
+            TERM.REASON = 'ERR 210 HEADER'
+            PROGRAM.TERMINATING = TRUE
+            RETURN
+        END
+        IDS.TO.BE.PROCESSED<1,-1> = HDR.KEY:'.':AVLIST<1,MSG.NUM>
+*
+* Decide if message is a batch and set R.KEY
+*
+        R.KEY = IDS.TO.BE.PROCESSED<1,1>
+        PRTY.KEY = R.HEAD(DE.HDR.MSG.PRIORITY)<1,AVLIST<1,MSG.NUM>>
+    NEXT MSG.NUM
+    R.AUDIT(DE.ADT.SWITCH.ACK.NAK)=SWITCH.ACK.NAK
+    R.AUDIT(DE.ADT.SWITCH.ERR.CODE)=SWITCH.ERR.CODE
+    MATWRITE R.AUDIT TO F.DE.MSG.AUDIT, AUDIT.KEY
+*
+* Delete the file from the SPAC directory
+*
+    DELETE F.SPAC,SPAC.KEY
+    RETURN
+*
+*************************************************************************
+*
+START.ACK:
+*
+* STARTUP RESPONSE (10)
+*
+    IF V$DEBUG THEN CRT 'Start up response received.'
+*
+    RETURN
+*
+*************************************************************************
+*
+INVALID.RESPONSE:
+*
+* INVALID.REPONSE
+*
+    CALL DE.WRITE.SYSLOG(223,'SIC message handler. Invalid response received: &^':CUR.MSG)
+    TERM.REASON = 'ERR 223 INVALID'
+    PROGRAM.TERMINATING = TRUE
+*
+* Delete the file from the SPAC directory
+*
+    DELETE F.SPAC,SPAC.KEY
+    RETURN
+*
+*************************************************************************
+*
+INVALID.INPUT.RECEIVED:
+*
+* Process invalid input from SPAC.
+*
+    CALL DE.WRITE.SYSLOG(271,'SIC message handler. Invalid input received from SPAC: &^':CUR.MSG)
+    TERM.REASON = 'ERR 223 INVALID'
+    PROGRAM.TERMINATING = TRUE
+*
+* Delete the file from the SPAC directory
+*
+    DELETE F.SPAC,SPAC.KEY
+    RETURN
+*
+*************************************************************************
+*
+SEND.FOR.O.REPAIR:
+*
+* Place a message on the outward repair Q.
+*
+*
+* Write message to repair file
+*
+    R.REPAIR = ''
+    FOR MSG.NUM = 1 TO COUNT(IDS.TO.BE.PROCESSED<1>,VM) + 1
+        HDR.KEY = FIELD(IDS.TO.BE.PROCESSED<1,MSG.NUM>,'.',1)
+        AV = FIELD(IDS.TO.BE.PROCESSED<1,MSG.NUM>,'.',2)
+        GOSUB READ.LOCK.HEADER
+        R.HEAD(DE.HDR.MSG.DISP)<1,AV> = 'REPAIR'
+        R.HEAD(DE.HDR.MSG.ERROR.CODE)<1,AV> = 'NAK ':ERR.MSG
+        R.HEAD(DE.HDR.POS.DUP.ENTRY)<1,AV> = 'PDE'
+        SENT.FOR.O.REPAIR.KEY = HDR.KEY:'.':AV
+        R.REPAIR<-1> = SENT.FOR.O.REPAIR.KEY
+        MATWRITE R.HEAD TO F.DE.O.HEADER,HDR.KEY
+    NEXT MSG.NUM
+
+    CALL DE.UPDATE.O.REPAIR(R.REPAIR,'')
+*
+* Release batch details record
+*
+    IF MESSAGE.IS.A.BATCH THEN RELEASE F.DE.O.BATCH.DETAILS,R.KEY
+    RETURN
+*
+*************************************************************************
+*
+INCREMENT.MISN:
+*
+* Increment MISN
+*
+    IF V$DEBUG THEN CRT 'Updating MISN'
+***!   GOSUB READ.LOCK.PARM
+    PRV.MISN = MISN
+    IF MISN = 999999 THEN MISN = STR('0',6) ELSE MISN = FMT(MISN+1,'6"0"R')
+    OUT.COUNT = MISN
+    WRITE OUT.COUNT TO F.LOCKING,OUT.SEQ.KEY
+***!      R.PARM(DE.PAR.DMNL.MF.SEQUENCE) = MISN
+***!      MATWRITE R.PARM TO F.DE.PARM,'SYSTEM.STATUS'
+    RETURN
+
+
+*************************************************************************
+*************************************************************************
+*
+*** INCOMING MESSAGES ROUTINES
+*
+*************************************************************************
+*************************************************************************
+*
+CHECK.FOR.INCOMING.MESSAGE:
+*
+* Look to see if there is an incoming message. No time out here.
+*
+    ADD.TO.TESTKEY.FLAG = FALSE
+    ADD.TO.REPAIR.FLAG = FALSE
+    IF V$DEBUG THEN
+        IF INTERACTIVE
+        THEN CRT 'Waiting for input from SPAC or a message to send. Press any key to exit. ':TIMEDATE()[1,8]:S.CLEAR.EOL
+        ELSE CRT TIMEDATE()[1,8]:' Waiting for input from SPAC or a message to send.'
+    END
+*      SOSN = FMT(R.PARM(DE.PAR.DMNL.SF.SEQUENCE),'6"0"R')
+    SPAC.KEY = "I_I_":FMT(SOSN,'6"0"R')
+    GOSUB AMLC.IN
+    SIC.DATE = 'Y'
+    IF PROGRAM.TERMINATING THEN RETURN
+    IF CUR.MSG
+    THEN GOSUB CHECK.INWARD
+    ELSE GOSUB V$PAUSE
+    RETURN
+*
+*************************************************************************
+*
+INCOMING.SIC.MSG:
+*
+*    INCOMING MESSAGE
+*
+    IF V$DEBUG THEN CRT 'INCOMING SIC MESSAGE'
+*
+* Allocate the next inward sequence number expected
+*
+***!      GOSUB READ.PARM
+*
+    AUDIT.KEY = DE.SWT.PROSIC : '.I.':SOSN
+LCK23: MATREADU R.AUDIT FROM F.DE.MSG.AUDIT, AUDIT.KEY LOCKED
+        TEXT = 'F.DE.MSG.AUDIT, ':AUDIT.KEY
+        CALL LCK1
+        GOTO LCK23
+    END ELSE
+        MAT R.AUDIT = TRUE
+    END
+    IF NOT(R.AUDIT(DE.ADT.RECORD.ARCHIVED))
+    THEN
+        CALL DE.WRITE.SYSLOG(203,'SIC message handler. Unarchived audit file record & encountered receiving incoming message &^.':AUDIT.KEY:'@':SOSN)
+        TERM.REASON = 'ERR 203 AUDIT'
+        PROGRAM.TERMINATING = TRUE
+        RELEASE F.DE.MSG.AUDIT,AUDIT.KEY
+        RETURN
+    END
+    MAT R.AUDIT = ''
+    MAT R.HEAD = ''
+    UNCONVERTED.IN.MSG = SIC.MESSAGE    ;* SAVE CRLF VRSN.
+    IF NOT(RUNNING.UNDER.UNIX) THEN
+        CONVERT CRLF TO FM IN SIC.MESSAGE
+    END
+    LOOP
+        DOUBLE.POS = INDEX(SIC.MESSAGE,CRLF,1)
+    WHILE DOUBLE.POS DO
+        SIC.MESSAGE = SIC.MESSAGE[1,DOUBLE.POS-1]:FM:SIC.MESSAGE[DOUBLE.POS+2,LEN(SIC.MESSAGE)]
+    REPEAT
+*
+* Build header record
+*
+    BEGIN CASE
+    CASE MSG.TYPE = "A10"
+        R.HEAD(DE.HDR.MESSAGE.TYPE) = "1200"
+    CASE MSG.TYPE = "A11"
+        R.HEAD(DE.HDR.MESSAGE.TYPE) = "1205"
+    CASE MSG.TYPE = "B10"
+        R.HEAD(DE.HDR.MESSAGE.TYPE) = "1210"
+    CASE MSG.TYPE = "B11"
+        R.HEAD(DE.HDR.MESSAGE.TYPE) = "1215"
+    CASE MSG.TYPE = "C10"
+        R.HEAD(DE.HDR.MESSAGE.TYPE) = "1220"
+    CASE MSG.TYPE = "C11"
+        R.HEAD(DE.HDR.MESSAGE.TYPE) = "1225"
+    CASE MSG.TYPE = "C15"
+        R.HEAD(DE.HDR.MESSAGE.TYPE) = "1230"
+    CASE OTHERWISE
+        R.HEAD(DE.HDR.MESSAGE.TYPE) = MSG.TYPE
+    END CASE
+*
+* get to address , from address , transaction ref
+*
+    NUM.OF.FIELDS.IN.MESS = COUNT(SIC.MESSAGE,FM) + (SIC.MESSAGE NE "")
+
+    FROM.ADDRESS.SIC = ""
+    TO.ADDRESS.SIC = ""
+    TRANS.REF.SIC = ""
+    AMOUNT.SIC = "" ; VAL.DT.SIC = ""
+
+    FOR X = 1 TO NUM.OF.FIELDS.IN.MESS
+
+        BEGIN CASE
+        CASE SIC.MESSAGE<X>[1,4] EQ "<02>"
+            FROM.ADDRESS.SIC = SIC.MESSAGE<X>[5,6]
+
+        CASE SIC.MESSAGE<X>[1,4] EQ "<03>"
+            TRANS.REF.SIC = SIC.MESSAGE<X>[5,16]
+
+        CASE SIC.MESSAGE<X>[1,4] = "<16>"
+            VAL.DT.SIC = SIC.MESSAGE<X>[5,6]
+* GB9700841
+            CALL EB.CHECK.DATE(VAL.DT.SIC)
+
+        CASE SIC.MESSAGE<X>[1,5] MATCHES "'<17'1A'>'"
+            AMOUNT.SIC = SIC.MESSAGE<X>[6,18]
+            CONVERT "," TO "." IN AMOUNT.SIC
+            AMOUNT.SIC = AMOUNT.SIC *1
+        CASE SIC.MESSAGE<X>[1,4] EQ "<18>"
+            TO.ADDRESS.SIC = SIC.MESSAGE<X>[5,6]
+            X = NUM.OF.FIELDS.IN.MESS
+
+        END CASE
+
+    NEXT X
+
+    R.HEAD(DE.HDR.TO.ADDRESS) = TO.ADDRESS.SIC
+    R.HEAD(DE.HDR.FROM.ADDRESS) = FROM.ADDRESS.SIC
+    R.HEAD(DE.HDR.TRANS.REF) = TRANS.REF.SIC
+    R.HEAD(DE.HDR.VALUE.DATE) = VAL.DT.SIC
+    R.HEAD(DE.HDR.AMOUNT) = AMOUNT.SIC
+    R.HEAD(DE.HDR.CURRENCY) = "CHF"
+
+    R.HEAD(DE.HDR.CARRIER.ADDRESS.NO) = 'SIC'
+    R.HEAD(DE.HDR.DISPOSITION) = 'UNFORMATTED'
+    R.HEAD(DE.HDR.DEL.RCV.STAMP) = OCONV(TIME(),'MTS')
+    R.HEAD(DE.HDR.SEND.STAMP) = R.HEAD(DE.HDR.DEL.RCV.STAMP)
+    R.HEAD(DE.HDR.CAR.SEQ.NO) = SEQ.NR
+***   R.HEAD(DE.HDR.SWITCH.ID) = "SPAC"
+    R.HEAD(DE.HDR.PRIORITY) = 'N'
+    V$KEY = ''      ;* GB9700885
+    CALL DE.GET.KEY(V$KEY)    ;* GB9700885
+    R.KEY = "R":V$KEY         ;* GB9700885
+    IF V$DEBUG THEN CRT 'R.KEY: ':R.KEY
+*
+* Add control fields to the end of the header record
+*
+    R.HEAD(DE.HDR.DIM + 2) = 1
+    R.HEAD(DE.HDR.DIM + 3) = '1_SYSTEM'
+    TEMP.TIME = OCONV(TIME(),'MT')
+    TEMP.DATE = OCONV(DATE(),'D2 E')
+    R.HEAD(DE.HDR.DIM + 4) = TEMP.DATE[7,2]:TEMP.DATE[4,2]:TEMP.DATE[1,2]:TEMP.TIME[1,2]:TEMP.TIME[4,2]
+    R.HEAD(DE.HDR.DIM + 5) = '1_SYSTEM'
+    R.HEAD(DE.HDR.DIM + 6) = R.HEAD(DE.HDR.COMPANY.CODE)
+    R.HEAD(DE.HDR.DIM + 7) = R.HEAD(DE.HDR.DEPARTMENT)
+*
+    R.SPF.SYSTEM<SPF.OP.MODE> = "O"
+*
+* Write the header record to the inward header file. This may have already
+* been done if the message went to repair.
+*
+    IF NOT(ADD.TO.REPAIR.FLAG) THEN
+        R.HEAD(DE.HDR.BANK.DATE) = TODAY
+***!         MATWRITE R.HEAD TO F.DE.I.HEADER,R.KEY
+        CALL F.MATWRITE("F.DE.I.HEADER",R.KEY,MAT R.HEAD,DE.HDR.DIM+9)
+    END
+*
+* Write trimmed message to input message file.
+*
+***!      WRITE UNCONVERTED.IN.MSG TO F.DE.I.MSG,R.KEY
+    CALL F.WRITE("F.DE.I.MSG",R.KEY,UNCONVERTED.IN.MSG)
+*
+* Write message to input history file providing history maintenance is
+* required
+*
+    IF R.PARM(DE.PAR.MAINTAIN.HISTORY) THEN
+***!         WRITE SIC.MESSAGE TO F.DE.I.HISTORY,R.KEY
+        CALL F.WRITE("F.DE.I.HISTORY",R.KEY,SIC.MESSAGE)
+*
+* Add key to history queue
+*
+        V$DATE = R.KEY[2,8]
+        Q.ID = ''
+        Q.ID = R.KEY:"-":V$DATE
+        CALL F.WRITE("F.DE.I.HISTORY.QUEUE",Q.ID,V$DATE)
+    END
+*
+* If the message contains a testkey then add it to the inward testkey
+* verification file otherwise add to the appropriate priority record.
+*
+    IF NOT(ADD.TO.REPAIR.FLAG) THEN
+*
+* Add key to appropiate priority record
+*
+* EN_10002277 -s
+        ID.PRI = R.HEAD(DE.HDR.PRIORITY):'-':R.KEY
+        R.PRTY = ''
+        CALL F.WRITE('F.DE.I.PRI', ID.PRI, R.PRTY)
+* EN_10002277 -e
+***!         WRITE R.PRTY TO F.DE.I.PRI,R.HEAD(DE.HDR.PRIORITY)
+    END
+*
+* Add record to header archive file providing history maintenance is
+* required
+*
+    IF R.PARM(DE.PAR.MAINTAIN.HISTORY) THEN
+        CALL F.MATWRITE("F.DE.I.HEADER.ARCH",R.KEY,MAT R.HEAD,DE.HDR.DIM+9)
+***! MATWRITE R.HEAD TO F.DE.I.HEADER.ARCH,R.KEY
+    END
+    SIC.MESSAGE = ''
+*
+* Delete the file from the SPAC directory
+*
+    DELETE F.SPAC,SPAC.KEY
+    GOSUB UPDATE.SOSN
+    CALL JOURNAL.UPDATE(R.KEY)
+*
+    R.SPF.SYSTEM<SPF.OP.MODE> = "B"
+*
+    RETURN
+*
+*************************************************************************
+*
+SEND.FOR.I.REPAIR:
+*
+* Place a message on the inward repair Q.
+** This subroutine is not currently used
+*
+    R.HEAD(DE.HDR.DISPOSITION) = 'REPAIR'
+    R.HEAD(DE.HDR.ERROR.CODE) = ERR.MSG
+    R.HEAD(DE.HDR.BANK.DATE) = TODAY
+***!         MATWRITE R.HEAD TO F.DE.I.HEADER,R.KEY
+    CALL F.MATWRITE("F.DE.I.HEADER",R.KEY,MAT R.HEAD,DE.HDR.DIM+9)
+*
+* Write message to repair file
+*
+    R.REPAIR = R.KEY
+    CALL DE.UPDATE.I.REPAIR(R.REPAIR,'')
+    ADD.TO.REPAIR.FLAG = TRUE
+    RETURN
+*
+*************************************************************************
+*
+UPDATE.SOSN:
+*
+* Increment inward sequence number and update parameter file
+*
+    R.AUDIT(DE.ADT.HEADER.FILE.KEY)=R.KEY
+    R.AUDIT(DE.ADT.HEADER.FILE.MV.OFFSET)=1
+    R.AUDIT(DE.ADT.DATE.TIME.STAMP) = OCONV(TIME(),'MTS')
+    R.AUDIT(DE.ADT.CARRIER) = DE.CAR.SIC
+***!         MATWRITE R.AUDIT TO F.DE.MSG.AUDIT, AUDIT.KEY
+    CALL F.MATWRITE("F.DE.MSG.AUDIT",AUDIT.KEY,MAT R.AUDIT,DE.ADT.DIM+9)
+*
+***!      GOSUB READ.LOCK.PARM
+    GOSUB READ.IN.COUNT
+    SPAC.KEY = "I_I_":FMT(SOSN,"6'0'R"):"_AR"
+    SIC.DATE = 'Y'
+    IF SOSN = 999999 THEN SOSN = 0 ELSE SOSN = SOSN + 1
+    IN.COUNT = FMT(SOSN,"6'0'R")
+    WRITE IN.COUNT TO F.LOCKING,IN.SEQ.KEY
+***!      R.PARM(DE.PAR.DMNL.SF.SEQUENCE) = STR('0',6 - LEN(SOSN)):SOSN
+***!      MATWRITE R.PARM TO F.DE.PARM,'SYSTEM.STATUS'
+*
+* Send response to SPAC indicating that an incoming message was received.
+*
+    V$KEY = AMLC.O.COUNT.CHARS
+    SPAC.ACK = "ACK"
+    SIC.MESSAGE = ''
+    SPAC.DUP = ' '
+    GOSUB CALC.SPAC.HEADER
+    BUFFER = SPAC.HEADER
+    GOSUB CALL.AMLC
+    RETURN
+*************************************************************************
+*************************************************************************
+*
+*** COMMON ROUTINES
+*
+*************************************************************************
+*************************************************************************
+*
+GET.A.RESPONSE:
+*
+* Get a response from the SPAC. Watch for timeout.
+*
+    LOOP
+        START.TIME = TIME()
+        IF V$DEBUG THEN CRT TIMEDATE()[1,8]:' Waiting for response from SPAC. Press any key to exit.'
+        LOOP
+            GOSUB AMLC.IN
+            IF PROGRAM.TERMINATING THEN RETURN
+        UNTIL CUR.MSG
+            TIME.USED = TIME()-START.TIME
+            IF TIME.USED > RCV.TIME.OUT THEN
+                IF V$DEBUG THEN CRT ''  ;* Take a new line.
+                CALL DE.WRITE.SYSLOG(206,'SIC message handler. No response received - timed out.')
+                TERM.REASON = 'NO RESPONSE'
+                PROGRAM.TERMINATING = TRUE
+                RETURN
+            END
+            IF V$DEBUG THEN
+                IF INTERACTIVE
+                THEN CRT 'Waited for ':TIME.USED:' secs of ':RCV.TIME.OUT:' '
+                ELSE CRT TIMEDATE()[1,8]:'Waited for ':TIME.USED:' secs of ':RCV.TIME.OUT
+            END
+            GOSUB V$PAUSE
+        REPEAT
+        GOSUB CHECK.INWARD
+        IF PROGRAM.TERMINATING THEN RETURN
+    WHILE REPLY.AWAITED
+    REPEAT
+    RETURN
+*
+*************************************************************************
+*
+AMLC.IN:
+*
+* Get incoming data from SPAC if available.
+*
+* Receives any available incoming data into buffer and then concatinates it into NXT.MSG.
+* If NXT.MSG now contains CRLF, the data upto but not including CRLF is returned in CUR.MSG. (N.B. this can be ''). The line is removed from NXT.MSG and the CRLF is discarded. CRLF.POS is returned set to TRUE.
+* Otherwise, CUR.MSG is returned as '' and CRLF.POS is returned set to FALSE.
+*
+    CUR.MSG = ''
+    CHARACTER.COUNT = 1
+    IF PROGRAM.TERMINATING THEN RETURN
+    IF CHARACTER.COUNT THEN
+        IF V$DEBUG THEN CRT ''          ;* Take a new line.
+        BUFFER = ''
+        V$KEY = AMLC.I.COUNT.CHARS
+        GOSUB CALL.AMLC
+*
+* Because the protocol is no parity, 7 data bits, 1 stop bit
+* the PRIME sends in the upper 128 of the ASCII set. We need
+* to strip 128 from the code of each byte received.
+*
+        IF PROGRAM.TERMINATING THEN RETURN
+        IF V$DEBUG THEN CRT TIMEDATE()[1,8]:' Received:  "':BUFFER:'"'
+        IF SEQX(BUFFER[1,1]) > 127 THEN
+            FOR X = 1 TO LEN(BUFFER)
+                CUR.MSG := CHARX(SEQX(BUFFER[X,1])-128)
+            NEXT X
+        END ELSE
+            CUR.MSG := BUFFER
+        END
+        IF V$DEBUG THEN CRT 'CUR.MSG: "':CUR.MSG:'"'
+    END
+    SPAC.HEADER = CUR.MSG[1,104]
+    SIC.MESSAGE = CUR.MSG[105,LEN(CUR.MSG)]
+    RETURN
+*
+*************************************************************************
+*
+CALL.AMLC:
+*
+* All AMLC I/O is done from here.
+*
+    CARRIER.DOWN = 0
+    IF V$KEY = AMLC.O.COUNT.CHARS
+    THEN
+        CHARACTER.COUNT = LEN(BUFFER)
+        IF V$DEBUG THEN CRT TIMEDATE()[1,8]:' Sending:  "':BUFFER:'"'
+    END
+    IF NOT(RUNNING.UNDER.UNIX) THEN
+        CALL !AMLC(V$KEY,LINE.NO,BUFFER,CHARACTER.COUNT,CARRIER.DOWN)
+    END ELSE
+        GOSUB READ.COMM.BUFFER
+    END
+    IF CARRIER.DOWN AND V$KEY <> 4 THEN
+        PROGRAM.TERMINATING = TRUE
+        IF TERM.REASON = "" THEN TERM.REASON = 'CARRIER DOWN'
+    END
+    RETURN
+*
+*************************************************************************
+*
+CHECK.INWARD:
+*
+* Process inbound messages or responses from SPAC.
+*
+    GOSUB DECODE.SPAC.HEADER
+    MT = SPAC.HEADER[11,2]
+    IF V$DEBUG THEN
+        PRINT
+        PRINT "Decoding inward response or message from SPAC..."
+        PRINT
+        PRINT "SPAC.ACK = ":SPAC.ACK
+        PRINT "MT       = ":MT
+        PRINT "SPAC.KEY = ":SPAC.KEY
+        PRINT
+    END
+    IF AWAITING.STARTUP.RESPONSE THEN
+        BEGIN CASE
+        CASE MT = "LI"
+            GOSUB START.ACK
+        CASE OTHERWISE
+            GOSUB INVALID.INPUT.RECEIVED
+        END CASE
+    END ELSE
+        BEGIN CASE
+        CASE SPAC.ACK = 'ACK' AND SPAC.KEY[2] = 'AR'
+            GOSUB SWITCH.ACK
+            SIC.DATE = "N"
+        CASE SPAC.ACK = 'NAK' AND SPAC.KEY[2] = 'AR'
+            GOSUB SWITCH.NAK
+            SIC.DATE = "N"
+        CASE OTHERWISE
+            GOSUB INCOMING.SIC.MSG
+        END CASE
+    END
+    RETURN
+*
+*************************************************************************
+*
+CHECK.SYSTEM.SHUTDOWN:
+*
+* Read the parameter file to determine whether to shutdown the carrier
+*
+    SAVE.R.KEY = ''
+    GOSUB READ.PARM
+    STOP.STATUS = R.PARM(DE.PAR.SHUT.OUT.CARR)<1,CARRIER.POS>
+    RETURN
+*
+*************************************************************************
+*
+UPDATE.HISTORY:
+*
+* Update the history files if history maintenance is required
+*
+    IF R.PARM(DE.PAR.MAINTAIN.HISTORY) = 'Y' THEN
+*
+        IF V$DEBUG THEN CRT 'HISTORY R.KEY=':R.KEY
+        WRITE R.MSG TO F.DE.O.HISTORY,R.KEY
+*
+* Add key to history queue
+*
+        MSG.NUM = COUNT(IDS.TO.BE.PROCESSED<1>,VM) + 1
+        V$DATE = IDS.TO.BE.PROCESSED<1,MSG.NUM>[2,8]
+        Q.ID = ''
+        Q.ID = R.KEY[1,21]:"-":V$DATE
+        WRITE V$DATE TO F.DE.O.HISTORY.QUEUE,Q.ID
+    END
+    RETURN
+*
+*************************************************************************
+*
+CHECK.AUDIT.RECORDS:
+*
+* Check audit records between old and new seq num are all archived.
+*
+    IF V$DEBUG THEN
+        PRINT
+        PRINT "CHECKING AUDIT RECORDS"
+        PRINT
+    END
+    ALL.ARCHIVED = FALSE
+    IF INTERACTIVE THEN CALL DE.SQ.YON.MSG('Check & from & to &. ':FM:AUDIT.KEY.PREFIX:VM:AUDIT.KEY.FROM.NUM:VM:AUDIT.KEY.TO.NUM,ANSWER)
+    IF ANSWER = 'NO' THEN
+        ALL.ARCHIVED = TRUE
+        C.AUDIT.KEY=AUDIT.KEY.PREFIX:FMT(AUDIT.KEY.FROM.NUM,'5"0"R')
+        RETURN
+    END
+    IF V$DEBUG THEN CRT 'Checking switch sequence numbers against audit file. Please be patient. Press any key to exit.'
+    IF INTERACTIVE THEN
+        INPUT ANSWER,-1
+        IF ANSWER THEN
+            INPUT ANSWER,1    ;* Flush it.
+            CRT 'Cancelled.'
+            RETURN
+        END
+    END
+    IF AUDIT.KEY.FROM.NUM > AUDIT.KEY.TO.NUM THEN
+        IF AUDIT.KEY.FROM.NUM - AUDIT.KEY.TO.NUM > 50000 THEN
+            SAVED.SEQ.NUM=AUDIT.KEY.TO.NUM        ;* Allow for wrap around.
+            AUDIT.KEY.TO.NUM=999999
+            WRAP=TRUE
+        END ELSE
+            SAVED.SEQ.NUM = AUDIT.KEY.TO.NUM
+            AUDIT.KEY.TO.NUM = AUDIT.KEY.FROM.NUM
+            AUDIT.KEY.FROM.NUM = SAVED.SEQ.NUM
+            WRAP = FALSE
+        END
+    END ELSE
+        WRAP=FALSE
+    END
+    LOOP
+        CRT 'AUDIT.KEY.FROM.NUM=':AUDIT.KEY.FROM.NUM:' AUDIT.KEY.TO.NUM=':AUDIT.KEY.TO.NUM:' WRAP=':WRAP
+*
+        FOR SEQ.NUM=AUDIT.KEY.FROM.NUM TO AUDIT.KEY.TO.NUM
+            C.AUDIT.KEY=AUDIT.KEY.PREFIX:FMT(SEQ.NUM,'6"0"R')
+            MATREAD C.AUDIT FROM F.DE.MSG.AUDIT, C.AUDIT.KEY ELSE C.AUDIT(DE.ADT.RECORD.ARCHIVED) =TRUE       ;* It's already gone.
+            IF V$DEBUG AND INTERACTIVE THEN IF NOT(MOD(C.AUDIT.KEY[5,5],20)) THEN CRT 'Checking F.DE.MSG. AUDIT, ':C.AUDIT.KEY:'. Archived flag=':C.AUDIT(DE.ADT.RECORD.ARCHIVED)
+            IF NOT(C.AUDIT(DE.ADT.RECORD.ARCHIVED)) THEN RETURN
+        NEXT SEQ.NUM
+    WHILE WRAP
+        AUDIT.KEY.FROM.NUM=0
+        AUDIT.KEY.TO.NUM=SAVED.SEQ.NUM
+        WRAP = FALSE
+    REPEAT
+    ALL.ARCHIVED = TRUE
+    RETURN
+*
+*************************************************************************
+*
+DELETE.Q.ENTRY:
+*
+* Remove first entry from priority q
+*
+    ADD.OR.DEL = 1
+    CALL DE.UPDATE.PRI.QUEUE(FN.DE.O.PRI.SIC,R.KEY.TO.BE.CHECKED,ADD.OR.DEL)
+
+    RETURN
+*
+*************************************************************************
+*
+STARTUP.SEQUENCE:
+*
+* Send a message to the SPAC, to indicate that messages can be sent and
+* received. Get the response as well.
+*
+    AWAITING.STARTUP.RESPONSE = 1
+    GOSUB LON.SPAC.HDR
+    BUFFER = SPAC.HEADER:SIC.MESSAGE
+    V$KEY = AMLC.O.COUNT.CHARS
+    SPAC.KEY = "I_O_":'LOGINN'
+    GOSUB CALL.AMLC
+    IF PROGRAM.TERMINATING THEN RETURN
+*
+* Wait for response
+*
+    SPAC.KEY = "I_O_":'LOGINN':"_AR"
+    GOSUB GET.A.RESPONSE
+    DELETE F.SPAC,SPAC.KEY
+    IF PROGRAM.TERMINATING THEN RETURN
+    AWAITING.STARTUP.RESPONSE = 0
+    RETURN
+*
+*************************************************************************
+*
+STARTUP.SPAC:
+*
+*
+* Wait for response
+*
+    AWAITING.STARTUP.RESPONSE = 1
+    SPAC.KEY = "I_I_":'LOGINN'
+    GOSUB GET.A.RESPONSE
+    GOSUB DECODE.SPAC.HEADER
+    SOSN = SEQ.NR
+    DELETE F.SPAC,SPAC.KEY
+    IF PROGRAM.TERMINATING THEN RETURN
+*
+    AWAITING.STARTUP.RESPONSE = 0
+    GOSUB LIN.SPAC.HDR
+    BUFFER = SPAC.HEADER:SIC.MESSAGE
+    V$KEY = AMLC.O.COUNT.CHARS
+    SPAC.KEY = "I_I_":'LOGINN':'_AR'
+    GOSUB CALL.AMLC
+    IF PROGRAM.TERMINATING THEN RETURN
+    RETURN
+*
+************************************************************************
+*
+UPDATE.PHANTOM.LOG:
+*
+* Subroutine to update the phantom log with details of the reason for
+* the stop and the last activity time if still running OK.
+*
+    R.PHANT = ''
+    READU R.PHANT FROM F.DE.PHANTOM.LOG,"DE.CC.SIC" LOCKED
+        NULL
+    END ELSE
+        R.PHANT = ''
+    END
+    IF TERM.REASON THEN R.PHANT<DE.PHL.LAST.TERMINATION> = TERM.REASON
+    ELSE R.PHANT<DE.PHL.LAST.TERMINATION> = 'Normal'
+    R.PHANT<DE.PHL.LAST.ACTIVITY> = OCONV(DATE(),'D2 E'):" ":OCONV(TIME(),'MTS')
+    R.PHANT<DE.PHL.PHANTOM.NO> = @USERNO
+    WRITE R.PHANT TO F.DE.PHANTOM.LOG,"DE.CC.SIC"
+    RETURN
+*
+*************************************************************************
+*
+    V$PAUSE:
+*
+*
+    IF V$DEBUG THEN CRT TIMEDATE()[1,8]:' Pausing.'
+    CALL !SLEEP$(1000)        ;* 1 Secs.
+    IF INTERACTIVE THEN
+        INPUT ANSWER,-1
+        IF ANSWER THEN
+            INPUT ANSWER,1    ;* Flush it.
+            TERM.REASON = 'USER STOP'
+            PROGRAM.TERMINATING = TRUE
+            CRT 'Cancelled.'
+        END
+    END
+    RETURN
+*
+************************************************************************
+*
+READ.COMM.BUFFER:
+*
+* This subroutine added for UNIX implementations only and replaces the
+* normal !AMLC driven communications with read/writes through an inter-
+* mediate set of commands to handle tty line communications.
+
+    BEGIN CASE
+
+    CASE V$KEY = AMLC.O.COUNT.CHARS
+
+        IF V$DEBUG THEN
+            PRINT
+            PRINT "Writing to UFD with SPAC.KEY = ":SPAC.KEY
+            PRINT
+            PRINT BUFFER
+            PRINT
+        END
+*
+        WRITE BUFFER TO F.UFD, SPAC.KEY
+*
+***!            SENTENCE = "SH -c 'cp " : SPAC.KEY : " /usr/spac/" : SPAC.KEY : "'"
+        V$SENTENCE = "SH -c 'cp " : SPAC.KEY : " " : SPAC.LOCN : "/" : SPAC.KEY : "'"
+        EXECUTE V$SENTENCE
+        SRC = @SYSTEM.RETURN.CODE
+        IF SRC <> 0 THEN
+            PROGRAM.TERMINATING = TRUE
+            TERM.REASEN = "SPAC FAILURE"
+            CALL DE.WRITE.SYSLOG(241,'SIC message handler. no send message':SPAC.KEY)
+        END ELSE
+            DELETE F.UFD,SPAC.KEY
+        END
+* Add code to send to remote vax spac and delete message from comm buffer
+*
+* BUILD SHELL COMMAND TO rcp SPAC.KEY FILE TO SPAC
+* EXECUTE SHELL COMMAND
+* IF SUCCESSFUL THEN
+***!            DELETE F.COMM.BUFFER,SPAC.KEY
+* END
+
+    CASE V$KEY = AMLC.I.COUNT.CHARS
+
+        IF V$DEBUG THEN
+            PRINT
+            PRINT "Reading from F.SPAC with SPAC.KEY = ":SPAC.KEY
+            PRINT
+        END
+        LOOK.NUMBER = 1
+R.10:
+        READ BUFFER FROM F.SPAC, SPAC.KEY ELSE BUFFER = ""
+        IF BUFFER = "" AND LOOK.NUMBER < 10 THEN
+            LOOK.NUMBER = LOOK.NUMBER + 1
+            CALL !SLEEP$(0100)          ;*
+            GOTO R.10
+        END
+*
+*
+        IF V$DEBUG THEN
+            PRINT
+            PRINT "Read BUFFER as ..."
+            PRINT
+            PRINT BUFFER
+            PRINT
+        END
+* If buffer contains an incoming message or a response then delete it
+* from the comm buffer file
+*
+***!            DELETE F.COMM.BUFFER,SPAC.KEY
+
+    CASE V$KEY = AMLC.I.WAITING.CHAR.COUNT
+
+        CHARACTER.COUNT = 1
+
+    END CASE
+
+    RETURN
+*
+*
+**************************************************************************
+*
+CALC.SPAC.HEADER:
+*
+    SPAC.HEADER = ""
+    SPAC.HEADER = STR("$",104)
+    SESSION.ID = "SICP"
+    SPAC.HEADER[1,4] = SESSION.ID
+    SPAC.HEADER[5,6] = SEQ.NR
+    SPAC.HEADER[11,2] = SPAC.TYPE
+    SPAC.HEADER[13,1] = SPAC.ORDER.STAT
+    SPAC.HEADER[14,1] = SPAC.XMIT.STAT
+    SPAC.HEADER[15,1] = APPL.TYPE
+    SPAC.HEADER[16,1] = MSG.DIRECTION
+    SPAC.HEADER[17,3] = MSG.TYPE
+    SPAC.HEADER[20,12] = SOURCE.ID
+    SPAC.HEADER[32,20] = TRN
+    SPAC.HEADER[52,12] = DESTINATION.ID
+    SPAC.HEADER[64,8] = SPAC.DATE
+    SPAC.HEADER[72,8] = SPAC.TIME
+    SPAC.HEADER[80,1] = SPAC.DUP
+    SPAC.PRI = "0"
+    SPAC.HEADER[81,1] = SPAC.PRI
+    SPAC.HEADER[98,3] = SPAC.ACK
+    MSG.LENGTH = FMT((LEN(SIC.MESSAGE) + 4),'4"0"R')
+    SPAC.HEADER[101,4] = MSG.LENGTH
+    RETURN
+*
+*************************************************************************
+*
+LON.SPAC.HDR:
+*
+    SPAC.HEADER = ""
+*
+* HY9200548
+*
+***!      GOSUB READ.LOCK.PARM
+    GOSUB READ.PARM
+    GOSUB READ.OUT.COUNT
+    MISN = FMT(OUT.COUNT,"6'0'R")
+***!      MISN = FMT(R.PARM(DE.PAR.DMNL.MF.SEQUENCE),'6"0"R')
+    SEQ.NR = MISN
+    SPAC.TYPE = "LI"
+    APPL.TYPE = "I"
+    SPAC.ORDER.STAT = 1
+    SPAC.XMIT.STAT = 1
+    MSG.TYPE = ''
+    SOURCE.ID = ' '
+    TRN = ''
+    DESTINATION.ID = ''
+    MSG.DIRECTION = "O"
+    DIETER.DT = ''
+    PRIME.DT = DATE()
+    CALL DIETER.DATE(DIETER.DT,PRIME.DT,'')
+    SPAC.DATE = DIETER.DT
+    SPAC.TIME = TIME()
+    SPAC.DUP = " "
+    SPAC.PRI = "0"
+    SPAC.ACK = "ACK"
+    SIC.MESSAGE = MISN
+    SPAC.DUP = ' '
+    GOSUB CALC.SPAC.HEADER
+    RETURN
+*
+*
+*************************************************************************
+*
+LIN.SPAC.HDR:
+*
+    SPAC.HEADER = ""
+    SEQ.NR = SOSN
+    SPAC.TYPE = "LI"
+    APPL.TYPE = "I"
+    MSG.TYPE = ''
+    SOURCE.ID = ' '
+    TRN = ''
+    DESTINATION.ID = ''
+    DIETER.DT = ''
+    PRIME.DT = DATE()
+    CALL DIETER.DATE(DIETER.DT,PRIME.DT,'')
+    SPAC.DATE = DIETER.DT
+    SPAC.TIME = TIME()
+    SPAC.DUP = " "
+    SPAC.PRI = "0"
+    SPAC.ACK = "ACK"
+    SPAC.DUP = ' '
+    GOSUB CALC.SPAC.HEADER
+    RETURN
+*
+*************************************************************************
+*
+DECODE.SPAC.HEADER:
+
+    SESSION.ID = "SICP"
+    SEQ.NR = SPAC.HEADER[5,6]
+    SPAC.TYPE = SPAC.HEADER[11,2]
+    SPAC.ORDER.STAT = SPAC.HEADER[13,1]
+    SPAC.XMIT.STAT = SPAC.HEADER[14,1]
+    APPL.TYPE = SPAC.HEADER[15,1]
+    MSG.DIRECTION = SPAC.HEADER[16,1]
+    MSG.TYPE = SPAC.HEADER[17,3]
+    SOURCE.ID = SPAC.HEADER[20,12]
+    TRN = SPAC.HEADER[32,20]
+    DESTINATION.ID = SPAC.HEADER[52,12]
+    SPAC.DATE = SPAC.HEADER[64,8]
+    SPAC.TIME = SPAC.HEADER[72,8]
+    SPAC.DUP = SPAC.HEADER[80,1]
+    SPAC.PRI = "0"
+    SPAC.ACK = SPAC.HEADER[98,3]
+*
+* For login acks the first 4 chars will not be ++++ but this is still ack
+* Special case where IDUP is reported. This is not a NAK
+*
+    IF SIC.MESSAGE[1,4] <> "++++" AND SPAC.TYPE <> "LI" AND SIC.MESSAGE[1,4] <> 'IDUP' THEN SPAC.ACK = "NAK"
+    RETURN
+*
+*------------------------------------------------------------------------
+READ.LOCK.PARM:
+*==============
+** Read and lock the DE.PARM record at one central point
+*
+    RELEASE F.DE.PARM,"SYSTEM.STATUS"
+    MATREADU R.PARM FROM F.DE.PARM,'SYSTEM.STATUS' LOCKED
+        TEXT = 'F.DE.PARM, SYSTEM.STATUS'
+        CALL LCK1
+        GOTO READ.LOCK.PARM
+    END ELSE
+        MAT R.PARM = ''
+    END
+*
+    RETURN
+*
+*------------------------------------------------------------------------
+READ.PARM:
+*==============
+** Read the DE.PARM record
+*
+    MATREAD R.PARM FROM F.DE.PARM,'SYSTEM.STATUS' ELSE
+        MAT R.PARM = ''
+    END
+*
+    RETURN
+*
+*------------------------------------------------------------------------
+READ.LOCK.HEADER:
+*================
+** Read and lock the header record
+*
+    RELEASE F.DE.O.HEADER,HDR.KEY
+    MATREADU R.HEAD FROM F.DE.O.HEADER,HDR.KEY LOCKED
+        TEXT = 'FILE=F.DE.O.HEADER ID=':HDR.KEY
+        CALL LCK1
+        GOTO READ.LOCK.HEADER
+    END ELSE
+        MAT R.HEAD = ''
+    END
+*
+    RETURN
+*
+*-------------------------------------------------------------------------
+READ.OUT.COUNT:
+*==============
+*
+    OUT.COUNT = ""
+    RELEASE F.LOCKING,OUT.SEQ.KEY
+    READU OUT.COUNT FROM F.LOCKING,OUT.SEQ.KEY LOCKED
+        TEXT = "LOCKING RECORD LOCKED ":OUT.SEQ.KEY
+        CALL LCK1
+        GOTO READ.OUT.COUNT
+    END ELSE
+        OUT.COUNT = ""
+    END
+    RETURN
+*
+*------------------------------------------------------------------------
+READ.IN.COUNT:
+*=============
+*
+    IN.COUNT = ""
+    RELEASE F.LOCKING,IN.SEQ.KEY
+    READU IN.COUNT FROM F.LOCKING,IN.SEQ.KEY LOCKED
+        TEXT = "LOCKING RECORD LOCKED ":IN.SEQ.KEY
+        CALL LCK1
+        GOTO READ.IN.COUNT
+    END ELSE
+        IN.COUNT = ""
+    END
+    RETURN
+*
+END

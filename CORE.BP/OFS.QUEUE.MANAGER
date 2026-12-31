@@ -1,0 +1,686 @@
+* Version 11 21/05/01  GLOBUS Release No. G12.0.00 29/06/01
+*-----------------------------------------------------------------------------
+* <Rating>4226</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE OFS.QUEUE.MANAGER
+*
+** This routine is invoked from EB.PHANTOM, its purpose is to look at the
+** IN.QUEUE defined in OFS.SOURCE and call OFS.TXN.PROCESSOR with each
+** message found in the queue. A queue may be either a batch of messages
+** or individual records. The queue is a directory (folder)
+** Details of the queue  files etc are defined in the parameter file
+** OFS.SOURCE, the id of which can be found in the EB.PHANTOM record
+*
+*************************************************************************
+*
+* 25/05/99 - GB9900767
+*            Close IN.SEQ.FILE before deleting record, causes problem
+*            on NT.
+*
+* 06/07/99 - GB9900799
+*            Cater for NT style paths
+*
+* 24/02/00 - GB0000172
+*            LOG.FILE.DIR is mandatory if LOG.DETAIL.LEVEL is not
+*            NONE.
+*
+* 25/02/000 - GB000285
+*             Don't need to delete old log file, causes problems in NT,
+*             it is overwritten anyway as it is sequential.
+*             Not terminating correctly when interactive.
+*
+* 27/03/00 - GB0000611
+*            jBase Compatibility
+*            ON ERROR is esential
+*
+* 04/12/00 - GB0002993
+*            The "RUN.STATUS" field does not reflect exactly the status
+*            of the processed/rejected operations
+*
+* 19/02/01 - GB0100398
+*            Error with OFFLINE queue processing.
+* 08/03/01 - GB0100685
+*            When processing the offline queue, ofs should use the user specified
+*            in the ofs message
+* 16/03/01 - GB0100764
+*            Set PHNO to 1 befor calling OFS.REQUEST.MANAGER
+*
+* 04/04/01 - GB0100958
+*            Ensure that the message details are updated using the original
+*            OFS reference number
+*
+* 25/09/01 - GB0102002 / BG-100000090
+*            OFS Message on JBASE are being truncated.
+*
+*
+* 10/12/01 - GLOBUS_EN_10000300
+*            Modified the design for retrieving TXN.REF.  Now retrieves it from
+*            OFS.REQUEST.MANAGER
+*            If the msg is XML then bypass OFS.MESSAGE.STORE assign
+*            if the msg is XML then wrap up the return data in a tag <returnData>
+*
+*
+* 28/01/02 - GLOBUS_EN_10000412
+*            Removed the xml wrap.  The XML return data is no longer wrapped up in the tag <returnData>
+*
+* 08/04/02 - GLOBUS_CI_10001269
+*            OUT.SEQ.FILE is being closed by CLOSESEQ command when the file has not been opened.
+*
+* 27/06/02 - CI_10002462
+*            PHNO is set to 1 before calling OFS.REQUEST.MANAGER. To avoid termination
+*            of telnet connection when phantom is run interactively, set PHNO to 1 only
+*            if RUN.MODE is PHANTOM.
+*
+*
+* 21/09/02 - EN_10001187
+*            Conversion of error messages to error codes.
+*
+* 11/10/02 - CI_10004111
+*            Change the SELECT on in.dir to SSELECT so that the
+*            files are processed in sorted order.
+*
+* 18/02/03 - CI_10006900
+*            In JBASE ,one record is missing in OUT dir, when the length of
+*            record is 1023 chars.
+*
+* 30/06/03 - CI_10010375
+*            If the user tries to start the phantom while it is marked for
+*            closure then it creates another instance of the same phantom.
+*            This is because, phantom updates F.EB.PHANTOM as CLOSED, then
+*            sleeps and then dies out. Since the flag is CLOSED EB.PHANTOMS
+*            starts another phantom. The phantom should die immd after
+*            updating F.EB.PHANTOM as CLOSED.
+*            CSS Ref No. HD0305853
+*
+* 10/02/04 - CI_10017248
+*           If unable to open OFSIN message due to unix permissions,
+*           error is written into OFSLOG File.
+*
+* 20/04/04 - BG_100006017
+*            Set GTSACTIVE to true.
+*
+* 12/11/04 - CI_10024691
+*            If READSEQ fails then return the details of the error message
+*            in the LOG and OUT file.
+*
+* 03/12/04 - CI_10025264
+*            Avoid the header file during selection on OFS in directory
+*            (.jbase_header)
+*
+* 22/12/04 - CI_10025778
+*            SELECT fails if @ID dict missing for IN.QUEUE.DIR
+*
+* 04/02/05 - CI_10027030
+*            Don't set the error COULD NOT READ DATA FROM IN directory
+*            if READ.ONCE flag is set.
+*
+* 01/04/05 - EN_100002460
+*            If a MSG is a PW message(ID starts with "PA") then set common var PW$ACTIVITY.TXN.ID
+*            this will activate PW allowing PW processing to take place when record passes through
+*            normal rec.read, journal.update etc
+*
+* 13/11/05 - CI_10036445
+*            Running a phantom when there are no transactions to post causes T24 to hang.
+*            Ref:HD0515621
+*
+* 30/03/07 - CI_10048174 (HD0704956)
+*            EB.PHANTOM truncates in message when the message is too long
+*
+* 1/11/2011 - EN-185375 / Task-297323 - Logger Enhancement
+*            Switch has been introduced to decide whether to log messages internally withing T24  
+*            level log file directory or to TAFC level log files.
+*             
+*===========================================================================
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.EB.PHANTOM
+    $INSERT I_F.OFS.SOURCE
+    $INSERT I_F.OFS.REQUEST.DETAIL
+    $INSERT I_GTS.COMMON
+    $INSERT I_PW.COMMON      
+    $INSERT JBC.h  
+*
+*
+    GOSUB INITIALISE
+    GOSUB GET.SOURCE.DETAILS
+    GOSUB START.PROCESS
+    GOSUB PROCESS.IN.QUEUE
+    GOSUB STOP.PROCESS
+    GOSUB CLOSE.COMMUNICATION
+*
+    RETURN
+*
+*-----------------------------------------------------------------------*
+INITIALISE:
+*==========
+*
+    F.OFS.SOURCE = ''
+    CALL OPF("F.OFS.SOURCE", F.OFS.SOURCE)
+*
+    F.EB.PHANTOM = ''
+    CALL OPF('F.EB.PHANTOM', F.EB.PHANTOM)
+*
+    EB.PHANTOM.ID = ID.NEW    ;* Set if run interactively or phantom
+    MATREAD R.NEW FROM F.EB.PHANTOM, EB.PHANTOM.ID ELSE
+        TEXT = 'CANNOT READ EB.PHANTOM RECORD ':EB.PHANTOM.ID
+        GOTO FATAL.ERROR
+    END
+*
+    RUN.MODE = R.NEW(GTS.RUN.MODE)      ;* Can be online or intereactive
+    POLL.TIME = R.NEW(GTS.SLEEP.SECS)   ;* Wait for next read
+    R.NEW(GTS.STATUS) = "ACTIVE"
+* GB0000611
+    MATWRITE R.NEW TO F.EB.PHANTOM, EB.PHANTOM.ID ON ERROR NULL       ;* Update status
+*
+    PRO.COUNT = ''  ;* Processed counter
+    MESSAGE.COUNT = ''        ;* Number Processed
+    REJ.COUNT = ''  ;* Rejected counter
+    OTH.COUNT = ''  ;* Other messages
+    OFS.MESSAGE.IDS = ''      ;* Selected messages
+    IN.QUEUE.NAME = ''
+    OUT.QUEUE.NAME = ''
+    TXN.REF = ''
+    OFS.MESSAGE = ''
+    GTS.DC.DEPT = ''
+    GTS.DC.BATCH = ''
+    GTS.DC.ITEM = ''
+    SUB.COMP.SEP = '/'        ;* GB0002993 S
+    COMP.SEP = ','  ;* GB0002993 E
+*
+    GTSACTIVE = 1
+
+    RETURN
+*
+*-----------------------------------------------------------------------
+GET.SOURCE.DETAILS:
+*==================
+** Get the details of the OFS SOURCE, such as queue names and structure
+** the queue, i.e. if it is one batched record, or individual records
+*
+    IF R.NEW(GTS.OFS.SOURCE) = '' THEN
+        TEXT = 'NO OFS SOURCE SPECIFIED'
+        GOTO FATAL.ERROR
+    END ELSE
+*
+        R.OFS.SOURCE = ''
+        MSG.SOURCE.ID = R.NEW(GTS.OFS.SOURCE)
+        READ R.OFS.SOURCE FROM F.OFS.SOURCE, MSG.SOURCE.ID ELSE
+            TEXT = "MISSING OFS SOURCE RECORD - &":FM:R.NEW(GTS.OFS.SOURCE)
+            GOTO FATAL.ERROR
+        END
+*
+* save the common incase of browser
+        SAVE.OFS$SOURCE.REC = OFS$SOURCE.REC
+        SAVE.OFS$SOURCE.ID = OFS$SOURCE.ID
+
+* set up common
+*
+        OFS$SOURCE.REC = R.OFS.SOURCE
+        OFS$SOURCE.ID = MSG.SOURCE.ID
+*
+** Determine the queue names and type
+** Open the files
+*
+        SAVE.PROCESS.TYPE = R.OFS.SOURCE<OFS.SRC.SOURCE.TYPE>
+        IF SAVE.PROCESS.TYPE = "BATCH" THEN
+            PROCESS.TYPE = "BATCH"
+            IN.QUEUE.PATH = R.OFS.SOURCE<OFS.SRC.IN.QUEUE.DIR>
+            CONVERT '\' TO '/' IN IN.QUEUE.PATH   ;* GB9900799
+            NO.SEPS = COUNT(IN.QUEUE.PATH,'/')    ;* No of path separators
+            IN.QUEUE.DIR = IN.QUEUE.PATH['/',NO.SEPS+1,1]
+            CONVERT '\' TO '/' IN IN.QUEUE.DIR    ;* GB9900799
+            IN.QUEUE.NAME = R.OFS.SOURCE<OFS.SRC.IN.QUEUE.NAME>       ;* Will be set if batch type
+        END ELSE
+            PROCESS.TYPE = "OFFLINE"
+            IN.QUEUE.NAME = ""
+            IN.QUEUE.DIR = "F.OFS.OFFLINE.QUEUE"
+            IN.REQUEST.DETAIL = "F.OFS.REQUEST.DETAIL"
+            OPEN IN.REQUEST.DETAIL TO F.REQUEST.DETAIL ELSE
+                TEXT = 'CANNOT OPEN REQUEST.DETAIL &':FM:IN.REQUEST.DETAIL
+                GOTO FATAL.ERROR
+            END
+        END
+        OPEN IN.QUEUE.DIR TO F.IN.QUEUE ELSE
+            TEXT = 'CANNOT OPEN &':FM:IN.QUEUE.DIR
+            GOTO FATAL.ERROR
+        END
+*
+        IF PROCESS.TYPE = "BATCH" THEN
+            OUT.QUEUE.DIR = R.OFS.SOURCE<OFS.SRC.OUT.QUEUE.DIR>
+            OUT.QUEUE.PATH = R.OFS.SOURCE<OFS.SRC.OUT.QUEUE.DIR>
+            CONVERT '\' TO '/' IN OUT.QUEUE.PATH  ;* GB9900799
+            NO.SEPS = COUNT(OUT.QUEUE.PATH,'/')   ;* No of path separators
+            OUT.QUEUE.DIR = OUT.QUEUE.PATH['/',NO.SEPS+1,1]
+            OUT.QUEUE.NAME = R.OFS.SOURCE<OFS.SRC.OUT.QUEUE.NAME>
+            OPEN OUT.QUEUE.DIR TO F.OUT.QUEUE ELSE
+                TEXT = 'CANNOT OPEN &':FM:OUT.QUEUE.DIR
+                GOTO FATAL.ERROR
+            END
+        END
+
+		IF OFS$SOURCE.REC<OFS.SRC.LOG.DETAIL.LEVEL> = 'FULL' THEN 
+        	LOG.LEVEL = 4  
+        END
+        
+        IF C$USE.T24.LOG THEN  ;* If T24 level logging is enabled
+        	IF R.OFS.SOURCE<OFS.SRC.LOG.DETAIL.LEVEL> NE 'NONE' THEN      
+            	LOG.PATH = R.OFS.SOURCE<OFS.SRC.LOG.FILE.DIR>
+            	CONVERT '\' TO '/' IN LOG.PATH        ;* GB9900799
+            	NO.SEPS = COUNT(LOG.PATH,'/')         ;* No of path separators
+            	LOG.FILE.DIR = LOG.PATH['/',NO.SEPS+1,1]
+            	OPEN LOG.FILE.DIR TO INPUT.DIRECTORY ELSE
+                	TEXT = "COULD NOT OPEN INPUT DIRECTORY ":LOG.PATH
+                	GOTO FATAL.ERROR
+            	END
+* GB0000285 remove delete
+            	OPENSEQ LOG.FILE.DIR,EB.PHANTOM.ID TO OFS$LOG.FILE.NAME ELSE
+                	CREATE OFS$LOG.FILE.NAME ELSE
+                    	TEXT = "COULD NOT OPEN LOG DIR & ":LOG.FILE.DIR:" ":EB.PHANTOM.ID
+                    	GOTO FATAL.ERROR
+                	END
+            	END
+        	END
+        END
+        LOG.LINE = "Initialisation complete ":TIMEDATE() 
+        GOSUB WRITE.LOG  ;* Messages will be logged to TAFC log files.
+*
+    END   
+    RETURN
+*
+*-----------------------------------------------------------------------
+START.PROCESS:
+*=============
+*
+    IF R.OFS.SOURCE<OFS.SRC.QUEUE.INIT.RTN> THEN
+        RTN = R.OFS.SOURCE<OFS.SRC.QUEUE.INIT.RTN>
+        CALL @RTN   ;* Special init
+    END
+*
+    RETURN
+*
+*------------------------------------------------------------------------
+PROCESS.IN.QUEUE:
+*================
+** Look at all the records in the queue in turn and submit
+** to OFS
+*
+    ABORT.PROCESS = ''        ;* GB0000285
+    LOOP
+        GOSUB TEST.ABORT      ;* Check for shutdown request
+    UNTIL ABORT.PROCESS
+        GTSACTIVE = 1
+        GOSUB READ.MESSAGE
+        GOSUB PROCESS.MESSAGE
+        GOSUB CALL.IN.DIR.RTN
+    REPEAT
+*
+    RETURN
+*
+*--------------------------------------------------------------------
+READ.MESSAGE:
+*============
+** Read the file using the fixed name, or select for single records
+*
+    OFS.MESSAGE = ''
+*
+*
+    IF OFS.MESSAGE.IDS = '' THEN        ;* Do the select again
+        SEL.STMT = "SSELECT ":IN.QUEUE.DIR:' UNLIKE ".0X"'  ;* CI_10004111 S/E ; * CI_10025264
+        IF IN.QUEUE.NAME THEN
+            SEL.STMT := ' AND LIKE "':IN.QUEUE.NAME:'..."'  ;* CI_10025264
+        END ELSE
+            IF PROCESS.TYPE = "OFFLINE" THEN
+                SEL.STMT := ' AND LIKE "':OFS$SOURCE.ID:'..."'        ;* CI_10025264
+            END
+        END
+        CALL EB.READLIST(SEL.STMT, OFS.MESSAGE.IDS, '', '', '')
+    END
+*
+    REMOVE MSG.ID FROM OFS.MESSAGE.IDS SETTING DELIM
+    IF MSG.ID THEN
+
+        IF MSG.ID[1,2] = 'PA' THEN      ;* EN_100002460/S
+            PW$ACTIVITY.TXN.ID = MSG.ID
+        END ELSE
+            PW$ACTIVITY.TXN.ID = ''
+        END         ;* EN_100002460/E
+
+        IF PROCESS.TYPE = "BATCH" THEN
+            OFS.MESSAGE = 1
+            LOG.LINE = "PROCESSING FILE ":MSG.ID
+            OPENSEQ IN.QUEUE.DIR, MSG.ID TO IN.SEQ.FILE ELSE
+                OFS.MESSAGE = ''
+                LOG.LINE = "Could not Open IN DIR Message ":MSG.ID
+            END
+*
+            GOSUB WRITE.LOG
+*
+            DELETE F.OUT.QUEUE,MSG.ID ON ERROR NULL         ;* GB0000611
+            OPENSEQ OUT.QUEUE.DIR,MSG.ID TO OUT.SEQ.FILE ELSE
+* GLOBUS_CI_10001269 /S
+                CREATE OUT.SEQ.FILE ELSE
+                    LOG.LINE = "COULD NOT OPEN OUT FILE ":MSG.ID
+                    GOSUB WRITE.LOG
+                END
+            END
+* GLOBUS_CI_10001269 /E
+        END ELSE
+            DETAIL.ID = FIELD(MSG.ID,'-',2)
+            READ R.OFS.DETAIL FROM F.REQUEST.DETAIL, DETAIL.ID ELSE
+                R.OFS.DETAIL = ''
+            END
+
+            OFS.MESSAGE = R.OFS.DETAIL<OFS.RD.MSG.IN>
+
+*
+** Add the original queue message id back into the resubmitted message
+** this will then be used for processing to use the same key - don't
+** do this for XML
+*
+            IF NOT(R.OFS.SOURCE<OFS.SRC.SYNTAX.TYPE> = 'XML') THEN
+            	OFS.MESSAGE.STORE = OFS.MESSAGE[',',1,3]        ;* App, Version, User info
+            	MSG.TXN.ID = OFS.MESSAGE[',',4,1]
+            	IF INDEX(MSG.TXN.ID,'/',1) THEN
+                	OFS.MESSAGE.STORE := ',':MSG.TXN.ID['/',1,1]:'/':DETAIL.ID      ;* Add message id
+            	END ELSE
+                	OFS.MESSAGE.STORE := ',':MSG.TXN.ID:'/':DETAIL.ID
+            	END
+            	OFS.MESSAGE.STORE := ',':OFS.MESSAGE[',',5,9999]          ;* Add the rest of the message back
+            	OFS.MESSAGE = OFS.MESSAGE.STORE
+        	END
+    	END
+	END ELSE  ;* End of records sleep and try later
+    	OFS.MESSAGE.IDS = ''
+	END
+*
+RETURN
+*
+*--------------------------------------------------------------------
+PROCESS.MESSAGE:
+*===============
+** Take each message from the record or selected file and process
+** in turn
+*
+IF OFS.MESSAGE THEN
+*
+* Construct call to OFS.ONLINE.MANAGER
+* If there is a pre message routine call it. This can return the
+* OPERATION
+*
+    OUTPUT.MESSAGE = ""
+    READ.ONCE = 0   ;* CI_10027030 S/E
+    LOOP
+        IF PROCESS.TYPE = "BATCH" THEN  ;* GB0100398/S
+
+* In jBASE, the READSEQ statement does so in 1024 blocks. So loop round each 1024 block. Argh!
+
+            IF RUNNING.IN.JBASE THEN    ;* BG-100000096 S
+                OFS.LINE = ''
+                GOT.LINE = ''
+                LOOP
+                    READSEQ DATA.STREAM FROM IN.SEQ.FILE THEN         ;* CI_10024691 S/E
+                        READ.ONCE = 1   ;* CI_10027030 S/E
+                        DATA.STREAM = TRIM(DATA.STREAM,CHARX(10),"T") ;* CI_10006900 S/E
+                        BYTE.LEN = BYTELEN(DATA.STREAM) ; * Length of Double Byte
+                        OFS.LINE:=DATA.STREAM
+                        IF BYTE.LEN <> 1024 THEN
+                            GOT.LINE = 1
+                        END
+                    END ELSE  ;*  CI_10024691 S
+                        IF NOT(READ.ONCE) THEN    ;* CI_10027030 S/E
+                            DATA.STREAM = ''
+                            LOG.LINE = "COULD NOT READ DATA FROM THE FILE ":IN.QUEUE.PATH
+                            GOSUB WRITE.LOG
+                            OUTPUT.MESSAGE = "COULD NOT READ DATA FROM THE IN FILE DIRECTORY"
+                            GOSUB WRITE.MESSAGE
+                        END   ;* CI_10027030 S
+                        GOT.LINE = 1    ;* CI_10027030 E
+                    END       ;* CI_10024691 E
+                UNTIL GOT.LINE
+                REPEAT
+            END ELSE          ;* BG-100000096 E
+                READSEQ OFS.LINE FROM IN.SEQ.FILE ELSE OFS.LINE = ""
+            END     ;* BG-100000096 S/E
+        END ELSE
+            REMOVE OFS.LINE FROM OFS.MESSAGE SETTING NOTHING
+        END         ;* GB0100398/E
+    WHILE OFS.LINE AND OFS.LINE NE 'T'
+        IF R.OFS.SOURCE<OFS.SRC.IN.MSG.RTN> THEN
+            OPERATION = ''
+            RTN = R.OFS.SOURCE<OFS.SRC.IN.MSG.RTN>
+            CALL @RTN(OFS.LINE)
+        END ELSE
+            OPERATION = 'PROCESS'       ;* Process the message
+        END
+*
+        ACCEPTED = ''
+        RET.MESSAGE = OFS.LINE
+*
+        OFS$SOURCE.REC<OFS.SRC.SOURCE.TYPE> = PROCESS.TYPE  ;* GB0100685 S/E
+        LOG.LINE = "PROCESSING NEW MESSAGE"
+        GOSUB WRITE.LOG
+        IF RUN.MODE <> "INTERACTIVE" THEN PHNO = 1          ;* CI_10002462
+
+        CALL OFS.REQUEST.MANAGER(RET.MESSAGE,RET.TXN.REF)
+
+        TXN.REF = RET.TXN.REF
+        ACCEPTED = FIELD(FIELD(RET.MESSAGE,COMP.SEP,1,1),SUB.COMP.SEP,3,1)      ;* GB0002993 S
+        IF ACCEPTED < 0 THEN ACCEPTED = 0         ;* GB0002993 E
+        LOG.LINE = "ETEXT = ":ETEXT:" GTSERROR = ":GTSERROR
+        GOSUB WRITE.LOG
+        OFS$SOURCE.REC<OFS.SRC.SOURCE.TYPE> = SAVE.PROCESS.TYPE       ;* GB0100685
+*
+* If there is a post routine pass the returned message and the accepted
+* code
+*
+        IF R.OFS.SOURCE<OFS.SRC.OUT.MSG.RTN> THEN
+            RTN = R.OFS.SOURCE<OFS.SRC.OUT.MSG.RTN>
+            CALL @RTN(RET.MESSAGE)
+        END
+*
+** Update counters
+*
+        MESSAGE.COUNT += 1
+        IF ACCEPTED THEN
+            PRO.COUNT += 1
+        END ELSE
+            REJ.COUNT += 1
+        END
+*
+        IF R.OFS.SOURCE<OFS.SRC.SYNTAX.TYPE> = 'GTS' THEN
+            LOG.LINE = "RETURN MESSAGE = ":ETEXT
+            GOSUB WRITE.LOG
+            BEGIN CASE
+            CASE ETEXT = ""
+                RTN.CD = '00'
+            CASE ETEXT[1,18] ="OF.RTN.SECURITY.VIOLATION"
+                RTN.CD = '82'
+            CASE ETEXT ="OF.RTN.VALIDATION.ERROR.ON.HOLD"
+                RTN.CD = '81'
+            CASE ETEXT ="OF.RTN.HOLD.OVERRIDE"
+                RTN.CD = '80'
+            CASE OTHERWISE
+                RTN.CD = '90'
+            END CASE
+            OUTPUT.MESSAGE = OFS.LINE:RTN.CD
+        END ELSE
+            OUTPUT.MESSAGE = RET.MESSAGE
+        END
+        IF OUTPUT.MESSAGE THEN
+            GOSUB WRITE.MESSAGE
+        END
+    REPEAT
+
+    IF PROCESS.TYPE = "BATCH" THEN      ;* GB0100398/S
+        CLOSESEQ IN.SEQ.FILE
+        CLOSESEQ OUT.SEQ.FILE ;* GB9900767
+    END
+    DELETE F.IN.QUEUE, MSG.ID ON ERROR NULL       ;* GB0000611 GB0100398/E
+
+*
+END
+*
+RETURN
+*
+*----------------------------------------------------------------------
+WRITE.MESSAGE:
+*=============
+*
+*
+IF PROCESS.TYPE = 'BATCH' THEN
+    WRITESEQ OUTPUT.MESSAGE ON OUT.SEQ.FILE ELSE
+        LOG.LINE = "WRITE FAILURE ON OUT FILE ":MSG.ID
+        GOSUB WRITE.LOG
+    END
+END
+*
+RETURN
+*
+*--------------------------------------------------------------------
+WRITE.LOG:
+*=========
+** Write message to the log file id there is a log file defined
+*
+IF R.OFS.SOURCE<OFS.SRC.LOG.DETAIL.LEVEL> NE 'NONE' THEN    ;* Log.detail.level NE 'NONE'
+    LOG.LINE = TIMEDATE():" ":LOG.LINE
+    IF C$USE.T24.LOG THEN  ;* If T24 level logging is enabled
+    	WRITESEQ LOG.LINE ON OFS$LOG.FILE.NAME ELSE ;* write to T24 log file directory
+        	CRT LOG.LINE
+        	CRT "COULD NOT WRITE TO LOG ":TIMEDATE()
+    	END
+    	FLUSH OFS$LOG.FILE.NAME ELSE NULL
+    END ELSE ;* else, TAFC logging enabled
+	    Category = OFS$SOURCE.ID:'_':EB.PHANTOM.ID
+ 		Logger(Category, TAFC_LOG_INFO, LOG.LINE) ;* Log messages to TAFC log files
+ 	END
+END
+*
+RETURN
+*--------------------------------------------------------------------
+TEST.ABORT:
+*==========
+*
+* Check to see if the EB.PHANTOM record has been set to 'stop' - used
+* when the program is running in background mode.
+*
+READU R.EB.PHANTOM FROM F.EB.PHANTOM, EB.PHANTOM.ID ELSE
+    TEXT = "Cannot read EB.PHANTOM record &":@FM:EB.PHANTOM.ID
+    GOTO FATAL.ERROR
+END
+*
+IF R.EB.PHANTOM<GTS.PHANT.STOP.REQ>[1,1]= "S" THEN          ;* User has stopped us
+    ABORT.PROCESS = 1         ;* Signal stop
+    R.EB.PHANTOM<GTS.RUN.STATUS> = 'MANUAL SHUTDOWN'
+    R.EB.PHANTOM<GTS.STATUS> = 'CLOSED'
+    WRITE R.EB.PHANTOM TO F.EB.PHANTOM, EB.PHANTOM.ID ON ERROR NULL   ;* GB0000611
+    LOG.LINE = "Closed down at ":TIMEDATE()
+    GOSUB WRITE.LOG
+    IF C$USE.T24.LOG THEN  ;* If T24 level logging is enabled
+    	IF R.OFS.SOURCE<OFS.SRC.LOG.DETAIL.LEVEL> NE 'NONE' THEN  ;* Log detail level NE 'NONE
+        	CLOSESEQ OFS$LOG.FILE.NAME  ;* Close opened log file
+    	END
+    END
+END
+*
+IF NOT(ABORT.PROCESS) THEN
+    MESS.UPD = ''
+    MESS.UPD<1,-1> = 'RUNNING   - LAST READ ':TIMEDATE()
+    MESS.UPD<1,-1> = 'LAST TXN  - ':TRIM(TXN.REF)
+    MESS.UPD<1,-1> = 'PROCESSED - ':PRO.COUNT
+    MESS.UPD<1,-1> = 'REJECTED  - ':REJ.COUNT
+    MESS.UPD<1,-1> = 'OTHERS    - ':OTH.COUNT
+    R.EB.PHANTOM<GTS.RUN.STATUS> = MESS.UPD
+    WRITE R.EB.PHANTOM TO F.EB.PHANTOM, EB.PHANTOM.ID ON ERROR NULL   ;* GB0000611
+END
+*
+IF NOT(OFS.MESSAGE) AND NOT(ABORT.PROCESS) THEN   ;* CI_10010375 - S/E
+    SLEEP POLL.TIME ;* Try later
+    IF RUN.MODE = "INTERACTIVE" THEN    ;* GB0000252
+        IF SAVE.OFS$SOURCE.REC<OFS.SRC.SOURCE.TYPE> <> 'SESSION' THEN
+            GTSACTIVE = 0
+        END
+        CALL INP("CONTINUE Y/N",8,22,1.1,FM:"Y_N")
+        IF COMI = "N" THEN
+            ABORT.PROCESS = 1
+            LOG.LINE = "Closed down at ":TIMEDATE()
+            GOSUB WRITE.LOG
+			IF C$USE.T24.LOG THEN  ;* If T24 level logging is enabled
+    			IF R.OFS.SOURCE<OFS.SRC.LOG.DETAIL.LEVEL> NE 'NONE' THEN  ;* Log detail level NE 'NONE
+        			CLOSESEQ OFS$LOG.FILE.NAME  ;* Close opened log file
+    			END
+    		END
+        END
+    END
+END
+*
+RETURN
+*
+*------------------------------------------------------------------------
+CALL.IN.DIR.RTN:
+*===============
+*
+* call a routine which can be used to re populate the in directory
+*
+IF OFS.MESSAGE.IDS = '' THEN
+    IF R.OFS.SOURCE<OFS.SRC.IN.DIR.RTN> THEN
+        RTN = R.OFS.SOURCE<OFS.SRC.IN.DIR.RTN>
+        CALL @RTN   ;* Special init
+    END
+END
+RETURN
+*
+*------------------------------------------------------------------------
+STOP.PROCESS:
+*============
+** Tidy up EB.PHANTOM etc, call any routine required, close files
+*
+IF R.OFS.SOURCE<OFS.SRC.QUEUE.CLOSE.RTN> THEN
+    RTN = R.OFS.SOURCE<OFS.SRC.QUEUE.CLOSE.RTN>
+    CALL @RTN       ;* Special init
+END
+*
+RETURN
+*
+*-----------------------------------------------------------------------
+UPDATE.EB.PHANTOM.ERROR:
+*=======================
+** Record errors in EB.PHANTOM tidy up the record and shut down
+*
+*
+RETURN
+*
+*
+*---------------------------------------------------------------------
+CLOSE.COMMUNICATION:
+*===================
+*
+***!      IF OUT.QUEUE.NAME THEN
+***!         CLOSESEQ F.OUT.QUEUE
+***!      END
+*
+RETURN
+
+
+*----------------------------------------------------------------------
+FATAL.ERROR:
+*===========
+** Update the EB.PHANTOM record if there is a fatal error
+** If we're running interactively display the error and
+** stop
+*
+CRT TEXT
+IF RUN.MODE = 'INTERACTIVE' THEN
+*
+*
+END ELSE
+    GOSUB CLOSE.COMMUNICATION
+    GOSUB UPDATE.EB.PHANTOM.ERROR
+    CALL FATAL.ERROR('OFS.QUEUE.MANAGER')
+END
+*
+END.PROG:
+RETURN TO END.PROG
+RETURN
+*
+END
+

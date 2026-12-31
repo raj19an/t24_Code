@@ -1,0 +1,769 @@
+*-----------------------------------------------------------------------------
+* <Rating>1456</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE AC.PROCESS.STMT
+*==============================================================================
+*
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.CUSTOMER
+    $INSERT I_F.COMPANY
+    $INSERT I_F.ACCOUNT
+    $INSERT I_F.ACCOUNT.PARAMETER
+    $INSERT I_F.ACCOUNT.STATEMENT
+    $INSERT I_F.AC.STMT.PARAMETER
+    $INSERT I_F.AC.STMT.HANDOFF
+    $INSERT I_F.DATES
+    $INSERT I_PRINT.ACCOUNT.STMT.COMMON
+    $INSERT I_AC.PROCESS.STMT.COMMON
+    $INSERT I_F.DE.STATEMENT.REQUEST    ;* BG_100006188 -s
+    $INSERT I_F.ADHOC.MESSAGES
+    $INSERT I_F.ADHOC.STATEMENTS        ;* BG_100006188 -e
+    $INSERT I_AccountService_AvailableBalanceDetails
+    $INSERT I_AccountService_OnlineClearedBalance
+    $INSERT I_F.AC.STMT.SERVICE.DETAIL
+    $INSERT I_AC.STMT.SERVICE.COMMON
+*
+    EQUATE R$NO.OF.DEBITS TO 1
+    EQUATE R$NO.OF.CREDITS TO 2
+    EQUATE R$TOTAL.DEBITS TO 3
+    EQUATE R$TOTAL.CREDITS TO 4
+    EQUATE R$NO.OF.ENTRIES TO 5
+*==============================================================================
+*  M O D I F I C A T I O N   H I S T O R Y
+*------------------------------------------
+* 28/01/04 -  GLOBUS_BG_100006082
+*             New Routine that processes ACCOUNT.STMT and Delivery
+*             code moved from PRINT.ACCOUNT.STMT
+*
+* 12/02/04 - BG_100006188
+*            Supporting 920 messages.
+*            - Store DE.STATEMENT.REQUEST record while generating
+*            MT940/MT941/MT950 as a response to inward MT920 in
+*            HAND OFF
+*            - Store STMT TIME in STMT LINE  74
+*            - Store IN TRANS REF in STMT LINE 75
+*
+* 28/10/04 - CI_10024259
+*            Requested messages from MT920 should go to the Sender of MT920
+*            and for regular messages should go to Customer of Account
+*            Introduce a new position 76 in YSTMT.LINE of Handoff details
+*            which is mapped to Customer ( Receiver) in mapping record.
+*
+* 13/04/05 - CI_10029162
+*          - When multiple SWIFT.STMT.TYPE are defined in ACCOUNT.STATEMENT,
+*          - statements are not produced. Modification done to correct this.
+*          - When PRINT.BYPASS set in DE.PARM and carrier is <> PRINT and
+*          - with multiple SWIFT.STMT.TYPE, YMAPPING.KEY was not set correctly
+*          - for 950 SWIFT.TYPE. This is also corrected.
+*
+* 11/04/05 - EN_10002472
+*            Included for cross compilation
+*
+* 07/08/06 - CI_10043196
+*            When the field FWD.MVMT.REQD in AC.STMT.PARAMETER is set to Y,
+*            PRINT.BYPASS is set to 950 in DE.PARM in a value dated system
+*            the system does not update the field FQU1.LAST.BALANCE in
+*            ACCOUNT.STATEMENT.
+*
+* 23/12/08 - CI_10059644
+*            Condition is added to check whether AVAIL.DATE is greater than
+*            statement generation date or not while updating FWD balances.
+*
+* 04/06/09 - CI_10063392(CSS REF:HD0914074)
+*            When an account is moved from credit to debit or vice versa through NS transaction on
+*            the statement day, credit/debit marker of closing balance tag 62F is updated wrongly.
+*            This is because the marker is arrived based on ONLINE.ACTUAL.BAL which will include the
+*            NS transaction also.Changes done to arrive the marker from OPEN.ACTUAL.BAL in sync with
+*            FQU.LAST.BAL field of ACCOUNT.STATEMENT which holds the closing balance of current statement period.
+*
+* 10/06/09 - CI_10063571
+*            During COB, NS transaction for account will hit the account's
+*            ONLINE.ACTUAL.BAL field which updates the tag 62F  wrongly.Account
+*            statement processing is modified to arrive at the credit/debit marker
+*            of closing balance tag 62F in MT950 message based on the account
+*            balance from core routine EB.GET.ACCT.BALANCE.
+*
+* 07/08/09 - CI_10065013
+*            When first statement is produced for an account, the greater of
+*            last working and account opening date is taken.
+*
+* 22/01/10 - 15360 - Task
+*            READ statement is replaced with F.READ while reading DEPT.ACCT.OFFICER
+*            for improving performance.
+*
+* 05/02/10 - Defect - 16448 & Task - 18005
+*            Varaible included to avoid unnessary read for the Application
+*            ADHOC.STATEMENTS even though the required setup has not done.
+*
+* 18/06/10 - Defect 29733 Task 60021
+*            Statement generated with incorrect dates for accounts with
+*            BSNSS frequency.
+*
+* 30/11/10 - Task - 84421
+*            Replace the enterprise(customer service api)code into  Banking framework related
+*            routines which reads CUSTOMER.
+*
+* 19/05/11 - Enhancement - 182581 / Task- 191536
+*            Moving Balances to ECB from Account Balance Fields.
+*
+* 06/06/11 - ENHANCEMENT 182577 / Task 191523
+* 		     Moving Balances from ACCOUNT to ECB
+*    		 Moving Cashflow Management Fields to ECB
+*
+* 14/09/11 - Defect 273903 / Task 276341
+*            Cr/Dr marker of closing balance tag 62F in MT950 message updated wrongly
+*            when transaction is done with value date on hoilday and the stmt frequency
+*            falls on the next working day.
+*
+* 06/11/11 - E-99116/T-231080
+*            New multi threaded routine will update the details to generate delivery handoff.  
+*	     	 The details will be updated by PRINT.ACCOUNT.STMT job and service AC.STMT.SERVICE will pick 
+*	     	 these details to generate delivery.
+*==============================================================================
+
+* M A I N  P R O C E S S
+*-----------------------
+* Set the common variables to PRINT and delivery routines.
+*
+    GOSUB SET.COMMON.PRINT.VARS
+    MSG = ''        ;* BG_100006188 -s/e
+    SAVED.950.KEY = YMAPPING.KEY
+    CALL.APP.HANDOFF = 1
+*** Call routine to define whether handoff needs to be called
+*** Pass account no, cust no - returns mapping key, and will set
+*** CALL.APP.HANDOFF to 0 if routine needs simply to be printed.
+*
+    IF NOT(SEND.VIA.DELIVERY) THEN
+        *
+        * EB8900382. Pass a marker to indicate whether company default used.
+        *
+        PROD.DETS = ""
+        COMP.DEF.TAKEN = 0 ; DELETE.FLAG = ""     ;* HY9200630
+        CALL AC.GET.CARRIER(YID.ACCT,YCUST,R.COMPANY(EB.COM.CUSTOMER.COMPANY),YMAPPING.KEY,PROD.DETS,CALL.APP.HANDOFF,COMP.DEF.TAKEN,DELETE.FLAG)
+    END
+*
+* Store the entry ids for the STMT(2).PRINTED concat file update.
+*
+    YR.STORE.ASE = YR.ENTRY.IDS
+*
+    IF CALL.APP.HANDOFF OR SEND.VIA.SWIFT THEN
+        *
+        * Prcess header and entry lines
+        *
+        YENT1.DATE = ''
+        R.TOTALS = ''
+        R.TOTALS<1> = 0
+        R.TOTALS<2> = 0
+        R.TOTALS<3> = 0
+        R.TOTALS<4> = 0
+        R.TOTALS<5> = 0
+        * BG_100006188 - S
+        * Set message type as 941 to process online MT941 ( Fromn DE.STATEMENT.REQUEST)
+        * During EOD mesage type will be 950 for all message 940,950,941
+        IF APPLICATION = 'DE.STATEMENT.REQUEST' THEN
+            MESSAGE.TYPE = '941'
+        END ELSE
+            MESSAGE.TYPE = YMAPPING.KEY[1,3]
+        END
+        * BG_100006188 - E
+        *
+        YR.ENTRY.IDS = YR.ENTRY.IDS     ;* BG_100002317
+        *
+        CALL DE.PRODUCE.SWIFT.STMT(MESSAGE.TYPE,YSTMT.DATE,STMT.FQU,YR.ENTRY.IDS,YID.ACCT,LAST.BAL.AF,NO.MVMT.STMT,R.TOTALS,YSTMT.LINE,YENT1.DATE)
+        *
+        GOSUB SET.HANDOFF.DETAIL
+        *
+    END
+
+    RETURN
+*----------------------------------------------------------
+*  S U B R O U T I N E S
+*----------------------------------------------------------
+***********************
+SET.COMMON.PRINT.VARS:
+***********************
+*
+	GOSUB ACCT.STMT.DETAILS   ;* Load the details needed to generate statement
+	
+    YCCY = YR.ACCOUNT<AC.CURRENCY>
+    YNO.OF.DEC = "NO.OF.DECIMALS"
+    CALL UPD.CCY(YCCY,YNO.OF.DEC)
+    YCUST = "" ; YR.CUST = ""
+    YCUST = YR.ACCOUNT<AC.CUSTOMER>
+    IF YCUST NE "" THEN
+        custId = YCUST
+        customerRec = ''
+        CALL CustomerService.getRecord(custId, customerRec)
+        IF ETEXT THEN
+            TEXT ="MISSING FILE = F.CUSTOMER ID = ":YCUST
+            GOTO FATAL.ERROR
+        END
+        YR.CUST = customerRec
+    END
+*
+* Language
+*
+** Account statements for NOSTRO account should be printed in the
+** language of the COMPANY  record. PIF BD8700021 14/08/87.
+*
+    IF YCUST = "" OR YR.ACCOUNT<AC.LIMIT.REF> = "NOSTRO" THEN
+        YLANG = R.COMPANY(EB.COM.LANGUAGE.CODE)
+    END ELSE
+        YLANG = YR.CUST<EB.CUS.LANGUAGE>
+    END
+*
+* EB8801134. If there is no account officer on the account record
+* take it from the account holding customer record.
+*
+    YACCT.OFF = YR.ACCOUNT<AC.ACCOUNT.OFFICER>
+    IF YACCT.OFF = "" THEN
+        YACCT.OFF = YR.CUST<EB.CUS.ACCOUNT.OFFICER>
+    END
+    DEPT.ERR = ''
+    CALL F.READ("F.DEPT.ACCT.OFFICER", YACCT.OFF, YR.ACCT.OFF, F.DEPT.ACCT.OFFICER, DEPT.ERR)
+    IF DEPT.ERR THEN
+        TEXT = "MISSING FILE=F.DEPT.ACCT.OFFICER ID = ":YACCT.OFF
+        GOTO FATAL.ERROR
+    END
+*
+* Set opening stmt balance
+*
+    IF YOPEN.STMT.BAL = "" THEN
+        YOPEN.STMT.BAL = 0
+        LAST.BAL.SIGN = "C"
+    END ELSE
+        IF YOPEN.STMT.BAL >= 0 THEN
+            LAST.BAL.SIGN = "C"
+        END ELSE
+            LAST.BAL.SIGN = "D"
+        END
+    END
+*
+*
+* EB8801167
+* ---------
+* Set up the mapping key with different application codes and the
+* aplication format for the format prints depending on the account
+* type and frequency as follows.
+*
+* ACCOUNT TYPE          Freq 2              Freq 1 and special
+* ============          ======              ==================
+*
+* Customer - mapping format ACC2             ACC2
+*            format print      2                1
+*
+* Nostro   - mapping        ACN2             ACN1
+*            format           12               11
+*
+* Internal - mapping        ACI2             ACI1
+*            format           22               21
+*
+    YMAPPING.KEY = "950.":"AC"
+    IF YR.ACCOUNT<AC.LIMIT.REF> = "NOSTRO" THEN
+        YMAPPING.KEY := "N"
+    END ELSE
+        IF NUM(YID.ACCT) = NUMERIC THEN
+            YMAPPING.KEY := "C"
+        END ELSE
+            YMAPPING.KEY := "I"
+        END
+    END
+    IF NOT(NUM(YID.ACCT)) THEN          ;* EN_10001345 S
+        YFORMAT.PRINT.TYPE = STMT.FQU + 20
+    END ELSE
+        IF YR.ACCOUNT<AC.LIMIT.REF> NE "NOSTRO" THEN
+            YFORMAT.PRINT.TYPE = STMT.FQU
+        END ELSE
+            YFORMAT.PRINT.TYPE = STMT.FQU + 10    ;* EN_10001345 E
+        END
+    END
+* Lines deleted  ** EN_10001345 S/E
+    YMAPPING.KEY := STMT.FQU  ;* EN_10001345 S/E
+    YMAPPING.KEY := ".1"
+*
+* END OF EB8801167.
+*
+    RETURN
+*
+********************
+SET.HANDOFF.DETAIL:
+********************
+*
+* CI_10024259 - S
+    IF APPLICATION EQ 'DE.STATEMENT.REQUEST' OR C$ADHOC.STMT OR C$ADDITIONAL.STMT THEN
+        * Receiver of the message is taken form DSR
+        YSTMT.LINE<76> = C$R.DE.STMT.REQ<DSR.INSTITUTION>
+    END ELSE
+        * Receiver is account customer
+        YSTMT.LINE<76> = YSTMT.LINE<14>
+    END
+* CI_10024259 - E
+*
+****   SET UP TRAILER RECORD
+* Number of entries on statement
+    YSTMT.LINE<22> = R.TOTALS<R$NO.OF.ENTRIES>
+
+    GOSUB GET.ACCOUNT.OPEN.ACTUAL.BAL   ;*Get OPEN.ACTUAL.BAL using the core routine for an account
+
+* Closing Actual Balance
+    IF Y.OPEN.ACTUAL.BAL <> "" THEN
+        IF Y.OPEN.ACTUAL.BAL >= 0 THEN
+            ACT.BAL.SIGN = "C"
+        END ELSE
+            ACT.BAL.SIGN = "D"
+        END
+        STMT.LINE.DATE = YSTMT.DATE
+    END ELSE
+        Y.OPEN.ACTUAL.BAL = 0
+        ACT.BAL.SIGN = "C"
+    END
+    YAMT = Y.OPEN.ACTUAL.BAL
+    GOSUB FORMAT.AMOUNT
+    YSTMT.LINE<23> = YAMT
+
+* Closing Available Balance
+
+	IF YONLINE.CLEARED.BAL <> "" THEN
+    	IF YONLINE.CLEARED.BAL >= 0 THEN
+        	CLEAR.BAL.SIGN = "C"
+    	END ELSE
+        	CLEAR.BAL.SIGN = "D"
+    	END
+    END ELSE
+    	YONLINE.CLEARED.BAL = 0
+        CLEAR.BAL.SIGN = "C"
+    END
+
+    YAMT =  YONLINE.CLEARED.BAL
+    GOSUB FORMAT.AMOUNT
+    YSTMT.LINE<24> = YAMT
+*     YSTMT.LINE<24> = CLEAR.BAL.SIGN:STMT.LINE.DATE:YR.ACCOUNT<AC.CURRENCY>:YSTMT.AMT
+* Date last statement
+*
+    IF YOPEN.STMT.DATE <> "" THEN
+        YSTMT.LINE<25> = YOPEN.STMT.DATE
+    END ELSE
+        IF YENT1.DATE = "" THEN
+            IF LWORKING.DAY LT YR.ACCOUNT<AC.OPENING.DATE> THEN
+                YENT1.DATE = YR.ACCOUNT<AC.OPENING.DATE>
+            END ELSE
+                YENT1.DATE = LWORKING.DAY
+            END
+        END
+        YSTMT.LINE<25> = YENT1.DATE
+    END
+* Date this statement (= today)
+    IF FREQ.CYCLE = "BSNSS" THEN        ;* TO date should always be period end in case of BSNSS frequency
+        YSTMT.LINE<26> = PERIOD.END.DATE
+    END ELSE
+        YSTMT.LINE<26> = YSTMT.DATE
+    END
+    YSTMT.LINE<27> = LAST.BAL.SIGN
+* 10000302 S
+* The frequency last balance in Account statement should also include
+* then forward balances when forward movements
+* are requested in the statement.
+
+*
+* Setting the value for ACT.BAL.SIGN
+*
+    IF FWD.MVMT.REQD = 'Y' THEN
+        TOT.AMOUNT = YSTORE.PREV.BAL +TOT.STMT.AMT
+        IF TOT.AMOUNT LT 0 THEN
+            YSTMT.LINE<28> = "D"
+        END ELSE
+            YSTMT.LINE<28> = "C"
+        END
+    END ELSE
+        YSTMT.LINE<28> = ACT.BAL.SIGN
+    END
+* 10000302 E
+    YSTMT.LINE<29> = CLEAR.BAL.SIGN
+* Customer company
+    IF NUM(YID.ACCT) = NUMERIC THEN
+        YSTMT.LINE<34> = R.COMPANY(EB.COM.CUSTOMER.COMPANY)
+        * Branch
+    END ELSE
+        YSTMT.LINE<34> = ID.COMPANY
+    END
+    YSTMT.LINE<38> = R.COMPANY(EB.COM.FINAN.FINAN.COM)
+* Account Officer
+*
+* Pass the account officer from the account record if present, otherwise
+* the account officer from the customer record. On-site change 4/10/88
+*
+    YSTMT.LINE<39> = YACCT.OFF
+* Account Title.1/Title.2
+    YSTMT.LINE<40> = YR.ACCOUNT<AC.ACCOUNT.TITLE.1>
+    YSTMT.LINE<41> = YR.ACCOUNT<AC.ACCOUNT.TITLE.2>
+* Customer Name.1
+    IF YCUST <> "" THEN
+        YSTMT.LINE<42> = YR.CUST<EB.CUS.NAME.1>
+    END
+* Closed Account Indicator
+    YSTMT.LINE<35> = ""
+    IF YCLOSE.STMT THEN       ;* EN_10001345 S/E
+        YSTMT.LINE<35> = 1
+    END
+* Call Application.Handoff for each statement
+*
+* Set format print type
+*
+    YSTMT.LINE<55> = YFORMAT.PRINT.TYPE
+
+    NUM.FWD.BALANCES = DCOUNT(AC.AVAIL.BAL.DET<AvailableBalanceDetails.availableDate>,@VM)
+    FOR FWD.BAL = 1 TO 5 WHILE FWD.BAL <=NUM.FWD.BALANCES
+        AVAIL.DATE  = AC.AVAIL.BAL.DET<AvailableBalanceDetails.availableDate,FWD.BAL>
+        IF AVAIL.DATE GT TODAY THEN
+
+            * forward value date
+            YSTMT.LINE<61,FWD.BAL> = AC.AVAIL.BAL.DET<AvailableBalanceDetails.availableDate,FWD.BAL>
+            * forward bal currency
+            YSTMT.LINE<62,FWD.BAL> = YR.ACCOUNT<AC.CURRENCY>
+            * forward balance
+            IF AC.AVAIL.BAL.DET<AvailableBalanceDetails.availableBal,FWD.BAL> NE "" THEN        ;* GB0001555 S
+                IF AC.AVAIL.BAL.DET<AvailableBalanceDetails.availableBal,FWD.BAL> => 0 THEN     ;* GB0001555 E
+                    YSTMT.LINE<63,FWD.BAL> = "C"
+                END ELSE
+                    YSTMT.LINE<63,FWD.BAL> = "D"
+                END
+            END ELSE
+                YR.ACCOUNT<AC.AVAILABLE.BAL,FWD.BAL> = 0 
+                YSTMT.LINE<63,FWD.BAL> = "C"
+            END
+            YAMT = AC.AVAIL.BAL.DET<AvailableBalanceDetails.availableBal,FWD.BAL>
+            GOSUB FORMAT.AMOUNT
+            YSTMT.LINE<64,FWD.BAL> = YAMT
+        END
+    NEXT FWD.BAL
+* number of entries
+    YSTMT.LINE<65> = R.TOTALS<R$NO.OF.DEBITS>
+    YSTMT.LINE<66> = R.TOTALS<R$TOTAL.DEBITS>
+    YSTMT.LINE<67> = R.TOTALS<R$NO.OF.CREDITS>
+    YSTMT.LINE<68> = R.TOTALS<R$TOTAL.CREDITS>
+* sum of entries
+*
+    CURRENT.TIME = OCONV(TIME(),'MT')   ;* BG_100006188 - S
+    CONVERT ":" TO "" IN CURRENT.TIME
+    YSTMT.LINE<74> = CURRENT.TIME
+
+    TEMP.STMT = ''  ;* BG_100006188 - E
+
+    IF SWIFT.STMT NE '' THEN  ;* EN_10001345 S
+        NUM.OF.STMT.TYPES = DCOUNT(SWIFT.STMT,FM)
+        FOR MSG = 1 TO NUM.OF.STMT.TYPES
+            IF SWIFT.STMT<MSG> MATCHES "940":VM:"941" THEN
+                TEMP.STMT = SWIFT.STMT<MSG>       ;* BG_100006188 -s
+                GOSUB CATER.MSG.TYPES   ;* BG_100006188 -e
+            END ELSE
+                * MT 950
+                TEMP.STMT = '950'       ;* BG_100006188 -s
+                GOSUB CATER.MSG.TYPES   ;* BG_100006188 -e
+            END
+        NEXT MSG
+        *
+    END ELSE        ;* Default to 950 if no SWIFT types on ACCOUNT.STATEMENT
+        TEMP.STMT = '950'     ;* BG_100006188 -s
+        GOSUB CATER.MSG.TYPES ;* BG_100006188 -e
+    END
+
+* BG_100006188 -s
+    IF (C$ADHOC.STMT OR C$ADDITIONAL.STMT) AND (C$ADHOC.MSG.GENERATED = '') THEN
+        * Process other adhoc requests, if any.
+        SAVE.SWIFT.STMT = SWIFT.STMT
+        GOSUB PROCESS.ADHOC.REQUESTS
+        SWIFT.STMT = SAVE.SWIFT.STMT
+        C$ADHOC.MSG.GENERATED = 1
+    END
+
+    RETURN
+
+****************
+PROCESS.ADHOC.REQUESTS:
+****************
+
+    PROCESSED.SWIFT.STMT = SWIFT.STMT
+    IF PROCESSED.SWIFT.STMT = '' THEN
+        PROCESSED.SWIFT.STMT = '950'
+    END
+    TEMP.STMT = ''
+
+    BEGIN CASE
+        CASE C$ADHOC.STMT
+
+            GOSUB UPDATE.DELIVERY.REF       ;* Store the currently processed delivery ref
+            TEMP.STMT = C$R.ADHOC.MSG<AD.MSG.REQUEST.MSG, 2>    ;* Check if there is any other msg to be produced
+            IF TEMP.STMT THEN
+                C$ID.DE.STMT.REQ = C$R.ADHOC.MSG<AD.MSG.REQUEST.ID, 2>
+                CALL F.READ(FN.DE.STMT.REQ, C$ID.DE.STMT.REQ, C$R.DE.STMT.REQ, F.DE.STMT.REQ, DSR.ERR)
+                SWIFT.STMT = TEMP.STMT
+                GOSUB CATER.MSG.TYPES
+            END
+
+        CASE C$ADDITIONAL.STMT
+
+            MSG.LIST = C$R.ADHOC.MSG<AD.MSG.REQUEST.MSG>
+            MSG.CNT = DCOUNT(MSG.LIST, VM)
+
+            FOR MV.NO = 1 TO MSG.CNT
+                TEMP.STMT = MSG.LIST<1, MV.NO>
+                LOCATE TEMP.STMT IN PROCESSED.SWIFT.STMT<1> SETTING PROCESSED ELSE
+                    * Message not yet generated.  Process now.
+                    C$ID.DE.STMT.REQ = C$R.ADHOC.MSG<AD.MSG.REQUEST.ID, MV.NO>
+                    CALL F.READ(FN.DE.STMT.REQ, C$ID.DE.STMT.REQ, C$R.DE.STMT.REQ, F.DE.STMT.REQ, DSR.ERR)
+                    SWIFT.STMT = TEMP.STMT
+                    GOSUB CATER.MSG.TYPES
+                END
+            NEXT MV.NO
+
+    END CASE
+
+    GOSUB UPDATIONS.AFTER.MSG.GENERATION
+
+    RETURN
+
+****************
+CATER.MSG.TYPES:
+****************
+
+    BEGIN CASE
+        CASE TEMP.STMT MATCHES '940':VM:'941'
+            GOSUB SETUP.940.941   ;*GB9900154s
+            GOSUB APP.HANDOFF
+
+        CASE TEMP.STMT = '950'
+            YMAPPING.KEY = SAVED.950.KEY
+            IF CALL.APP.HANDOFF THEN
+                GOSUB APP.HANDOFF
+            END
+    END CASE
+
+    IF (C$ADHOC.STMT OR C$ADDITIONAL.STMT) AND (C$ADHOC.MSG.GENERATED = '') THEN
+        GOSUB UPDATE.DELIVERY.REF       ;* Store the currently processed delivery ref in DE.STATEMENT.REQUEST
+    END
+
+    RETURN
+
+*****************
+UPDATE.DELIVERY.REF:
+*****************
+* Update delivery references for the adhoc statements processed.
+    IF YDLVRY.ACK THEN
+        C$R.DE.STMT.REQ<DSR.OUT.DELIVERY.REF> = YDLVRY.ACK
+        CALL F.WRITE(FN.DE.STMT.REQ, C$ID.DE.STMT.REQ, C$R.DE.STMT.REQ)
+    END
+
+    RETURN
+
+*****************
+UPDATIONS.AFTER.MSG.GENERATION:
+*****************
+
+* As all the adhoc statements requested for the currently processing account is generated, delete the record from ADHOC.MESSAGES
+    CALL F.DELETE(FN.ADHOC.MSG, YID.ACCT)
+
+* Delete the processed account id from ADHOC.STATEMENTS
+    IF ADHOC.TODAY THEN
+        ID.ADHOC.STMT = TODAY
+        R.ADHOC.STMT = '' ; ADHOC.ERR = ''
+        CALL F.READU(FN.ADHOC.STMT, ID.ADHOC.STMT, R.ADHOC.STMT, F.ADHOC.STMT, ADHOC.ERR, '')
+
+        LOCATE YID.ACCT IN R.ADHOC.STMT<1,1> SETTING POS.FOUND THEN
+            DEL R.ADHOC.STMT<AD.ST.REQUEST.ACCT, POS.FOUND>
+            CALL F.WRITE(FN.ADHOC.STMT, ID.ADHOC.STMT, R.ADHOC.STMT)
+        END ELSE
+            CALL F.RELEASE("F.ADHOC.STMT" ,ID.ADHOC.STMT, F.ADHOC.STMT)
+        END
+
+        IF R.ADHOC.STMT<AD.ST.REQUEST.ACCT> = '' THEN
+            CALL F.DELETE(FN.ADHOC.STMT, ID.ADHOC.STMT)
+        END
+    END
+    RETURN
+
+* BG_100006188 -e
+
+****************
+SETUP.940.941:
+****************
+*
+    IF MSG = '' THEN
+        MSG = 1     ;* Default is the first multi-value - BG_100006188 -s/e
+    END
+
+    IF SWIFT.STMT<MSG> EQ "940" THEN
+        YMAPPING.KEY = "940.":"AC"
+    END
+    IF SWIFT.STMT<MSG> EQ "941" THEN
+        YMAPPING.KEY = "941.":"AC"
+    END
+    IF YR.ACCOUNT<AC.LIMIT.REF> = "NOSTRO" THEN
+        YMAPPING.KEY := "N"
+    END ELSE
+        IF NUM(YID.ACCT) = NUMERIC THEN
+            YMAPPING.KEY := "C"
+        END ELSE
+            YMAPPING.KEY := "I"
+        END
+    END
+    IF NOT(NUM(YID.ACCT)) THEN          ;* EN_10001345 S
+        YFORMAT.PRINT.TYPE = STMT.FQU + 20
+    END ELSE
+        IF YR.ACCOUNT<AC.LIMIT.REF> NE "NOSTRO" THEN
+            YFORMAT.PRINT.TYPE = STMT.FQU
+        END ELSE
+            YFORMAT.PRINT.TYPE = STMT.FQU + 10
+        END
+    END
+* Lines deleted.
+    YMAPPING.KEY := STMT.FQU  ;* EN_10001345 E
+    YMAPPING.KEY := ".1"
+    RETURN
+*
+************
+APP.HANDOFF:
+************
+    YDLVRY.ACK = ""
+    YDLVRY.ERR = ""
+
+* BG_100006188 -S
+    YSTMT.LINE<75> = ''       ;* Related reference
+    DE.STMT.REQ.REC = C$R.DE.STMT.REQ
+
+    IF (C$R.DE.STMT.REQ NE '') AND (C$ADHOC.MSG.GENERATED = '') THEN
+        * Few of the handoff values needs to be changed while processing 920 adhoc requests.
+        * So, save & restore the values.
+
+        * Save old position values
+        SAVE.YSTMT.LINE = ''
+        SAVE.YSTMT.LINE<75> = YSTMT.LINE<75>
+        SAVE.YSTMT.LINE<18> = YSTMT.LINE<18>
+        SAVE.YSTMT.LINE<20> = YSTMT.LINE<20>
+
+        * New values
+        YSTMT.LINE<75> = C$R.DE.STMT.REQ<DSR.IN.TRANS.REF>  ;* Related reference
+        YSTMT.LINE<18> = C$ID.DE.STMT.REQ         ;* Overwrite the transaction reference with DE.STATEMENT.REQUEST id
+        IF (C$ADHOC.STMT) OR (C$ADDITIONAL.STMT) THEN
+            YSTMT.LINE<20> = YR.ACCT.STMT<AC.STA.LAST.STATEMENT.NO> + 1         ;* Pick up Last Stmt no. of FQU1
+        END
+    END
+
+
+    CALL APPLICATION.HANDOFF(YSTMT.LINE,YR.ACCOUNT,YR.ACCT.STMT,DE.STMT.REQ.REC,"","","","","",YMAPPING.KEY,YDLVRY.ACK,YDLVRY.ERR)          ;* BG_100006188 -E
+* PRINT @(10,22):"DLVRY.ERR = ":YDLVRY.ERR
+    IF YDLVRY.ERR <> "" THEN
+        TEXT ="ACCT :":YID.ACCT:" ":YDLVRY.ERR
+        GOTO FATAL.ERROR
+    END
+
+* BG_100006188 -s
+    IF YDLVRY.ACK THEN
+        ALL.DELIV.REF<-1> = YDLVRY.ACK  ;* Store all the delivery references generated
+    END
+
+* Restore the handoff values already stored.
+    IF (C$R.DE.STMT.REQ NE '') AND (C$ADHOC.MSG.GENERATED = '') THEN
+        YSTMT.LINE<75> = SAVE.YSTMT.LINE<75>
+        YSTMT.LINE<18> = SAVE.YSTMT.LINE<18>
+        YSTMT.LINE<20> = SAVE.YSTMT.LINE<20>
+    END
+* BG_100006188 -e
+
+    RETURN
+*
+*** <region name= GET.ACCOUNT.OPEN.ACTUAL.BAL>
+GET.ACCOUNT.OPEN.ACTUAL.BAL:
+*** <desc>Get OPEN.ACTUAL.BAL using the core routine for an account </desc>
+
+    IF FREQ.CYCLE = "BSNSS" THEN        ;* TO date should always be period end in case of BSNSS frequency
+        BALANCE.DATE = PERIOD.END.DATE
+    END ELSE
+        BALANCE.DATE = YSTMT.DATE        ;*Else assign with the stmt date
+    END
+    Y.OPEN.ACTUAL.BAL = ""
+    CR.MVMT = ""
+    DR.MVMT = ""
+    ERR = ""
+    CALL EB.GET.ACCT.BALANCE(YID.ACCT,YR.ACCOUNT,"BOOKING",BALANCE.DATE,"",Y.OPEN.ACTUAL.BAL,CR.MVMT,DR.MVMT,ERR)
+
+    RETURN
+*** </region>
+
+*****************
+FORMAT.AMOUNT:
+*****************
+*
+    DEC.CONV = "MD":YNO.OF.DEC
+    YAMT = OCONV(ICONV(YAMT,DEC.CONV),DEC.CONV)
+    RETURN
+
+*******************
+ACCT.STMT.DETAILS:
+*******************
+    IF RUNNING.UNDER.STMT.SERVICE THEN
+        YSTMT.DATE =   R.AC.STMT.SERVICE.DETAIL<AC.STM.SRV.STMT.DATE>
+        FREQ.CYCLE = R.AC.STMT.SERVICE.DETAIL<AC.STM.SRV.STMT.FQU.CYCLE>
+        YSTMT.NO = R.AC.STMT.SERVICE.DETAIL<AC.STM.SRV.LAST.STMT.NO> + 1
+        YOPEN.STMT.DATE = R.AC.STMT.SERVICE.DETAIL<AC.STM.SRV.OPEN.STMT.DATE>
+        YOPEN.STMT.BAL = R.AC.STMT.SERVICE.DETAIL<AC.STM.SRV.LAST.BALANCE>
+        YONLINE.CLEARED.BAL = R.AC.STMT.SERVICE.DETAIL<AC.STM.SRV.AC.CLEARED.BAL>
+
+        TOT.STMT.AMT= R.AC.STMT.SERVICE.DETAIL<AC.STM.SRV.TOT.STM.AMT>
+        SWIFT.STMT = R.AC.STMT.SERVICE.DETAIL<AC.STM.SRV.SWIFT.STMT>
+        SPL.STMT = R.AC.STMT.SERVICE.DETAIL<AC.STM.SRV.SPL.STMT>
+        LAST.STMT.NO = R.AC.STMT.SERVICE.DETAIL<AC.STM.SRV.LAST.STMT.NO>
+        
+        AC.AVAIL.BAL.DET = ''
+        AC.AVAIL.BAL.DET<AvailableBalanceDetails.openAvailableBal> = R.AC.STMT.SERVICE.DETAIL<AC.STM.SRV.OPEN.AVAIL.BAL> 
+    	AC.AVAIL.BAL.DET<AvailableBalanceDetails.availableDate> = R.AC.STMT.SERVICE.DETAIL<AC.STM.SRV.OPEN.AVAIL.DATE> 
+    	AC.AVAIL.BAL.DET<AvailableBalanceDetails.avAuthDbMvmt> = R.AC.STMT.SERVICE.DETAIL<AC.STM.SRV.AUTH.DB.MVMT> 
+    	AC.AVAIL.BAL.DET<AvailableBalanceDetails.avNauDbMvmt> = R.AC.STMT.SERVICE.DETAIL<AC.STM.SRV.NAU.DB.MVMT> 
+    	AC.AVAIL.BAL.DET<AvailableBalanceDetails.avAuthCrMvmt> = R.AC.STMT.SERVICE.DETAIL<AC.STM.SRV.AUTH.CR.MVMT>
+    	AC.AVAIL.BAL.DET<AvailableBalanceDetails.avNauCrMvmt> = R.AC.STMT.SERVICE.DETAIL<AC.STM.SRV.NAU.CR.MVMT> 
+    	AC.AVAIL.BAL.DET<AvailableBalanceDetails.availableBal> = R.AC.STMT.SERVICE.DETAIL<AC.STM.SRV.AVAILABLE.BAL>
+    	AC.AVAIL.BAL.DET<AvailableBalanceDetails.forwardMvmts> = R.AC.STMT.SERVICE.DETAIL<AC.STM.SRV.FWD.MVMT> 
+    	AC.AVAIL.BAL.DET<AvailableBalanceDetails.nextAfDate> = R.AC.STMT.SERVICE.DETAIL<AC.STM.SRV.NEXT.AF.DATE>
+    	AC.AVAIL.BAL.DET<AvailableBalanceDetails.firstAfDate> = R.AC.STMT.SERVICE.DETAIL<AC.STM.SRV.FIRST.AF.DATE>
+
+        PERIOD.END.DATE = R.AC.STMT.SERVICE.DETAIL<AC.STM.SRV.AC.PERIOD.END>
+        LWORKING.DAY = R.AC.STMT.SERVICE.DETAIL<AC.STM.SRV.AC.LWORKING.DAY>
+	
+    END ELSE
+        FREQ.CYCLE = ''
+        IF STMT.FQU = 1 THEN  ;* common variable set from print account stmt
+            YSTMT.NO = YR.ACCT.STMT<AC.STA.LAST.STATEMENT.NO> + 1
+            FREQ.CYCLE = YR.ACCT.STMT<AC.STA.STMT.FQU.1,1>[5]
+        END ELSE
+            YSTMT.NO = YR.ACCT.STMT<AC.STA.LAST.STMT2.NO,YSTMT.AV> + 1          ;* BG_100003504 S/E
+            FREQ.CYCLE = YR.ACCT.STMT<AC.STA.STMT.FQU.2><1,YSTMT.AV,1>[5]
+        END
+        YOPEN.STMT.DATE = YR.ACCT.STMT<LAST.DATE.AF,YSTMT.AV>
+        YOPEN.STMT.BAL = YR.ACCT.STMT<LAST.BAL.AF,YSTMT.AV>
+
+        accountKey =  YID.ACCT
+        response.Details = ''
+        onlineClearedBal = ''
+        CALL AccountService.getOnlineClearedBalance(accountKey, onlineClearedBal,response.Details)
+        YONLINE.CLEARED.BAL = onlineClearedBal<Balance.onlineClearedBal>
+
+        AC.AVAIL.BAL.DET = ''
+        CALL AccountService.getAvailableBalanceDetails(YID.ACCT,AC.AVAIL.BAL.DET,RESPONSE)
+
+		PERIOD.END.DATE = R.DATES(EB.DAT.PERIOD.END)
+		LWORKING.DAY = R.DATES(EB.DAT.LAST.WORKING.DAY)
+		
+    END
+    
+    RETURN
+    
+*************
+FATAL.ERROR:
+*************
+*
+    CALL FATAL.ERROR("AC.PROCESS.STMT")
+*
+    RETURN
+
+    END
+

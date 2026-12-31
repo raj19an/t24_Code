@@ -1,0 +1,543 @@
+* Version 21 05/06/01  GLOBUS Release No. G14.1.01 11/12/03
+* Insert module for file read/write routines
+* Routines to check FWT cache table and handle record not found
+************************************************************************
+*
+* 07/11/88 - EB8801033
+*            Removed shared memory code.
+*
+* 16/08/90 - GB9000193
+*            Added check for ACCOUNT number. Determines correct file name
+*            and file variable based on branch code in ACCOUNT number.
+*            Only allow acces to the account file if the user has the
+*            company in the user profile.
+*
+* 23/07/92 - GB9200696
+*            Change FWT index to be real file name and id Fxxx.AAA id.
+*            File can be accessed from different companies, during the
+*            same transaction, which can lead to the same file
+*            appearing twice in the cache. ie ECO FCO2.XXXXX ID &
+*            CO2 F.XXXXX ID.
+*
+* 08/03/93 - GB9300334
+*            If cache is exceeded then rebuild, leaving only the writes
+*            and locked reads.
+*
+* 13/02/97 - GB9700169
+*            Do not update CCY.TABLE any more, as this has little impact
+*            and can produce errors when the cache size exceeds 1000
+*
+* 06/04/98 - GB9800340
+*            New local sub-routines to determine whether the auto account
+*            linked to the an account number is in another company and
+*            whether the user has access to the other company.
+*
+* 21/05/98 - GB9800532
+*            If IGNORE.ERROR is set, do not give a fatal error if the
+*            file cannot be opened.
+*
+* 15/04/03 - GLOBUS_CI_10008338
+*            CUSTOMER.POSITION enquiry crashes if the COMPANY.CODE in USER.PROFILE
+*            is set to ALL. If company code is equal to ALL then don't check for
+*            Company code in the user record.
+*
+* 29/05/03 - EN_10001636
+*            Add multi book sms checks for accounts
+*
+* 01/09/03 - BG_100005040
+*
+* 02/12/03 - BG_10005480
+*            Check for running under batch and not SPF for use of
+*            disk writes etc
+*            Do not allow the account to be used from a different company
+*            group when we are running in GLOBAL mode
+*
+* 28/04/04 - BG_100006900
+*            Allow the use of caching the COB
+*
+* 19/08/04 - CI_10022258
+*            Multi Book handle defaulted internal accounts
+*
+* 25/09/04 - BG_100007305
+*      Change I_IO.ROUTINES to call OPF rather than locate in T.OPF<1,1>
+*
+* 05/10/04 - BG_100007383
+*            Remove the id concatenation for the error message
+*            RECORD NOT FOUND
+*
+* 25/01/05 - CI_10026443
+*          - In a Multi-Book area, when COMPANY.SMS.GROUP is defined and
+*          - attached to the USER(OTH.BOOK.ACCESS), system does not take into
+*          - account. It only recognises COMPANY.ID as a valid input.
+*
+* 28/03/05 - CI_10028638
+*            With the current handling of CACHE.OFF mechanism, the SYSTEM fails
+*            when With CACHE.OFF = 1 & ONLINE. When running online and CACHE.OFF is
+*            set to 1, updates fail to load into the CACHE and thereby JOURNAL.UDPDATE has
+*            nothing in the cache to write into the disk.
+*            Changes done to handle this situation
+*            Ref:TTS0550552
+*
+* 18/03/05 - CI_10028454
+*            Give oth.book field priority for account sms check, the ALL option on the
+*            original check should be NE not EQ
+*
+* 08/04/05 - BG_10008559
+*            Make sure internal accounts are corectly defaulted and correct lead company is picked up
+*
+* 21/04/05 - CI_10029451
+*            In case of COB dont crash if the cache size exceeds
+*            Just clear the cache as writes would have happened
+*
+* 30/08/07 - EN_10003461
+*            If position account, do not call AC.CHK.CONTINGENT.
+*
+* 05/10/07 - CI_10051735
+*            If an account company check for a lead company fails sms cache read the
+*            company record to see if it has branches, if it does reset the sms flag
+*            so that the account record is read and a check is made on the company of the account
+*            a user could have access to a branch but not to its lead company
+*
+* 07/07/08 - BG_100019071
+*            Code included to get the before images of records for TVerify
+*
+* 30/08/08 - EN_10003814
+*            Don't clear the cache if WRITE.CACHE is set
+*
+* 09/03/09 - BG_100022536
+*            T-Verify - Changes made to get the before images only when T-Verify is installed.
+*
+* 15/05/09 - EN_10004055
+*            Performance improvements for bulk transactions
+*            Store an additional 3rd value in FWF of "N" to indicate that the loaded record is a new record
+*            which does not exist in the disk.And if such record is deleted within the transaction
+*            just remove it from the cache.
+*            Ref: SAR-2009-04-07-0003.
+*
+* 21/08/09 - CI_10065462
+*            When the cache size is excedded after rebuilding the cache with WRITE.CACHE enabled
+*            flush the records into the disk as we do it JUC and rebuild the cache.
+*
+* 26/10/09 - BG_100025612
+*            F.DELETE to come under WRITE.CACHE. When the cache size is excedded with WRITE.CACHE enabled,
+*            delete the records from the disk for those present in the cache.
+*
+* 18/01/09 - Defect - 13945 / Task - 14050
+*            When a record is read successfully ,clear the new and error flag (' NE') indicator
+*            in the FWF array which might have been set because of previous unsuccessful READS.
+*
+* 03/08/10 - Task 73349
+*            In a MB environment, with single lead company and its branches,
+*            if BALANCE.INTERCOMP in INTERCO.PARAMETER is set to GROUP, system throws errors while
+*            inputting transaction to an internal account belonging to other branch.
+*
+* 08/02/11 - Task 148620
+*			 If the loaded record is a new record which does not exist in the disk and if it was locked, then the record
+*			 should be written to disk to release the lock, even though the record is deleted within the transaction.
+*			 It should not be removed from cache.(Revision for the fix given through EN_10004055)
+*
+*---------------------------------------------------------------------------------------------------
+CHECK.FWT:
+*---------
+* Determine the real filename FXXX.aaaaaa and use this as the index to
+* the cache.
+
+    GOSUB BRANCH.ACCOUNT.PROCESSING     ;* In case an account id is in another company
+
+    FLN = FL        ;* File name
+    IF FLN[1,2] = "F." THEN   ;* Determine the real file name
+        IF YIGNORE.ERROR THEN ;* If IGNORE.ERROR is set, do not fatal if the file is missing
+            FLN<2> = 'NO.FATAL.ERROR'
+        END
+        CALL OPF(FLN,F.FL)    ;* Real file name returned in FLN
+        IF ETEXT THEN
+            ETEXT = ''
+            ACCOUNT.SMS.OK = 0
+            GOTO FILE.ERROR
+        END
+    END
+
+    IDX = FLN:" ":ID
+    LOCATE IDX IN FWT<1> SETTING CI ELSE          ;* Scan cache
+        CI = 0      ;* Not in cache
+    END
+*
+FILE.ERROR:
+    RETURN
+
+*----------------------------------------------------------------
+LOAD.FWT:
+*--------
+* Don't load the cache if application sets CACHE.OFF and if they're
+* only reading. Never load in batch mode.
+*
+    MISSING.RECORD = ''       ;* flag to hold the missing record
+    IF ER = "RECORD NOT FOUND" THEN     ;* If record not found
+        MISSING.RECORD = 1    ;*   then set the flag
+    END
+    IF F.OPERATION[1,1] = 'R' AND MISSING.RECORD = '' THEN  ;* Only for reads
+        ER = ""
+        IF FIELD(FL,'.',2,999) = "ACCOUNT" THEN
+            IF R.INTERCO.PARAMETER<ST.ICP.BALANCE.INTERDEPT> = "YES" THEN       ;* could have branch companies
+                GOSUB ACCOUNT.MB.SMS.CHECK
+            END
+            IF ER = "" THEN
+                GOSUB CHECK.AUTO.PAYMENT.AC
+            END
+        END
+    END
+
+*  If Application has turned the CACHE.OFF and OPERATION is not "WRITE" and ONLINE OR
+*  Application has turned the CACHE.OFF and BATCH OR there's an error then no need to load the cache , return here
+*  Also if account SMS check fails ,return here
+*
+    IF (CACHE.OFF AND F.OPERATION <> "W" AND NOT(RUNNING.UNDER.BATCH)) OR (CACHE.OFF AND RUNNING.UNDER.BATCH) OR ACCOUNT.SMS.OK = 0 THEN
+        RETURN
+    END
+
+    IF R.SPF.SYSTEM<SPF.CACHE.SIZE> = '' THEN     ;* Check cache size has been set up
+        R.SPF.SYSTEM<SPF.CACHE.SIZE> = 500
+    END
+*
+    IF NOT(CI) THEN
+        CI = COUNT(FWT,@FM) + (FWT <> '') + 1     ;* next avail
+    END
+*
+    IF CI > R.SPF.SYSTEM<SPF.CACHE.SIZE> THEN     ;* Limit to cache
+        *
+        ** First try to remove the missing cache records.
+        ** If there is still no space , then remove the existing read only records.
+        *
+        REBUILD.TYPE = "MISSING"        ;* clear the missing cache records
+        GOSUB REBUILD.CACHE   ;* rebuild the cache
+        IF CI > R.SPF.SYSTEM<SPF.CACHE.SIZE> THEN ;* Get rid of reads
+            REBUILD.TYPE = "READ"       ;* clear all read cache
+            GOSUB REBUILD.CACHE         ;* rebuild the cache
+        END
+
+        IF CI > R.SPF.SYSTEM<SPF.CACHE.SIZE> THEN ;* Still full
+            IF RUNNING.UNDER.BATCH  THEN          ;* Running under batch is set
+                IF WRITE.CACHE THEN     ;* WRITE.CACHE is enabled
+                    GOSUB PERFORM.WRITES          ;* flush the records into the disk
+                    REBUILD.TYPE = "READ"         ;* Get rid of reads
+                    GOSUB REBUILD.CACHE ;* clear all read cache and get the cache index
+                    GOSUB STORE.CACHE.VARIABLES   ;* store the cache variables FWC,FWT,FWF in the SAVE..
+                END ELSE
+                    CALL CLEAR.CACHE    ;*During COB clear the cache
+                    CI = 1    ;*Load the cache starting with 1
+                END
+            END ELSE          ;* online
+                TEXT='FILE I/O CACHE EXCEEDS ':R.SPF.SYSTEM<SPF.CACHE.SIZE>:' RECORDS.  CONTACT SYSTEM SUPPORT'
+                CALL FATAL.ERROR("I_IO.ROUTINES")
+            END
+        END
+    END
+*
+    FWC(CI) = REC
+    FWT<CI> = IDX   ;* mnemonic F.filename id
+*
+** Check if weare deleting a new record (indicated by "N" in position 3 of FWF) we can safely reomve
+** the record from the cache and so avoid a write and delete of the same record. We need to release
+** the lock here since we won't write or delete and a lock is already taken
+** We detect a new record when a READ and lock is performed and the record value is null
+*
+    IF F.OPERATION = 'W' THEN ;* Writing a record to the cache
+        IF REC = "DELETE" AND FWF(CI)[3,1] = "N" THEN       ;* we are deleting a new record in the same txn
+            IF FWF(CI)[2,1] EQ 'L' THEN  ; * when record is locked
+                FWF(CI)[1,1] = 'W'  ; * flag for 'W' operation(only then record will be released).  Do not change FWC array
+            END ELSE ; * when record is not locked
+                FWF(CI)[1,1] = " "  ; * no need to do 'W' operation, ignore it
+                FWC(CI) = "" ; * clear it, there is no 'W' operation.
+            END
+            FWF(CI)[3,2] = "NE"  ;* Flag as non-existent record
+        END ELSE
+            FWF(CI)[1,1] = 'W'
+            IF FWF(CI)[4,1] = "E" THEN  ;* If there was an error then clear the flag
+                FWF(CI)[4,1] = " "
+            END
+        END
+    END
+    IF F.OPERATION[2,1]='L' THEN        ;* Lock it in the cache
+        FWF(CI)[2,1] = 'L'    ;* Set lock flag
+    END
+
+    IF F.OPERATION[1,1] = "R" THEN
+        IF MISSING.RECORD THEN
+            FWF(CI)[3,2] = "NE"   ;* Indicate new record and error message
+        END ELSE
+            FWF(CI)[3,2] = "  "   ;* clear out if we have NE in 3,2 chars as a result of any previous unsuccessful READ's
+        END
+    END
+
+* Call TV.GET.BEFORE.IMAGES to get the Before images for the transaction from Cache
+    IF tvMode THEN
+        CALL TV.GET.BEFORE.IMAGES(F.OPERATION,IDX,REC)      ;* Check if TV needs before images from cache
+    END
+    RETURN
+*-------------------------------------------------------------------
+ACCOUNT.SMS.CHECK:  * check access to a lead company account
+*-----------------
+    IF NOT(RUNNING.UNDER.BATCH) THEN    ;* Only check when on-line
+        * could use the old fields in user profile or could use the new access fields
+        IF R.USER<EB.USE.OTH.BOOK.ACCESS> = "" AND R.USER<EB.USE.OTH.BOOK.BLOCK> = "" THEN          ;* using original system
+            IF R.USER<EB.USE.COMPANY.CODE,1> NE "ALL"  THEN
+                IF BRANCH.MNEMONIC<2,BMV> NE CMN THEN       ;* Check comp exists in USER PROFILE
+                    LOCATE BRANCH.MNEMONIC<3,BMV> IN R.USER<EB.USE.COMPANY.CODE,1> SETTING ACCOUNT.SMS.OK ELSE ACCOUNT.SMS.OK = 0
+                    END
+                END
+
+            END ELSE    ;* check the access fields for the lead company
+                AC.COMPANY = BRANCH.MNEMONIC<3,BMV>
+                GOSUB COMPANY.ACCESS.CHECK
+            END
+        END
+
+        IF ACCOUNT.SMS.OK = 0 THEN          ;* check to see if this company has branches
+            CALL CACHE.READ("F.COMPANY",AC.COMPANY,R.COMP,ER)
+            IF R.COMP<EB.COM.BOOK> THEN     ;* Lead company so user may have access to branches - keep going and read record
+                ACCOUNT.SMS.OK = 1
+            END
+        END
+
+        IF ACCOUNT.SMS.OK AND R.INTERCO.PARAMETER<ST.ICP.BALANCE.INTERCOMP> = "GROUP" THEN    ;*Still OK need to check company group
+            IF BRANCH.MNEMONIC<3,BMV> AND BRANCH.MNEMONIC<3,BMV> NE R.COMPANY(EB.COM.FINANCIAL.COM) THEN          ;* Account file is a different lead company
+                GOSUB COMPANY.GROUP.CHECK
+            END
+        END
+
+        RETURN
+        *-----------------------------------------------------------------------------------------------------------
+COMPANY.GROUP.CHECK:
+        *-------------------
+        *Checking the company group of the account against the current company group
+        *where the transaction is booked
+
+        COMP.GROUP = R.COMPANY(EB.COM.COMPANY.GROUP)
+        IF COMP.GROUP = '' THEN
+            COMP.GROUP = ID.COMPANY[3,3] + 0          ;*Strip off leading zeros
+        END
+        IF BRANCH.MNEMONIC<4,BMV> = '' THEN ;*If BRANCH.MNEMONIC<4> is not populated and if this check is the first time
+            ID.LEAD.COMPANY = BRANCH.MNEMONIC<3,BMV>  ;*Lead company code of account being checked
+            R.LEAD.COMPANY = '' ; READ.ERR = ''
+            CALL CACHE.READ("F.COMPANY",ID.LEAD.COMPANY,R.LEAD.COMPANY,READ.ERR)    ;*Cache reading lead company
+            LEAD.GROUP = R.LEAD.COMPANY<EB.COM.COMPANY.GROUP> + 0         ;*Should already be clean but strip off leading zeros
+            IF LEAD.GROUP = "" THEN         ;*Should not happen but default to group code in @ID
+                LEAD.GROUP = ID.LEAD.COMPANY[3,3] + 0
+            END
+            BRANCH.MNEMONIC<4,BMV> = LEAD.GROUP       ;*BRANCH.MNEMONIC<4> is initialised with company group of lead company of account
+        END
+        IF BRANCH.MNEMONIC<4,BMV> NE COMP.GROUP THEN  ;*Company group of account's company and transaction company doesn't match
+            ACCOUNT.SMS.OK = 0
+        END
+
+        RETURN
+        *-------------------------------------------------------------------
+ACCOUNT.MB.SMS.CHECK:         * do this check is we have the possibility of branch companies
+        *--------------------
+        IF NOT(RUNNING.UNDER.BATCH) THEN    ;* Only check when on-line
+            AC.COMPANY = REC<AC.CO.CODE>
+            IF AC.COMPANY = ID.COMPANY THEN ;* current company
+                ACCOUNT.SMS.OK = 1
+            END ELSE
+                GOSUB COMPANY.ACCESS.CHECK
+                IF ACCOUNT.SMS.OK = 0 THEN GOSUB RECORD.NOT.FOUND
+            END
+        END
+        RETURN
+        *--------------------------------------------------------------------
+COMPANY.ACCESS.CHECK:
+        *--------------------
+        ACCOUNT.SMS.OK = 0
+        IF R.USER<EB.USE.OTH.BOOK.ACCESS> THEN
+            LOCATE AC.COMPANY IN R.USER<EB.USE.OTH.BOOK.ACCESS,1> SETTING ACCOUNT.SMS.OK ELSE  ACCOUNT.SMS.OK = 0
+            END
+            IF R.USER<EB.USE.OTH.BOOK.BLOCK> THEN
+                IF R.USER<EB.USE.OTH.BOOK.BLOCK> = "NONE" THEN      ;* set in validate sign on when block record found but no companies blocked
+                    ACCOUNT.SMS.OK = 1
+                END ELSE
+                    LOCATE AC.COMPANY IN R.USER<EB.USE.OTH.BOOK.BLOCK,1> SETTING ACCOUNT.SMS.OK THEN ACCOUNT.SMS.OK = 0
+                    END
+                END
+
+                RETURN
+                *------------------------------------------------------------------
+BRANCH.ACCOUNT.PROCESSING:
+                *-------------------------
+                ACCOUNT.SMS.OK = 1        ;* Set to zero if USER cannot access account company
+                IF BRANCH.MNEMONIC AND FIELD(FL,'.',2,999) = "ACCOUNT" THEN       ;* Intercompany account processing
+                    BEGIN CASE
+                        CASE NUM(ID)          ;* Customer accounts
+                            IF LEN(ID) = R.INTERCO.PARAMETER<ST.ICP.ACCOUNT.NO.LENGTH> THEN     ;* Account may be in a different company
+                                BRANCH = ID[BRANCH.POSITION<1>,BRANCH.POSITION<2>]    ;* Extract branch code
+                                BRANCH.LIST = BRANCH.MNEMONIC<1>  ;* List of branches
+                                FIND BRANCH IN BRANCH.LIST SETTING BFV,BMV,BSV THEN
+                                FL = "F":BRANCH.MNEMONIC<2,BMV>:".ACCOUNT"        ;* Full file name
+                                F.FL = BRANCH.FVAR(BMV)       ;* File variable
+                                GOSUB ACCOUNT.SMS.CHECK       ;* Check he's allowed this lead company a/c
+                            END
+                        END ELSE
+                            * Account is in master company
+                            BMV = 1
+                            FL = "F":BRANCH.MNEMONIC<2,BMV>:".ACCOUNT"  ;* Master comp is always 1st
+                            F.FL = BRANCH.FVAR(BMV)
+                        END
+                    CASE OTHERWISE        ;* Internal accounts
+                        MNEMONIC = FIELD(ID,"\",2)
+                        IF MNEMONIC = "" AND LEN(ID) = 16 THEN
+                            IF ID[4] = "0000" THEN
+                                ID[4] = R.COMPANY(EB.COM.SUB.DIVISION.CODE)
+                            END ELSE
+                                IF ID[4] NE R.COMPANY(EB.COM.SUB.DIVISION.CODE)  THEN       ;* another branch
+                                    SUBDIV = ID[4]
+                                    CALL CACHE.READ("F.COMPANY.CHECK","SUB.DIVISION",R.COMP.CHECK,ER)
+                                    LOCATE SUBDIV IN R.COMP.CHECK<1,1> SETTING POS THEN
+                                        MNE = R.COMP.CHECK<4,POS,1>     ;* branch mnemonic
+                                        CALL GET.COMPANY(MNE,COMP.CODE,LEAD.COMP,MNEMONIC)  ;* Get lead company mnemonic
+                                    END
+                                END
+                            END
+                        END
+                        IF MNEMONIC THEN
+                            ID = FIELD(ID,"\",1)    ;* Remove the company mnemonic
+                            IF MNEMONIC # CMN THEN  ;* Different company
+                                LOCATE MNEMONIC IN BRANCH.MNEMONIC<2,1> SETTING BMV THEN
+                                    FL = "F":MNEMONIC:".ACCOUNT"        ;* Full file name
+                                    F.FL = BRANCH.FVAR(BMV)   ;* Correct file variable
+                                END
+                                GOSUB ACCOUNT.SMS.CHECK
+                            END
+                        END
+                END CASE
+            END
+
+            RETURN
+            *------------------------------------------------------------------
+REBUILD.CACHE:
+            *-------------
+            * Bubble all writes & read locks to the top of the cache. Set new
+            * cache index to the next free position. Tidy up remainder of
+            * FWT, FWF & FWC.
+            *
+            * FWF contains a FOUR byte flag, the first byte is either " " (read),
+            * W (write) or L (load). The second is L for locked. Hence "  " is a
+            * record that has been read but not locked.
+            * Threee contains N to indicate the record is new within the current txn
+            * Four contains E to indcate that the record does not exist
+            * First we will try to remove non-exsitent records only from the cache
+            * then read only
+            *
+            CALL PRO("CACHE REBUILT") ;* Log rebuild
+            INSERT.POSITION = 0       ;* Position to move writes to
+            *
+            IF R.SPF.SYSTEM<SPF.CACHE.SIZE> = '' THEN     ;* GB9400864 - Check cache size
+                R.SPF.SYSTEM<SPF.CACHE.SIZE> = 500
+            END
+            *
+            FOR CI = 1 TO R.SPF.SYSTEM<SPF.CACHE.SIZE>    ;* For each cache record
+                KEEP.IN.CACHE = 1     ;* flag to tell whether maintain the cache or not , set the default  value is one
+                BEGIN CASE
+                    CASE FWF(CI)[1,1] = "W"         ;* dont clear for write cache
+                    CASE FWF(CI)[2,1] = "L"         ;* dont clear for locked records
+                    CASE REBUILD.TYPE = "MISSING" AND FWF(CI)[4,1] NE "E"
+                    CASE 1
+                        KEEP.IN.CACHE = 0 ;*  clear the cache
+                END CASE
+                IF KEEP.IN.CACHE THEN ;* if maintain the cache
+                    INSERT.POSITION +=1         ;* Next free position
+                    FWT<INSERT.POSITION> = FWT<CI>        ;* File write table (index)
+                    FWC(INSERT.POSITION) = FWC(CI)        ;* Data record
+                    FWF(INSERT.POSITION) = FWF(CI)        ;* I/O flags:  L,W,L or WL
+                END
+            NEXT CI
+            *
+            CI = INSERT.POSITION + 1  ;* New cache index
+            FOR TEMP.INDEX = CI TO R.SPF.SYSTEM<SPF.CACHE.SIZE>
+                FWF(TEMP.INDEX) = "    "        ;* Clear I/O flags
+                FWC(TEMP.INDEX) = ""  ;* Clear data records
+            NEXT TEMP.INDEX
+            FWT = FIELD(FWT,@FM,1,INSERT.POSITION)        ;* Drop items after last record
+            CCY.TABLE = ""  ;* Clear as currency reads have been dropped
+            *
+            RETURN
+            *-------------------------------------------------------------------
+CHECK.AUTO.PAYMENT.AC:
+            *---------------------
+            * GB9800340 (Starts subroutine for auto payment account check)
+
+            ER = ""
+            ACCOUNT.SMS.OK = 1        ;* Set to zero later if USER cannot access auto payment a.c company
+            IF FIELD(FL,'.',2,999) = "ACCOUNT" THEN       ;* Account file processing
+                IF REC<AC.AUTO.PAY.ACCT> THEN   ;* An auto payment account exists
+                    IF LEN(REC<AC.AUTO.PAY.ACCT>) = R.INTERCO.PARAMETER<ST.ICP.ACCOUNT.NO.LENGTH> THEN      ;* If the length is the same then may be different company
+                        BRANCH = ID[BRANCH.POSITION<1>,BRANCH.POSITION<2>]    ;* Extract branch code
+                        BRANCH.LIST = BRANCH.MNEMONIC<1>  ;* List of branches
+                        FIND BRANCH IN BRANCH.LIST SETTING BFV,BMV,BSV THEN
+                        GOSUB ACCOUNT.SMS.CHECK       ;* Check he's allowed this a/c
+                    END
+                END
+            END
+            IF ACCOUNT.SMS.OK AND REC<AC.CONTINGENT.INT> AND NOT(RUNNING.UNDER.BATCH) THEN
+                * Don't call AC.CHK.CONTINGENT if a position account.
+                IF NUM(ID[4,3]) THEN
+                    CALL AC.CHK.CONTINGENT(REC,ACCOUNT.SMS.OK)
+                END
+            END
+        END
+
+        IF NOT(ACCOUNT.SMS.OK) THEN
+            GOSUB RECORD.NOT.FOUND
+        END
+
+        RETURN
+        * GB9800340 (Ends subroutine for auto payment account check)
+        *
+        *------------------------------------------------------------------
+PERFORM.WRITES:
+        *--------------
+        * Flush the records into the disk if WRITE.CACHE is set
+
+        CACHE.COUNT = DCOUNT(FWT,@FM)       ;* Number of records in the cache
+        FOR CIDX = 1 TO CACHE.COUNT         ;* For every record in the cache
+            IF FWF(CIDX)[1,1]='W' THEN      ;* Should I write it
+                FILE.DETAILS = FWT<CIDX>    ;* Name and ID from cache
+                FL = FILE.DETAILS[" ",1,1]  ;* File name
+                ID = FILE.DETAILS[" ",2,1]  ;* ID
+                RC = FWC(CIDX)    ;* Record to write
+                CALL OPF(FL,F.FL) ;* Get file variable
+                IF RC = 'DELETE' THEN       ;* delete the record
+                    DELETE F.FL, ID ON ERROR          ;* Delete it
+                    TEXT = 'Cannot delete ':ID:' from ':FL  ;* Delete error
+                    CALL FATAL.ERROR('I_IO.ROUTINES')
+                END
+            END ELSE          ;* write the record
+                WRITE RC TO F.FL, ID ON ERROR
+                TEXT = 'Cannot write ':ID:' to ':FL     ;* Write error
+                CALL FATAL.ERROR('I_IO.ROUTINES')
+            END
+        END
+        * Convert the Write into read even for the last request unlike in JOURNAL.UPDATE.JBASE
+        * as there could be subsequent writes after this as well.
+        FWF(CIDX) = "    "          ;* Remove the Write, Lock and New flags and convert this to appear like READ cache
+    END
+    NEXT CIDX
+
+    RETURN
+*-------------------------------------------------------------------
+STORE.CACHE.VARIABLES:
+*---------------------
+* store the cache variables FWC,FWT,FWF in the SAVE.FWC,SAVE.FWT,SAVE.FWF variables
+* as we have flushed the records into the disk from the cache
+
+    SAVE.FWT = FWT  ;* backup the file name ID index
+    MAT SAVE.FWC = MAT FWC    ;* backup the Operartion Cache
+    MAT SAVE.FWF = MAT FWF    ;* backup the FWF
+
+    RETURN
+*------------------------------------------------------------------
+RECORD.NOT.FOUND:
+*----------------
+    ER = 'RECORD NOT FOUND'
+
+    RETURN
+*------------------------------------------------------------------
+

@@ -1,0 +1,402 @@
+* Version 3 02/06/00  GLOBUS Release No. G11.0.00 29/06/00
+*-----------------------------------------------------------------------------
+* <Rating>74</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE OBC.ROUNDING
+*-----------------------------------------------------------------------------
+* Program Description
+*-----------------------------------------------------------------------------
+* Modification History :
+*
+* 10/05/07 - EN_10003311
+*            SAR-2007-02-22-0004
+*
+* 29/06/07 - GLOBUS_BG_100014262
+*            rounding incorrect on non-service nominal based orders.
+*
+* 17/12/08 - GLOBUS_CI_10059326 - dgearing@temenos.com
+*            Include accrued interest in the calculation of LAST.PRICE if the
+*            security you are dealing with is a bond, the PRICE.TYPE PRICE.BASIS
+*            is EXC.ACCR and SC.OBC.INC.ACCRD.INT is set to 'ALL'
+*
+* 05/05/09 - GLOBUS_CI_10062602 - dgearing@temenos.com
+*            Incorrect nominal calculated when purchase.incr order type is used
+*            when the customer has many positions in the same security at many
+*            depositories with all but 1 with a zero nominal. The rounding
+*            function should not be perfomed unless it's a nominal based order
+*            which purchase.incr is not.
+*-----------------------------------------------------------------------------
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.ORDER.BY.CUST
+    $INSERT I_ORDER.BY.CUST.COMMON
+    $INSERT I_ORDER.BY.CUST.VARS.COMMON
+*-----------------------------------------------------------------------------
+
+    GOSUB INITIALISE
+
+    GOSUB MAIN.PROCESSING
+
+    RETURN
+
+*------------------------------------------------------------------------------
+MAIN.PROCESSING:
+
+*     Make sure we do exceed the maximum lot.
+    IF R.NEW(SC.ORD.MAXIMUM.LOT) AND ORDER.NOMINAL THEN
+        * Only apply minimum lot when it was a nominal based order
+        GOSUB MAXIMUM.LOT.PROCESS       ;* EN_10003311
+    END
+
+* Make sure we do not create orders less than the minimum.
+    IF R.NEW(SC.ORD.MINIMUM.LOT) AND ORDER.NOMINAL THEN
+        * Only apply maximum lot when it was a nominal based order
+        GOSUB MINUMUM.LOT.PROCESS       ;* EN_10003311
+    END
+
+* Work out if we have to round down or round up (SUBTRACT being true
+* means we have more than we should and we want to round down).
+
+    IF EXTRA.NOM THEN
+        IF EXTRA.NOM GT 0 THEN
+            SUBTRACT = @FALSE
+        END ELSE
+            SUBTRACT = @TRUE
+            EXTRA.NOM = EXTRA.NOM * (-1)
+        END
+    END ELSE
+        SUBTRACT = @FALSE
+    END
+
+    GOT.ONE = 0
+    HOLD.NOM = ''
+* Stop the loop when EXTRA.NOM still unchanges (equal to HOLD.NOM which is
+* the save copy of EXTRA.NOM) or when EXTRA.NOM is minimized to zero
+    LOOP
+    UNTIL (EXTRA.NOM EQ HOLD.NOM) OR (GOT.ONE AND EXTRA.NOM = 0) OR (GOT.ONE AND RUNNING.UNDER.BATCH)
+        HOLD.NOM = EXTRA.NOM  ;* To test if its changed
+        GOT.ONE = 0
+        FOR X = 1 TO NO.SELECT WHILE EXTRA.NOM NE 0         ;* BG_100014262
+            IF TOT.VALUATION AND R.NEW(SC.ORD.VALUE)<1,YY,X> THEN     ;* BG_100005054
+                CUST.FACTOR = R.NEW(SC.ORD.VALUE)<1,YY,X> / TOT.VALUATION
+            END ELSE
+                CUST.FACTOR = 0
+            END
+            POLICY.AMOUNT = R.NEW(SC.ORD.POLICY.AMT)<1,YY,X>
+            CASH.BALANCE = R.NEW(SC.ORD.CASH.BALANCE)<1,YY,X>
+            IF CUST.FACTOR LT 0 THEN
+                CUST.FACTOR = 0
+            END
+            ADD.NOM = HOLD.NOM * CUST.FACTOR      ;* EN_10003311
+            NOMINAL = ADD.NOM
+            GOSUB APPORTION.ROUND.NOMINAL
+            ADD.NOM = NOMINAL
+            IF SUBTRACT THEN
+                NEW.NOM = R.NEW(SC.ORD.NOMINAL)<1,YY,X> - ADD.NOM
+                IF R.NEW(SC.ORD.MINIMUM.LOT) AND NEW.NOM LT R.NEW(SC.ORD.MINIMUM.LOT) THEN
+                    NEW.NOM = R.NEW(SC.ORD.NOMINAL)<1,YY,X>
+                    ADD.NOM = 0
+                END
+            END ELSE
+                NEW.NOM = R.NEW(SC.ORD.NOMINAL)<1,YY,X> + ADD.NOM
+                IF R.NEW(SC.ORD.MAXIMUM.LOT) AND NEW.NOM GT R.NEW(SC.ORD.MAXIMUM.LOT) THEN
+                    NEW.NOM = R.NEW(SC.ORD.NOMINAL)<1,YY,X>
+                    ADD.NOM = 0
+                END
+            END
+            IF RUNNING.UNDER.BATCH THEN
+                GOT.ONE = 1
+            END
+            IF ADD.NOM THEN
+                GOSUB ADJUST.CUST.NOM   ;* EN_10003311
+            END
+        NEXT X
+    REPEAT
+
+    BEGIN CASE
+        CASE ORDER.NOMINAL = ''
+            * not nominal based order so nothing to round
+            EXTRA.NOM = 0
+
+        CASE RUNNING.UNDER.BATCH ; * EN_10003311
+            * We've done as much as we can now dish out the remaining securities where ever we can.
+            * this is the service based case
+            IF GOT.ONE THEN
+                EXTRA.NOM = 0
+            END ELSE
+                EXTRA.NOM = OBC$EXTRA.NOM
+            END
+
+        CASE 1
+            * We've done as much as we can now dish out the remaining securities where ever we can.
+            * this is the online transaction case, could be by ofs though
+            EXTRA.NOM = (ORDER.NOMINAL - SUM(R.NEW(SC.ORD.NOMINAL)) )
+    END CASE
+
+    HOLD.NOM = 0
+    LOOP
+    UNTIL EXTRA.NOM = HOLD.NOM          ;* i.e. nothing is happening
+        HOLD.NOM = EXTRA.NOM
+        FOR X = 1 TO NO.SELECT
+            BEGIN CASE
+                CASE SUBTRACT AND R.NEW(SC.ORD.MINIMUM.LOT) AND R.NEW(SC.ORD.NOMINAL)<1,YY,X> LE R.NEW(SC.ORD.MINIMUM.LOT)
+                    NULL      ;* We're too low already
+                CASE NOT(SUBTRACT) AND R.NEW(SC.ORD.MAXIMUM.LOT) AND R.NEW(SC.ORD.NOMINAL)<1,YY,X> GE R.NEW(SC.ORD.MAXIMUM.LOT)
+                    NULL      ;* We're too high already
+                CASE 1
+                    POLICY.AMOUNT = R.NEW(SC.ORD.POLICY.AMT)<1,YY,X>
+                    CASH.BALANCE = R.NEW(SC.ORD.CASH.BALANCE)<1,YY,X>
+                    EXTRA.NOM = EXTRA.NOM - R.NEW(SC.ORD.ROUNDING.FACTOR)
+                    IF EXTRA.NOM GE 0 THEN
+                        GOSUB CALCULATE.ADD.NOM   ;* Calculate new  NOMINAL
+                        AV = YY ; AS = X
+                        OBC$NOMINAL = R.NEW(SC.ORD.NOMINAL)<1,YY,X>
+                        CALL OBC.RECALC.MARKET.VALUE
+                    END ELSE
+                        X = NO.SELECT
+                        EXTRA.NOM = HOLD.NOM      ;* Gone too far, get out of loop.
+                    END
+            END CASE
+        NEXT X
+    REPEAT
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+INITIALISE:
+
+    ORDER.NOMINAL = OBC$ORDER.NOMINAL
+    EXTRA.NOM = OBC$EXTRA.NOM
+    TRADING.UNITS = OBC$TRADING.UNITS
+    YY = OBC$YY
+    NO.SELECT = OBC$NO.SELECT
+    TOT.VALUATION = OBC$TOT.VALUATION
+    SECURITY.NO = OBC$SECURITY.NO
+    LAST.PRICE = OBC$LAST.PRICE
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+APPORTION.ROUND.NOMINAL:
+* Check for Number of Units
+
+*     GB9500709 - Amendments to allow for specifying options by fractions.
+    ROUND.FACTOR = R.NEW(SC.ORD.ROUNDING.FACTOR)
+    IF TRADING.UNITS GT ROUND.FACTOR THEN
+        R.NEW(SC.ORD.ROUNDING.FACTOR) = TRADING.UNITS
+    END
+
+    IF NOMINAL LT ROUND.FACTOR THEN
+        IF NOMINAL GE (ROUND.FACTOR / 2) THEN
+            NOMINAL = ROUND.FACTOR
+        END ELSE
+            NOMINAL = 0
+        END
+    END
+
+    IF ROUND.FACTOR THEN      ;* BG_100005285
+        MOD.A.NOMINAL = NOMINAL / ROUND.FACTOR
+        REMAINDER.A = MOD(MOD.A.NOMINAL,1)
+        REM.A.NOMINAL = MOD.A.NOMINAL - REMAINDER.A
+        ROUNDED.A.NOMINAL = REM.A.NOMINAL * ROUND.FACTOR
+
+        NOMINAL = NOMINAL + ROUND.FACTOR
+        MOD.B.NOMINAL = NOMINAL / ROUND.FACTOR
+        REMAINDER.B = MOD(MOD.B.NOMINAL,1)
+        REM.B.NOMINAL = MOD.B.NOMINAL - REMAINDER.B
+        ROUNDED.B.NOMINAL = REM.B.NOMINAL * ROUND.FACTOR
+
+        IF REMAINDER.A GE ROUND.FACTOR THEN
+            NOMINAL = ROUNDED.B.NOMINAL
+        END ELSE
+            NOMINAL = ROUNDED.A.NOMINAL
+        END
+    END   ;* BG_100005285
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+*** <region name= CALCULATE.ADD.NOM>
+CALCULATE.ADD.NOM:
+*** <desc>Calculate new  NOMINAL</desc>
+
+    ADD.NOM = R.NEW(SC.ORD.ROUNDING.FACTOR)
+    IF CASH.BALANCE OR POLICY.AMOUNT THEN
+        IF SUBTRACT THEN
+            NEW.NOM = R.NEW(SC.ORD.NOMINAL)<1,YY,X> - ADD.NOM
+        END ELSE
+            NEW.NOM = R.NEW(SC.ORD.NOMINAL)<1,YY,X> + ADD.NOM
+        END
+        MARKET.VALUE = ''
+        IF R.NEW(SECURITY.NO) NE '' THEN
+            CALL SC.CALC.CONSID(R.NEW(SECURITY.NO),NEW.NOM,LAST.PRICE,TODAY,MARKET.VALUE,CAP.RATE,CAP.AMT,FACTOR)
+        END
+
+        * If the user wants to check the portfolio model check we are not
+        * exceeding the policy amount.
+        IF POLICY.AMOUNT AND MARKET.VALUE GT POLICY.AMOUNT THEN
+            MARKET.VALUE = POLICY.AMOUNT
+            ADD.NOM = 0
+        END
+
+        * If the user wants to check the cash availability check we are not
+        * exceeding the cash balance.
+        IF CASH.BALANCE AND MARKET.VALUE GT CASH.BALANCE THEN
+            MARKET.VALUE = CASH.BALANCE
+            ADD.NOM = 0
+        END
+
+        * We have blown either the cash balance or portfolio model so put
+        * EXTRA.NOM back to what it was
+        IF ADD.NOM = 0 AND R.NEW(SC.ORD.ROUNDING.FACTOR) THEN
+            EXTRA.NOM = EXTRA.NOM + R.NEW(SC.ORD.ROUNDING.FACTOR)
+        END
+    END
+    IF ADD.NOM THEN
+        IF SUBTRACT THEN
+            R.NEW(SC.ORD.NOMINAL)<1,YY,X> = R.NEW(SC.ORD.NOMINAL)<1,YY,X> - ADD.NOM
+        END ELSE
+            R.NEW(SC.ORD.NOMINAL)<1,YY,X> = R.NEW(SC.ORD.NOMINAL)<1,YY,X> + ADD.NOM
+        END
+        OBC$NOMINAL = R.NEW(SC.ORD.NOMINAL)<1,YY,X>
+        CALL OBC.NEW.NOMINAL.FORMAT
+        NOMINAL = OBC$NOMINAL
+        R.NEW(SC.ORD.NOMINAL)<1,YY,X> = NOMINAL
+    END
+
+    RETURN
+*** </region>
+
+*------------------------------------------------------------------------------
+MAXIMUM.LOT.PROCESS:
+* maximum lot process
+
+    FOR X = 1 TO NO.SELECT
+        IF R.NEW(SC.ORD.MAXIMUM.LOT) AND R.NEW(SC.ORD.NOMINAL)<1,YY,X> GT R.NEW(SC.ORD.MAXIMUM.LOT) ELSE
+            CONTINUE
+        END
+        NOMINAL = R.NEW(SC.ORD.MAXIMUM.LOT)
+        MARKET.VALUE = ''
+        IF R.NEW(SECURITY.NO) EQ '' THEN
+            CONTINUE
+        END
+        PASS.NOMINAL = NOMINAL          ;* CI_10059326 s
+        IF R.NEW(SC.ORD.INC.ACCRD.INT) = 'ALL' THEN
+            PASS.NOMINAL<3> = 'INC.AI'
+        END         ;* CI_10059326
+        CALL SC.CALC.CONSID(R.NEW(SECURITY.NO),PASS.NOMINAL,LAST.PRICE,TODAY,MARKET.VALUE,CAP.RATE,CAP.AMT,FACTOR)      ;* CI_10059326
+        NOM.DIFF = R.NEW(SC.ORD.NOMINAL)<1,YY,X> - NOMINAL
+        IF ORDER.NOMINAL THEN
+            * this is a nominal based order so adjust what we have to do
+            EXTRA.NOM += NOM.DIFF
+        END
+        LOCAL6 = 1  ;* CI_10023721 S/E
+        R.NEW(SC.ORD.MARKET.VALUE)<1,YY,X> = MARKET.VALUE
+        OBC$NOMINAL = NOMINAL
+        CALL OBC.NEW.NOMINAL.FORMAT
+        NOMINAL = OBC$NOMINAL
+        R.NEW(SC.ORD.NOMINAL)<1,YY,X> = NOMINAL
+    NEXT X
+
+    RETURN
+
+*------------------------------------------------------------------------------
+MINUMUM.LOT.PROCESS:
+* minumum lot process
+
+    FOR X = 1 TO NO.SELECT
+        IF R.NEW(SC.ORD.MINIMUM.LOT) AND R.NEW(SC.ORD.NOMINAL)<1,YY,X> LT R.NEW(SC.ORD.MINIMUM.LOT) ELSE
+            CONTINUE
+        END
+        NOMINAL = R.NEW(SC.ORD.MINIMUM.LOT)
+        MARKET.VALUE = ''
+        IF R.NEW(SECURITY.NO) EQ '' THEN
+            CONTINUE
+        END
+        PASS.NOMINAL = NOMINAL          ;* CI_10059326 s
+        IF R.NEW(SC.ORD.INC.ACCRD.INT) = 'ALL' THEN
+            PASS.NOMINAL<3> = 'INC.AI'
+        END         ;* CI_10059326 e
+        CALL SC.CALC.CONSID(R.NEW(SECURITY.NO),PASS.NOMINAL,LAST.PRICE,TODAY,MARKET.VALUE,CAP.RATE,CAP.AMT,FACTOR)      ;* CI_10059326
+        POLICY.AMOUNT = R.NEW(SC.ORD.POLICY.AMT)<1,YY,X>
+        CASH.BALANCE = R.NEW(SC.ORD.CASH.BALANCE)<1,YY,X>
+        IF (CASH.BALANCE AND MARKET.VALUE GT CASH.BALANCE) OR (POLICY.AMOUNT AND MARKET.VALUE GT POLICY.AMOUNT) THEN
+            NOMINAL = 0
+        END
+        IF NOMINAL THEN
+            NOM.DIFF = R.NEW(SC.ORD.NOMINAL)<1,YY,X> - NOMINAL
+            IF ORDER.NOMINAL THEN
+                * this is a nominal based order so adjust what we have to do
+                EXTRA.NOM += NOM.DIFF
+            END
+            LOCAL6 = 1        ;* CI_10023721 S/E
+            R.NEW(SC.ORD.MARKET.VALUE)<1,YY,X> = MARKET.VALUE
+            OBC$NOMINAL = NOMINAL
+            CALL OBC.NEW.NOMINAL.FORMAT
+            NOMINAL = OBC$NOMINAL
+            R.NEW(SC.ORD.NOMINAL)<1,YY,X> = NOMINAL
+        END
+    NEXT X
+
+    RETURN
+
+*-------------------------------------------------------------------------------
+ADJUST.CUST.NOM:
+* some nominal needs to be added to the customer value, so do the adjustment
+* of the associated data.
+
+    MARKET.VALUE = ''
+    IF R.NEW(SECURITY.NO) NE '' THEN
+        CALL SC.CALC.CONSID(R.NEW(SECURITY.NO),NEW.NOM,LAST.PRICE,TODAY,MARKET.VALUE,CAP.RATE,CAP.AMT,FACTOR)
+    END
+
+* If the user wants to check the portfolio model check we are not
+* exceeding the policy amount.
+    IF POLICY.AMOUNT AND MARKET.VALUE GT POLICY.AMOUNT THEN
+        MARKET.VALUE = POLICY.AMOUNT
+        ADD.NOM = 0
+    END
+* If the user wants to check the cash availability check we are not
+* exceeding the cash balance.
+    IF CASH.BALANCE AND MARKET.VALUE GT CASH.BALANCE THEN
+        MARKET.VALUE = CASH.BALANCE
+        ADD.NOM = 0
+    END
+
+    IF ADD.NOM THEN ;* EN_10003311
+        GOSUB ADD.CUST.NOM
+    END
+
+    RETURN
+
+*------------------------------------------------------------------------------
+ADD.CUST.NOM:
+* Add the nominal to the customer nominal
+
+    GOT.ONE = 1
+    IF R.NEW(SC.ORD.NOMINAL)<1,YY,X> GT R.NEW(SC.ORD.MAXIMUM.LOT) AND R.NEW(SC.ORD.MAXIMUM.LOT) ELSE
+        IF SUBTRACT THEN
+            R.NEW(SC.ORD.NOMINAL)<1,YY,X> = R.NEW(SC.ORD.NOMINAL)<1,YY,X> - ADD.NOM
+        END ELSE
+            R.NEW(SC.ORD.NOMINAL)<1,YY,X> = R.NEW(SC.ORD.NOMINAL)<1,YY,X> + ADD.NOM
+        END
+        OBC$NOMINAL = R.NEW(SC.ORD.NOMINAL)<1,YY,X>
+        CALL OBC.NEW.NOMINAL.FORMAT
+        NOMINAL = OBC$NOMINAL
+        R.NEW(SC.ORD.NOMINAL)<1,YY,X> = NOMINAL
+    END
+    IF ORDER.NOMINAL THEN
+        * this is a nominal based order so adjust what we have to do
+        EXTRA.NOM = EXTRA.NOM - ADD.NOM
+        IF EXTRA.NOM LT 0 THEN
+            EXTRA.NOM = 0
+        END
+    END
+
+    AV = YY ; AS = X
+    NOMINAL = R.NEW(SC.ORD.NOMINAL)<1,YY,X>
+    CALL OBC.RECALC.MARKET.VALUE
+
+    RETURN
+
+    END

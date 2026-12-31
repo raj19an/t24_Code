@@ -1,0 +1,258 @@
+* Version n dd/mm/yy  GLOBUS Release No. 200508 30/06/05
+*-----------------------------------------------------------------------------
+* <Rating>-98</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE S.PROCESS.RESET
+*
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.BATCH
+    $INSERT I_F.COMPANY
+    $INSERT I_BATCH.FILES
+    $INSERT I_BATCH.JOB.VERIFY
+    $INSERT I_F.COMPANY.CHECK
+    $INSERT I_DAS.BATCH
+    $INSERT I_F.DATES
+    $INSERT I_DAS.COMMON
+
+****************************************************************************
+* New version of BATCH.DATE.RESET - called now by S.JOB.RUN when the COB
+* has completed.
+*
+* This routine will cycle the batch dates to the next run on completion
+* of a COB. This is single threaded as all dates must be cyled at the same time
+* if not we have the potential to run some of the batch twice
+***************************************************************************
+* Modifications
+* -------------
+* 27/08/03 - BG_100005037
+*            To call FATAL.ERROR as this is critical, either all batches should be reset
+*            or none
+*            To delete the F.LOCKING records.
+*
+* 02/09/03 - CI_10012245
+*            The insert file I_BATCH.JOB.VERIFY has been included.
+*            Ref: HD0311027
+* 11/11/03 - BG_100005647
+*            To make the job as critical, make it run at INT level
+*            process the list of all the batches for all the companies
+*            that should be run together.
+* 27/11/03 - BG_100005735
+*            To ensure the job is run only once for all the companies
+*            running the COB at the same time. Job is run at FIN level
+* 27/01/04 - BG_100006077
+*            Tidy up and take out B.VERIFY job call as it's not needed anymore.
+*
+* 10/02/04 - BG_100006193
+*            The word Resetting incorrectly spelled.
+*
+* 05/03/04 - CI_10017807
+*            Removed unncessary CRT statements.
+*
+* 22/10/07  - CI_10052049
+*             Services that are run in parallel with COB,gets reset when
+*             COB jobs are reset
+*             Ref:HD0718361
+*
+* 16/07/08 - CI_10056737
+*            Working Day Error Occuring During Restting of Batch Jobs at
+*            the End of COB.
+*            Ref: HD0815431
+*
+* 30/01/09 - CI_10060320(HD0900779)
+*            For Monthly / Weekly frequency jobs, NEXT.RUN.DATE when
+*            declared as holiday gets processed but are not cycled further.
+*            This is fixed now whereby all the jobs with NEXT.RUN.DATE between
+*            Last working Day and Next working Day are cycled.
+*
+* 02/03/09 - CI_10061042(HD0906937)
+*            Changes done to the above fix(CI_10060320).
+*            Only all the jobs that are processed with NEXT.RUN.DATE between Last
+*            Working Day and Next working Day are cycled
+*
+* 09/09/10 - Defect -82981 , Task - 83139
+*            Next run date is not cycled properly for jobs with Start.of.day (SM) frequencies.
+*  
+* 01/04/11 - Task 183277 ( Defect 178116 )
+*            NEXT.RUN.DATE is cycled based on OFFICIAL.HOLIDAY table, but not BATCH.HOLIDAY
+*            NEXT.RUN.DATE should be updated based on BATCH.HOLIDAY
+*
+* 05/04/11 - Task 185902 ( Defect 182126) 
+*            Initialise das common variable "dasMode" before processing the request
+*                                                                                           
+****************************************************************************
+*
+    GOSUB INITIALISE
+    GOSUB SELECT.BATCH
+    GOSUB CYCLE.DATE
+    GOSUB DELETE.LOCKING
+
+    RETURN
+*------------------------------------------------------------------------
+INITIALISE:
+*==========
+*
+    dasMode = dasReturnResults   ;* initialise das common before processing request
+    F.BATCH = ''
+    CALL OPF("F.BATCH", F.BATCH)
+
+    F.COMPANY.CHECK = ''
+    CALL OPF("F.COMPANY.CHECK", F.COMPANY.CHECK)
+
+    READ MASTER.CO.REC FROM F.COMPANY.CHECK, "MASTER" THEN
+        MASTER.CO.CODE = MASTER.CO.REC<EB.COC.COMPANY.MNE>
+    END ELSE
+        MASTER.CO.CODE = ''
+    END
+
+    TEMP.COMPANY.ID = ID.COMPANY        ;* We are always in the company
+
+    RETURN
+*-------------------------------------------------------------------------
+SELECT.BATCH:
+*============
+* Select batch records for this company and cycle
+*
+    THE.LIST = dasBatch$BatchstageNE    ;*Select batch records of COB jobs alone
+    THE.ARGS = ""
+    CALL DAS("BATCH",THE.LIST,THE.ARGS,"")        ;*call DAS to do select
+    BATCH.LIST = THE.LIST
+
+
+    RETURN
+*-----------------------------------------------------------------------
+CYCLE.DATE:
+*==========
+* Cycle the date to the next run date according to the company
+
+
+    LOOP
+        REMOVE BATCH.ID FROM BATCH.LIST SETTING YD
+    WHILE BATCH.ID:YD
+        IF BATCH.ID[1,4] MATCHES "3X'/'" THEN
+            COMP.MNE = BATCH.ID["/",1,1]
+        END ELSE
+            COMP.MNE = MASTER.CO.CODE
+        END
+
+        LOCATE COMP.MNE IN C$COMP.EOD.LIST<2,1> SETTING YPOS THEN
+            READ R.BATCH FROM F.BATCH, BATCH.ID ELSE
+                R.BATCH = ''  ;* This is odd Simon.
+            END
+            IF R.BATCH<BAT.PROCESS.STATUS> NE 0 THEN        ;* Hasn't been cycled yet
+                GOSUB UPDATE.PROCESS    ;* Set the status and job dates
+            END
+        END
+    REPEAT
+
+    RETURN
+*-----------------------------------------------------------------------------
+UPDATE.PROCESS:
+* Set the process status cycle the run dates
+
+    CALL LOAD.COMPANY(COMP.MNE)         ;* Load the Company of the Batch Job
+    TEMP.COMPANY.ID = ID.COMPANY        ;* We are always in the company
+
+    CRT 'Resetting ':BATCH.ID
+    READU PROCESS FROM F.BATCH, BATCH.ID THEN
+        GOSUB UPDATE.RUN.DATES
+        GOSUB UPDATE.JOB.STATUS
+        PROCESS< BAT.PROCESS.STATUS > = 0
+    END
+    WRITE PROCESS TO F.BATCH, BATCH.ID
+
+    RETURN
+*-----------------------------------------------------------------------------
+UPDATE.RUN.DATES:
+* Set the next run date according to the frequency and last run date
+
+    AF = BAT.FREQUENCY
+    FREQ.DATES = PROCESS<AF>
+    USER = PROCESS<BAT.USER>
+    JOBS = PROCESS< BAT.JOB.NAME >
+    NEXT.RUN.DATE = PROCESS<BAT.NEXT.RUN.DATE>
+    LAST.RUN.DATE = PROCESS<BAT.LAST.RUN.DATE>
+    NO.OF.ITEMS = DCOUNT(NEXT.RUN.DATE,@VM)
+    NO.OF.FREQ = DCOUNT(FREQ.DATES,VM)
+    JOB.STATUS = PROCESS<BAT.JOB.STATUS>          ;*Get the Job.Status
+*Fiddle the FREQ.DATES array
+* The dates needs to be cycled for the jobs with frequencies as S(SM,SW,SY) only when the job has run on that day’s cob.
+    FOR I = 1 TO NO.OF.FREQ
+        IF FREQ.DATES<1,I>[1,1] EQ 'S' AND JOB.STATUS<1,I> = '2' THEN ;* calculate the last run date only when the job has run
+            FREQ.DATES<1,I> = FREQ.DATES<1,I>[2,1]          ;*Frequency shall be only the W or Y or M
+            RETURN.DATE = ''
+            RETURN.CODE = ''
+            CALL WORKING.DAY("S",LAST.RUN.DATE<1,I>,"-",1,'B',COUNTRY.CODE,'00',RETURN.DATE,RETURN.CODE,RET.DISP)
+            LAST.RUN.DATE<1,I> = RETURN.DATE
+            NEXT.RUN.DATE<1,I> = ''
+        END
+    NEXT I
+
+    ITEM.CO = 1
+    LOOP UNTIL ITEM.CO > NO.OF.ITEMS
+        IF FREQ.DATES<1,ITEM.CO>[1,1] NE 'A' THEN ;* Ok reset for non ad-hoc frequency job
+            BEGIN CASE
+            CASE NEXT.RUN.DATE<1,ITEM.CO> = LAST.RUN.DATE<1,ITEM.CO>  ;* if next.run.date and last.run.date is equal.
+                NEXT.RUN.DATE<1,ITEM.CO> = ''     ;* set next run date to null for jobs run today.
+            CASE NEXT.RUN.DATE<1,ITEM.CO> GT R.DATES(EB.DAT.LAST.WORKING.DAY) AND NEXT.RUN.DATE<1,ITEM.CO> LT R.DATES(EB.DAT.NEXT.WORKING.DAY) AND JOB.STATUS<1,ITEM.CO> = '2'      ;*Jobs with NEXT.RUN.DATE between Last working Day and Next working Day but that has run Today (in case of holidays).
+                NEXT.RUN.DATE<1,ITEM.CO> = ''     ;* set next run date to null for all these jobs.  Let it be cycled.
+            END CASE          ;* b.cal.run.date will then re schedule this job.
+        END
+        ITEM.CO = ITEM.CO +1
+    REPEAT
+
+    V$DISPLAY= 0
+    AV = 1
+    CALL B.CAL.RUN.DATE( JOBS, USER, NEXT.RUN.DATE, LAST.RUN.DATE, FREQ.DATES, TEMP.COMPANY.ID, V$DISPLAY )
+    FREQ.DATES = PROCESS<BAT.FREQUENCY>
+    NO.OF.FREQ = DCOUNT(FREQ.DATES,VM)
+*Take the country code and region code from batch holiday and ensure that the next run date is cycled to
+*next working day . (Starting day of next week/month/year)
+	COUNTRY.CODE = R.COMPANY(EB.COM.BATCH.HOLIDAY)[1,2]
+    REGION.CODE = R.COMPANY(EB.COM.BATCH.HOLIDAY)[3,2]
+    FOR I = 1 TO NO.OF.FREQ
+        IF FREQ.DATES<1,I>[1,1] EQ 'S' AND JOB.STATUS<1,I> = '2' THEN ;* calculate the next run date only when the job has run.
+            RETURN.DATE = ''
+            RETURN.CODE = ''
+            RET.DISP = ''
+            CALL WORKING.DAY("S",NEXT.RUN.DATE<1,I>,"+",1,'F',COUNTRY.CODE,REGION.CODE,RETURN.DATE,RETURN.CODE,RET.DISP)
+            NEXT.RUN.DATE<1,I> = RETURN.DATE
+        END
+    NEXT I
+    IF ETEXT = '' THEN
+        PROCESS< BAT.NEXT.RUN.DATE > = NEXT.RUN.DATE
+    END ELSE
+        CRT ETEXT
+    END
+
+    RETURN
+*-----------------------------------------------------------------------------
+UPDATE.JOB.STATUS:
+* Reset the job status back to 0
+
+    JOB.CO = 1
+    LOOP UNTIL PROCESS< BAT.JOB.NAME, JOB.CO > = ''
+*
+        PROCESS< BAT.JOB.STATUS, JOB.CO > = 0
+        PROCESS< BAT.JOB.MESSAGE, JOB.CO > = ''
+*
+        JOB.CO += 1
+*
+    REPEAT
+*
+    RETURN
+*-----------------------------------------------------------------------------
+DELETE.LOCKING:
+* Delete Locking records for the companies for which COB has been run
+    CO.CNT = ''
+    LOOP
+        CO.CNT += 1
+    WHILE C$COMP.EOD.LIST<1,CO.CNT>
+        DELETE F.LOCKING, "BATCH.START.DATE-":C$COMP.EOD.LIST<1,CO.CNT>
+    REPEAT
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+END
+

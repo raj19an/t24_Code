@@ -1,0 +1,782 @@
+*-----------------------------------------------------------------------------
+* <Rating>-237</Rating>
+*-----------------------------------------------------------------------------
+* Version 10 07/06/01  GLOBUS Release No. G12.0.00 29/06/01
+*
+************************************************************************
+*
+    SUBROUTINE EB.PM.CONTROL(V$COMMIT,PGM,PM.ENTRIES,RETURN.CODE)
+*
+************************************************************************
+*
+* This subroutine  creates activity entries from the PM.ENTRY array
+* The activity table generated will be used to update activity records
+* and update position management files.
+*
+*INPUT PARAMETERS:
+*
+*  V$COMMIT        : a flag to indicate that all processing
+*    is complete
+*  ACTION       : whether we are backing out or creating new
+*  PGM           : original calling application
+*  PM.ENTRIES      : dynamic array of pm movements
+*OUTPUT PARAMETERS:
+*                RETURN.CODE     :
+*
+*
+************************************************************************
+* Modification History :
+*
+* 18/12/09 - BG_100026275
+*            T24 Session number used instead of port number
+*
+* 08/04/11 -  Defect 179501 / Task 187989
+*            Variable NO.ACC.MOVS in EB.PM.CONTROL is not initialised
+*
+************************************************************************
+*
+    $INSERT I_COMMON
+    $INSERT I_PM.COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.COMPANY
+    $INSERT I_F.SPF
+    $INSERT I_PM.ENTRY
+    $INSERT I_F.PM.PARAMETER
+    $INSERT I_PM.MAT.ACTIVITY
+    $INSERT I_F.PM.PC.PARAM
+    $INSERT I_F.ACCOUNT.PARAMETER
+    $INSERT I_F.PM.TRAN.ACTIVITY
+*
+*
+* 05/11/96 - GB9601539
+*            Find out how many current activities there are so that
+*            the activity array can be correctly dimensioned
+*
+*
+* 19/01/98 - GB9800031
+*            For extended precision row index needs to be initialised
+*            as += 1 will return an unassigned variable error
+*            same for CURRENT.ENTRIES
+*
+* 24/03/98 - GB9800229
+*            If an auto payment account has replaced an account number
+*            in an entry the currency for that account will be passed
+*            to this program from the PM.ACCOUNT.MOVEMENT program and
+*            this currency must be used in updating the matrix.
+*            The position in which the auto account's currency is
+*            sent is 10.
+*
+* 19/03/03 - EN_10001648
+*            Generic Processing for Position Management - PM.TRAN.
+*            ACTIVITY for Accounting Movements will be generated through
+*            this Program.
+*
+* 22/04/03 - BG_100003980
+*            For new APPLICATIONS which use the Generic PM Processing the
+*            variable PGM does not have value which is normally passed
+*            when EB.ACCOUNTING is called. Instead it contains the full
+*            APPLICATION variable value like for e.g. DRAWINGS,LETTER.OF.
+*            CREDIT etc. - so the first 2 characters of this variable to
+*            be taken to form the PM.POSN.CLASS.Correction for AL.CODE.
+*            When FXP Positions are raised - CURRENCY wrong.PM.UPDATE
+*            .ARRAY is not Initialised.
+*
+* 18/09/03 - EN_10001961
+*            Enabled Generic Processing for FT,DC and TT. Asset - Liab
+*            code wrongly updated - corrections made.
+*
+* 30/09/03 - BG_100005241
+*            Value Date was not getting passed for some cases - handle
+*            that - also DC ID wrongly formed.
+* 23/10/03 - BG_100005474
+*            FILLER1 AND FILLER2 ASSINMENT TO BE COMMENTED
+*
+* 09/12/03 - BG_100005783(BG_100005241,EN_10001961)
+*            In FT, change on a change populates variable TYPE to 'DEL' & 'VAL' instead
+*            of CHG due to which PM entries updation fails.
+*            Hence the variable ACTION is set to 'D' if variable TYPE is 'DEL'.
+*
+* 17/09/04 - BG_100007206
+*            Cache read PM.PC.PARAM.
+*
+* 10/11/05 - CI_10036014
+*            check the DC key before prefixing DC
+*
+* 02/06/06 - BG_100011332
+*            PM.TRAN.ACTIVITY  not updated with correct dealer desk for a
+*            cross currency FT, when the transaction holds dealer.desk other than 00.
+*
+* 28/05/09 - CI_10063233
+*            Populate dealer desk for PD's
+*
+* 8/12/09 -  CI_10068074
+*            During the execution of the batch PD.SOD.CONTRACT, system tries to re-build the
+*            position movements referring PM.PC.PARAM but the PM.PC.PARAM record is read with
+*            wrong ID (PDA instead of PD) in this routine and so system fails to recreate the
+*            activity movements for PD during COB. Hence, During COB the same PM.TRAN.ACTIVITY
+*            record remains until the current date is equals to the VALUE.DATE. The recreation
+*            or deletion of PM.TRAN.ACTIVITY record happens in the job PM.ACTIVITY.ONITE. So when
+*            the value date is reached system considers it as an old Entry and tries to delete the
+*            PM.TRAN.ACTIVITY record by calling the respective application.Since the application
+*            field is PM.TRAN.ACTIVITY record is holding PD.SOD.CONTRACT, when it is called
+*            incorrectly without any arguments then cob crash occurs.
+*               Fix is assigning the correct ID values to fetch the 'PM.PC.PARAM' record. And pass
+*            APPLICATION variable as 'PD.PAYMENT.DUE' for the creation of activity file.
+*
+* 04/03/11 - Defect 158270 / Task 165548
+*            PM.TRAN.ACTIVITY is dropped for Standing order after the first cob
+*
+* 24/08/11 - Defect-262686/Task-265515
+*            During the FT reversal, the incorrect amount shown in PM.NOS enquiry output 
+*            and its Drilldown.
+*
+* 02/12/11 - Defect 316010 / Task 319389
+*            System fails to drop the Old PM.DLY.POSN.CLASS records for the change on change scenario
+*            in Cross currency FT transaction.
+*
+***************************************************************************************
+*
+
+    GOSUB INIT
+
+    GOSUB INITIALISE
+
+    IF ACTION NE "S" THEN
+        GOSUB MAIN.PROCESS
+    END
+
+    RETURN
+
+************************************************************************************************
+MAIN.PROCESS:
+*************
+
+    IF ACTION = 'N' OR ACTION = 'A' THEN
+        IF PGM[1,2] <> 'PD' AND ACTION = 'A' AND TYPE = 'DEL' AND READ.CODE NE 2 THEN
+            RETURN  ;*-- This is to handle deletion when there is no history
+        END
+        GOSUB PROCESS.ENTRIES
+    END
+*
+* Process a Delete
+*
+    IF ( ACTION = 'D' AND V$COMMIT = 'Y' ) AND ( PGM[1,2] = 'PD' OR PGM[1,2] = 'FT') THEN
+        START.ROW = 0
+        END.ROW=0
+        DIM MAT.ACTIVITY(NO.OF.ROWS,NO.OF.COLS)
+        MAT MAT.ACTIVITY=''
+        TRAN.PROC.CODE = ''
+        TRAN.PROC.DETAIL = ''
+        RETURN.CODE = 0
+        GOSUB CALL.POSITION.MANAGEMENT
+        RETURN
+    END
+*
+    IF V$COMMIT = 'Y' AND PM.UPDATE.ARRAY THEN
+        GOSUB UPDATE.MTX
+        GOSUB TEST.PRINT
+        GOSUB CALL.POSITION.MANAGEMENT
+        IF RETURN.CODE < 11 THEN
+            ETEXT = ''
+        END
+    END
+
+    RETURN
+*************************************************************************
+TEST.PRINT:
+***********
+
+    RETURN          ;* turn this routine on for testing
+    PROW = ''
+    FOR I = 1 TO NO.OF.ROWS
+        IF MAT.ACTIVITY(I,1) = '' THEN
+            I = NO.OF.ROWS
+        END ELSE
+            FOR X = 1 TO NO.OF.COLS
+                PROW := MAT.ACTIVITY(I,X):' '
+            NEXT X
+            *      CRT
+            *      CRT PROW
+            PROW = ''
+        END
+    NEXT I
+
+    RETURN
+
+************************************************************************
+INIT:
+*****
+
+    HIGH.VOLUME = PGM<4>
+    TYPE = PGM<3>
+    FORWARD = PGM<2>          ;* To see if this is a FORWARD Entry or not
+    PGM = PGM<1>
+    PM.PC.PARAM.ID = PGM<1>
+    IF PGM[1,2] NE 'PD' THEN
+
+        *-- For all New APPLICATIONS which use the Generic PM Processing, take
+        *-- the first 2 characters of the PGM<1> variable to form the POSN.CLASS.
+
+        PGM = PGM[1,2]
+    END
+
+    READ.CODE=''
+    ACTION=''
+    REC.STATUS=R.NEW(V-8)
+*
+* FInd out whether we need to send any updates through to EB.PM.CONTROL
+*
+    BEGIN CASE
+        CASE PGM = 'PDN'
+            ACTION = 'N'
+            PGM = 'PD'
+        CASE PGM = 'PDA'
+            ACTION = 'A'
+            PGM = 'PD'
+        CASE PGM = 'PDD'
+            ACTION = 'D'
+            PGM = 'PD'
+        CASE OTHERWISE  ;* we set a flag in activity array to determine if position is to be backed out
+            ACTION = 'N'          ;* We have a flag in common for deletion of pmt for non PD cash and forex
+    END CASE
+
+    IF TYPE='DEL' AND PGM[1,2] = 'PD' THEN
+        ACTION='D'
+    END
+* On deleting the Reversed FT deal, system should generate the PM.DLY.POSN.CLASS and PM.DRILL.DOWN
+* records. At this stage, REC.STATUS holds the value as 'RNAU' and TYPE as 'DEL'.
+* On deleting the record with the INAU status, REC.STATUS holds the value as  'null' and TYPE as 'DEL'.
+    IF (TYPE = 'REV' OR TYPE = 'DEL') AND (PGM[1,2] = 'FT' AND REC.STATUS NE 'RNAU') THEN
+        ACTION = 'D'
+    END
+
+    RETURN
+
+************************************************************************
+INITIALISE:
+***********
+*
+    TRAN.FOUND = ''
+    SKIP = ''
+    POSN.CLASS = ''
+    POSN.TYPE = ''
+    NO.OF.ROWS = PM.PARAM.REC<PM.PP.FX.ROW>
+    NO.OF.COLS = PM.PARAM.REC<PM.PP.COL>
+
+* We need to set the value of this varaible to 'Y' else PM.ENTRIES will
+* not get generated.
+
+    IF PGM[1,2] <> "PD" THEN
+        V$COMMIT = 'Y'
+    END
+    PM.UPDATE.ARRAY = ''
+    START.ROW = 0
+    DEAL.ID = ID.NEW
+    IF PGM[1,2] <> 'PD' THEN
+        IF FORWARD THEN
+            DEAL.ID = ID.NEW:'*FWD'
+        END ELSE
+            DEAL.ID = ID.NEW:'*REAL'
+        END
+    END
+    IF PGM = 'DC' AND DEAL.ID[1,2] NE 'DC' THEN
+        DEAL.ID = 'DC':DEAL.ID
+    END
+    TRAN.PROC.CODE = ''
+    TRAN.PROC.DETAIL = ''
+    W.PROC.FLAG = ''
+    W.POSN.CLASS = ''
+    IF PGM[1,2] <> 'PD' THEN
+        W.POSN.CLASS.FX = ''
+    END ELSE
+        W.POSN.CLASS.FX = PGM:'FXP'
+    END
+    PM.DATE.SFX = ABS(C$T24.SESSION.NO) ;*T24 Session number used instead of port number
+    RETURN.CODE = 0
+    PM.ROW = ''
+    CURRENT.ENTRIES = 0
+*
+* The dynamic array ACC.MOVS is set up to hold all the movement entries.
+* It is also used in the call to PM.ACCOUNT.MOVEMENT to return the
+* entries that that returns.  It's values are :-
+*
+*             Fields (Sub Values)
+*
+*                 1     - Amount
+*                 2     - Position Class
+*                 3     - Value Date
+*                 4     - Interest rate/link
+*                 5     - Asset/Liability code.
+*                 6     - Local equivelant of amount in (1)
+*
+    ACC.MOVS = ''
+*
+* Set a flag which indicates whether value dated accounting is turned on
+*
+    VD.SYS = ''
+    IF PGM[1,2] NE "PD" THEN
+        CALL AC.VALUE.DATED.ACCTNG(PGM, '', '', '', ANY.VD, VD.SYS)
+    END ELSE
+        VD.SYS = 1  ;* set to 1 to trgger LM date for PD's
+    END
+*
+    PM.PC.ID = ''
+    POSN.TYPES = ''
+    I = 0
+    SAVE.APPLICATION = ''
+    COB.MODE = ''
+    COB.MODE = R.SPF.SYSTEM<SPF.OP.MODE> EQ "B"
+
+    RETURN
+
+************************************************************************
+PROCESS.ENTRIES:
+****************
+
+    DEALER.DESK = ""
+    LOOP I+=1
+        PM.ENTRY = PM.ENTRIES<I>
+    WHILE PM.ENTRY
+
+        SAVE.ENTRY = PM.ENTRY
+        ACCT = PM.ENTRY<1,PM.EN.ACCT>
+        FX.FLAG = PM.ENTRY<1,PM.EN.FX>
+        VALUE.DATE = PM.ENTRY<1,PM.EN.VALUE.DATE> ;* EN_10001648s/e - Removed this Assignment from after call to GET.POSN.CLASS to here.
+        ID.REF = ''
+        IF NOT(COB.MODE) THEN
+            ID.REF = PM.ENTRY<1,PM.EN.TXN.REF>
+            R.PM.TRAN = ''
+            CALL F.READ("F.PM.TRAN.ACTIVITY",ID.REF,R.PM.TRAN,F.PM.TRAN.ACTIVITY,V$ERROR)
+            IF R.PM.TRAN<PM.VALUE.DATE.SFX,1> NE '' THEN
+                PM.DATE.SFX = R.PM.TRAN<PM.VALUE.DATE.SFX,1>
+            END
+        END
+        GOSUB GET.POSN.CLASS:        
+        IF POSN.CLASS = '' THEN
+            IF PGM[1,2] <> 'PD' THEN
+                IF NOT(TRAN.FOUND) OR SKIP THEN
+                    CONTINUE
+                END
+            END ELSE
+                CONTINUE
+            END
+        END
+
+        GOSUB PROCESS.ENTRY
+
+
+    REPEAT
+*
+    IF ACC.MOVS THEN
+        GOSUB UPDATE.PM.COMMON:
+    END
+
+    RETURN
+
+****************************************************************
+PROCESS.ENTRY:
+**************
+
+    ACCOUNT.NUMBER = PM.ENTRY<1,PM.EN.ACCOUNT.NUMBER>
+    VALUE.DATE = PM.ENTRY<1,PM.EN.VALUE.DATE>
+    AMOUNT.LCY = PM.ENTRY<1,PM.EN.AMOUNT.LCY>
+    AMOUNT.FCY = PM.ENTRY<1,PM.EN.AMOUNT.FCY>
+    RATE = PM.ENTRY<1,PM.EN.RATE>
+    CURRENCY.MARKET = PM.ENTRY<1,PM.EN.CURRENCY.MARKET>
+    TRANSACTION.CODE = PM.ENTRY<1,PM.EN.TRANSACTION.CODE>
+    CURRENCY = PM.ENTRY<1,PM.EN.CURRENCY>
+    TXN.REF = PM.ENTRY<1,PM.EN.TXN.REF>
+*
+    IF I = 1 AND NOT(HIGH.VOLUME) THEN
+        GOSUB COUNT.CURRENT.ENTRIES
+    END
+*
+    DEALER.DESK = PM.ENTRY<1,PM.EN.DEALER.DESK>
+    ACCOUNT.OFFICER = PM.ENTRY<1,PM.EN.ACCOUNT.OFFICER>
+    FREQUENCY = PM.ENTRY<1,PM.EN.FREQUENCY>
+    END.DATE = PM.ENTRY<1,PM.EN.END.DATE>
+    ACTIVITY.CODE = PM.ENTRY<1,PM.EN.ACTIVITY.CODE>
+    ASSET.LIAB = PM.ENTRY<1,PM.EN.ASSET.LIAB>
+    W.ASS.LIAB = ASSET.LIAB
+*
+*    IF AMOUNT.LCY < 0 THEN
+*        W.ASS.LIAB = 1
+*    END ELSE
+*        W.ASS.LIAB = 2
+*    END
+
+    AMOUNT.LCY = ABS(AMOUNT.LCY)
+    IF AMOUNT.FCY NE 0 THEN
+        AMT.FCY = ABS(AMOUNT.FCY)
+        AMT.LCY = ABS(AMOUNT.LCY)
+    END ELSE
+        AMT.FCY = ABS(AMOUNT.LCY)
+        AMT.LCY = ''
+    END
+    IF FREQUENCY NE '' AND END.DATE GE FREQUENCY[1,8] THEN
+        SAVE.COMI = COMI
+        COMI = FREQUENCY
+        LOOP
+            CALL CFQ
+        WHILE COMI[1,8] LE END.DATE
+            VALUE.DATE = COMI[1,8]
+            GOSUB PM.CONTROL
+        REPEAT
+        COMI = SAVE.COMI
+    END ELSE
+        GOSUB PM.CONTROL
+    END
+
+    RETURN
+
+**********************************************************************
+COUNT.CURRENT.ENTRIES:
+**********************
+
+    R.PM.TRAN = ''
+    CALL F.READ("F.PM.TRAN.ACTIVITY",TXN.REF,R.PM.TRAN,F.PM.TRAN.ACTIVITY,V$ERROR)
+    IF R.PM.TRAN THEN
+        CURRENT.ENTRIES = DCOUNT(R.PM.TRAN<PM.POSN.CLASS>,VM)
+    END ELSE
+        CURRENT.ENTRIES = 0
+    END
+
+    RETURN
+
+************************************************************************
+GET.POSN.CLASS:
+***************
+* Get the Position Class using the Pm.PC.PARAM record specific to the
+* application
+*
+*
+* set this up so that if mixed updates occur then we can handle them
+* i. e. different system ids in the same group
+*
+    IF PM.PC.ID = '' THEN
+        PM.PC.ID = PM.PC.PARAM.ID
+        IF PM.PC.ID[1,2] EQ 'PD' THEN
+            PM.PC.ID='PD'
+        END
+        R.PM.PC = ''
+        CALL CACHE.READ("F.PM.PC.PARAM",PM.PC.ID,R.PM.PC,V$ERROR)
+        IF V$ERROR THEN
+            POSN.CLASS = POSN.TYPE
+            RETURN
+        END
+        POSN.TYPES = R.PM.PC<PM.PC.PAR.POSN.TYPE>
+    END
+*
+    POSN.TYPE = PM.ENTRY<1,PM.EN.POSN.TYPE>
+    TRAN.CODE = PM.ENTRY<1,PM.EN.TRANSACTION.CODE>
+    TRAN.FOUND = ''
+    SKIP = ''
+    POSN.CLASS = ''
+    POSN.LAST.CHAR = ''
+    IF NOT(POSN.TYPE) AND NOT(TRAN.CODE) THEN
+        SKIP = 'Y'
+        RETURN
+    END ELSE
+        IF POSN.TYPE THEN     ;* If there is a POSN.TYPE
+            GOSUB POSN.TYPE
+        END ELSE
+            IF PGM[1,2] <> 'PD' THEN    ;* This should happen only for modules other then PD
+                GOSUB CHECK.TRAN.FOUND
+            END
+        END
+    END
+
+    RETURN
+
+
+**********************************************************************
+POSN.TYPE:
+**********
+
+    IF POSN.TYPE = "FXP" THEN ;* get the REAL/FWD FX Class.
+        IF FORWARD THEN
+            W.POSN.CLASS.FX = R.PM.PC<PM.PC.PAR.FWD.FX.CLASS>
+        END ELSE
+            W.POSN.CLASS.FX = R.PM.PC<PM.PC.PAR.REAL.FX.CLASS>
+        END
+        POSN.CLASS = W.POSN.CLASS.FX
+    END ELSE        ;* i.e. for POSN.TYPE other than FXP
+        LOCATE POSN.TYPE IN POSN.TYPES<1,1> SETTING POS ELSE
+            POS = 0
+        END
+        IF POS THEN
+            POSN.CLASS = PGM:POSN.TYPE
+            POSN.LAST.CHAR = R.PM.PC<PM.PC.PAR.ACC.MVMT.CHAR,POS>
+        END ELSE    ;* EN_10001648s
+            IF PGM[1,2] <> 'PD' THEN    ;* This should happen only for modules other then PD
+                GOSUB CHECK.TRAN.FOUND
+            END
+        END
+    END
+
+    RETURN
+
+************************************************************************
+PM.CONTROL:
+***********
+* Setup parameters
+
+    IF FX.FLAG THEN
+        GOSUB PM.FX
+    END ELSE
+        IF ACCT = 'Y' THEN
+            GOSUB PM.ACC
+        END
+        IF V$COMMIT AND PGM[1,2] EQ 'PD' THEN
+            GOSUB PM.PD
+        END
+    END
+
+    RETURN
+*
+************************************************************************
+PM.FX:
+******
+* AN FX Entry should get raised when the FX.FLAG is set (for REAL Entries
+* ) or when the ENTRIES are FORWARD - in which case it should not be
+* processed for PD.
+* Generate FX movement
+*
+    TMP.ACC.MOVS = ''
+    TMP.ACC.MOVS<1,1> = AMT.FCY
+    TMP.ACC.MOVS<1,2> = W.POSN.CLASS.FX
+*
+* The value date should already be correctly be set for the type of
+* accounting
+*
+    TMP.ACC.MOVS<1,3> = VALUE.DATE
+    TMP.ACC.MOVS<1,4> = RATE
+    IF CURRENCY = LCCY THEN
+        IF W.ASS.LIAB = 1 THEN
+            W.ASS.LIAB = 2
+        END ELSE
+            W.ASS.LIAB = 1
+        END
+    END
+    TMP.ACC.MOVS<1,5> = W.ASS.LIAB
+    TMP.ACC.MOVS<1,6> = AMT.LCY
+    TMP.ACC.MOVS<1,7> = DEALER.DESK
+    TMP.ACC.MOVS<1,10> = CURRENCY
+    IF FX.FLAG NE "Y" THEN
+        TMP.ACC.MOVS<1,12> = FX.FLAG
+    END
+    IF TMP.ACC.MOVS THEN
+        IF ACC.MOVS THEN
+            ACC.MOVS := FM:TMP.ACC.MOVS
+        END ELSE
+            ACC.MOVS = TMP.ACC.MOVS
+        END
+    END
+
+    RETURN
+
+***********************************************************************
+PM.ACC:
+*******
+*
+* Call PM.ACCOUNT.MOVEMENT to place all other movements into TMP.ACC.MOVS
+*
+    TMP.ACC.MOVS = ''
+*
+    CALL PM.ACCOUNT.MOVEMENT(PGM,ACCOUNT.NUMBER, AMT.FCY,VALUE.DATE,'',POSN.LAST.CHAR,'',W.ASS.LIAB, TMP.ACC.MOVS)
+    IF TMP.ACC.MOVS THEN
+        NO.OF.TMP.ACC.MOVS = DCOUNT(TMP.ACC.MOVS,FM)
+        FOR NO.ACC.MOVS = 1 TO NO.OF.TMP.ACC.MOVS
+            TMP.ACC.MOVS<NO.ACC.MOVS,7> = DEALER.DESK
+            TMP.ACC.MOVS<NO.ACC.MOVS,10> = CURRENCY
+            TMP.ACC.MOVS<NO.ACC.MOVS,11> = ACTIVITY.CODE
+
+        NEXT NO.ACC.MOVS
+        IF ACC.MOVS THEN
+            ACC.MOVS := FM:TMP.ACC.MOVS
+        END ELSE
+            ACC.MOVS = TMP.ACC.MOVS
+        END
+    END
+
+    RETURN
+
+*********************************************************************
+PM.PD:
+******
+* Do this only for PD because the other modules will not have their
+* Non-Account Movements generated here.
+    PGM.ACC.MOVS = ''
+    PGM.ACC.MOVS<1,1> = AMOUNT.FCY
+    PGM.ACC.MOVS<1,2> = POSN.CLASS
+    PGM.ACC.MOVS<1,3> = VALUE.DATE
+    PGM.ACC.MOVS<1,4> = RATE
+    PGM.ACC.MOVS<1,5> = ASSET.LIAB
+    PGM.ACC.MOVS<1,7> = DEALER.DESK
+    IF PGM.ACC.MOVS THEN
+        IF ACC.MOVS THEN
+            ACC.MOVS := FM:PGM.ACC.MOVS
+        END ELSE
+            ACC.MOVS = PGM.ACC.MOVS
+        END
+    END
+
+    RETURN
+
+************************************************************************
+UPDATE.PM.COMMON:
+*****************
+
+* THIS ROUTINE SETS UP THE ACTIVITY ENTRIES IN THE PM COMMON ARRAY
+*
+    NO.OF.MVS = DCOUNT(ACC.MOVS,FM)
+
+    FOR I = 1 TO NO.OF.MVS
+
+        PM.ROW = ''
+
+        PM.ROW<1,PM.MA.TXN.REF.NO> = TXN.REF
+        PM.ROW<1,PM.MA.CURRENCY.MARKET> = CURRENCY.MARKET
+        PM.ROW<1,PM.MA.DEALER.DESK> = ACC.MOVS<I,7>
+        PM.ROW<1,PM.MA.POSN.TYPE> = 'TR'
+        PM.ROW<1,PM.MA.ASST.LIAB.CD> = ACC.MOVS<I,5>
+        PM.ROW<1,PM.MA.VALUE.DATE> = ACC.MOVS<I,3>
+        PM.ROW<1,PM.MA.POSN.CLASS> = ACC.MOVS<I,2>
+        IF ACC.MOVS<I,10> THEN
+            PM.ROW<1,PM.MA.CURRENCY> = ACC.MOVS<I,10>
+        END ELSE
+            PM.ROW<1,PM.MA.CURRENCY> = CURRENCY
+        END
+        IF NUM(ACC.MOVS<I,4>) THEN
+            PM.ROW<1,PM.MA.RATE> = ACC.MOVS<I,4>
+        END ELSE
+            PM.ROW<1,PM.MA.INT.KEY> = ACC.MOVS<I,4>
+        END
+        PM.ROW<1,PM.MA.CCY.AMT> = ACC.MOVS<I,1>
+        PM.ROW<1,PM.MA.MARGIN> = ''
+        IF ACC.MOVS<I,6> THEN
+            PM.ROW<1,PM.MA.EQUIV.CODE> = 3
+            PM.ROW<1,PM.MA.EQUIV.AMT> = ACC.MOVS<I,6>
+        END
+        PM.ROW<1,PM.MA.ACTY.PROC.CD> = ACTIVITY.CODE
+        PM.ROW<1,PM.MA.DATE.SFX> = PM.DATE.SFX
+        PM.ROW<1,PM.MA.ACT.UPD.FLAG> = 'N'
+        IF ACC.MOVS<I,12> THEN
+            PM.ROW<1,PM.MA.ACT.UPD.FLAG> = ACC.MOVS<I,12>   ;* fx postion update flag
+        END
+        PM.ROW<1,PM.MA.POSN.UPD.FLAG> = 'N'
+        IF ACC.MOVS<I,11> = "D" THEN    ;* backing out from entry hold when there is no PMT update
+            PM.ROW<1,PM.MA.POSN.UPD.FLAG> = ACC.MOVS<I,11>
+        END
+        IF PM.UPDATE.ARRAY = '' THEN
+            PM.UPDATE.ARRAY = PM.ROW
+        END ELSE
+            PM.UPDATE.ARRAY := FM:PM.ROW
+        END
+    NEXT I
+
+    RETURN
+
+************************************************************************************
+UPDATE.MTX:
+***********
+
+* THIS ROUTINE SETS UP THE ACTIVITY ENTRIES IN THE TABLE MAT.ACTIVITY
+
+    NO.OF.MVS = DCOUNT(PM.UPDATE.ARRAY,FM)
+    NO.OF.ROWS = (NO.OF.MVS + CURRENT.ENTRIES) * 2
+    DIM MAT.ACTIVITY(NO.OF.ROWS,NO.OF.COLS)
+    MAT MAT.ACTIVITY = ""
+    END.ROW = NO.OF.MVS
+
+    IF ACTION = 'A' THEN
+        START.ROW = END.ROW
+    END
+    ROW.INDEX = 0
+    FOR I = 1 TO NO.OF.MVS
+
+        ROW.INDEX +=1
+
+        PM.ROW = PM.UPDATE.ARRAY<I>
+        MAT.ACTIVITY(ROW.INDEX,PM.MA.TXN.REF.NO) = PM.ROW<1,PM.MA.TXN.REF.NO>
+        MAT.ACTIVITY(ROW.INDEX,PM.MA.CURRENCY.MARKET) = PM.ROW<1,PM.MA.CURRENCY.MARKET>
+        MAT.ACTIVITY(ROW.INDEX,PM.MA.DEALER.DESK) = PM.ROW<1,PM.MA.DEALER.DESK>
+        MAT.ACTIVITY(ROW.INDEX,PM.MA.POSN.TYPE) = 'TR'
+        MAT.ACTIVITY(ROW.INDEX,PM.MA.ASST.LIAB.CD) = PM.ROW<1,PM.MA.ASST.LIAB.CD>
+        IF PM.ROW<1,PM.MA.VALUE.DATE> EQ '' THEN
+            PM.ROW<1,PM.MA.VALUE.DATE> = TODAY
+        END
+        MAT.ACTIVITY(ROW.INDEX,PM.MA.VALUE.DATE) = PM.ROW<1,PM.MA.VALUE.DATE>
+        MAT.ACTIVITY(ROW.INDEX,PM.MA.POSN.CLASS) = PM.ROW<1,PM.MA.POSN.CLASS>
+        MAT.ACTIVITY(ROW.INDEX,PM.MA.CURRENCY) = PM.ROW<1,PM.MA.CURRENCY>
+        MAT.ACTIVITY(ROW.INDEX,PM.MA.RATE) = PM.ROW<1,PM.MA.RATE>
+        MAT.ACTIVITY(ROW.INDEX,PM.MA.INT.KEY) = PM.ROW<1,PM.MA.INT.KEY>
+        MAT.ACTIVITY(ROW.INDEX,PM.MA.CCY.AMT) = PM.ROW<1,PM.MA.CCY.AMT>
+        MAT.ACTIVITY(ROW.INDEX,PM.MA.MARGIN) = ''
+        MAT.ACTIVITY(ROW.INDEX,PM.MA.EQUIV.CODE)<1,1,1> = PM.ROW<1,PM.MA.EQUIV.CODE>
+        MAT.ACTIVITY(ROW.INDEX,PM.MA.EQUIV.AMT)<1,1,1> = PM.ROW<1,PM.MA.EQUIV.AMT>
+        MAT.ACTIVITY(ROW.INDEX,PM.MA.ACTY.PROC.CD) = PM.ROW<1,PM.MA.ACTY.PROC.CD>
+        MAT.ACTIVITY(ROW.INDEX,PM.MA.DATE.SFX) = PM.ROW<1,PM.MA.DATE.SFX>
+        MAT.ACTIVITY(ROW.INDEX,PM.MA.ACT.UPD.FLAG) = PM.ROW<1,PM.MA.ACT.UPD.FLAG>         ;* could have fx posn flag set
+        MAT.ACTIVITY(ROW.INDEX,PM.MA.POSN.UPD.FLAG) = PM.ROW<1,PM.MA.POSN.UPD.FLAG>       ;* set to D for backout
+        IF PM.ROW<1,PM.MA.VALUE.DATE> GT TODAY THEN
+            TRAN.PROC.CODE = 'LM'
+            TRAN.PROC.DETAIL = TODAY
+
+            * VALUE DATE should be updated in TRAN.PROC.DETAIL,irrespective of whether it is a trade or value dated system for a STANDING.ORDER.
+
+            IF (VD.SYS AND PM.ROW<1,PM.MA.VALUE.DATE> > TRAN.PROC.DETAIL) OR APPLICATION = 'STANDING.ORDER' THEN
+                TRAN.PROC.DETAIL = PM.ROW<1,PM.MA.VALUE.DATE>
+            END
+        END
+
+    NEXT I
+
+    RETURN
+*
+*************************************************************************
+CHECK.TRAN.FOUND:
+*****************
+
+    PM.TRAN.CODE.START = R.PM.PC<PM.PC.PAR.TRAN.CODE.START>
+    PM.TRAN.CODE.END = R.PM.PC<PM.PC.PAR.TRAN.CODE.END>
+    NO.OF.TRAN = DCOUNT(R.PM.PC<PM.PC.PAR.TRAN.CODE.START>,VM)
+    IF TRAN.CODE THEN
+        FOR CNT = 1 TO NO.OF.TRAN
+            IF TRAN.CODE = R.PM.PC<PM.PC.PAR.TRAN.CODE.START,CNT> OR (TRAN.CODE GE R.PM.PC<PM.PC.PAR.TRAN.CODE.START,CNT> AND TRAN.CODE LE R.PM.PC<PM.PC.PAR.TRAN.CODE.END,CNT>) THEN
+                TRAN.FOUND = 'Y'
+                POSN.LAST.CHAR = R.PM.PC<PM.PC.PAR.ACC.MVMT.CHAR,CNT>
+                EXIT
+            END
+        NEXT CNT
+    END
+
+    RETURN
+
+************************************************************************
+CALL.POSITION.MANAGEMENT:
+*************************
+
+    IF PM.CALLING.PROGRAM = 'PM.ACTIVITY.ONITE' THEN
+        MATBUILD PC.MAT.ACTIVITY FROM MAT.ACTIVITY
+        PC.W.NO.OF.ROWS = NO.OF.ROWS
+        PC.W.NO.OF.COLS = NO.OF.COLS
+        PC.W.START.ROW = START.ROW
+        PC.W.END.ROW = END.ROW
+        PC.TRAN.PROC.CODE = TRAN.PROC.CODE
+        PC.TRAN.PROC.DETAIL = TRAN.PROC.DETAIL
+    END ELSE
+        SAVE.APPLICATION = APPLICATION
+        IF PM.PC.ID[1,2] EQ 'PD' THEN
+            APPLICATION = 'PD.PAYMENT.DUE'
+        END
+        CALL PM.COMMON.CONTROL(MAT MAT.ACTIVITY,NO.OF.ROWS,NO.OF.COLS,START.ROW,END.ROW,ACTION,DEAL.ID,TRAN.PROC.CODE,TRAN.PROC.DETAIL,RETURN.CODE)
+        APPLICATION = SAVE.APPLICATION
+    END
+
+    RETURN
+*
+************************************************************************
+*
+    END
+

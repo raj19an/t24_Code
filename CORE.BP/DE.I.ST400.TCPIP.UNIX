@@ -1,0 +1,1511 @@
+* Version 12 07/06/01  GLOBUS Release No. G12.0.00 29/06/01
+*-----------------------------------------------------------------------------
+* <Rating>18790</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE DE.I.ST400.TCPIP.UNIX
+*
+* Interface module for inward SWIFT
+*
+* Switch   : ST400
+*
+* Protocol : TCPIP
+*
+* Host     : GENERIC UNIX
+*
+************************************************************************
+*
+* This routine processes inward SWIFT messages from ST400 to GLOBUS and
+* also forwards SRN level acknowledgements from outgoing messages.
+*
+* Modification history
+* Based on original DE.I.CC.SWIFT code from P9955 to ST400. The front end
+* comms have been changed for the Unix environment.
+*
+* Developed in London, this routine is the generic connection routine for
+* ST400 using TCPIP protocol.
+*
+* N.B. Some of the commands used in this routine have been found to work
+*      only with the latest version of Universe 5.4 and beyond.
+*
+* Four FIFO named pipes must exist at specified locn for communications
+* with the 'c' server to take place. These will be created by the 'c'
+* server if they didnt exist so no need to worry that they wont be there.
+*
+* The 'c' server is started by running the shellscript 'TCPstartPA.sh'
+* which must be located under the CPL.PROGS directory and be executable.
+* A parameter is passed to this shell which defines the pipes location
+* The pipe names are fixed.
+*
+* This version written by M.J.Ramsey in London in June 1991
+*
+* Modified June 1991 (GB9100068) for new controlling fields in DE.PARM
+*
+* Modified July   1991 (GB9100099) for SWIFT II capability
+*
+* Note : With regard to SWIFT II the initial cutover changes in this code
+*        were designed to deal with the transition period where clients
+*        are divided between the two networks. The processing therefore
+*        depends on the parameter file flag DE.PAR.SWIFT.NETWORK. In time
+*        the SWIFT I network will cease to exist completely in terms of
+*        support. Eventually these conditions may be removed from the
+*        code leaving only SWIFT II syntax.
+*
+* 29/04/92 - GB92000391
+*            Don't use DE.PARM to hold the sequence numbers use
+*            LOCKING. Use machine date and not system date when
+*            allocating incoming id.
+*
+* 01/07/92 - GB9200584
+*            Diversion of selected message types to ascii disk files
+*            for onward transfer to other packages such as nostro recon
+*
+* 27.10.93 - GB9301506
+*            Changes made for SWIFT 2. Merged from Barings.
+*            Add Session Number to the Sequence Number and
+*            other changes associated with that.
+*
+* GB9301815 - 16-12-93
+*           - Merge of Aura Interface from BDG
+*
+* 19/03/97 - GB9700330
+*            Remove DE.O.MSG.COUNT and DE.I.MSG.COUNT files - these are
+*            now obsolete
+*
+* 11/05/01 - GB0101307
+*            Amend program to call a new subroutine DE.BUILD.DIVERT.LIST
+*            instead of duplicating code. Allow 'DIVERTED' messages to
+*            pass through for further processing
+*
+* 17/05/01 - GB0101332
+*            Problem with DE.SWIFT.DIVERSION when being used and
+*            multiple messages are added to a single output record.
+*
+* 16/05/03 - EN_10001784
+*            OSN Numbers.  Introduce the OSN numberes in the application
+*            DE.SENT.SWIFT
+*
+* 25/08/04 - BG_100007070
+*            Pass on the phantom name while calling the routine,
+*            DE.COMMON.INITIALISATION.  Its used to read the records
+*            of F.DE.PHANTOM.
+*
+* 21/08/06 - EN_10003048
+*            DE.O.HISTORY.QUEUE file re-structure
+*
+* 15/09/10 - 42147: Amend Infrastructure routines to use the Customer Service API's
+*
+************************************************************************
+*
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_SUBNAMES
+    $INSERT I_F.DE.PARM
+    $INSERT I_F.DATES
+    $INSERT I_F.DE.HEADER
+    $INSERT I_F.DE.SYSLOG
+    $INSERT I_F.DE.MSG.AUDIT
+    $INSERT I_DE.EQUATES
+    $INSERT I_F.SPF
+    $INSERT I_F.DE.PHANTOM.LOG
+    $INSERT I_F.DE.SWIFT.DIVERSION
+    $INSERT I_CustomerService_AddressIDDetails
+    $INSERT I_CustomerService_SWIFTDetails
+*
+    COMMON/SYSLOG/F.DE.SYSLOG,DE.DUMMY1,R.SYSLOG(DE.SYS.DIM),V$DEBUG
+*
+    DIM R.PARM(DE.PAR.DIM+9), R.HEAD(DE.HDR.DIM+9), R.AUDIT(DE.ADT.DIM+9)
+    RCV.TIMEOUT =1  ;* 10 Secs in tenths
+    RCV.RETRIES = 5
+    PROGRAM.TERMINATING = FALSE
+    ER = FALSE
+    ANSWER = ''
+*
+    INTERACTIVE = ''
+    TERM.REASON = "Normal"
+    INTERACTIVE = 'DE.I.CC.SWIFT'       ;* BG_100007070 -s/e
+    CALL DE.COMMON.INITIALISATION(INTERACTIVE)
+*
+    CRLF = CHARX(013):CHARX(010)
+    FFFF = CHARX(012):CHARX(012)
+    CR = CHARX(013)
+    LF = CHARX(010)
+    SOH = CHARX(001)
+    ETX = CHARX(003)
+    MESSAGE.DIVERTED = 0
+    ALLOW.PASS.THRU = 0
+    R.SYSLOG(DE.SYS.CARRIER) = "SWIFT"
+    R.SYSLOG(DE.SYS.IN.OUT) = "I"
+    R.SYSLOG(DE.SYS.LINE.NO) = "1"
+    R.SYSLOG(DE.SYS.TEXT) = ""
+    RCV.TIMEOUT = 180
+    RCV.RETRIES = 1
+    SND.TIMEOUT = 180
+    SND.RETRIES = 1
+    OUT.SEQ.KEY = "OUT-SWIFT"
+    IN.SEQ.KEY = "IN-SWIFT"
+*
+* Open the voc file
+*
+    F.VOC = ""
+    OPEN "","VOC" TO F.VOC ELSE
+        CALL DE.SQ.MSG('PROGRAM CANNOT BE RUN - VOC FILE OPEN FAILED',1)
+        RETURN
+    END
+*
+* Read the location of the CPL.PROGS directory so we know where to run
+* the shellscript from.
+*
+    R.CPL.PROGS = ""
+    READ R.CPL.PROGS FROM F.VOC,"CPL.PROGS" ELSE R.CPL.PROGS = ''
+*
+* Read the location of the C.PROGS directory so we know where to run
+* the binary from.
+*
+    R.C.PROGS = ""
+    READ R.C.PROGS FROM F.VOC,"C.PROGS" ELSE R.C.PROGS = ''
+*
+* Open the CPL.PROGS directory where executable 'sh' shells is stored.
+*
+    F.CPL.PROGS = ""
+    OPEN "","CPL.PROGS" TO F.CPL.PROGS ELSE
+        CALL DE.SQ.MSG('PROGRAM CANNOT BE RUN - CPL.PROGS FILE OPEN FAILED',1)
+        RETURN
+    END
+*
+* Look for the TCPstartPA.sh shellscript. If this is absent then forget
+* going any further.
+*
+    R.SHELL = ''
+    READ R.SHELL FROM F.CPL.PROGS,'TCPstartPA.sh' ELSE
+        CALL DE.SQ.MSG('PROGRAM CANNOT BE RUN - SHELLSCRIPT TCPstartPA.sh MISSING FROM CPL.PROGS',1)
+        RETURN
+    END
+*
+* GB9200584
+*
+* Open the SWIFT diversion file and see if there are any instructions to
+* divert certain message types. The file will be selected and the list
+* of divertable messages built once only at startup.
+*
+    CALL DE.BUILD.DIVERT.LIST(DIVERT.LIST,DIVERSIONS)
+*
+* END GB9200584
+*
+* Open the parameter file
+*
+    F.DE.PARM = '' ; CALL OPF('F.DE.PARM',F.DE.PARM)
+    F.DE.PHANTOM.LOG = '' ; CALL OPF("F.DE.PHANTOM.LOG",F.DE.PHANTOM.LOG)
+    F.JOURNAL = '' ; CALL OPF("F.JOURNAL",F.JOURNAL)
+*
+* Check that shutdown carrier control on parameter file is blank or 'C'
+*
+    MATREAD R.PARM FROM F.DE.PARM,'SYSTEM.STATUS' ELSE MAT R.PARM = ''
+    LOCATE 'SWIFT' IN R.PARM(DE.PAR.INWARD.CARRIERS)<1,1> SETTING CARRIER.POS ELSE
+        CALL DE.SQ.MSG('Carrier not available. Program cannot be run.',0)
+        RETURN
+    END
+    IF R.PARM(DE.PAR.SHUT.IN.CARRIER)<1,CARRIER.POS> THEN
+        IF R.PARM(DE.PAR.SHUT.IN.CARRIER)<1,CARRIER.POS> <> 'C' THEN
+            IF R.PARM(DE.PAR.SHUT.IN.CARRIER)<1,CARRIER.POS> = 'A' THEN CALL DE.SQ.MSG('Program already active.',0)
+            ELSE
+                CALL DE.SQ.MSG('Carrier closing down. Program cannot be run.',0)
+                IF R.PARM(DE.PAR.SHUT.IN.CARRIER)<1,CARRIER.POS> <> 'E' THEN
+LCK01:              MATREADU R.PARM FROM F.DE.PARM,'SYSTEM.STATUS' LOCKED
+                        TEXT = 'F.DE.PARM, SYSTEM.STATUS'
+                        CALL LCK1
+                        GOTO LCK01
+                    END ELSE
+                        MAT R.PARM = ''
+                    END
+                    R.PARM(DE.PAR.SHUT.IN.CARRIER)<1,CARRIER.POS> = 'C'
+                    MATWRITE R.PARM TO F.DE.PARM,'SYSTEM.STATUS'
+                END
+            END
+            RETURN
+        END
+    END
+*
+* Update status on parameter file to 'A' - active
+*
+LCK2: MATREADU R.PARM FROM F.DE.PARM,'SYSTEM.STATUS' LOCKED
+        TEXT = 'F.DE.PARM, SYSTEM.STATUS'
+        CALL LCK1
+        GOTO LCK2
+    END ELSE
+        MAT R.PARM = ''
+    END
+    R.PARM(DE.PAR.SHUT.IN.CARRIER)<1,CARRIER.POS> = 'A'
+    MATWRITE R.PARM TO F.DE.PARM,'SYSTEM.STATUS'
+    TERM.REASON = "Normal"
+    GOSUB UPDATE.PHANTOM.LOG
+*
+* Setup debug field to determine whether to print messages
+*
+    V$DEBUG = 0
+    IF INTERACTIVE THEN
+        IF R.PARM(DE.PAR.DEBUG) = 'Y' THEN V$DEBUG = 1
+    END
+*
+* Determine the connection type to SWIFT. This may be 1 for SWIFT I
+* (to be phased out) or 2 for SWIFT II. There may also be an extension
+* of 'T' denoting a test and training connection.
+*
+    IF R.PARM(DE.PAR.SWIFT.NETWORK)[1,1] = '1' THEN NETWORK = 1 ELSE NETWORK = 2
+    IF R.PARM(DE.PAR.SWIFT.NETWORK)[1] = 'T' THEN TRAINING = 1 ELSE TRAINING = 0
+
+    IF V$DEBUG THEN EXECUTE 'COMO ON DE.I.CC.SWIFT'
+*
+* Open files
+*
+    F.DE.SYSLOG = "" ; CALL OPF("F.DE.SYSLOG",F.DE.SYSLOG)
+    F.DE.I.MSG = "" ; CALL OPF("F.DE.I.MSG",F.DE.I.MSG)
+    F.DE.O.HEADER = "" ; CALL OPF("F.DE.O.HEADER",F.DE.O.HEADER)
+    F.DE.I.HEADER = "" ; CALL OPF("F.DE.I.HEADER",F.DE.I.HEADER)
+    F.DE.I.PRI = "" ; CALL OPF("F.DE.I.PRI",F.DE.I.PRI)
+    F.DE.SRN = "" ; CALL OPF("F.DE.SRN",F.DE.SRN)
+    F.DE.O.MSG.SWIFT = "" ; CALL OPF("F.DE.O.MSG.SWIFT",F.DE.O.MSG.SWIFT)
+    F.DE.SWIFT.ADDRESS = '' ; CALL OPF('F.DE.SWIFT.ADDRESS',F.DE.SWIFT.ADDRESS)
+    F.DE.SWIFT.BOOK = '' ; CALL OPF('F.DE.SWIFT.BOOK',F.DE.SWIFT.BOOK)
+    FN.DE.O.AWAK ='F.DE.O.AWAK'; F.DE.O.AWAK = '' ; CALL OPF(FN.DE.O.AWAK,F.DE.O.AWAK)
+    F.DE.O.REPAIR = '' ; CALL OPF('F.DE.O.REPAIR',F.DE.O.REPAIR)
+    F.DE.SENT.SWIFT = '' ; CALL OPF('F.DE.SENT.SWIFT',F.DE.SENT.SWIFT)
+    F.DE.MSG.AUDIT = '' ; CALL OPF('F.DE.MSG.AUDIT',F.DE.MSG.AUDIT)
+*
+* Only open the history files if history maintenance is specified on the
+* parameter file
+*
+    IF R.PARM(DE.PAR.MAINTAIN.HISTORY) THEN
+        F.DE.I.HISTORY = "" ; CALL OPF("F.DE.I.HISTORY",F.DE.I.HISTORY)
+        F.DE.I.HISTORY.QUEUE = '' ; CALL OPF('F.DE.I.HISTORY.QUEUE',F.DE.I.HISTORY.QUEUE)
+        F.DE.I.HEADER.ARCH = '' ; CALL OPF('F.DE.I.HEADER.ARCH',F.DE.I.HEADER.ARCH)
+    END
+*
+* Set operating mode to batch (in case any calling subroutines use
+* R.READ, R.WRITE, etc.)
+*
+    R.SPF.SYSTEM<SPF.OP.MODE> = 'B'
+*
+    IF V$DEBUG THEN CRT 'DE.I.ST400.ATE.UNIX RUNNING'
+    CALL DE.WRITE.SYSLOG(0,'ST400 Inward message handler started.')
+*
+* Attempt to open the required Unix named pipes to the 'c' server process
+* Failures here mean comms cannot proceed. The message block size for
+* exchange with 'c', the internet adress of the ST400 and the directory
+* location where the pipes are located are held in the SWIFT.LINECOMM
+* field on DE.PARM
+*
+    BLOCK.SIZE = FIELD(R.PARM(DE.PAR.SWIFT.LINECOMM),',',1)
+    INTERNETAD = FIELD(R.PARM(DE.PAR.SWIFT.LINECOMM),',',2)
+    PIPES.DIR = FIELD(R.PARM(DE.PAR.SWIFT.LINECOMM),',',3)
+*
+* Start the 'c' server by running the shellscript
+*
+    IF V$DEBUG THEN PRINT 'Attempting to start c server process (wait 10 secs)'
+    V$SENTENCE = 'SH -c "sh ':R.CPL.PROGS<2>:'/TCPstartPA.sh -s ':BLOCK.SIZE:' ':R.C.PROGS<2>:' ':PIPES.DIR:'"'
+    EXECUTE V$SENTENCE
+    SUCCESS = @SYSTEM.RETURN.CODE
+*
+* Sleep for an agreed 10 seconds to allow the 'c' stuff to get going
+*
+    SLEEP 10
+    IF V$DEBUG THEN PRINT 'TCPstartPA.sh called and returned with success = ':SUCCESS
+*
+* Open outward fifo
+*
+    F.OUT.FIFO = ''
+    OUT.FIFO.PATH = PIPES.DIR:'/f.de.i.swout'
+    OPENSEQ OUT.FIFO.PATH TO F.OUT.FIFO ELSE
+        REPLY = 'Failed to open ':OUT.FIFO.PATH
+        GOSUB BADRC
+        TERM.REASON = "PIPE BROKEN"
+        GOTO V$EXIT
+    END
+    NOBUF F.OUT.FIFO ELSE
+        REPLY = 'Failed to nobuf ':OUT.FIFO.PATH
+        GOSUB BADRC
+        TERM.REASON = 'NOBUF FAILED'
+        GOTO V$EXIT
+    END
+    RELEASE
+*
+    TIMEOUT F.OUT.FIFO,R.PARM(DE.PAR.TIME.OUT)
+*
+* Construct and send the initialisation sequence for the 'c' server
+*
+    BUFFER = 'I:':INTERNETAD:'!'
+    GOSUB ST400O
+    IF PROGRAM.TERMINATING THEN GOTO V$EXIT
+
+*
+* Open inward fifo
+*
+    F.IN.FIFO = ''
+    IN.FIFO.PATH = PIPES.DIR:'/f.de.i.swin'
+    OPENSEQ IN.FIFO.PATH TO F.IN.FIFO ELSE
+        REPLY = 'Failed to open ':IN.FIFO.PATH
+        GOSUB BADRC
+        TERM.REASON = "PIPE BROKEN"
+        GOTO V$EXIT
+    END
+    NOBUF F.IN.FIFO ELSE
+        REPLY = 'Failed to nobuf ':IN.FIFO.PATH
+        GOSUB BADRC
+        TERM.REASON = 'NOBUF FAILED'
+        GOTO V$EXIT
+    END
+    RELEASE
+    TIMEOUT F.IN.FIFO,R.PARM(DE.PAR.TIME.OUT)
+*
+* Get the initialisation response from 'c' server
+*
+    GOSUB ST400I
+    BEGIN CASE
+    CASE REPLY[1,6] = 'C:OPEN'
+        CALL DE.WRITE.SYSLOG(2,'ST400 Outward message handler Link to ST400 opened.')
+    CASE REPLY[1,6] = 'C:LINK'
+        REPLY = 'Failure to open link to ST400 : ':REPLY[7,LEN(REPLY)]
+        GOSUB BADRC
+        TERM.REASON = 'LINK FAILED'
+        GOTO V$EXIT
+    CASE REPLY[1,6] = 'C:FAIL'
+        REPLY = 'General interface failure : ':REPLY[7,LEN(REPLY)]
+        GOSUB BADRC
+        TERM.REASON = 'COMM FAILURE'
+        GOTO V$EXIT
+    CASE OTHERWISE
+        REPLY = 'Invalid startup response received ':REPLY
+        GOSUB BADRC
+        TERM.REASON = 'INVALID RSP'
+        GOTO V$EXIT
+    END CASE
+*
+* Send open message to PA and process response
+*
+    BUFFER = 'D:#PAXXXXXXXXXXCOPNFINIO!'
+    GOSUB ST400O
+    IF PROGRAM.TERMINATING THEN GOTO V$EXIT
+    GOSUB ST400I
+    SESSION.NUMBER = '0000'
+    O.STARTSEQ = '000000'
+    I.STARTSEQ = '000000'
+    BEGIN CASE
+    CASE REPLY[1,5] = 'D:#PA' AND REPLY[16,4] = 'COPN' AND REPLY[1] = '!'
+        READ OUR.MISN FROM F.LOCKING, IN.SEQ.KEY ELSE OUR.MISN = ""
+        OUR.MISN = FMT(OUR.MISN,"5'0'R")
+        THEIR.MISN = REPLY[36,5]
+        IF OUR.MISN <> THEIR.MISN THEN
+            REPLY = 'Invalid PA open response. The PA has been started with SF sequence ':THEIR.MISN:'. It must be started with ':OUR.MISN
+            GOSUB BADRC
+            TERM.REASON = 'PA SEQ ERROR'
+            GOTO V$EXIT
+        END ELSE
+            IF V$DEBUG THEN PRINT 'Open response received from PA'
+            CALL DE.WRITE.SYSLOG(2,'ST400 Outward message handler Paralell Application opened.')
+            SESSION.NUMBER = REPLY[25,4]
+            O.STARTSEQ = REPLY[29,6]
+            I.STARTSEQ = REPLY[35,6]
+        END
+    CASE OTHERWISE
+        REPLY = 'Invalid PA open response received ':REPLY
+        GOSUB BADRC
+        TERM.REASON = 'INVALID RSP'
+        GOTO V$EXIT
+    END CASE
+*
+* Main processing loop.
+* ---------------------
+    LOOP
+*
+* Get an incoming message if any
+*
+        REPLY = ""
+        REPLY.LENGTH = 0
+        FIRSTR = TRUE
+        TERM.REASON = 'Normal'
+        IF V$DEBUG THEN CRT 'Each dot is one read of the line. Press any key to terminate the program.'
+        LOOP
+            GOSUB CHECK.SYSTEM.SHUTDOWN
+            IF PROGRAM.TERMINATING THEN GOTO V$EXIT
+            TERM.REASON = 'Normal'
+            GOSUB UPDATE.PHANTOM.LOG
+            IF V$DEBUG THEN
+                IF FIRSTR THEN
+                    CRT 'Receiving'
+                    FIRSTR = FALSE
+                END ELSE CRT '.':
+            END
+            REPLY = ""
+            GOSUB ST400I
+        WHILE REPLY = ""
+            IF V$DEBUG THEN
+                INPUT YN,-1
+                IF YN THEN
+                    CRT ''
+                    INPUT YN,1          ;* FLUSH IT
+                    GOTO V$EXIT
+                END
+            END
+            SLEEP R.PARM(DE.PAR.WAIT.TIME)
+            GOSUB UPDATE.PHANTOM.LOG
+        REPEAT
+        IF V$DEBUG THEN CRT ''          ;* New line
+*
+* Perform basic conversion on input.
+*
+        IF V$DEBUG THEN CRT REPLY
+        OUTPUT.REPLY = REPLY
+        IF OUTPUT.REPLY = '' THEN
+            OUTPUT.REPLY = '""'
+        END ELSE
+            CONVERT CR TO VM IN OUTPUT.REPLY
+            CONVERT LF TO '' IN OUTPUT.REPLY
+        END
+*
+* Allocate the next sequence number
+*
+        READ SOSN FROM F.LOCKING, IN.SEQ.KEY ELSE SOSN = ""
+        SOSN = FMT(SOSN,"5'0'R")
+        IF V$DEBUG THEN CRT 'SOSN=':SOSN
+*
+* GB9301506 - If SWIFT 2 then the Session Number has to be added to AUDIT.KEY
+        IF NETWORK = 1 THEN
+            AUDIT.KEY = 'S.I.':SOSN
+        END ELSE
+            AUDIT.KEY = 'S.I.':SOSN:FMT(SESSION.NUMBER, '5"0"R')
+        END
+LCK25:  MATREADU R.AUDIT FROM F.DE.MSG.AUDIT, AUDIT.KEY LOCKED
+            TEXT = 'F.DE.MSG.AUDIT, ':AUDIT.KEY
+            CALL LCK1
+            GOTO LCK25
+        END ELSE
+            MAT R.AUDIT = TRUE
+        END
+        IF NOT(R.AUDIT(DE.ADT.RECORD.ARCHIVED)) THEN
+            CALL DE.WRITE.SYSLOG(2,'ST400 Inward message handler. Unarchived audit file record & encountered.^':AUDIT.KEY)
+            TERM.REASON = 'ERR 2 AUDIT'
+            HDR.KEY = ''
+            GOSUB SEND.NAK
+            GOTO V$EXIT
+        END
+        MAT R.AUDIT = ''
+*
+* Continue processing according to response
+*
+        IF REPLY[1,5] = "D:#ST" THEN
+*
+* Check received sequence number matches expected sequence number
+*
+            RCV.SEQ.NUM = REPLY[11,5]
+            RCV.SEQ.NUM = FMT(RCV.SEQ.NUM,'5"0"R')
+            IF RCV.SEQ.NUM <> SOSN THEN
+*
+* Special case where ST400 itself has requested shutdown.
+*
+                IF REPLY = "D:#STXXXXXXXXXXCCLS!" THEN
+                    BUFFER = "Q:LINK!"
+                    GOSUB ST400O
+                    GOSUB ST400I
+                    TERM.REASON = 'ST400 CLOSED'
+                    CALL DE.WRITE.SYSLOG(107,'ST400 Inward message handler shutdown at request of ST400 device')
+                    GOTO V$EXIT
+                END ELSE
+                    CALL DE.WRITE.SYSLOG(104,'ST400 Inward message handler. Unexpected message sequence number received: & expected: &.^':RCV.SEQ.NUM:'@':SOSN)
+                    TERM.REASON = 'ERR 104 SEQ'
+                    GOTO V$EXIT
+                END
+            END
+*
+* Determine if input is a message or a logical acknowledgment
+*
+            IF NETWORK = 1 THEN
+                BEGIN CASE
+                CASE REPLY[17,3] = 'RPL' AND INDEX(REPLY,'NAK',1)
+                    CARRIER.ACK.NAK = 'NAK'
+                CASE REPLY[17,3] = 'RPL'
+                    CARRIER.ACK.NAK = 'ACK'
+                CASE OTHERWISE
+                    CARRIER.ACK.NAK = 'MSG'
+                END CASE
+            END ELSE
+                BEGIN CASE
+*
+* The following six lines are the normal recognitions of SWIFT II
+* ACK or NAK or MSG responses. However, in SWIFT I emulation mode the
+* ST400 can produce SWIFT I format ACK/NAK to SWIFT II format msgs.
+* The code here was developed for Switzerland and can recognise an
+* ACK or NAK in either format.
+*
+                CASE INDEX(REPLY,'MRPL{1:F21',1) AND INDEX(REPLY,'{451:0',1)
+* Start GB9301506
+                    MSG.TYPE = ""
+                    CARRIER.ACK.NAK = 'ACK'
+* End GB9301506
+                    GOSUB CARRIER.ACK
+                CASE INDEX(REPLY,'MRPL{1:F21',1) AND INDEX(REPLY,'{451:1',1)
+* Start GB9301506
+                    CARRIER.ACK.NAK = 'NAK'
+                    MSG.TYPE = ""
+* End GB9301506
+                    GOSUB CARRIER.NAK
+                CASE INDEX(REPLY,'MMSG',1)
+                    GOSUB INCOMING.SWIFT.MESSAGE
+                CASE INDEX(REPLY,'ACK/',1)
+                    GOSUB CARRIER.ACK
+                CASE INDEX(REPLY,'NAK/',1)
+                    GOSUB CARRIER.NAK
+                CASE OTHERWISE
+                    GOSUB INCOMING.SWIFT.MESSAGE
+                END CASE
+            END
+            IF V$DEBUG THEN PRINT 'CARRIER.ACK.NAK = ':CARRIER.ACK.NAK
+            MSG.TYPE = ''
+            BEGIN CASE
+            CASE CARRIER.ACK.NAK = 'ACK'
+                GOSUB CARRIER.ACK
+            CASE CARRIER.ACK.NAK = 'NAK'
+                GOSUB CARRIER.NAK
+            CASE OTHERWISE
+                CARRIER.ACK.NAK = 'MSG'
+                GOSUB INCOMING.SWIFT.MESSAGE
+            END CASE
+        END ELSE
+            BEGIN CASE
+            CASE REPLY[1,6] = 'C:LINK'
+                REPLY = 'Failure on link to ST400 : ':REPLY[7,LEN(REPLY)]
+                GOSUB BADRC
+                TERM.REASON = 'LINK FAILED'
+                PROGRAM.TERMINATING = TRUE
+            CASE REPLY[1,6] = 'C:FAIL'
+                REPLY = 'General interface failure : ':REPLY[7,LEN(REPLY)]
+                GOSUB BADRC
+                TERM.REASON = 'COMM FAILURE'
+                PROGRAM.TERMINATING = TRUE
+            CASE OTHERWISE
+*
+* Invalid response - write to system log.
+* ST400
+*
+                CALL DE.WRITE.SYSLOG(108,'ST400 Inward message handler. Invalid message received: &.^':OUTPUT.REPLY)
+                TERM.REASON = 'ERR 108 MESSAGE'
+                PROGRAM.TERMINATING = TRUE
+            END CASE
+        END
+*
+* Prompt for manual exit
+*
+        IF V$DEBUG THEN
+            CALL DE.SQ.YON.MSG('Do you wish to process another message',ANSWER)
+            IF ANSWER = 'NO' THEN
+                PROGRAM.TERMINATING = TRUE
+                TERM.REASON = 'USER STOP'
+            END
+        END
+    UNTIL PROGRAM.TERMINATING
+    REPEAT
+*
+* Unique exit point to ensure tidy termination.
+*
+    V$EXIT:
+    IF V$DEBUG THEN CRT ''
+    IF V$DEBUG THEN
+        PRINT "Press any key to continue..."
+        INPUT ANS,1
+    END
+    IF V$DEBUG THEN CRT 'Detaching... '
+    BUFFER = 'D:#PAXXXXXXXXXXCCLS!'
+    GOSUB ST400O
+    BUFFER = 'Q:LINK!'
+    GOSUB ST400O
+    GOSUB ST400I
+    CLOSESEQ F.OUT.FIFO
+    CLOSESEQ F.IN.FIFO
+*
+* Log termination.
+*
+LCK14: MATREADU R.PARM FROM F.DE.PARM,'SYSTEM.STATUS' LOCKED
+        TEXT = 'F.DE.PARM, SYSTEM.STATUS'
+        CALL LCK1
+        GOTO LCK14
+    END ELSE
+        MAT R.PARM = ''
+    END
+    R.PARM(DE.PAR.SHUT.IN.CARRIER)<1,CARRIER.POS> = 'C'
+    MATWRITE R.PARM TO F.DE.PARM,'SYSTEM.STATUS'
+    CALL DE.WRITE.SYSLOG(101,'ST400 Inward message handler stopped.')
+    GOSUB UPDATE.PHANTOM.LOG
+    IF V$DEBUG THEN EXECUTE 'COMO OFF'
+*
+* GB9301506 - ST400 Sequence Number gets reset after each Session.
+* Therefore write LOCKING record back with Sequence of 00001 for use
+* by the next Session.
+
+    IF NETWORK = 2 THEN
+        MISN = 1 ; MISN = FMT(MISN, '5"0"R')
+        WRITE MISN TO F.LOCKING, IN.SEQ.KEY
+    END
+
+*
+* End of this change GB9301506
+*
+* Set operating mode back to 'O' - online
+*
+    R.SPF.SYSTEM<SPF.OP.MODE> = 'O'
+    RELEASE
+    RETURN
+*
+*************************************************************************
+*
+* Carrrier ACK.
+*
+* Positive acknowledgment - format
+*
+* ACK/hhmm/SRNcrlf
+*
+* where SRN = SWIFT system reference number (19 chars)
+* -----------------------------------------------------------------------
+CARRIER.ACK:
+    GOSUB COMMON.CARRIER.ACK.NAK.BIT
+    IF PROGRAM.TERMINATING THEN RETURN
+*
+* Update header record
+*
+    IF R.HEAD(DE.HDR.MSG.DISP)<1,AV>[1,1] = 'W' THEN R.HEAD(DE.HDR.MSG.DISP)<1,AV> = R.HEAD(DE.HDR.MSG.DISP)<1,AV>[2,99]
+    IF NETWORK = 1 THEN
+        R.HEAD(DE.HDR.DEL.RCV.STAMP)<1,AV> = OCONV(TIME(),'MTS')
+        R.HEAD(DE.HDR.FROM.ADDRESS)<1,AV> = REPLY[20,19]
+    END ELSE
+        R.HEAD(DE.HDR.DEL.RCV.STAMP)<1,AV> = REPLY[INDEX(REPLY,'{177:',1)+5,10]
+        R.HEAD(DE.HDR.FROM.ADDRESS)<1,AV> = REPLY[INDEX(REPLY,'{1:F21',1)+6,12]
+    END
+    MATWRITE R.HEAD TO F.DE.O.HEADER,HDR.KEY
+*
+* Write secondary key to SRN
+*
+    IF NETWORK = 1 THEN
+        WRITE R.KEY:'.':O.AUDIT.KEY TO F.DE.SRN,REPLY[20,19]
+    END ELSE
+        WRITE R.KEY:'.':O.AUDIT.KEY TO F.DE.SRN,REPLY[INDEX(REPLY,'{1:F21',1)+6,22]
+    END
+*
+* Delete the message the ACK relates to from the outbound message file
+*
+    DELETE F.DE.O.MSG.SWIFT,R.KEY
+*
+* Update the sent file with the delivery key.message number
+*
+    R.SPF.SYSTEM<SPF.OP.MODE> = 'O'
+** EN_10001784 -S
+    OSN.NO = REPLY[INDEX(REPLY,'{1:F21',1)+23,6]
+    R.REC = SRN.KEY:FM:OSN.NO
+*      CALL F.WRITE("F.DE.SENT.SWIFT",R.KEY,SRN.KEY)
+    CALL F.WRITE("F.DE.SENT.SWIFT",R.KEY,R.REC)
+** EN_10001784 -E
+    CALL JOURNAL.UPDATE(R.KEY)
+    R.SPF.SYSTEM<SPF.OP.MODE> = 'B'
+    GOSUB SEND.ACK
+    RETURN
+*
+* Carrier NAK
+*
+* Negative acknowledgment - format
+*
+* NAK/hhmm/SRN/error code(/error code)(/error code)/SWIFT action code
+*
+* or
+* NAK/hhmm/pseudo SRN/override key/H10
+* -----------------------------------------------------------------------
+CARRIER.NAK:
+    GOSUB COMMON.CARRIER.ACK.NAK.BIT
+    IF PROGRAM.TERMINATING THEN RETURN
+*
+* Update header record.  If message has been resubmitted or rerouted, it
+* will become just RESUBMITTED or REROUTED, otherwise it will go into
+* repair.
+*
+    IF FIELD(R.HEAD(DE.HDR.MSG.DISP)<1,AV>,'-',2) THEN
+        IF R.HEAD(DE.HDR.MSG.DISP)<1,AV>[1,1] = 'W' THEN R.HEAD(DE.HDR.MSG.DISP)<1,AV> = FIELD(R.HEAD(DE.HDR.MSG.DISP)<1,AV>,'-',2)
+        MATWRITE R.HEAD TO F.DE.O.HEADER,HDR.KEY
+    END ELSE
+        R.HEAD(DE.HDR.MSG.DISP)<1,AV> = "REPAIR"
+        IF NETWORK = 1 THEN
+            ERROR.CODES = FIELD(REPLY,'/',2)
+            ERROR.CODES = FIELD(ERROR.CODES,CRLF,1)
+        END ELSE
+            R.HEAD(DE.HDR.FROM.ADDRESS)<1,AV> = REPLY[15,12]
+            ERROR.CODES = REPLY[INDEX(REPLY,'{405:',1)+5,3]
+        END
+        IF ERROR.CODES = '' THEN
+            R.HEAD(DE.HDR.MSG.ERROR.CODE)<1,AV> = 'NAK - ERROR CODE NOT FOUND'
+        END ELSE
+            R.HEAD(DE.HDR.MSG.ERROR.CODE)<1,AV> = "NAK &#":ERROR.CODES
+        END
+        MATWRITE R.HEAD TO F.DE.O.HEADER,HDR.KEY
+*
+* Write message to repair file
+*
+        R.REPAIR = R.KEY
+        CALL DE.UPDATE.O.REPAIR(R.REPAIR,'')
+    END
+    GOSUB SEND.ACK
+    RETURN
+*
+* Positive or negative acknowledgment - both have a trailer of
+*
+* MFID:nnnnn MT:yyy.......
+*
+* where nnnnn is the MISN number
+* -----------------------------------------------------------------------
+COMMON.CARRIER.ACK.NAK.BIT:
+*
+* Extract data from msg.
+*
+    IF NETWORK = 1 THEN
+        SRN.POS = INDEX(REPLY,'MT:',1)
+        SRN.KEY = REPLY[SRN.POS+3,3]
+        SRN.KEY := REPLY[SRN.POS+11,12+(4*(REPLY[SRN.POS+15,2] EQ "SC"))]
+        CARRIER.SEQ.NUM = REPLY[10,5]
+*
+* Get audit file key.
+*
+        IF MSG.TYPE = '067' THEN
+            TRAILER.POS = INDEX(REPLY,"-SYS",1)
+            IF TRAILER.POS = 0 THEN
+                CALL DE.WRITE.SYSLOG(110,'ST400 Inward message handler. Garbled MT067 received: &.^':OUTPUT.REPLY)
+                TERM.REASON = 'ERR 110 MESSAGE'
+                PROGRAM.TERMINATING = TRUE
+                RETURN
+            END
+            READ R.KEY FROM F.DE.SRN, SRN.KEY ELSE
+                CALL DE.WRITE.SYSLOG(110,'ST400 Inward message handler. MT067 received but SRN.KEY= & missing from F.DE.SRN.^':SRN.KEY)
+                TERM.REASON = 'ERR 110 MESSAGE'
+                PROGRAM.TERMINATING = TRUE
+                RETURN
+            END
+            O.AUDIT.KEY = R.KEY[9]
+        END ELSE
+            TRAILER.POS = INDEX(REPLY,"MLA",1)
+            IF TRAILER.POS = 0 THEN TRAILER.POS = INDEX(REPLY,"MRA",1)
+            IF TRAILER.POS = 0 THEN
+                CALL DE.WRITE.SYSLOG(110,'ST400 Inward message handler. Garbled carrier ACK/NAK received: &.^':OUTPUT.REPLY)
+                GOSUB SEND.ACK
+                TERM.REASON = 'ERR 110 MESSAGE'
+                PROGRAM.TERMINATING = TRUE
+                RETURN
+            END
+            ALT.KEY = REPLY[TRAILER.POS + 9,5]
+            O.AUDIT.KEY = 'S.O.':ALT.KEY
+        END
+*
+* Extract error codes if any.
+*
+        ERR.POS = INDEX(REPLY,'/',1)+1
+        CARRIER.ERR.TXT = REPLY[ERR.POS,LEN(REPLY)]
+        CARRIER.ERR.TXT = FIELD(CARRIER.ERR.TXT,CRLF,1)
+
+    END ELSE
+
+*
+* SWIFT II
+*
+        SRN.POS = INDEX(REPLY,'{1:F21',1)+6
+        SRN.KEY = REPLY[SRN.POS,22]
+        CARRIER.SEQ.NUM = REPLY[INDEX(REPLY,'{108:',1)+5,5]
+*
+* Get audit file key.
+*
+        BEGIN CASE
+        CASE MSG.TYPE = '015' OR MSG.TYPE = '019'
+            TRAILER.POS = INDEX(REPLY,"{SYS",1)
+            IF TRAILER.POS = 0 THEN
+                CALL DE.WRITE.SYSLOG(110,'ST400 Inward message handler. Garbled MT067 received: &.^':OUTPUT.REPLY)
+                TERM.REASON = 'ERR 110 MESSAGE'
+                PROGRAM.TERMINATING = TRUE
+                RETURN
+            END
+            READ R.KEY FROM F.DE.SRN, SRN.KEY ELSE
+                CALL DE.WRITE.SYSLOG(110,'ST400 Inward message handler. MT067 received but SRN.KEY= & missing from F.DE.SRN.^':SRN.KEY)
+                TERM.REASON = 'ERR 110 MESSAGE'
+                PROGRAM.TERMINATING = TRUE
+                RETURN
+            END
+            O.AUDIT.KEY = R.KEY[9]
+            CARRIER.ERR.TXT = 'UNDELIVERED ':MSG.TYPE:' RECEIVED'
+        CASE OTHERWISE
+            MUR.POS = INDEX(REPLY,"{108:",1)
+*
+* GB9301506 - Start
+*
+            IF NETWORK = 2 THEN
+                SES.POS = INDEX(REPLY,"{SES:",1)
+            END
+*
+* GB9301506 - end
+*
+            IF MUR.POS = 0 THEN
+                CALL DE.WRITE.SYSLOG(110,'ST400 (MUR.POS) Inward message handler. Garbled carrier ACK/NAK received: &.^':OUTPUT.REPLY)
+                TERM.REASON = 'ERR 110 MESSAGE'
+                PROGRAM.TERMINATING = TRUE
+                GOSUB SEND.ACK
+                RETURN
+            END
+*
+* GB9301506 Start
+*
+            IF NETWORK = 2 THEN
+                IF SES.POS = 0 THEN
+                    CALL DE.WRITE.SYSLOG(110,'ST400 (SES.POS) Inward message handler. Garbled carrier ACK/NAK received: &.^':OUTPUT.REPLY)
+                    TERM.REASON = 'ERR CANNOT FIND SESSION'
+                    PROGRAM.TERMINATING = TRUE
+                    GOSUB SEND.ACK
+                    RETURN
+                END
+            END
+*
+            IF NETWORK = 2 THEN
+                ALT.KEY = REPLY[MUR.POS+5,5]:FMT(REPLY[SES.POS+5,4],'5"0"R')
+            END ELSE
+                ALT.KEY = REPLY[MUR.POS+5,5]
+            END
+*
+* GB9301506 end
+*
+            O.AUDIT.KEY = 'S.O.':ALT.KEY
+            CARRIER.ERR.TXT = ''
+        END CASE
+*
+* Extract error codes if any.
+*
+        ERR.POS = INDEX(REPLY,'{405:',1)
+        IF ERR.POS THEN CARRIER.ERR.TXT = REPLY[ERR.POS+5,INDEX(REPLY[ERR.POS+5,LEN(REPLY)],'}',1)-(ERR.POS+5)]
+    END
+*
+* Get existing audit file record.
+*
+LCK27: MATREADU R.AUDIT FROM F.DE.MSG.AUDIT, O.AUDIT.KEY LOCKED
+        TEXT = 'F.DE.MSG.AUDIT, ':O.AUDIT.KEY
+        CALL LCK1
+        GOTO LCK27
+    END ELSE
+        MAT R.AUDIT = ''
+        TERM.REASON = 'ERR 203 AUDIT'
+        CALL DE.WRITE.SYSLOG(203,'ST400 Inward message handler. Carrier ACK/NAK received for MISN= & but audit file record & missing.^':ALT.KEY:'@':O.AUDIT.KEY)
+        GOSUB SEND.ACK
+        PROGRAM.TERMINATING = TRUE
+        RELEASE F.DE.MSG.AUDIT,O.AUDIT.KEY
+        RETURN
+    END
+*
+* Get the corresponding header record.
+*
+    HDR.KEY = R.AUDIT(DE.ADT.HEADER.FILE.KEY)
+    AV = R.AUDIT(DE.ADT.HEADER.FILE.MV.OFFSET)
+    R.KEY = HDR.KEY:'.':AV
+    MATREAD R.HEAD FROM F.DE.O.HEADER, HDR.KEY ELSE
+        MAT R.HEAD = ''
+        CALL DE.WRITE.SYSLOG(210,'ST400 Inward message handler. Message & not on header file &.^':HDR.KEY:'@':REPLY)
+        TERM.REASON = 'ERR 210 HEADER'
+        PROGRAM.TERMINATING = TRUE
+        RETURN
+    END
+*
+* Update audit record with ACK/NAK details.
+*
+    R.AUDIT(DE.ADT.CARRIER.SEQ.NUM)<-1> = CARRIER.SEQ.NUM
+    R.AUDIT(DE.ADT.CARRIER.ACK.NAK)<-1> = CARRIER.ACK.NAK
+    R.AUDIT(DE.ADT.CARRIER.ERROR.TEXT)<-1> = CARRIER.ERR.TXT
+    MATWRITE R.AUDIT TO F.DE.MSG.AUDIT, O.AUDIT.KEY
+*
+* Delete the message key from the AWAK file
+*
+    AWAK.ID = 'SWIFT-':R.KEY ; R.AWAK = ''; AWAK.ERR = ''
+    CALL F.READ(FN.DE.O.AWAK,AWAK.ID,R.AWAK,F.DE.O.AWAK,AWAK.ERR)
+    IF NOT(AWAK.ERR) THEN
+        CALL F.DELETE(FN.DE.O.AWAK,AWAK.ID)
+    END ELSE
+        CALL DE.WRITE.SYSLOG(203,'ST400 Inward message handler. AWAK record & missing.^':R.KEY)
+    END
+    RETURN
+*
+* Incoming SWIFT message.
+*
+* Message received - format begins
+*
+* hhmm ORNcrlfhhmm SRNcrlfmmm ppcrlf....
+*
+* where hhmm = output/input time
+*       mmm = SWIFT message type
+*       pp = SWIFT message priority
+*       ORN = SWIFT output reference number
+*       SRN = SWIFT system reference number
+* -----------------------------------------------------------------------
+INCOMING.SWIFT.MESSAGE:
+*
+* Seperate fields from message
+*
+    IF NETWORK = 1 THEN
+        WORK.FIELD = FIELD(REPLY,CRLF,2)
+        WORK.FIELD = WORK.FIELD[2,2000]
+        REC.TIME = WORK.FIELD[1,4]
+        ORN = WORK.FIELD[6,2000]
+        CARRIER.SEQ.NUM = ORN[5]
+        CARRIER.ERR.TXT = ''
+        WORK.FIELD = FIELD(REPLY,CRLF,3)
+        WORK.FIELD = WORK.FIELD[2,2000]
+        SENT.TIME = WORK.FIELD[1,4]
+        SRN = WORK.FIELD[6,2000]
+        WORK.FIELD = FIELD(REPLY,CRLF,4)
+        WORK.FIELD = WORK.FIELD[2,2000]
+        MSG.TYPE = WORK.FIELD[1,3]
+        PRIORITY = WORK.FIELD[5,2]
+        END.POS = INDEX(REPLY,CRLF,4)
+        MESSAGE = REPLY[END.POS + 2,2000]
+    END ELSE
+        WORK.FIELD = REPLY[INDEX(REPLY,'{2:',1)+3,LEN(REPLY)]
+        SENT.TIME = WORK.FIELD[43,4]
+        ORN = WORK.FIELD[9,28]
+        CARRIER.SEQ.NUM = REPLY[4,5]
+        CARRIER.ERR.TXT = ''
+        REC.TIME = WORK.FIELD[5,4]
+        SRN = REPLY[15,22]
+        MSG.TYPE = WORK.FIELD[2,3]
+        PRIORITY = WORK.FIELD[47,1]
+        START.OF.MESSAGE = '{4:':CRLF
+        END.POS = INDEX(REPLY,START.OF.MESSAGE,1)
+        MESSAGE = REPLY[END.POS+5,2000]
+    END
+    IF MESSAGE[1] = '!' THEN MESSAGE = MESSAGE[1,LEN(MESSAGE)-1]
+*
+* Check fields are valid (e.g. right length and numeric if appropiate)
+*
+    IF NETWORK = 1 THEN
+        IF LEN(ORN) > 19 OR LEN(SRN) > 19 OR LEN(REC.TIME) > 4 OR LEN(SENT.TIME) > 4 OR LEN(MSG.TYPE) > 3 OR LEN(PRIORITY) > 2 OR NOT(NUM(REC.TIME)) OR NOT(NUM(SENT.TIME)) OR NOT(NUM(MSG.TYPE)) OR NOT(NUM(PRIORITY)) OR NOT(NUM(ORN[1,2])) OR NOT(NUM(ORN[15,5])) OR NOT(NUM(SRN[1,2])) OR NOT(NUM(SRN[15,5])) OR ORN = '' THEN
+            IF V$DEBUG THEN
+                PRINT 'ORN = ':ORN
+                PRINT 'SRN = ':SRN
+                PRINT 'REC = ':REC.TIME
+                PRINT 'SNT = ':SENT.TIME
+                PRINT 'MSG = ':MSG.TYPE
+                PRINT 'PRI = ':PRIORITY
+            END
+            GOSUB CHECK.CANCELLATION
+            IF NOT(CAN.ACK.SENT) THEN
+                CALL DE.WRITE.SYSLOG(110,'ST400 Inward message handler. Invalid incoming SWIFT message received: &.^':OUTPUT.REPLY)
+                TERM.REASON = 'ERR 110 MESSAGE'
+                PROGRAM.TERMINATING = TRUE
+            END
+            CAN.ACK.SENT = FALSE
+            RETURN
+        END
+    END ELSE
+*
+* If received message trailer contains SAI then this message has failed
+* authentication on the ST200 and will be waiting there on the REAUTH
+* queue. Options from there either ignore or reforward it to us with a
+* new aut result or bypassed aut trailer SAB. Either way we ignore SAI.
+*
+        IF INDEX(REPLY,"{SAI:",1) THEN
+            CALL DE.WRITE.SYSLOG(111,"ST200 Inward message handler. SAI trailer found in incoming message MT":MSG.TYPE:". SRN=":SRN:" ignored.")
+            HDR.KEY = ''
+            GOSUB SEND.ACK
+            RETURN
+        END
+        IF LEN(ORN) > 28 OR LEN(SRN) > 22 OR LEN(REC.TIME) > 4 OR LEN(SENT.TIME) > 4 OR LEN(MSG.TYPE) > 3 OR LEN(PRIORITY) > 2 OR NOT(NUM(REC.TIME)) OR NOT(NUM(SENT.TIME)) OR NOT(NUM(MSG.TYPE)) THEN
+            IF V$DEBUG THEN
+                PRINT 'ORN = ':ORN
+                PRINT 'SRN = ':SRN
+                PRINT 'REC = ':REC.TIME
+                PRINT 'SNT = ':SENT.TIME
+                PRINT 'MSG = ':MSG.TYPE
+                PRINT 'PRI = ':PRIORITY
+            END
+            GOSUB CHECK.CANCELLATION
+            IF NOT(CAN.ACK.SENT) THEN
+                CALL DE.WRITE.SYSLOG(110,'ST400 Inward message handler. Invalid incoming SWIFT message received: &.^':OUTPUT.REPLY)
+                TERM.REASON = 'ERR 110 MESSAGE'
+                PROGRAM.TERMINATING = TRUE
+            END
+            CAN.ACK.SENT = FALSE
+            RETURN
+        END
+    END
+*
+    IF NETWORK = 1 THEN
+        BEGIN CASE
+        CASE PRIORITY = "01"
+            PRTY.KEY = "U"
+        CASE PRIORITY = "11" OR PRIORITY = "12"
+            PRTY.KEY = "P"
+        CASE OTHERWISE
+            PRTY.KEY = "N"
+        END CASE
+    END ELSE
+        IF PRIORITY = 'U' THEN PRTY.KEY = 'U' ELSE PRTY.KEY = 'N'
+    END
+*
+* If message type is an MT067, then message is processed as for a NAK.
+*
+    IF MSG.TYPE = '067' OR MSG.TYPE = '015' OR MSG.TYPE = '019' THEN
+        CARRIER.ACK.NAK = 'NAK'
+        GOSUB COMMON.CARRIER.ACK.NAK.BIT
+*
+* Update header record
+*
+        R.HEAD(DE.HDR.MSG.DISP)<1,AV> = 'REPAIR'
+        IF NETWORK = 1 THEN
+            R.HEAD(DE.HDR.FROM.ADDRESS)<1,AV> = MESSAGE[10,19]
+            ERROR.CODES = FIELD(REPLY,'/',2)
+            ERROR.CODES = FIELD(ERROR.CODES,CRLF,1)
+        END ELSE
+            R.HEAD(DE.HDR.FROM.ADDRESS)<1,AV> = REPLY[15,12]
+            ERROR.CODES = REPLY[INDEX(REPLY,'{405:',1)+5,3]
+        END
+        IF ERROR.CODES = '' THEN
+            R.HEAD(DE.HDR.MSG.ERROR.CODE)<1,AV> = 'NAK - ERROR CODE NOT FOUND'
+        END ELSE
+            R.HEAD(DE.HDR.MSG.ERROR.CODE)<1,AV> = 'NAK &#':ERROR.CODES
+        END
+        MATWRITE R.HEAD TO F.DE.O.HEADER,HDR.KEY
+*
+* Write message to repair file
+*
+        R.REPAIR = R.KEY
+        CALL DE.UPDATE.O.REPAIR(R.REPAIR,'')
+    END ELSE
+*
+* Build header record
+*
+        MAT R.HEAD = ""
+        R.HEAD(DE.HDR.MESSAGE.TYPE) = MSG.TYPE
+        R.HEAD(DE.HDR.CARRIER.ADDRESS.NO) = "SWIFT.1"
+        R.HEAD(DE.HDR.DISPOSITION) = "UNFORMATTED"
+        R.HEAD(DE.HDR.TO.ADDRESS) = ORN
+        R.HEAD(DE.HDR.DEL.RCV.STAMP) = REC.TIME[1,2]:':':REC.TIME[3,2]:':00'
+        R.HEAD(DE.HDR.FROM.ADDRESS) = SRN
+        R.HEAD(DE.HDR.SEND.STAMP) = SENT.TIME[1,2]:':':SENT.TIME[3,2]:':00'
+        R.HEAD(DE.HDR.CAR.SEQ.NO) = RCV.SEQ.NUM
+        R.HEAD(DE.HDR.PRIORITY) = PRTY.KEY
+        IF NETWORK <> 1 THEN
+            IF INDEX(REPLY,'{SPD:',1) OR INDEX(REPLY,'{PDE:',1) OR INDEX(REPLY,'{PDM:',1) THEN R.HEAD(DE.HDR.POS.DUP.ENTRY) = 'PDE'
+        END ELSE
+            IF INDEX(MESSAGE,'SPD',1) THEN R.HEAD(DE.HDR.POS.DUP.ENTRY) = 'PDE'
+        END
+*
+* Get customer number from the from address file by looking up the
+* address concatfile.
+*
+        ADDRESS.CON.KEY = SRN[1,8]:SRN[10,3]
+        READ R.ADDRESS FROM F.DE.SWIFT.ADDRESS,ADDRESS.CON.KEY ELSE
+            ADDRESS.CON.KEY = ADDRESS.CON.KEY[1,8]
+            READ R.ADDRESS FROM F.DE.SWIFT.ADDRESS,ADDRESS.CON.KEY ELSE
+                R.ADDRESS = ''
+*
+* See if the sender's id exists on the SWIFT book
+*
+                ADDRESS.CON.KEY = SRN[1,8]:SRN[10,3]
+                READ R.BOOK FROM F.DE.SWIFT.BOOK,ADDRESS.CON.KEY ELSE
+                    ADDRESS.CON.KEY = SRN[1,8]
+                    READ R.BOOK FROM F.DE.SWIFT.BOOK,ADDRESS.CON.KEY ELSE R.BOOK = ''
+                END
+                R.HEAD(DE.HDR.CUSTOMER.NO) = R.BOOK<1>
+            END
+        END
+        IF R.ADDRESS THEN
+            IF FIELD(R.ADDRESS<1>,'.',2)[1,2] = 'C-' THEN
+                R.HEAD(DE.HDR.CUS.COMPANY) = FIELD(R.ADDRESS<1>,'.',1)
+                R.HEAD(DE.HDR.CUSTOMER.NO) = FIELD(R.ADDRESS<1>,'.',2)[3,99]
+            END ELSE
+                R.HEAD(DE.HDR.COMPANY.CODE) = FIELD(R.ADDRESS<1>,'.',1)
+            END
+        END
+*
+* Add control fields to the end of the header record
+*
+        R.HEAD(DE.HDR.DIM + 2) = 1
+        R.HEAD(DE.HDR.DIM + 3) = '1_SYSTEM'
+        TEMP.TIME = OCONV(TIME(),'MT')
+        TEMP.DATE = OCONV(DATE(),'D2 E')
+        R.HEAD(DE.HDR.DIM + 4) = TEMP.DATE[7,2]:TEMP.DATE[4,2]:TEMP.DATE[1,2]:TEMP.TIME[1,2]:TEMP.TIME[4,2]
+        R.HEAD(DE.HDR.DIM + 5) = '1_SYSTEM'
+        R.HEAD(DE.HDR.DIM + 6) = R.HEAD(DE.HDR.COMPANY.CODE)
+        R.HEAD(DE.HDR.DIM + 7) = R.HEAD(DE.HDR.DEPARTMENT)
+        AV = 1
+*
+* Obain date/time key and write header and message records
+*
+        CURRTIME.SEQ = ''
+        CALL ALLOCATE.UNIQUE.TIME(CURRTIME.SEQ)
+        NOW = CURRTIME.SEQ
+        TIME.DOT.POS = INDEX(NOW,".",1)
+        YDATE = DATE() ; SYS.DATE = ""
+        CALL DIETER.DATE(SYS.DATE, YDATE, "")
+        IF TIME.DOT.POS = 0 THEN R.KEY = 'R':SYS.DATE:NOW ELSE
+            R.KEY = "R":SYS.DATE:NOW[1,TIME.DOT.POS-1]:NOW[TIME.DOT.POS+1,2]
+        END
+        IF LEN(R.KEY) < 16 THEN R.KEY = FMT(R.KEY,'16"0"L')
+        HDR.KEY = R.KEY
+        IF V$DEBUG THEN CRT R.KEY
+*
+* Write message to input history file providing history maintenance is
+* required
+*
+        IF R.PARM(DE.PAR.MAINTAIN.HISTORY) THEN
+*
+            WRITE REPLY TO F.DE.I.HISTORY,R.KEY
+*
+* Add key to history queue
+*
+            V$DATE = R.KEY[2,8]
+*Change the code to restructure the DE.I.HISTORY.QUEUE format to avoid locking
+            Q.ID = ''
+            Q.ID = R.KEY:"-":V$DATE
+            WRITE V$DATE TO F.DE.I.HISTORY.QUEUE,Q.ID
+        END
+*
+* GB9200584 - Check for diversions to disk files
+*
+        IF DIVERSIONS THEN GOSUB DIVERSION.PROCESSING
+        IF NOT(MESSAGE.DIVERTED) OR ALLOW.PASS.THRU THEN
+            R.HEAD(DE.HDR.BANK.DATE) = TODAY
+            MATWRITE R.HEAD TO F.DE.I.HEADER,HDR.KEY
+            WRITE MESSAGE TO F.DE.I.MSG,R.KEY
+*
+* Add key to appropiate priority record
+*
+LCK11:      READU R.PRTY FROM F.DE.I.PRI,PRTY.KEY LOCKED
+                TEXT = 'F.DE.I.PRI, PRTY.KEY'
+                CALL LCK1
+                GOTO LCK11
+            END ELSE
+                R.PRTY = ""
+            END
+            R.PRTY<-1> = R.KEY
+            WRITE R.PRTY TO F.DE.I.PRI,PRTY.KEY
+        END
+*
+* Add record to header archive file providing history maintenance is
+* required
+*
+        IF R.PARM(DE.PAR.MAINTAIN.HISTORY) THEN MATWRITE R.HEAD TO F.DE.I.HEADER.ARCH,R.KEY
+    END
+    GOSUB SEND.ACK
+    TERM.REASON = 'Normal'
+    GOSUB UPDATE.PHANTOM.LOG
+    RETURN
+*
+* Check for system shutdown
+* -------------------------
+CHECK.SYSTEM.SHUTDOWN:
+*
+* Read the parameter file to determine whether to shutdown the carrier
+*
+    MATREAD R.PARM FROM F.DE.PARM,"SYSTEM.STATUS" ELSE
+        MAT R.PARM = ''
+        PROGRAM.TERMINATING = TRUE
+        TERM.REASON = 'SYS ERROR'
+    END
+    IF R.PARM(DE.PAR.SHUT.IN.CARRIER)<1,CARRIER.POS> # 'A' THEN
+        PROGRAM.TERMINATING = TRUE
+        TERM.REASON = ''
+    END
+    RETURN
+*
+* Send ACK response to ST400
+* -----------------------------------------------------------------------
+SEND.ACK:
+    BUFFER = REPLY[1,15]:'RCVD!'
+    GOSUB ST400O
+    IF PROGRAM.TERMINATING THEN RETURN
+    GOSUB UPDATE.SOSN
+    RETURN
+*
+* Send NAK Response to ST400
+* -----------------------------------------------------------------------
+SEND.NAK:
+    BUFFER = REPLY[1,15]:'EERR!'
+    GOSUB ST400O
+    IF PROGRAM.TERMINATING THEN RETURN
+    GOSUB UPDATE.SOSN
+    RETURN
+*
+* BADRC - Report invalid BD$ RCs
+* ------------------------------
+BADRC:
+    CALL DE.WRITE.SYSLOG(0,'ST400 Inward message handler error: &^':REPLY)
+    IF V$DEBUG THEN CRT REPLY
+    RETURN
+*
+* Update SOSN and message audit file.
+* N.B. For carrier ACK/NAKs, most fields refer to the ACKd or NAKd msg.
+* -----------------------------------------------------------------------
+UPDATE.SOSN:
+    MAT R.AUDIT = ''
+    IF HDR.KEY[1,1] = 'R' THEN
+        R.AUDIT(DE.ADT.HEADER.FILE.KEY)=HDR.KEY
+        R.AUDIT(DE.ADT.HEADER.FILE.MV.OFFSET)=AV
+        R.AUDIT(DE.ADT.DATE.TIME.STAMP) = R.DATES(EB.DAT.TODAY):FMT(INT(TIME()),'7"0"R')
+        R.AUDIT(DE.ADT.CARRIER)='SW'
+        R.AUDIT(DE.ADT.CARRIER.SEQ.NUM) = CARRIER.SEQ.NUM
+        R.AUDIT(DE.ADT.CARRIER.ACK.NAK) = CARRIER.ACK.NAK
+        R.AUDIT(DE.ADT.CARRIER.ERROR.TEXT) = CARRIER.ERR.TXT
+        MATWRITE R.AUDIT TO F.DE.MSG.AUDIT, AUDIT.KEY
+    END ELSE
+        RELEASE F.DE.MSG.AUDIT,AUDIT.KEY
+    END
+    IF SOSN = 99999
+    THEN SOSN = STR('0',5)
+    ELSE SOSN = FMT(SOSN+1,'5"0"R')
+LCK91:
+    IN.COUNT = ""
+    RELEASE F.LOCKING,IN.SEQ.KEY
+    READU IN.COUNT FROM F.LOCKING,IN.SEQ.KEY LOCKED
+        TEXT = "LOCKING RECORD LOCKED ":IN.SEQ.KEY
+        CALL LCK1
+        GOTO LCK91
+    END ELSE NULL
+    WRITE SOSN TO F.LOCKING, IN.SEQ.KEY
+    RETURN
+*
+************************************************************************
+*
+CHECK.CANCELLATION:
+*
+* If an incoming message fails inward format checks it may be a
+* cancellation instruction generated by a manual cancellation from the
+* VRQ of the ST400. If this is the case then we acknowledge this and
+* increment the SOSN and continue processing.
+*
+    CAN.ACK.SENT = 0
+    
+    keyDetails = ''
+    keyDetails<AddressIDDetails.customerKey> = ''
+    keyDetails<AddressIDDetails.preferredLang> = LNGG
+    keyDetails<AddressIDDetails.companyCode> = ID.COMPANY
+    keyDetails<AddressIDDetails.addressNumber> = 1
+    address = ''
+    CALL CustomerService.getSWIFTAddress(keyDetails, address)
+    IF ETEXT = '' THEN
+       deliveryAddress = address<SWIFTDetails.code> 
+    END ELSE
+       CALL DE.WRITE.SYSLOG(198,'ST400 Inward message handler. Company SWIFT address missing.')
+       RETURN
+    END
+    IF NETWORK = 1 THEN
+        CONVERT CRLF TO FM IN REPLY
+        IF REPLY<2>[1,LEN(deliveryAddress)] = deliveryAddress THEN
+            TXN.POS = INDEX(REPLY,':20:',1)
+            TEMP = REPLY[TXN.POS+4,LEN(REPLY)]
+            TXN.REF = FIELD(TEMP,FM,1)
+            IF V$DEBUG THEN
+                PRINT 'CANCELLATION MESSAGE RECEIVED - SEND BACK ACK (Y/NO) ':
+                CALL DE.WRITE.SYSLOG(197,'ST400 Inward message handler. Cancellation message received from ST400 as & for &.^':REPLY[1,8]:'@':TXN.REF)
+                INPUT ANS
+                IF ANS = 'Y' OR ANS = 'y' THEN
+                    GOSUB SEND.CAN.ACK
+                END
+            END ELSE
+                CALL DE.WRITE.SYSLOG(197,'ST400 Inward message handler. Cancellation message received from ST400 as & for &.^':REPLY[1,8]:'@':TXN.REF)
+                GOSUB SEND.CAN.ACK
+            END
+        END
+    END ELSE
+        IF REPLY[INDEX(REPLY,'{2:O',1)+17,LEN(deliveryAddress)] = deliveryAddress THEN
+            TXN.POS = INDEX(REPLY,':20:',1)
+            TEMP = REPLY[TXN.POS+4,LEN(REPLY)]
+            TXN.REF = FIELD(TEMP,CRLF,1)
+            IF V$DEBUG THEN
+                PRINT 'CANCELLATION MESSAGE RECEIVED - SEND BACK ACK (Y/NO) ':
+                CALL DE.WRITE.SYSLOG(197,'ST400 Inward message handler. Cancellation message received from ST400 as & for &.^':REPLY[1,8]:'@':TXN.REF)
+                INPUT ANS
+                IF ANS = 'Y' OR ANS = 'y' THEN
+                    GOSUB SEND.CAN.ACK
+                END
+            END ELSE
+                CALL DE.WRITE.SYSLOG(197,'ST400 Inward message handler. Cancellation message received from ST400 as & for &.^':REPLY[1,8]:'@':TXN.REF)
+                GOSUB SEND.CAN.ACK
+            END
+        END
+    END
+    RETURN
+*
+************************************************************************
+*
+SEND.CAN.ACK:
+*
+* Special case for sending ACK to received cancellation message
+*
+    CAN.ACK.SENT = TRUE
+    CARRIER.ACK.NAK = 'NAK'
+    CALL DE.WRITE.SYSLOG(199,'ST400 Inward message handler. ACK sent to cancellation message')
+    BUFFER = REPLY[1,15]:'RCVD!'
+    GOSUB ST400O
+*
+    HDR.KEY = 'CANCELLATION'
+    AV = ''
+    GOSUB UPDATE.SOSN
+    RETURN
+*
+************************************************************************
+*
+UPDATE.PHANTOM.LOG:
+*
+* Subroutine to update the phantom log with detai ls of the reason for
+* the stop and the last activity time if still running OK.
+*
+    R.PHANT = ''
+    READU R.PHANT FROM F.DE.PHANTOM.LOG,"DE.I.CC.SWIFT" LOCKED
+        NULL
+    END ELSE
+        R.PHANT = ''
+    END
+    IF TERM.REASON THEN R.PHANT<DE.PHL.LAST.TERMINATION> = TERM.REASON
+    ELSE R.PHANT<DE.PHL.LAST.TERMINATION> = 'Normal'
+    R.PHANT<DE.PHL.LAST.ACTIVITY> = OCONV(DATE(),'D2 E'):" ":OCONV(TIME(),'MTS')
+    R.PHANT<DE.PHL.PHANTOM.NO> = @USERNO
+    WRITE R.PHANT TO F.DE.PHANTOM.LOG,"DE.I.CC.SWIFT"
+    RETURN
+*
+************************************************************************
+*
+ST400O:
+*
+* Routine to handle output of characters to the ST400
+*
+    IF V$DEBUG THEN CRT 'Sending... ':CRLF:BUFFER:CRLF
+    REPLY = ''
+    RETRY = 1
+    MSG.LEN = LEN(BUFFER)
+    BUFFER = FMT(MSG.LEN,'5"0"R'):' ':BUFFER:STR(' ',BLOCK.SIZE-MSG.LEN-6)
+    WRITEBLK BUFFER ON F.OUT.FIFO ELSE
+        REPLY = 'Failure sending data to outward server'
+        GOSUB BADRC
+        PROGRAM.TERMINATING = 1
+        RETURN
+    END
+    RETURN
+*
+************************************************************************
+*
+ST400I:
+*
+* Routine to handle reception of characters from ST400
+*
+    RETRY = 1
+    REPLY = ''
+    EXP.LENGTH = BLOCK.SIZE
+104:
+    V$CHARS = ''
+    IF V$DEBUG THEN PRINT 'reading ':EXP.LENGTH:' bytes from f.de.i.swin fifo'
+    READBLK V$CHARS FROM F.IN.FIFO,EXP.LENGTH ELSE
+        RETRY += 1
+        IF RETRY <= RCV.RETRIES THEN GOTO 104
+    END
+    IF V$CHARS THEN
+        EXP.LENGTH = V$CHARS[1,5]
+        IF NOT(NUM(EXP.LENGTH)) THEN EXP.LENGTH = 0
+        IF EXP.LENGTH > BLOCK.SIZE-6 THEN
+            REPLY = V$CHARS[7,BLOCK.SIZE]
+            EXP.LENGTH = EXP.LENGTH-(BLOCK.SIZE-6)
+105:
+            IF V$DEBUG THEN PRINT 'reading ':EXP.LENGTH:' bytes from f.de.o.swin fifo'
+            V$CHARS = ''
+            READBLK V$CHARS FROM F.IN.FIFO,EXP.LENGTH ELSE
+                RETRY += 1
+                IF RETRY <= RCV.RETRIES THEN GOTO 105
+            END
+            REPLY := V$CHARS
+        END ELSE
+            REPLY := V$CHARS[7,EXP.LENGTH]
+        END
+        REPLY = TRIMF(TRIMB(REPLY))
+        CONVERT CHARX(001) TO "" IN REPLY
+        CONVERT CHARX(003) TO "" IN REPLY
+    END
+    IF V$DEBUG THEN CRT 'Received : ':REPLY
+    RETURN
+
+************************************************************************
+
+DIVERSION.PROCESSING:
+
+* Subroutine to allow for diversion of certain SWIFT message types to a
+* disk file in a specific format for onward transfer to reconciliation
+* packages etc. A diverted message is treated as complete (ACK) status
+* and is moved to history etc. This normally done only after a SWIFT
+* network ACK is received by the inward message handler. Sequence no's
+* remain unaffected by diversions.
+
+    MESSAGE.DIVERTED = 0
+    ALLOW.PASS.THRU = 0
+    LOCATE R.HEAD(DE.HDR.MESSAGE.TYPE) IN DIVERT.LIST<1,1> SETTING DIVERT ELSE DIVERT = 0
+    IF NOT(DIVERT) THEN RETURN
+    F.DIVERT = ''
+    OPEN '',DIVERT.LIST<DE.SD.INWARD.FILE+1,DIVERT> TO F.DIVERT ELSE
+        TERM.REASON = 'DIVERT FILE'
+        PROGRAM.TERMINATING = TRUE
+        GOSUB UPDATE.PHANTOM.LOG
+        PRINT "Diversion file open failure on ":DIVERT.LIST<DE.SD.INWARD.FILE+1,DIVERT>
+        RETURN
+    END
+*
+* Divert the message into the specified record in the file
+*
+* Add any special formatting necessary for the destination.
+*
+    BEGIN CASE
+    CASE DIVERT.LIST<DE.SD.DIVERT.FORMAT+1,DIVERT> NE ''
+        IF DIVERT.LIST<DE.SD.ADD.DELIMITERS+1,DIVERT> = 'Y' THEN
+            MESSAGE = SOH:MESSAGE:ETX
+        END
+        DIVERT.KEY = DIVERT.LIST<DE.SD.INWARD.RECORD+1,DIVERT>
+        IF INDEX(DIVERT.KEY,'<DATE>',1) NE 0 THEN
+            START.POS = INDEX(DIVERT.KEY,'<DATE>',1)
+            END.POS = START.POS + 6
+            IF START.POS = 1 THEN
+                DIVERT.KEY = TODAY:DIVERT.KEY[END.POS,999]
+            END ELSE
+                FIRST.PART = DIVERT.KEY[1,START.POS-1]
+                SECOND.PART = DIVERT.KEY[END.POS,999]
+                DIVERT.KEY = FIRST.PART:TODAY:SECOND.PART
+            END
+            NO.SPECIALS = DCOUNT(DIVERT.LIST<DE.SD.IN.SPECIAL.IF+1,DIVERT>,SM)
+            FOR S = 1 TO NO.SPECIALS
+                IF INDEX(REPLY,DIVERT.LIST<DE.SD.IN.SPECIAL.IF+1,DIVERT,S>,1) THEN
+                    DIVERT.KEY = DIVERT.LIST<DE.SD.SPECIAL.RECORD+1,DIVERT>
+                    IF INDEX(DIVERT.KEY,'<DATE>',1) NE 0 THEN
+                        START.POS = INDEX(DIVERT.KEY,'<DATE>',1)
+                        END.POS = START.POS + 6
+                        IF START.POS = 1 THEN
+                            DIVERT.KEY = TODAY:DIVERT.KEY[END.POS,999]
+                        END ELSE
+                            FIRST.PART = DIVERT.KEY[1,START.POS-1]
+                            SECOND.PART = DIVERT.KEY[END.POS,999]
+                            DIVERT.KEY = FIRST.PART:TODAY:SECOND.PART
+                        END
+                    END
+                END
+            NEXT S
+        END
+        R.DIVERT = ''
+        READU R.DIVERT FROM F.DIVERT,DIVERT.KEY ELSE R.DIVERT = ''
+        CONVERT @VM TO CRLF IN R.DIVERT ;* GB0101332 S/E
+        R.DIVERT := REPLY:CRLF
+        WRITE R.DIVERT TO F.DIVERT,DIVERT.KEY
+    CASE OTHERWISE
+        NULL
+    END CASE
+
+    ALLOW.PASS.THRU = DIVERT.LIST<DE.SD.ALLOW.PASS.THRU+1,DIVERT>
+
+    R.HEAD(DE.HDR.MSG.DISP)<1,AV> = 'ACK'
+    R.HEAD(DE.HDR.DISPOSITION) = 'FORMATTED'
+    IF ALLOW.PASS.THRU THEN
+        R.HEAD(DE.HDR.SEND.STAMP)<1,AV> = 'COPIED TO DISKFILE ':DIVERT.LIST<DE.SD.INWARD.FILE+1,DIVERT>
+    END ELSE
+        R.HEAD(DE.HDR.SEND.STAMP)<1,AV> = 'DIVERTED TO DISKFILE ':DIVERT.LIST<DE.SD.INWARD.FILE+1,DIVERT>
+    END
+    R.HEAD(DE.HDR.DEL.RCV.STAMP)<1,AV> = OCONV(DATE(),'D2E'):' ':OCONV(TIME(),'MTS')
+    R.HEAD(DE.HDR.BANK.DATE) = TODAY
+    MATWRITE R.HEAD TO F.DE.I.HEADER,HDR.KEY
+    MESSAGE.DIVERTED = 1
+    RETURN
+END

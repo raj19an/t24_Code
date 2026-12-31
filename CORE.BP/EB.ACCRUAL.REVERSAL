@@ -1,0 +1,1481 @@
+*-----------------------------------------------------------------------------
+* <Rating>4795</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE EB.ACCRUAL.REVERSAL(PGM.ID,CALL.TYPE,ENTRIES,NEW.ENTRIES,ERR.MSG)
+
+*** <region name= Program Description>
+*** <desc>Purpose of the sub-routine</desc>
+*
+** Raise reversal accrual entries if required.
+** PGM.ID - The identifier passed into EB.ACCOUNTING as PGM
+** CALL.TYPE - Passed for compatibility
+** ENTRIES - The entries supplied to the call from accounting
+** NEW.ENTRIES - (output) New entry array if required.
+** ERR.MSG - (output) Error message
+*
+*** </region>
+*---------------------------------------------------------
+
+*** <region name= Modification History>
+*** <desc>Change descriptions</desc>
+* Modification History :
+*
+* 11/05/07 - EN_10003437
+*            Ref : New Routine
+* 09/11/07 - BG_100015754
+*            Keep accrual info per charge, append EB.ACCRUAL info
+*            to the category code.
+* 12/11/07 - BG_100015783
+*            Set VALUE.DATE to TODAY if passed on original entry.
+*
+* 12/02/08 - BG_100017086
+*            Lock ECB.
+*
+* 12/11/08 - BG_100020812
+*            Ignore accrual entries when ACCOUNT is in suspens.
+*            Just update ECB with accrual amounts, don't
+*            reverse and repost.
+*            Before setting LINK.MATCH, check that category
+*            code is different.
+*
+* 02/02/09 - EN_10004014
+*            Final accounting entries on Interest and Commission accruals.
+*            Replace last ACC with CAS entry.
+*            Check for COM as well as CAP. FD raise COM entries and not
+*            CAP entries.
+*
+* 01/02/09 - EN_10003995
+*            Allow TP to be calculate from contract accruals rather than from balances.A special
+*            pgm type is added for TP processing as 'TP'.Accruals are calculated/reversed and
+*            re-booked based on the setup in MI.PARAMETER.
+*
+* 05/05/09 - BG_100023581
+*            Loop through each entry on DEL and AUT to pickup
+*            the correct ECB key.
+*
+* 14/07/09 - EN_10004166
+*            COF entries can be raised as PL entries. When IO method is used, yesterday
+*            COF that has to be reversed are passed from MI routine
+*
+* 26/10/09 - EN_10004402
+*            CRF type may be different to the PL.CATEGORY.
+*
+* 17/11/09 - CI_10067611
+*            ON reversal, don't raise final entries, just raise the
+*            the entries passed into EB.ACCRUAL.REVERSAL. 
+*
+* 25/11/09 - CI_10067789
+*            The ECB is not cleared on a combined reversal entry.
+*** </region>
+*---------------------------------------------------------
+
+*** <region name= Inserts>
+*** <desc>Inserts used in the sub-routine</desc>
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.EB.CONTRACT.BALANCES
+    $INSERT I_F.STMT.ENTRY
+    $INSERT I_F.TRANSACTION
+    $INSERT I_F.ACCR.REV.PARAM
+    $INSERT I_F.SPF
+    $INSERT I_F.MI.PARAMETER
+*** </region>
+*---------------------------------------------------------
+
+*** <region name= Main>
+*** <desc>Main Processing</desc>
+    IF PGM.ID = "TP" THEN     ;* seperate process for TP reversal
+        CALL CACHE.READ('F.MI.PARAMETER','SYSTEM',R.MI.PARAM,Y.MI.ER)
+        POST.METHD = R.MI.PARAM<MI.PARAM.TP.POSTING.METHOD>
+        POST.STYLE = R.MI.PARAM<MI.PARAM.TP.POSTING.STYLE>
+        IF POST.METHD = "ADJ" THEN      ;* Process only for IO as reversal and rebook is not needed for ADJ
+            RETURN
+        END
+    END
+
+    GOSUB INITIALISE
+
+    IF PGM.ID = "TP" THEN
+        GOSUB TP.PROCESS
+        RETURN
+    END
+
+    IF REVERSAL.REQ THEN
+        GOSUB OPEN.FILES      ;*Open files
+        BEGIN CASE
+        CASE CALL.TYPE = 'DEL'
+            GOSUB BUILD.ECB.LIST        ;* Build a list of ECB keys from the entries
+            GOSUB PROCESS.DEL ;* Clear the NAU fields from ECB
+        CASE CALL.TYPE = 'AUT'
+            GOSUB BUILD.ECB.LIST        ;* Build a list of ECB keys from the entries
+            GOSUB PROCESS.AUT ;* Update ECB
+        CASE 1
+            GOSUB CHECK.FOR.ACCRUALS    ;*Check the entries for accrual entries
+            GOSUB PROCESS.ACC.ARRAY     ;* Check accrual arrays and process entires
+            IF NEW.ENTRIES # '' THEN
+                GOSUB ADD.IGNORED.ENTRIES         ;*Add ignored entries to new array
+            END
+
+        END CASE
+    END
+
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+TP.PROCESS:
+**********
+* Seperate process for reversals and rebooking of Transfer pricing entries
+    TP.DETAILS = ''
+    NEW.ENTRIES = ''
+    NO.OF.ENT = DCOUNT(ENTRIES,FM)
+
+    FOR ENT = 1 TO NO.OF.ENT
+        ENTRY1 = RAISE(ENTRIES<ENT>)
+        CALL MI.GET.TP.AMOUNT('',ENTRY1,'',POST.STYLE,'',TP.DETAILS)
+        IF REVERSAL.REQ AND TP.DETAILS THEN
+            TP.AMT.LCY = TP.DETAILS<1>
+            TP.AMT.FCY = TP.DETAILS<2>
+            TOTAL.TP.LCY = TP.DETAILS<3>
+            TOTAL.TP.FCY = TP.DETAILS<4>
+            PL.CATEGORY = TP.DETAILS<5>
+            CURR.ENT = ENTRY1
+            GOSUB CHECK.CATEG.MATCH
+            GOSUB RAISE.TP.PL.REV
+            GOSUB RAISE.TP.CURR.ENTRIES
+            NEW.ENTRIES<-1> = NEW.ENTRY
+        END ELSE
+            NEW.ENTRIES<-1> = LOWER(ENTRY1)
+        END
+    NEXT ENT
+
+    RETURN
+
+*----------------------------------------------------------------------------------
+*** <region name= INITIALISE>
+INITIALISE:
+***
+    NEW.ENTRIES = ''
+    ERR.MSG = ''
+    REVERSAL.REQ = 0
+    SUSPENS = 0
+    LOCAL.AMORT = 0
+    PL.TXN.CODE = ''
+    TP.AMT = 0
+    TOTAL.TP.AMT = 0
+    CRF.TXN.CODE = ''
+    LAST.ACCRUAL = ''
+    PART.PAYMENT = ''
+    PAT.PAYMENT.ENTRY = 0
+    PL.CATEGORY = ''
+    CRF.TYPE = ''
+
+    NOT.REQ.LIST = ''
+    NOT.REQ.LIST<1,1> = 'REVALUATION.AL'
+    NOT.REQ.LIST<1,2> = 'STATIC'
+    NOT.REQ.LIST<1,3> = 'REVALUATION.AL.FWD'
+    NOT.REQ.LIST<1,4> = 'FT'
+    NOT.REQ.LIST<1,5> = 'TT'
+    NOT.REQ.LIST<1,6> = 'DC'
+    NOT.REQ.LIST<1,7> = 'DATA.CAPTURE'
+    NOT.REQ.LIST<1,8> = 'FX'
+    NOT.REQ.LIST<1,9> = 'EOD.FX'
+
+    AUTH.PROCESS = 0
+    NAU.PROCESS = 0
+    IF CALL.TYPE MATCHES 'VALAUT':VM:'SAO':VM:'RSAO':VM:'SNP':VM:'AUT':'ADD.AUT':VM:'SSS':VM:'REV.AUT' THEN
+        AUTH.PROCESS = 1
+    END
+    IF NOT(CALL.TYPE MATCHES 'AUT':VM:'DEL') THEN
+        NAU.PROCESS = 1
+    END
+
+    ACCR.REV.PARAM.ID = '' ; Y.ERR = ''
+    R.ACCR.REV.PARAM = ''
+    CALL EB.READ.PARAMETER("F.ACCR.REV.PARAM",'N','',R.ACCR.REV.PARAM,ACCR.REV.PARAM.ID,F.ACCR.REV.PARAM,Y.ERR)
+    IF Y.ERR THEN
+        R.ACCR.REV.PARAM = ""
+    END
+    IF R.ACCR.REV.PARAM<ARP.REVERSE.FCY> = 'YES' OR R.ACCR.REV.PARAM<ARP.REVERSE.LCY> = 'YES' THEN
+        REVERSAL.REQ = 1
+    END
+    IF PGM.ID MATCHES NOT.REQ.LIST THEN
+        REVERSAL.REQ = 0
+    END
+    CASH.TXN.CODE = R.ACCR.REV.PARAM<ARP.CASH.TXN.CODE>
+
+* Layout of ACCRUAL.ARRAY
+    EQU AR.CAT TO 1
+    EQU AR.AMT.FCY TO 2
+    EQU AR.AMT.LCY TO 3
+    EQU AR.LINK.POS TO 4
+    EQU AR.LINK.AMT.FCY TO 5
+    EQU AR.LINK.AMT.LCY TO 6
+    EQU AR.PL.POS TO 7
+    EQU AR.CRF.TYPE TO 8
+    EQU AR.ACCR.AMT.FCY TO 9
+    EQU AR.ACCR.AMT.LCY TO 10
+    EQU AR.ACCR.POS TO 11
+    EQU AR.CAP.FCY TO 12
+    EQU AR.CAP.LCY TO 13
+    EQU AR.CAP.POS TO 14
+    EQU AR.CCY TO 15
+    EQU AR.BDATE TO 16
+    EQU AR.TRNS.CD TO 17
+    EQU AR.SYS.ID TO 18
+    EQU AR.SUSP.POS TO 19
+    EQU AR.CRF.TOTAL TO 20
+    EQU AR.EXRATE TO 21
+    EQU AR.REV.IND TO 22
+
+    ACCRUAL.ARRAY = ''
+    CONTRACT.ID.ARRAY = ''
+    CONTRACT.ACC.ARRAY = ''
+    IGNORE.ENTRIES = ''
+    IF RUNNING.UNDER.BATCH AND R.SPF.SYSTEM<SPF.OP.MODE> = 'B' THEN
+        ONLINE.PROCESS = 0
+    END ELSE
+        ONLINE.PROCESS = 1
+    END
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= OPEN.FILES>
+OPEN.FILES:
+*** <desc>Open files </desc>
+
+    FN.EB.CONTRACT.BALANCES = 'F.EB.CONTRACT.BALANCES'
+    F.EB.CONTRACT.BALANCES = ''
+    CALL OPF(FN.EB.CONTRACT.BALANCES,F.EB.CONTRACT.BALANCES)
+
+    RETURN
+*** </region>
+
+
+*-----------------------------------------------------------------------------
+
+*** <region name= CHECK.FOR.ACCRUALS>
+CHECK.FOR.ACCRUALS:
+*** <desc>Check the entries for accrual entries </desc>
+    ENT.POS = 0
+    LOOP
+        ENT.POS += 1
+        CURR.ENT = RAISE(ENTRIES<ENT.POS>)
+    UNTIL CURR.ENT = ''
+        EB.CONTRACT.BALANCES.ID = CURR.ENT<AC.STE.CONTRACT.BAL.ID>
+        IF EB.CONTRACT.BALANCES.ID = '' THEN
+            EB.CONTRACT.BALANCES.ID = CURR.ENT<AC.STE.OUR.REFERENCE>
+        END
+        IF CURR.ENT<AC.STE.SYSTEM.ID>[1,2] = 'SC' THEN
+            IF FIELD(EB.CONTRACT.BALANCES.ID,'*',2) THEN
+                EB.CONTRACT.BALANCES.ID = FIELD(EB.CONTRACT.BALANCES.ID,'*',2)
+            END
+        END
+
+        LOCATE EB.CONTRACT.BALANCES.ID IN CONTRACT.ID.ARRAY<1> SETTING CPOS THEN
+            ACCRUAL.ARRAY = RAISE(CONTRACT.ACC.ARRAY<CPOS>)
+        END ELSE
+            LOCATE EB.CONTRACT.BALANCES.ID:'-LOCAL' IN CONTRACT.ID.ARRAY<1> SETTING CPOS THEN
+                ACCRUAL.ARRAY = RAISE(CONTRACT.ACC.ARRAY<CPOS>)
+                EB.CONTRACT.BALANCES.ID = EB.CONTRACT.BALANCES.ID:'-LOCAL'
+            END ELSE
+                CONTRACT.ID.ARRAY<CPOS> = EB.CONTRACT.BALANCES.ID
+                ACCRUAL.ARRAY = ''
+            END
+        END
+        IF EB.CONTRACT.BALANCES.ID[6] = '-LOCAL' THEN
+            LOCAL.AMORT = 1
+        END ELSE
+            LOCAL.AMORT = 0
+        END
+        BEGIN CASE
+        CASE CURR.ENT<AC.STE.ACCOUNT.NUMBER> AND CURR.ENT<AC.STE.CRF.TXN.CODE> = ''
+            IGNORE.ENTRIES<-1> = ENT.POS          ;* Ignore STMT.ENTRY
+        CASE CURR.ENT<AC.STE.ACCOUNT.NUMBER>
+* LD Amortisation. Stmt entry with CRF ACC
+            IF CURR.ENT<AC.STE.CRF.TXN.CODE> = 'ACC' THEN
+                PL.CATEGORY = CURR.ENT<AC.STE.CRF.TYPE>
+                GOSUB CHECK.CATEG.MATCH ;*Match the CRF TYPE against the PL Category codes
+                IF PL.MATCH THEN
+                    ENTRY.TYPE = 'CRF.TXN'
+                    GOSUB BUILD.ACCRUAL.ARRAY
+                END ELSE
+                    IGNORE.ENTRIES<-1> = ENT.POS
+                END
+            END ELSE
+                IGNORE.ENTRIES<-1> = ENT.POS
+            END
+* PL entry
+        CASE CURR.ENT<AC.STE.PL.CATEGORY>
+            PL.CATEGORY = CURR.ENT<AC.STE.PL.CATEGORY>
+            GOSUB CHECK.CATEG.MATCH     ;*Match the CRF TYPE against the PL Category codes
+            IF PL.MATCH THEN
+                ENTRY.TYPE = 'CATEG'
+                GOSUB BUILD.ACCRUAL.ARRAY
+                IF CURR.ENT<AC.STE.CRF.TXN.CODE> = 'ACC' OR CURR.ENT<AC.STE.CRF.TXN.CODE> = 'REV' THEN
+                    ENTRY.TYPE = 'CRF.TXN'
+                    GOSUB BUILD.ACCRUAL.ARRAY
+                END
+            END  ELSE
+                IGNORE.ENTRIES<-1> = ENT.POS
+            END
+* CRF Accrual entry
+        CASE CURR.ENT<AC.STE.CRF.TYPE> AND CURR.ENT<AC.STE.CRF.TXN.CODE> = 'ACC'
+            PL.CATEGORY = CURR.ENT<AC.STE.CRF.TYPE>
+            GOSUB CHECK.CATEG.MATCH     ;*Match the CRF TYPE against the PL Category codes
+            IF PL.MATCH THEN
+                ENTRY.TYPE = 'ACC'
+                GOSUB BUILD.ACCRUAL.ARRAY
+            END ELSE
+                IGNORE.ENTRIES<-1> = ENT.POS
+            END
+* CRF Capitalisation entry
+        CASE CURR.ENT<AC.STE.CRF.TYPE> AND (CURR.ENT<AC.STE.CRF.TXN.CODE> = 'CAP' OR CURR.ENT<AC.STE.CRF.TXN.CODE> = 'COM')
+            PL.CATEGORY = CURR.ENT<AC.STE.CRF.TYPE>
+            GOSUB CHECK.CATEG.MATCH     ;*Match the CRF TYPE against the PL Category codes
+            IF PL.MATCH THEN
+                ENTRY.TYPE = 'CAP'
+                GOSUB BUILD.ACCRUAL.ARRAY
+            END ELSE
+                IGNORE.ENTRIES<-1> = ENT.POS
+            END
+        CASE CURR.ENT<AC.STE.CRF.TYPE> AND CURR.ENT<AC.STE.CRF.TXN.CODE> = 'REV'
+            PL.CATEGORY = CURR.ENT<AC.STE.CRF.TYPE>
+            GOSUB CHECK.CATEG.MATCH     ;*Match the CRF TYPE against the PL Category codes
+            IF PL.MATCH THEN
+                ENTRY.TYPE = 'ACC'
+                GOSUB BUILD.ACCRUAL.ARRAY
+            END ELSE
+                IGNORE.ENTRIES<-1> = ENT.POS
+            END
+        CASE CURR.ENT<AC.STE.CRF.TYPE>[2] = 'SP' AND CURR.ENT<AC.STE.CRF.TXN.CODE> = 'SUS'
+            PL.CATEGORY = CURR.ENT<AC.STE.CRF.TYPE>
+            PL.CATEGORY = PL.CATEGORY[1,LEN(PL.CATEGORY)-2]
+            GOSUB CHECK.CATEG.MATCH
+            IF PL.MATCH THEN
+                ENTRY.TYPE = 'SUS'
+                GOSUB BUILD.ACCRUAL.ARRAY
+            END ELSE
+                IGNORE.ENTRIES<-1> = ENT.POS
+            END
+        CASE 1
+            IGNORE.ENTRIES<-1> = ENT.POS
+        END CASE
+        CONTRACT.ACC.ARRAY<CPOS> = LOWER(ACCRUAL.ARRAY)
+    REPEAT
+
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= CHECK.CATEG.MATCH>
+CHECK.CATEG.MATCH:
+*** <desc>Match the CRF TYPE against the PL Category codes </desc>
+
+    PL.MATCH = 0
+    LINK.MATCH = 0
+    CRF.TYPE = ''
+    SYS.ID = CURR.ENT<AC.STE.SYSTEM.ID>[1,2]
+    IF SYS.ID = 'IC' THEN
+        SYS.ID = 'AC'
+    END
+
+    LOCATE SYS.ID IN R.ACCR.REV.PARAM<ARP.SYSTEM.IND,1> SETTING POS THEN
+        LOCATE PL.CATEGORY IN R.ACCR.REV.PARAM<ARP.PL.CATEGORY,POS,1> SETTING PLC.POS THEN
+            PL.MATCH = 1
+            IF R.ACCR.REV.PARAM<ARP.LINK.PL.CAT,POS,PLC.POS> # '' AND PL.CATEGORY # R.ACCR.REV.PARAM<ARP.LINK.PL.CAT,POS,PLC.POS> THEN
+                LINK.MATCH = 1
+                PL.CATEGORY = R.ACCR.REV.PARAM<ARP.LINK.PL.CAT,POS,PLC.POS>
+            END
+            CRF.TYPE = R.ACCR.REV.PARAM<ARP.OPP.TYPE,POS,PLC.POS>
+            IF CRF.TYPE = '' THEN
+                CRF.TYPE = PL.CATEGORY
+            END
+        END ELSE
+            LOCATE PL.CATEGORY IN R.ACCR.REV.PARAM<ARP.OPP.TYPE,POS,1> SETTING PLC.POS THEN
+                PL.MATCH = 1
+                CRF.TYPE = PL.CATEGORY
+                PL.CATEGORY = R.ACCR.REV.PARAM<ARP.PL.CATEGORY,POS,PLC.POS>
+            END
+        END
+        IF R.ACCR.REV.PARAM<ARP.APP.CASH.TXN.CODE,POS> # '' THEN
+            CASH.TXN.CODE = R.ACCR.REV.PARAM<ARP.APP.CASH.TXN.CODE,POS>
+        END
+    END
+    RETURN
+*** </region>
+
+
+*-----------------------------------------------------------------------------
+
+*** <region name= BUILD.ACCRUAL.ARRAY>
+BUILD.ACCRUAL.ARRAY:
+*** <desc>Build an array with the accrual details from the entries </desc>
+
+    GOSUB APPEND.EB.ACCRUAL   ;*Append EB.ACCRUAL info to the category code.
+    FOUND.PL.CRF = 0
+    LOCATE PL.CATEGORY IN ACCRUAL.ARRAY<AR.CAT,1> SETTING POS THEN
+        FOUND.PL.CRF = 1
+    END ELSE
+        LOCATE CRF.TYPE IN ACCRUAL.ARRAY<AR.CRF.TYPE,1> SETTING POS THEN
+            ACCRUAL.ARRAY<AR.CAT,POS> = PL.CATEGORY
+            FOUND.PL.CRF = 1
+        END
+    END
+
+    IF NOT(FOUND.PL.CRF) THEN
+        LOCATE CRF.TYPE IN ACCRUAL.ARRAY<AR.CRF.TYPE,1> SETTING POS ELSE
+
+            ACCRUAL.ARRAY<AR.CAT,POS> = PL.CATEGORY
+            ACCRUAL.ARRAY<AR.CRF.TYPE,POS> = CRF.TYPE
+            BEGIN CASE
+            CASE CURR.ENT<AC.STE.CURRENCY> # ''
+                ACCRUAL.ARRAY<AR.CCY,POS> = CURR.ENT<AC.STE.CURRENCY>
+            CASE CURR.ENT<AC.STE.CRF.CURRENCY> # ''
+                ACCRUAL.ARRAY<AR.CCY,POS> = CURR.ENT<AC.STE.CRF.CURRENCY>
+            CASE 1
+                ACCRUAL.ARRAY<AR.CCY,POS> = LCCY
+            END CASE
+            IF CURR.ENT<AC.STE.BOOKING.DATE> # '' THEN
+                ACCRUAL.ARRAY<AR.BDATE,POS> = CURR.ENT<AC.STE.BOOKING.DATE>
+            END ELSE
+                ACCRUAL.ARRAY<AR.BDATE,POS> = TODAY
+            END
+        END
+    END
+
+    BEGIN CASE
+    CASE ENTRY.TYPE = 'ACC'   ;* Accrual entry
+        IF ACCRUAL.ARRAY<AR.CCY,POS> = LCCY OR LOCAL.AMORT THEN
+            ACCRUAL.ARRAY<AR.CRF.TOTAL,POS> += CURR.ENT<AC.STE.AMOUNT.LCY>
+        END ELSE
+            ACCRUAL.ARRAY<AR.CRF.TOTAL,POS> += CURR.ENT<AC.STE.AMOUNT.FCY>
+        END
+        ACCRUAL.ARRAY<AR.ACCR.POS,POS,-1> = ENT.POS
+        IF CURR.ENT<AC.STE.CRF.TXN.CODE> = 'REV' THEN
+           ACCRUAL.ARRAY<AR.REV.IND,POS,-1> = 1
+        END
+    CASE ENTRY.TYPE = 'CAP'   ;* Capitalisation entry
+        ACCRUAL.ARRAY<AR.CAP.FCY,POS> += CURR.ENT<AC.STE.AMOUNT.FCY>
+        ACCRUAL.ARRAY<AR.CAP.LCY,POS> += CURR.ENT<AC.STE.AMOUNT.LCY>
+        IF ACCRUAL.ARRAY<AR.CCY,POS> = LCCY OR LOCAL.AMORT THEN
+            ACCRUAL.ARRAY<AR.CRF.TOTAL,POS> += CURR.ENT<AC.STE.AMOUNT.LCY>
+        END ELSE
+            ACCRUAL.ARRAY<AR.CRF.TOTAL,POS> += CURR.ENT<AC.STE.AMOUNT.FCY>
+        END
+        ACCRUAL.ARRAY<AR.CAP.POS,POS,-1> = ENT.POS
+    CASE ENTRY.TYPE = 'CATEG' ;* PL entry
+        ACCRUAL.ARRAY<AR.ACCR.AMT.FCY,POS> += CURR.ENT<AC.STE.AMOUNT.FCY>
+        ACCRUAL.ARRAY<AR.ACCR.AMT.LCY,POS> += CURR.ENT<AC.STE.AMOUNT.LCY>
+        ACCRUAL.ARRAY<AR.TRNS.CD,POS> = CURR.ENT<AC.STE.TRANSACTION.CODE>
+        ACCRUAL.ARRAY<AR.SYS.ID,POS> = CURR.ENT<AC.STE.SYSTEM.ID>
+        ACCRUAL.ARRAY<AR.EXRATE,POS> = CURR.ENT<AC.STE.EXCHANGE.RATE>
+        IF LOCAL.AMORT THEN
+            ACCRUAL.ARRAY<AR.CCY,POS> = CURR.ENT<AC.STE.CURRENCY>
+        END
+        IF NOT(LINK.MATCH) THEN
+            ACCRUAL.ARRAY<AR.AMT.FCY,POS> += CURR.ENT<AC.STE.AMOUNT.FCY>
+            ACCRUAL.ARRAY<AR.AMT.LCY,POS> += CURR.ENT<AC.STE.AMOUNT.LCY>
+            ACCRUAL.ARRAY<AR.PL.POS,POS,-1> = ENT.POS
+        END ELSE
+            ACCRUAL.ARRAY<AR.LINK.AMT.FCY,POS> += CURR.ENT<AC.STE.AMOUNT.FCY>
+            ACCRUAL.ARRAY<AR.LINK.AMT.LCY,POS> += CURR.ENT<AC.STE.AMOUNT.LCY>
+            ACCRUAL.ARRAY<AR.LINK.POS,POS,-1> = ENT.POS
+        END
+    CASE ENTRY.TYPE = 'CRF.TXN'         ;* Accrual entry part of PL entry
+        IF ACCRUAL.ARRAY<AR.CCY,POS> = LCCY THEN
+            ACCRUAL.ARRAY<AR.CRF.TOTAL,POS> += (CURR.ENT<AC.STE.AMOUNT.LCY> * -1)
+        END ELSE
+            ACCRUAL.ARRAY<AR.CRF.TOTAL,POS> += (CURR.ENT<AC.STE.AMOUNT.FCY> * -1)
+        END
+        ACCRUAL.ARRAY<AR.ACCR.POS,POS,-1> = ENT.POS
+         IF CURR.ENT<AC.STE.CRF.TXN.CODE> = 'REV' THEN
+            ACCRUAL.ARRAY<AR.REV.IND,POS,-1> = 1
+         END
+    CASE ENTRY.TYPE = 'SUS'   ;* Contract Suspended
+        ACCRUAL.ARRAY<AR.ACCR.AMT.FCY,POS> += CURR.ENT<AC.STE.AMOUNT.FCY>
+        ACCRUAL.ARRAY<AR.ACCR.AMT.LCY,POS> += CURR.ENT<AC.STE.AMOUNT.LCY>
+        ACCRUAL.ARRAY<AR.SUSP.POS,POS,-1> = ENT.POS
+    END CASE
+
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= APPEND.EB.ACCRUAL>
+APPEND.EB.ACCRUAL:
+*** <desc>Append EB.ACCRUAL info to the category code. </desc>
+    BEGIN CASE
+    CASE CURR.ENT<AC.STE.ACCRUAL.DATA> # ''
+        ACCRUAL.INFO = CURR.ENT<AC.STE.ACCRUAL.DATA,2>
+        ACCRUAL.INFO = ACCRUAL.INFO:'*':CURR.ENT<AC.STE.ACCRUAL.DATA,3>
+        PL.CATEGORY = PL.CATEGORY:'*':ACCRUAL.INFO
+    CASE CURR.ENT<AC.STE.TRANS.REFERENCE>['*',1,1] = 'EB.COMM.ACCRUAL'
+        ACCRUAL.INFO = CURR.ENT<AC.STE.TRANS.REFERENCE>['*',3,99]
+        PL.CATEGORY = PL.CATEGORY:'*':ACCRUAL.INFO
+    END CASE
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= PROCESS.ACC.ARRAY>
+PROCESS.ACC.ARRAY:
+*** <desc>Check accrual arrays and process entires</desc>
+
+    CPOS = 0
+    LOOP
+        CPOS += 1
+        EB.CONTRACT.BALANCES.ID = CONTRACT.ID.ARRAY<CPOS>
+        ACCRUAL.ARRAY = RAISE(CONTRACT.ACC.ARRAY<CPOS>)
+        IF EB.CONTRACT.BALANCES.ID[6] = '-LOCAL' THEN
+            LOCAL.AMORT = 1
+        END ELSE
+            LOCAL.AMORT = 0
+        END
+    UNTIL EB.CONTRACT.BALANCES.ID = ''
+        IF ACCRUAL.ARRAY = '' THEN
+            CONTINUE
+        END
+        GOSUB READ.ECB
+        GOSUB CHECK.FOR.REQUIRED        ;* Check if any reversals are required
+        IF REVERSAL.REQ THEN
+            GOSUB PROCESS.ENTRIES       ;*Main processing
+        END ELSE
+            GOSUB CLEAR.ECB.UNAUTH      ;* Clear any unauthorised amounts
+        END
+        GOSUB WRITE.ECB
+    REPEAT
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= CHECK.FOR.REQUIRED>
+CHECK.FOR.REQUIRED:
+*** <desc>Check if any reversals are required</desc>
+    REVERSAL.REQ = 0
+    IF R.ACCR.REV.PARAM<ARP.REVERSE.FCY> = 'YES' THEN
+        BEGIN CASE
+        CASE SUM(ACCRUAL.ARRAY<AR.ACCR.AMT.FCY>) # 0
+            REVERSAL.REQ = 1
+        CASE SUM(ACCRUAL.ARRAY<AR.CAP.FCY>) # 0
+            REVERSAL.REQ = 1
+        CASE SUM(ACCRUAL.ARRAY<AR.CRF.TOTAL>) # 0 AND (ACCRUAL.ARRAY<AR.CCY,1> # LCCY OR LOCAL.AMORT)
+            REVERSAL.REQ = 1
+        END CASE
+    END
+    IF R.ACCR.REV.PARAM<ARP.REVERSE.LCY> = 'YES' THEN
+        BEGIN CASE
+        CASE SUM(ACCRUAL.ARRAY<AR.ACCR.AMT.LCY>) # 0
+            REVERSAL.REQ = 1
+        CASE SUM(ACCRUAL.ARRAY<AR.CAP.LCY>) # 0
+            REVERSAL.REQ = 1
+        CASE SUM(ACCRUAL.ARRAY<AR.CRF.TOTAL>) # 0 AND ACCRUAL.ARRAY<AR.CCY,1> = LCCY
+            REVERSAL.REQ = 1
+        END CASE
+    END
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= PROCESS.ENTRIES>
+PROCESS.ENTRIES:
+*** <desc>Main processing </desc>
+
+    IF NAU.PROCESS THEN
+        GOSUB CLEAR.ECB.UNAUTH          ;* Clear any unauthorised amounts
+        GOSUB REVERSE.ENTRIES ;*Build entries to reverse yesterdays accruals.
+        GOSUB BUILD.NEW.ENTRIES         ;*Build new accrual or cap entries
+    END
+    IF AUTH.PROCESS THEN
+        GOSUB UPDATE.ECB.AUTH ;* Update the authorised amounts on EB.CONTRACT.BALANCESEND
+    END
+
+    RETURN
+*** </region>
+
+
+*-----------------------------------------------------------------------------
+
+*** <region name= REVERSE.ENTRIES>
+REVERSE.ENTRIES:
+*** <desc>Build entries to reverse yesterdays accruals. </desc>
+    NO.ACCR = DCOUNT(ACCRUAL.ARRAY<AR.CAT>,VM)
+    FOR I = 1 TO NO.ACCR
+
+        LOCATE ACCRUAL.ARRAY<AR.CAT,I> IN R.EB.CONTRACT.BALANCES<ECB.ACCR.CATEGORY,1> SETTING POS THEN
+            GOSUB ACCRUAL.REV ;* Reversal of previous days accrual
+        END ELSE
+            GOSUB ACCRUAL.NEW ;* New accrual processing
+        END
+        IF ACCRUAL.ARRAY<AR.LINK.POS,I> # '' THEN
+            GOSUB ADD.LINK.PL ;* Add Linked PL entries to the new entries array
+        END
+    NEXT I
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= ACCRUAL.REV>
+ACCRUAL.REV:
+*** <desc>Reversal of previous days accrual</desc>
+
+    ACCRUAL.AMORT = ''
+    IF R.EB.CONTRACT.BALANCES<ECB.ACCR.AMOUNT,POS> + R.EB.CONTRACT.BALANCES<ECB.ACCR.OPP.AMOUNT,POS> = 0 THEN
+        ACCRUAL.AMORT = 'A'
+    END ELSE
+        ACCRUAL.AMORT = 'M'
+    END
+    IF  R.EB.CONTRACT.BALANCES<ECB.ACCR.OPP.AMOUNT,POS> + ACCRUAL.ARRAY<AR.CRF.TOTAL,I> = 0 THEN
+        LAST.ACCRUAL<I> = 1
+    END
+    BEGIN CASE
+    CASE LAST.ACCRUAL<I> AND NOT(ACCRUAL.ARRAY<AR.REV.IND,I>)
+        GOSUB RAISE.REV.ENTRIES         ;*Raise the reversal entries.
+        GOSUB UPDATE.ECB.ACCR
+    CASE ONLINE.PROCESS AND (ACCRUAL.ARRAY<AR.CAP.LCY,I> + 0 = 0 )    ;* Backdated accrual online, so no reversal as rate is still old rate
+        GOSUB RAISE.CURR.ENTRIES
+        ACCRUAL.ARRAY<AR.BDATE,I> = 'TODAY'
+        GOSUB UPDATE.ECB.ACCR
+    CASE ONLINE.PROCESS AND ACCRUAL.AMORT = 'M'
+        GOSUB RAISE.CURR.ENTRIES
+        ACCRUAL.ARRAY<AR.BDATE,I> = 'TODAY'
+        GOSUB UPDATE.ECB.ACCR
+    CASE ACCRUAL.ARRAY<AR.SUSP.POS,I> # ''
+        GOSUB RAISE.CURR.ENTRIES        ;*Raise SP and ACC entries
+        ACCRUAL.ARRAY<AR.BDATE,I> = 'TODAY'
+        GOSUB UPDATE.ECB.ACCR
+    CASE ACCRUAL.ARRAY<AR.PL.POS,I> # '' AND ACCRUAL.ARRAY<AR.ACCR.POS,I> = ''
+* Backdated correction, PL and STMT entries only , no need to update ECB
+        GOSUB RAISE.CURR.ENTRIES
+        ACCRUAL.ARRAY<AR.BDATE,I> = 'TODAY'
+    CASE SUSPENS
+*        SUSPENS has been removed from ACCOUNT, but ECB is still set to SUSPENS, no sign change.
+*        Do nothing, just update ECB.
+        ACCRUAL.ARRAY<AR.BDATE,I> = 'TODAY'
+        GOSUB UPDATE.ECB.ACCR
+    CASE ACCRUAL.ARRAY<AR.ACCR.AMT.LCY,I> + 0 # 0
+        IF (R.EB.CONTRACT.BALANCES<ECB.ACCR.AMOUNT,POS> + 0) # 0 THEN
+            GOSUB RAISE.REV.ENTRIES     ;*Raise the reversal entries.
+        END
+        GOSUB UPDATE.ECB.ACCR
+    CASE ACCRUAL.ARRAY<AR.CAP.LCY,I> + 0 # 0
+        IF (R.EB.CONTRACT.BALANCES<ECB.ACCR.AMOUNT,POS> + 0) # 0 THEN
+            GOSUB RAISE.REV.ENTRIES     ;*Raise the reversal entries.
+        END
+        GOSUB UPDATE.ECB.ACCR
+    CASE ACCRUAL.ARRAY<AR.PL.POS,I> = '' AND (ACCRUAL.ARRAY<AR.CRF.TOTAL,I> + 0 # 0)
+* Amortisation, CRF and STMT entries only , update CRF total only
+        GOSUB RAISE.CURR.ENTRIES
+        ACCRUAL.ARRAY<AR.BDATE,I> = 'TODAY'
+        GOSUB UPDATE.ECB.ACCR
+    CASE 1
+        GOSUB RAISE.CURR.ENTRIES        ;*Raise current entries
+        ACCRUAL.ARRAY<AR.BDATE,I> = 'TODAY'
+        GOSUB UPDATE.ECB.ACCR
+    END CASE
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= ACCRUAL.NEW>
+ACCRUAL.NEW:
+*** <desc>New accrual processing</desc>
+
+    R.EB.CONTRACT.BALANCES<ECB.ACCR.CATEGORY,POS> = ACCRUAL.ARRAY<AR.CAT,I>
+    BEGIN CASE
+    CASE ACCRUAL.ARRAY<AR.SUSP.POS,I> # ''
+        GOSUB RAISE.CURR.ENTRIES
+        ACCRUAL.ARRAY<AR.BDATE,I> = 'TODAY'
+        GOSUB UPDATE.ECB.ACCR
+    CASE ACCRUAL.ARRAY<AR.LINK.POS,I> # '' AND ACCRUAL.ARRAY<AR.PL.POS,I> = ''
+* Backdated Inc or Dec on new contract, so there is no info on ECB to reverse.
+        ACCRUAL.ARRAY<AR.PL.POS,I> = ACCRUAL.ARRAY<AR.LINK.POS,I>
+        ACCRUAL.ARRAY<AR.LINK.POS,I> = ''
+        GOSUB RAISE.CURR.ENTRIES
+        ACCRUAL.ARRAY<AR.BDATE,I> = 'TODAY'
+        GOSUB UPDATE.ECB.ACCR
+    CASE ACCRUAL.ARRAY<AR.PL.POS,I> # '' AND ACCRUAL.ARRAY<AR.ACCR.POS,I> = ''
+* Backdated correction, PL and STMT entries only , no need to update ECB
+        GOSUB RAISE.CURR.ENTRIES
+        ACCRUAL.ARRAY<AR.BDATE,I> = 'TODAY'
+    CASE ACCRUAL.ARRAY<AR.PL.POS,I> = '' AND (ACCRUAL.ARRAY<AR.CRF.TOTAL,I> + 0 # 0)
+* Amortisation, CRF and STMT entries only , update CRF total only
+        GOSUB RAISE.CURR.ENTRIES
+        ACCRUAL.ARRAY<AR.BDATE,I> = 'TODAY'
+        GOSUB UPDATE.ECB.ACCR
+    CASE 1
+        GOSUB UPDATE.ECB.ACCR
+    END CASE
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= RAISE.REV.ENTRIES>
+RAISE.REV.ENTRIES:
+*** <desc>Raise the reversal entries. </desc>
+*  PL Category entry
+    ENTRY = ''
+*  Build entry from old entry.
+    BEGIN CASE
+    CASE ACCRUAL.ARRAY<AR.PL.POS,I,1> # ''
+        ENTRY = RAISE(ENTRIES<ACCRUAL.ARRAY<AR.PL.POS,I,1>>)
+        GOSUB RAISE.PL.REV    ;*PL reversal entry
+    CASE ACCRUAL.ARRAY<AR.CAP.POS,I,1> # ''
+        ENTRY = RAISE(ENTRIES<ACCRUAL.ARRAY<AR.CAP.POS,I,1>>)
+        ENTRY<AC.STE.PL.CATEGORY> = ACCRUAL.ARRAY<AR.CAT,I>['*',1,1]
+        ENTRY<AC.STE.TRANSACTION.CODE> = R.EB.CONTRACT.BALANCES<ECB.ACCR.TRANS.CODE,POS>
+        ENTRY<AC.STE.SYSTEM.ID> = R.EB.CONTRACT.BALANCES<ECB.ACCR.SYSTEM.ID,POS>
+        GOSUB RAISE.PL.REV    ;*PL reversal entry
+    CASE ACCRUAL.ARRAY<AR.LINK.POS,I,1> # ''
+        ENTRY = RAISE(ENTRIES<ACCRUAL.ARRAY<AR.LINK.POS,I,1>>)
+        ENTRY<AC.STE.PL.CATEGORY> = ACCRUAL.ARRAY<AR.CAT,I>['*',1,1]
+        GOSUB RAISE.PL.REV    ;*PL reversal entry
+    CASE 1
+*       No PL reversal entry required.
+    END CASE
+
+
+*  CRF entry
+    ENTRY = ''
+    BEGIN CASE
+    CASE ACCRUAL.ARRAY<AR.ACCR.POS,I,1> # ''
+        ENTRY = RAISE(ENTRIES<ACCRUAL.ARRAY<AR.ACCR.POS,I,1>>)
+        GOSUB RAISE.CRF.REV   ;*CRF Reversal entry
+    CASE ACCRUAL.ARRAY<AR.CAP.POS,I,1> # ''
+        ENTRY = RAISE(ENTRIES<ACCRUAL.ARRAY<AR.CAP.POS,I,1>>)
+        GOSUB RAISE.CRF.REV   ;*CRF Reversal entry
+    CASE 1
+*       No CRF entry raised
+    END CASE
+
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= RAISE.PL.REV>
+RAISE.PL.REV:
+*** <desc>PL reversal entry </desc>
+
+    GOSUB BASE.PL.ENTRY       ;*Set basic data on PL entry
+    ENTRY<AC.STE.ACCRUAL.DATA> = ''
+    IF ACCRUAL.ARRAY<AR.CCY,I> # LCCY THEN
+        ENTRY<AC.STE.AMOUNT.FCY> = R.EB.CONTRACT.BALANCES<ECB.ACCR.AMOUNT,POS> * -1
+        IF R.ACCR.REV.PARAM<ARP.REVERSAL.RATE> = 'TODAY' AND NOT(LOCAL.AMORT) THEN
+            YFAMT = ENTRY<AC.STE.AMOUNT.FCY>
+            YFCY = ACCRUAL.ARRAY<AR.CCY,I>
+            GOSUB CALC.EXCHANGE.RATE    ;*Calculate the mid rate.
+            ENTRY<AC.STE.AMOUNT.LCY> = YLAMT
+            ENTRY<AC.STE.EXCHANGE.RATE> = YRATE
+        END ELSE
+            ENTRY<AC.STE.AMOUNT.LCY> = R.EB.CONTRACT.BALANCES<ECB.ACCR.AMOUNT.LCY,POS> * -1
+            ENTRY<AC.STE.EXCHANGE.RATE> = R.EB.CONTRACT.BALANCES<ECB.ACCR.EXRATE,POS>
+        END
+    END ELSE
+        ENTRY<AC.STE.AMOUNT.LCY> = R.EB.CONTRACT.BALANCES<ECB.ACCR.AMOUNT,POS> * -1
+    END
+    NEW.ENTRIES<-1> = LOWER(ENTRY)
+    RETURN
+*** </region>
+
+
+*-----------------------------------------------------------------------------
+RAISE.TP.PL.REV:
+***************
+
+    NEW.ENTRY = ''
+    ENTRY = ENTRY1
+    GOSUB BASE.PL.ENTRY       ;*Set basic data on PL entry
+
+    IF ENTRY<AC.STE.CURRENCY> # LCCY THEN
+        ENTRY<AC.STE.AMOUNT.FCY> = TP.AMT.FCY * -1
+        IF R.ACCR.REV.PARAM<ARP.REVERSAL.RATE> = 'TODAY'  THEN
+            YFAMT = ENTRY<AC.STE.AMOUNT.FCY>
+            YFCY = ENTRY<AC.STE.CURRENCY>
+            GOSUB CALC.EXCHANGE.RATE    ;*Calculate the mid rate.
+            ENTRY<AC.STE.AMOUNT.LCY> = YLAMT
+            ENTRY<AC.STE.EXCHANGE.RATE> = YRATE
+        END ELSE
+            ENTRY<AC.STE.AMOUNT.LCY> = TP.AMT.LCY * -1
+            ENTRY<AC.STE.EXCHANGE.RATE> = ENTRY<AC.STE.EXCHANGE.RATE>
+        END
+    END ELSE
+        ENTRY<AC.STE.AMOUNT.LCY> = TP.AMT.LCY * -1
+    END
+
+    NEW.ENTRY = LOWER(ENTRY)
+
+    RETURN
+
+***************************************************************************************
+RAISE.TP.CURR.ENTRIES:
+*********************
+
+    NEW.ENTRY<-1> = LOWER(ENTRY)
+    NO.ENT = DCOUNT(NEW.ENTRY,FM)
+    FOR CNT = 1 TO NO.ENT
+        IF CNT = 1 THEN
+            CONTINUE
+        END ELSE
+            NEW.ENTRY<CNT,AC.STE.AMOUNT.LCY> = TOTAL.TP.LCY
+            IF TOTAL.TP.FCY THEN
+                NEW.ENTRY<CNT,AC.STE.AMOUNT.FCY> = TOTAL.TP.FCY
+            END
+        END
+    NEXT CNT
+    RETURN
+*------------------------------------------------------------------------------
+*** <region name= RAISE.CRF.REV>
+RAISE.CRF.REV:
+*** <desc>CRF Reversal entry </desc>
+
+    GOSUB BASE.CRF.ENTRY      ;*Set basic data on CRF entry
+
+    IF ENTRY<AC.STE.CRF.TXN.CODE> # 'REV' THEN
+        ENTRY<AC.STE.CRF.TXN.CODE> = 'RAC'
+    END
+* Set the CRF type on the entry from ECB, if stored on ECB. As the CRF type could be different
+* to the Catgeory code
+    IF R.EB.CONTRACT.BALANCES<ECB.ACCR.CRF.TYPE,POS> # '' THEN
+        ENTRY<AC.STE.CRF.TYPE> = R.EB.CONTRACT.BALANCES<ECB.ACCR.CRF.TYPE,POS>
+    END ELSE
+        ENTRY<AC.STE.CRF.TYPE> = R.EB.CONTRACT.BALANCES<ECB.ACCR.CATEGORY,POS>
+    END
+    ENTRY<AC.STE.ACCRUAL.DATA> = ''
+
+    BEGIN CASE
+    CASE ACCRUAL.ARRAY<AR.CCY,I> # LCCY AND NOT(LOCAL.AMORT)
+        ENTRY<AC.STE.AMOUNT.FCY> = R.EB.CONTRACT.BALANCES<ECB.ACCR.AMOUNT,POS>
+        IF R.ACCR.REV.PARAM<ARP.REVERSAL.RATE> = 'TODAY' THEN
+            ENTRY<AC.STE.AMOUNT.LCY> = YLAMT * -1
+            ENTRY<AC.STE.EXCHANGE.RATE> = YRATE
+        END ELSE
+            ENTRY<AC.STE.AMOUNT.LCY> = R.EB.CONTRACT.BALANCES<ECB.ACCR.AMOUNT.LCY,POS>
+            ENTRY<AC.STE.EXCHANGE.RATE> = R.EB.CONTRACT.BALANCES<ECB.ACCR.EXRATE,POS>
+        END
+    CASE LOCAL.AMORT
+        ENTRY<AC.STE.AMOUNT.LCY> = R.EB.CONTRACT.BALANCES<ECB.ACCR.AMOUNT.LCY,POS>
+        ENTRY<AC.STE.EXCHANGE.RATE> = ''
+    CASE 1
+        ENTRY<AC.STE.AMOUNT.LCY> = R.EB.CONTRACT.BALANCES<ECB.ACCR.AMOUNT,POS>
+    END CASE
+    NEW.ENTRIES<-1> = LOWER(ENTRY)
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= BUILD.NEW.ENTRIES>
+BUILD.NEW.ENTRIES:
+
+*** <desc>Build new accrual or cap entries </desc>
+    FOR I = 1 TO NO.ACCR
+
+        PART.PAYMENT.ENTRY = 0
+        LOCATE ACCRUAL.ARRAY<AR.CAT,I> IN R.EB.CONTRACT.BALANCES<ECB.ACCR.CATEGORY,1> SETTING POS THEN
+
+* Accrual entries
+            BEGIN CASE
+            CASE ACCRUAL.ARRAY<AR.BDATE,I> = 'TODAY' AND NOT(LAST.ACCRUAL<I>)
+*               Ignore, don't raise new entries
+            CASE R.EB.CONTRACT.BALANCES<ECB.ACCR.NAU.AMT,POS> + R.EB.CONTRACT.BALANCES<ECB.ACCR.NAU.AMT.LCY,POS> = 0
+*               Zero amounts, don't raise entrires
+            CASE ACCRUAL.ARRAY<AR.ACCR.AMT.LCY,I> + 0 # 0
+                IF LAST.ACCRUAL<I> AND CASH.TXN.CODE # '' THEN
+                    PL.TXN.CODE = CASH.TXN.CODE
+                    CRF.TXN.CODE = 'CAS'
+                END ELSE
+                    PL.TXN.CODE = ''
+                    CRF.TXN.CODE = ''
+                END
+                GOSUB BUILD.ACCRUAL.ENTRIES
+            CASE SUSPENS
+*               Ignore, don't raise new entries
+            CASE ACCRUAL.ARRAY<AR.CAP.LCY,I> + 0 # 0
+                GOSUB UPDATE.ECB.CAP    ;*Update EB.CONTRACT.BALANCES with Capitalised amounts
+                IF LAST.ACCRUAL<I> AND CASH.TXN.CODE # '' THEN
+                    PL.TXN.CODE = CASH.TXN.CODE
+                    CRF.TXN.CODE = 'CAS'
+                END ELSE
+                    PL.TXN.CODE = ''
+                    CRF.TXN.CODE = ''
+                END
+                IF NOT(PART.PAYMENT) THEN
+                    GOSUB BUILD.ACCRUAL.ENTRIES
+                END ELSE
+* Raise ACC entry for the o/s PL
+                    PL.TXN.CODE = ''
+                    CRF.TXN.CODE = ''
+                    GOSUB BUILD.ACCRUAL.ENTRIES
+* Raise cash settlement entry for the same amount as the CAP entry
+                    IF CASH.TXN.CODE # '' THEN
+                        PL.TXN.CODE = CASH.TXN.CODE
+                        CRF.TXN.CODE = 'CAS'
+                    END
+                    PART.PAYMENT.ENTRY = 1
+                    GOSUB BUILD.ACCRUAL.ENTRIES
+                END
+            END CASE
+
+* Capitalisation entry
+            IF ACCRUAL.ARRAY<AR.CAP.LCY,I> + 0 # 0 THEN
+                GOSUB ADD.CAP.ENTRIES   ;* Add Capitalisation entries to the entry array
+            END
+        END
+    NEXT I
+
+    RETURN
+*** </region>
+
+
+*-----------------------------------------------------------------------------
+
+*** <region name= BUILD.ACCRUAL.ENTRIES>
+BUILD.ACCRUAL.ENTRIES:
+*** <desc>Build new accrual entries for today. </desc>
+
+*  PL Category entry
+    ENTRY = ''
+*  Build entry from old entry.
+    BEGIN CASE
+    CASE PART.PAYMENT.ENTRY   ;* Use CAP entry as the amounts are the same
+        ENTRY = RAISE(ENTRIES<ACCRUAL.ARRAY<AR.CAP.POS,I,1>>)
+        ENTRY<AC.STE.PL.CATEGORY> = ACCRUAL.ARRAY<AR.CAT,I>['*',1,1]
+        ENTRY<AC.STE.TRANSACTION.CODE> = R.EB.CONTRACT.BALANCES<ECB.ACCR.TRANS.CODE,POS>
+        ENTRY<AC.STE.SYSTEM.ID> = R.EB.CONTRACT.BALANCES<ECB.ACCR.SYSTEM.ID,POS>
+        ENTRY<AC.STE.ACCRUAL.DATA> = ''
+        IF PL.TXN.CODE THEN
+            ENTRY<AC.STE.TRANSACTION.CODE> = PL.TXN.CODE
+        END
+    CASE ACCRUAL.ARRAY<AR.PL.POS,I,1> # ''
+        ENTRY = RAISE(ENTRIES<ACCRUAL.ARRAY<AR.PL.POS,I,1>>)
+        IF PL.TXN.CODE THEN
+            ENTRY<AC.STE.TRANSACTION.CODE> = PL.TXN.CODE
+        END
+    CASE ACCRUAL.ARRAY<AR.CAP.POS,I,1> # ''
+        ENTRY = RAISE(ENTRIES<ACCRUAL.ARRAY<AR.CAP.POS,I,1>>)
+        ENTRY<AC.STE.PL.CATEGORY> = ACCRUAL.ARRAY<AR.CAT,I>['*',1,1]
+        ENTRY<AC.STE.TRANSACTION.CODE> = R.EB.CONTRACT.BALANCES<ECB.ACCR.TRANS.CODE,POS>
+        ENTRY<AC.STE.SYSTEM.ID> = R.EB.CONTRACT.BALANCES<ECB.ACCR.SYSTEM.ID,POS>
+        ENTRY<AC.STE.ACCRUAL.DATA> = ''
+        IF PL.TXN.CODE THEN
+            ENTRY<AC.STE.TRANSACTION.CODE> = PL.TXN.CODE
+        END
+    CASE ACCRUAL.ARRAY<AR.LINK.POS,I,1> # ''
+        ENTRY = RAISE(ENTRIES<ACCRUAL.ARRAY<AR.LINK.POS,I,1>>)
+        ENTRY<AC.STE.PL.CATEGORY> = ACCRUAL.ARRAY<AR.CAT,I>['*',1,1]
+    END CASE
+    GOSUB CREATE.PL.ENTRY     ;* Create PL entry
+
+
+*  CRF entry
+    ENTRY = ''
+    BEGIN CASE
+    CASE PART.PAYMENT.ENTRY   ;* Use CAP entry as the amounts are the same
+        ENTRY = RAISE(ENTRIES<ACCRUAL.ARRAY<AR.CAP.POS,I,1>>)
+        ENTRY<AC.STE.CRF.TXN.CODE> = 'ACC'
+        ENTRY<AC.STE.ACCRUAL.DATA> = ''
+        IF CRF.TXN.CODE THEN
+            ENTRY<AC.STE.CRF.TXN.CODE> = CRF.TXN.CODE
+        END
+        GOSUB CREATE.CRF.ENTRY          ;* Create CRF accrual entry
+    CASE ACCRUAL.ARRAY<AR.ACCR.POS,I,1> # ''
+        ENTRY = RAISE(ENTRIES<ACCRUAL.ARRAY<AR.ACCR.POS,I,1>>)
+        IF CRF.TXN.CODE THEN
+            ENTRY<AC.STE.CRF.TXN.CODE> = CRF.TXN.CODE
+        END
+        GOSUB CREATE.CRF.ENTRY          ;* Create CRF accrual entry
+    CASE ACCRUAL.ARRAY<AR.CAP.POS,I,1> # ''
+        ENTRY = RAISE(ENTRIES<ACCRUAL.ARRAY<AR.CAP.POS,I,1>>)
+        ENTRY<AC.STE.CRF.TXN.CODE> = 'ACC'
+        ENTRY<AC.STE.ACCRUAL.DATA> = ''
+        IF CRF.TXN.CODE THEN
+            ENTRY<AC.STE.CRF.TXN.CODE> = CRF.TXN.CODE
+        END
+        GOSUB CREATE.CRF.ENTRY          ;* Create CRF accrual entry
+    END CASE
+
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= CREATE.PL.ENTRY>
+CREATE.PL.ENTRY:
+*** <desc>Create PL entry</desc>
+
+    GOSUB BASE.PL.ENTRY       ;*Set basic data on PL entry
+    IF NOT(PART.PAYMENT.ENTRY) THEN
+        IF ACCRUAL.ARRAY<AR.CCY,I> # LCCY THEN
+            ENTRY<AC.STE.AMOUNT.FCY> =  R.EB.CONTRACT.BALANCES<ECB.ACCR.NAU.AMT,POS>  - ACCRUAL.ARRAY<AR.LINK.AMT.FCY,POS>
+            ENTRY<AC.STE.AMOUNT.LCY> =  R.EB.CONTRACT.BALANCES<ECB.ACCR.NAU.AMT.LCY,POS>  - ACCRUAL.ARRAY<AR.LINK.AMT.LCY,POS>
+            ENTRY<AC.STE.EXCHANGE.RATE> = R.EB.CONTRACT.BALANCES<ECB.ACCR.NAU.EXRATE,POS>
+        END ELSE
+            ENTRY<AC.STE.AMOUNT.LCY> = R.EB.CONTRACT.BALANCES<ECB.ACCR.NAU.AMT,POS> - ACCRUAL.ARRAY<AR.LINK.AMT.LCY,POS>
+        END
+    END
+    NEW.ENTRIES<-1> = LOWER(ENTRY)
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= CREATE.CRF.ENTRY>
+CREATE.CRF.ENTRY:
+*** <desc>Create CRF accrual entry</desc>
+
+    GOSUB BASE.CRF.ENTRY      ;*Set basic data on PL entry
+* Set the CRF type on the entry from ECB, if stored on ECB. As the CRF type could be different
+* to the Catgeory code
+    IF R.EB.CONTRACT.BALANCES<ECB.ACCR.CRF.TYPE,POS> # '' THEN
+        ENTRY<AC.STE.CRF.TYPE> = R.EB.CONTRACT.BALANCES<ECB.ACCR.CRF.TYPE,POS>
+    END ELSE
+        ENTRY<AC.STE.CRF.TYPE> = R.EB.CONTRACT.BALANCES<ECB.ACCR.CATEGORY,POS>
+    END
+    IF PART.PAYMENT.ENTRY THEN
+        BEGIN CASE
+        CASE ACCRUAL.ARRAY<AR.CCY,I> # LCCY AND NOT(LOCAL.AMORT)
+            ENTRY<AC.STE.AMOUNT.FCY> = ENTRY<AC.STE.AMOUNT.FCY> * -1
+            ENTRY<AC.STE.AMOUNT.LCY> = ENTRY<AC.STE.AMOUNT.LCY> * -1
+        CASE LOCAL.AMORT
+            ENTRY<AC.STE.AMOUNT.LCY> = ENTRY<AC.STE.AMOUNT.LCY> * -1
+            ENTRY<AC.STE.EXCHANGE.RATE> = ''
+        CASE 1
+            ENTRY<AC.STE.AMOUNT.LCY> = ENTRY<AC.STE.AMOUNT.LCY> * -1
+        END CASE
+    END ELSE
+        BEGIN CASE
+        CASE ACCRUAL.ARRAY<AR.CCY,I> # LCCY AND NOT(LOCAL.AMORT)
+            ENTRY<AC.STE.AMOUNT.FCY> = R.EB.CONTRACT.BALANCES<ECB.ACCR.NAU.AMT,POS> * -1
+            ENTRY<AC.STE.AMOUNT.LCY> = R.EB.CONTRACT.BALANCES<ECB.ACCR.NAU.AMT.LCY,POS> * -1
+            ENTRY<AC.STE.EXCHANGE.RATE> = R.EB.CONTRACT.BALANCES<ECB.ACCR.NAU.EXRATE,POS>
+        CASE LOCAL.AMORT
+            ENTRY<AC.STE.AMOUNT.LCY> = R.EB.CONTRACT.BALANCES<ECB.ACCR.NAU.AMT.LCY,POS> * -1
+            ENTRY<AC.STE.EXCHANGE.RATE> = ''
+        CASE 1
+            ENTRY<AC.STE.AMOUNT.LCY> = R.EB.CONTRACT.BALANCES<ECB.ACCR.NAU.AMT,POS> * -1
+        END CASE
+    END
+    NEW.ENTRIES<-1> = LOWER(ENTRY)
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= ADD.IGNORED.ENTRIES>
+ADD.IGNORED.ENTRIES:
+*** <desc>Add ignored entries to new array </desc>
+
+    LOOP
+        REMOVE OLD.POS FROM IGNORE.ENTRIES SETTING NOTHING
+    UNTIL OLD.POS = ''
+        NEW.ENTRIES<-1> = ENTRIES<OLD.POS>
+    REPEAT
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= READ.ECB>
+READ.ECB:
+*** <desc>Read EB.CONTRACT.BALANCES record. </desc>
+
+    R.EB.CONTRACT.BALANCES = ''
+    UPDATE.ECB = 0
+
+    YERR = ''
+    RETRY = ''
+    CALL F.READU(FN.EB.CONTRACT.BALANCES,EB.CONTRACT.BALANCES.ID,R.EB.CONTRACT.BALANCES,F.EB.CONTRACT.BALANCES,YERR,RETRY)
+    IF R.EB.CONTRACT.BALANCES<ECB.OPEN.ASSET.TYPE> MATCHES 'SUSPENS':VM:'OFFSUSP' THEN
+        SUSPENS = 1
+    END
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= CLEAR.ECB.UNAUTH>
+CLEAR.ECB.UNAUTH:
+*** <desc>Clear any unauthorised amounts </desc>
+
+    IF R.EB.CONTRACT.BALANCES<ECB.ACCR.CATEGORY> # '' THEN
+        R.EB.CONTRACT.BALANCES<ECB.ACCR.NAU.AMT> = ''
+        R.EB.CONTRACT.BALANCES<ECB.ACCR.NAU.AMT.LCY> = ''
+        R.EB.CONTRACT.BALANCES<ECB.ACCR.NAU.EXRATE> = ''
+        R.EB.CONTRACT.BALANCES<ECB.ACCR.NAU.OPP.AMT> = ''
+        UPDATE.ECB = 1
+    END
+
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= UPDATE.ECB.ACCR>
+UPDATE.ECB.ACCR:
+*** <desc>Update the unauthorised amounts on EB.CONTRACT.BALANCES </desc>
+
+    BEGIN CASE
+    CASE ACCRUAL.ARRAY<AR.CCY,I> # LCCY AND NOT(LOCAL.AMORT)
+        R.EB.CONTRACT.BALANCES<ECB.ACCR.NAU.AMT,POS> = R.EB.CONTRACT.BALANCES<ECB.ACCR.AMOUNT,POS> + ACCRUAL.ARRAY<AR.ACCR.AMT.FCY,I>
+* Calculate at Todays rate
+        YFAMT = R.EB.CONTRACT.BALANCES<ECB.ACCR.NAU.AMT,POS>
+        YFCY = ACCRUAL.ARRAY<AR.CCY,I>
+        GOSUB CALC.EXCHANGE.RATE        ;*Calculate the mid rate.
+        R.EB.CONTRACT.BALANCES<ECB.ACCR.NAU.AMT.LCY,POS> = YLAMT
+        R.EB.CONTRACT.BALANCES<ECB.ACCR.NAU.EXRATE,POS> = YRATE
+    CASE LOCAL.AMORT
+        R.EB.CONTRACT.BALANCES<ECB.ACCR.NAU.AMT,POS> = R.EB.CONTRACT.BALANCES<ECB.ACCR.AMOUNT,POS> + ACCRUAL.ARRAY<AR.ACCR.AMT.FCY,I>
+        R.EB.CONTRACT.BALANCES<ECB.ACCR.NAU.AMT.LCY,POS> = R.EB.CONTRACT.BALANCES<ECB.ACCR.AMOUNT.LCY,POS> + ACCRUAL.ARRAY<AR.ACCR.AMT.LCY,I>
+        R.EB.CONTRACT.BALANCES<ECB.ACCR.NAU.EXRATE,POS> = ACCRUAL.ARRAY<AR.EXRATE,I>
+    CASE 1
+        R.EB.CONTRACT.BALANCES<ECB.ACCR.NAU.AMT,POS> = R.EB.CONTRACT.BALANCES<ECB.ACCR.AMOUNT,POS> + ACCRUAL.ARRAY<AR.ACCR.AMT.LCY,I>
+    END CASE
+    IF ACCRUAL.ARRAY<AR.TRNS.CD,I> THEN
+        R.EB.CONTRACT.BALANCES<ECB.ACCR.TRANS.CODE,POS> = ACCRUAL.ARRAY<AR.TRNS.CD,I>
+    END
+    IF ACCRUAL.ARRAY<AR.SYS.ID,I> THEN
+        R.EB.CONTRACT.BALANCES<ECB.ACCR.SYSTEM.ID,POS> = ACCRUAL.ARRAY<AR.SYS.ID,I>
+    END
+    IF ACCRUAL.ARRAY<AR.CRF.TYPE,I> THEN
+        R.EB.CONTRACT.BALANCES<ECB.ACCR.CRF.TYPE,POS> = ACCRUAL.ARRAY<AR.CRF.TYPE,I>
+    END
+    R.EB.CONTRACT.BALANCES<ECB.ACCR.NAU.OPP.AMT,POS> = R.EB.CONTRACT.BALANCES<ECB.ACCR.OPP.AMOUNT,POS> + ACCRUAL.ARRAY<AR.CRF.TOTAL,I>
+    UPDATE.ECB = 1
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= UPDATE.ECB.CAP>
+UPDATE.ECB.CAP:
+*** <desc>Update EB.CONTRACT.BALANCES with Capitalised amounts </desc>
+
+*** The ACCR amount should not change sign when the CAP amount is subtracted. If the sign does change then
+*** set the ACCR amount to 0
+
+    PART.PAYMENT = 1
+    IF LAST.ACCRUAL<I> THEN
+        PART.PAYMENT = 0
+    END
+    IF ACCRUAL.AMORT = 'M' THEN
+        PART.PAYMENT = 0
+    END
+    IF PART.PAYMENT THEN
+        BEGIN CASE
+        CASE ACCRUAL.ARRAY<AR.CCY,I> # LCCY  AND NOT(LOCAL.AMORT)
+            R.EB.CONTRACT.BALANCES<ECB.ACCR.NAU.AMT,POS> -= ACCRUAL.ARRAY<AR.CAP.FCY,I>
+* Can be a partial Capitalisation so calcualte o/s accrual local amount at Todays rate.
+            YFAMT = R.EB.CONTRACT.BALANCES<ECB.ACCR.NAU.AMT,POS>
+            YFCY = ACCRUAL.ARRAY<AR.CCY,I>
+            GOSUB CALC.EXCHANGE.RATE    ;*Calculate the mid rate.
+            R.EB.CONTRACT.BALANCES<ECB.ACCR.NAU.AMT.LCY,POS> = YLAMT
+            R.EB.CONTRACT.BALANCES<ECB.ACCR.NAU.EXRATE,POS> = YRATE
+        CASE LOCAL.AMORT
+* If they use the same Pl.category code on another fee, then this will not work. The bank MUST use
+* different pl catgeory codes for different fees etc
+            R.EB.CONTRACT.BALANCES<ECB.ACCR.NAU.AMT,POS> -= ACCRUAL.ARRAY<AR.CAP.LCY,I>
+        CASE 1
+            R.EB.CONTRACT.BALANCES<ECB.ACCR.NAU.AMT,POS> -= ACCRUAL.ARRAY<AR.CAP.LCY,I>
+        END CASE
+    END
+
+    IF ACCRUAL.ARRAY<AR.TRNS.CD,I> THEN
+        R.EB.CONTRACT.BALANCES<ECB.ACCR.TRANS.CODE,POS> = ACCRUAL.ARRAY<AR.TRNS.CD,I>
+    END
+    IF ACCRUAL.ARRAY<AR.SYS.ID,I> THEN
+        R.EB.CONTRACT.BALANCES<ECB.ACCR.SYSTEM.ID,POS> = ACCRUAL.ARRAY<AR.SYS.ID,I>
+    END
+    UPDATE.ECB = 1
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= UPDATE.ECB.AUTH>
+UPDATE.ECB.AUTH:
+*** <desc>Update the authorised amounts on EB.CONTRACT.BALANCES </desc>
+
+    IF R.EB.CONTRACT.BALANCES<ECB.ACCR.CATEGORY> # '' THEN
+        NO.CAT = DCOUNT(R.EB.CONTRACT.BALANCES<ECB.ACCR.CATEGORY>,VM)
+        FOR I = NO.CAT TO 1 STEP -1
+            IF R.EB.CONTRACT.BALANCES<ECB.ACCR.NAU.AMT,I> # '' THEN
+                R.EB.CONTRACT.BALANCES<ECB.ACCR.AMOUNT,I> = R.EB.CONTRACT.BALANCES<ECB.ACCR.NAU.AMT,I>
+                R.EB.CONTRACT.BALANCES<ECB.ACCR.AMOUNT.LCY,I> = R.EB.CONTRACT.BALANCES<ECB.ACCR.NAU.AMT.LCY,I>
+                R.EB.CONTRACT.BALANCES<ECB.ACCR.EXRATE,I> = R.EB.CONTRACT.BALANCES<ECB.ACCR.NAU.EXRATE,I>
+                R.EB.CONTRACT.BALANCES<ECB.ACCR.OPP.AMOUNT,I> = R.EB.CONTRACT.BALANCES<ECB.ACCR.NAU.OPP.AMT,I>
+                IF NOT(ONLINE.PROCESS) THEN
+                    R.EB.CONTRACT.BALANCES<ECB.ACCR.BOOKING.DATE,I> = TODAY
+                END
+            END
+* If zero ie capitalised, then remove from accrual fields.
+            IF R.EB.CONTRACT.BALANCES<ECB.ACCR.OPP.AMOUNT,I> + 0 = 0 THEN
+                FOR J = ECB.ACCR.CATEGORY TO ECB.ACCR.NAU.EXRATE
+                    DEL R.EB.CONTRACT.BALANCES<J,I>
+                NEXT J
+            END
+        NEXT I
+        UPDATE.ECB = 1
+    END
+
+    RETURN
+*** </region>
+
+
+*-----------------------------------------------------------------------------
+
+*** <region name= WRITE.ECB>
+WRITE.ECB:
+*** <desc>Write EB.CONTRACT.BALANCES record </desc>
+
+    IF UPDATE.ECB THEN
+        CALL F.WRITE(FN.EB.CONTRACT.BALANCES,EB.CONTRACT.BALANCES.ID,R.EB.CONTRACT.BALANCES)
+    END ELSE
+        CALL F.RELEASE(FN.EB.CONTRACT.BALANCES,EB.CONTRACT.BALANCES.ID,F.EB.CONTRACT.BALANCES)
+    END
+
+    RETURN
+*** </region>
+
+
+*-----------------------------------------------------------------------------
+
+*** <region name= RAISE.CURR.ENTRIES>
+RAISE.CURR.ENTRIES:
+*** <desc>Raise current entries </desc>
+
+
+    PL.POS = RAISE(ACCRUAL.ARRAY<AR.PL.POS,I>)    ;* P/L entries
+    NO.PL = DCOUNT(PL.POS,VM)
+    FOR J = 1 TO NO.PL
+        IF PL.POS<1,J> # '' THEN
+            NEW.ENTRIES<-1> = ENTRIES<PL.POS<1,J>>
+        END
+    NEXT J
+    ACCR.POS = RAISE(ACCRUAL.ARRAY<AR.ACCR.POS,I>)          ;* Accrual entries
+    NO.AC = DCOUNT(ACCR.POS,VM)
+    FOR J = 1 TO NO.AC
+        IF ACCR.POS<1,J> # '' THEN
+
+* Check to see if entries has already been added, CRF and PL in one entry.
+            LOCATE ACCR.POS<1,J> IN PL.POS<1,1> SETTING NOTHING ELSE
+                NEW.ENTRIES<-1> = ENTRIES<ACCR.POS<1,J>>
+            END
+        END
+    NEXT J
+    SUSP.POS = RAISE(ACCRUAL.ARRAY<AR.SUSP.POS,I>)          ;* Suspense entries
+    NO.SUS = DCOUNT(SUSP.POS,VM)
+    FOR J = 1 TO NO.SUS
+        IF SUSP.POS<1,J> # '' THEN
+            NEW.ENTRIES<-1> = ENTRIES<SUSP.POS<1,J>>
+        END
+    NEXT J
+
+    RETURN
+*** </region>
+
+
+*-----------------------------------------------------------------------------
+
+*** <region name= ADD.LINK.PL>
+ADD.LINK.PL:
+*** <desc>Add Linked PL entries to the new entries array</desc>
+* Add any Linked Pl entries back to the array, as these do not change.
+
+
+
+    NO.LINK = DCOUNT(ACCRUAL.ARRAY<AR.LINK.POS,I>,SM)
+    FOR J = 1 TO NO.LINK
+        OLD.POS = ACCRUAL.ARRAY<AR.LINK.POS,I,J>
+        ENTRY = RAISE(ENTRIES<OLD.POS>)
+* Clear CRF fields from PL entry
+        ENTRY<AC.STE.CRF.TYPE> = ''
+        ENTRY<AC.STE.CRF.TXN.CODE> = ''
+        ENTRY<AC.STE.CONSOL.KEY> = ''
+        ENTRY<AC.STE.CRF.MAT.DATE> = ''
+        ENTRY<AC.STE.AMOUNT.DEAL.CCY> = ''
+        ENTRY<AC.STE.DEAL.CCY> = ''
+        ENTRY<AC.STE.DEAL.EXCH.RATE> = ''
+        NEW.ENTRIES<-1> = LOWER(ENTRY)
+    NEXT J
+
+
+    RETURN
+*** </region>
+
+
+
+*-----------------------------------------------------------------------------
+
+*** <region name= ADD.CAP.ENTRIES>
+ADD.CAP.ENTRIES:
+*** <desc>Add Capitalisation entries to the entry array</desc>
+
+    CAP.POS = RAISE(ACCRUAL.ARRAY<AR.CAP.POS,I>)  ;* CRF CAP entries
+    NO.CAP = DCOUNT(CAP.POS,VM)
+    FOR J = 1 TO NO.CAP
+        IF CAP.POS<1,J> # '' THEN
+            NEW.ENTRIES<-1> = ENTRIES<CAP.POS<1,J>>
+        END
+    NEXT J
+
+    RETURN
+*** </region>
+
+
+
+*-----------------------------------------------------------------------------
+
+*** <region name= CALC.EXCHANGE.RATE>
+CALC.EXCHANGE.RATE:
+*** <desc>Calculate the mid rate. </desc>
+    YRATE = ''
+    YLAMT = ''
+    CALL MIDDLE.RATE.CONV.CHECK(YFAMT,YFCY,YRATE,'',YLAMT,'','')
+    RETURN
+*** </region>
+
+
+*-----------------------------------------------------------------------------
+
+*** <region name= BASE.PL.ENTRY>
+BASE.PL.ENTRY:
+*** <desc>Set basic data on PL entry </desc>
+
+    ENTRY<AC.STE.CRF.TYPE> = ''
+    ENTRY<AC.STE.CRF.TXN.CODE> = ''
+    ENTRY<AC.STE.CONSOL.KEY> = ''
+    ENTRY<AC.STE.CRF.MAT.DATE> = ''
+    ENTRY<AC.STE.AMOUNT.DEAL.CCY> = ''
+    ENTRY<AC.STE.DEAL.CCY> = ''
+    ENTRY<AC.STE.DEAL.EXCH.RATE> = ''
+    IF ENTRY<AC.STE.SYSTEM.ID> = 'AC' OR ENTRY<AC.STE.SYSTEM.ID>[1,2] = 'IC' THEN
+        ENTRY<AC.STE.NET.PARAM> = 'PLDEFAULT'
+    END ELSE
+        ENTRY<AC.STE.NET.PARAM> = ''
+    END
+
+    IF ENTRY<AC.STE.VALUE.DATE> THEN
+        ENTRY<AC.STE.VALUE.DATE> = ENTRY<AC.STE.BOOKING.DATE>
+    END
+
+
+    RETURN
+*** </region>
+
+
+*-----------------------------------------------------------------------------
+
+*** <region name= BASE.CRF.ENTRY>
+BASE.CRF.ENTRY:
+*** <desc>Set basic data on CRF entry </desc>
+
+    ENTRY<AC.STE.PL.CATEGORY> = ''
+    ENTRY<AC.STE.AMOUNT.DEAL.CCY> = ''
+    ENTRY<AC.STE.DEAL.CCY> = ''
+    ENTRY<AC.STE.DEAL.EXCH.RATE> = ''
+    ENTRY<AC.STE.NET.PARAM> = 'REDEFAULT'
+    IF ENTRY<AC.STE.VALUE.DATE> THEN
+        ENTRY<AC.STE.VALUE.DATE> = ENTRY<AC.STE.BOOKING.DATE>
+    END
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= BUILD.ECB.LIST>
+BUILD.ECB.LIST:
+*** <desc>Build a list of ECB keys from the entries</desc>
+
+    ENT.POS = 0
+    LOOP
+        ENT.POS += 1
+        CURR.ENT = RAISE(ENTRIES<ENT.POS>)
+    UNTIL CURR.ENT = ''
+
+        EB.CONTRACT.BALANCES.ID = CURR.ENT<AC.STE.CONTRACT.BAL.ID>
+        IF EB.CONTRACT.BALANCES.ID = '' THEN
+            EB.CONTRACT.BALANCES.ID = CURR.ENT<AC.STE.OUR.REFERENCE>
+        END
+        IF CURR.ENT<AC.STE.SYSTEM.ID>[1,2] = 'SC' THEN
+            IF FIELD(EB.CONTRACT.BALANCES.ID,'*',2) THEN
+                EB.CONTRACT.BALANCES.ID = FIELD(EB.CONTRACT.BALANCES.ID,'*',2)
+            END
+        END
+
+        IF CURR.ENT<AC.STE.CRF.TXN.CODE> MATCHES "CAP":VM:"ACC":VM:"RAC":VM:"CAS":VM:"COM":VM:"SUS":VM:"REV" THEN
+            LOCATE EB.CONTRACT.BALANCES.ID IN CONTRACT.ID.ARRAY<1> SETTING CPOS ELSE
+                CONTRACT.ID.ARRAY<CPOS> = EB.CONTRACT.BALANCES.ID
+            END
+        END
+
+    REPEAT
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= PROCESS.DEL>
+PROCESS.DEL:
+*** <desc>Clear the NAU fields from ECB</desc>
+
+    CPOS = 0
+    LOOP
+        CPOS +=1
+        EB.CONTRACT.BALANCES.ID = CONTRACT.ID.ARRAY<CPOS>
+    UNTIL EB.CONTRACT.BALANCES.ID = ''
+        GOSUB READ.ECB        ;* Read EB.CONTRACT.BALANCES record.
+        IF NOT(YERR) THEN
+            GOSUB CLEAR.ECB.UNAUTH      ;* Clear any unauthorised amounts
+        END
+        GOSUB WRITE.ECB       ;* Write EB.CONTRACT.BALANCES record
+    REPEAT
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+
+*** <region name= PROCESS.AUT>
+PROCESS.AUT:
+*** <desc>Update ECB</desc>
+
+    CPOS = 0
+    LOOP
+        CPOS +=1
+        EB.CONTRACT.BALANCES.ID = CONTRACT.ID.ARRAY<CPOS>
+    UNTIL EB.CONTRACT.BALANCES.ID = ''
+        GOSUB READ.ECB        ;* Read EB.CONTRACT.BALANCES record.
+        IF NOT(YERR) THEN
+            GOSUB UPDATE.ECB.AUTH       ;* Update the authorised amounts on EB.CONTRACT.BALANCES
+        END
+        GOSUB WRITE.ECB       ;* Write EB.CONTRACT.BALANCES record
+    REPEAT
+
+
+    RETURN
+*** </region>
+
+END

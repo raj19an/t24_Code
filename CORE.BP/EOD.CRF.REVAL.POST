@@ -1,0 +1,731 @@
+*-----------------------------------------------------------------------------
+* <Rating>193</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE EOD.CRF.REVAL.POST
+
+*********************************************************************
+* This is the post routine of the m/t job EOD.CRF.REVAL.
+* This routine takes care of reading the work file and writing into
+* necessary files.
+***********************************************************************
+* Modifications :
+* -------------
+*
+* 19/06/03 - BG_100004554
+*            Creation
+* 04/07/03 - BG_100004694
+*            Cater for multi book
+*
+* 09/07/03 - EN_10001870
+*            Ignore tomorrow's positions and unauth
+* 10/11/03 - BG_100005625
+*            Wrong amount in EOD.ERROR.DETAIL
+*
+* 11/08/04 - Make sure we quitcorrectly if no regen run
+*
+* 24/08/04 - BG-100007123
+*            Only get key to adjust and amount to adjust from
+*            the work file fields 3,4,5 which won't be updated with
+*            contingent values
+*
+* 11/10/04 - BG_100007436
+*                  The Last Parameter Value Of EXCEPTION.LOG Will Be  Y.EXC.DEPT.CODE Insted Of  Y.EXC.DEPT.
+*
+* 08/12/04 - BG_100007743
+*                  EB.EOD.ERROR is raised for no POSITION mismatch.
+*
+* 27/06/05 - BG_100008956
+*            To write the correct locking record.
+* 01/08/05 - BG_100009198
+*            Check fo TODAY instead of PERIOD.END in the System.date fields
+*
+* 04/08/05 - CI_10033089
+*            Restrict REVAL entries for currency where there is no position
+*            or no movement.
+*
+* 16/12/05 - CI_10037393
+*            Read the locking record with the lead company key appended
+*
+* 01/03/07 - EN_10003231
+*            Modified to call DAS to select data.
+*
+* 19/08/07 - EN_10003461
+*            Position Accounting- Generation of accounting
+*            Ref : SAR-2007-03-14-0005
+*
+* 19/09/07 - BG_100015202
+*            Local Movement has to be re-assigned for position accounts
+*
+* 25/10/07 - BG_100015562
+*            Transaction code is to be set to RVN instead of RVL.
+*            This is only to happen when the field POSITION.ENTRY is
+*            set to ACCOUNT on the CONSOLIDATE.COND record
+* 06/04/08 -  BG_100017488
+*             Call LOAD.COMPANY on change of book, so that the
+*             TXN.JOURNAL is correctly updated.
+*
+* 01/05/09 - EN_10004040
+*            SAR Ref: SAR-2008-09-18-0003.Multi-GAAP Reporting.
+*
+* 18/09/09 - EN_10004309
+*            Ref: SAR-2009-08-19-0002
+*            Multi GAAP redesign
+*            Changes reverted from CD EN_10004040 - Multi-GAAP Reporting 
+*********************************************************************
+*
+* Insert Routines
+*
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.POSITION
+    $INSERT I_F.CONSOLIDATE.ASST.LIAB
+    $INSERT I_F.RE.STAT.LINE.CONT
+    $INSERT I_F.CONSOLIDATE.COND
+    $INSERT I_F.DATES
+    $INSERT I_F.COMPANY
+    $INSERT I_F.USER
+    $INSERT I_F.EB.EOD.ERROR.DETAIL
+    $INSERT I_F.CURRENCY
+    $INSERT I_BATCH.FILES
+    $INSERT I_DAS.COMMON
+    $INSERT I_DAS.EOD.REVAL.WORK
+    $INSERT I_DAS.POSITION
+    $INSERT I_F.STMT.ENTRY
+*
+    GOSUB CHECK.IF.JOB.RUNS
+    IF PROCESS.JOB THEN
+        GOSUB INITIALISE
+        GOSUB MAIN.PROCESS
+    END
+*
+    RETURN
+*
+*---------------------------------------------------------------------------
+CHECK.IF.JOB.RUNS:
+*=================
+** See if this job is required to run or not. It's in the batch twice, second time
+** after a regen and should only run if there is something to do
+*
+    PROCESS.JOB = 1
+    IF BATCH.DETAILS<3> = "REGEN" THEN  ;* running second time to check for regen
+        RECON.KEY = "RE.CONTRACT.RECON.BUILD-":R.COMPANY(EB.COM.FINANCIAL.COM)
+        READ RECON.REC FROM F.LOCKING, RECON.KEY ELSE
+            PROCESS.JOB = 0
+        END
+    END
+*
+    RETURN
+*
+***************************************************************************
+INITIALISE:
+*
+
+    YEB.ERR.REC = ""
+    INITIAL.CO = ID.COMPANY   ;* For multi-book processing with diff currencies
+    LAST.COMPANY = ''
+*
+
+    Y.EXCHANGE.RATE = ""
+    YCCY.DECIMALS = ""        ;* BG_100004430 s/e
+*
+    CO.CODE = ID.COMPANY
+    GOSUB GET.LCCY.DETAILS
+*
+    COND.ID =  'ASSET&LIAB'
+    COND.REC = ''
+    CALL RE.READ.CONSOLIDATE.COND(COND.ID,COND.REC,ERR.MSG)
+    IF COND.REC THEN
+        POS.ENTRY = COND.REC<RE.CON.POSITION.ENTRY>
+        BEGIN CASE
+            CASE POS.ENTRY = 'ACCOUNT'
+                PROCESS.ACCOUNT = 1
+            CASE OTHERWISE
+                PROCESS.ACCOUNT = 0
+        END CASE
+    END
+    IF PROCESS.ACCOUNT THEN
+        YSPL.ENT.TXN.CODE = "RVN"
+    END ELSE
+        YSPL.ENT.TXN.CODE = "RVL"
+    END
+* Open required files for processing
+*
+    GOSUB OPEN.REQD.FILES
+*
+    RETURN
+*
+*-----------------------------------------------------------------------
+GET.LCCY.DETAILS:
+*================
+** Load the local currency and number of decimals for the local currency
+*
+    PROCESS.RECORD = ''
+    PERIOD.END = ''
+    YNO.OF.DECIMALS = ''
+    LOCAL.CCY = ''
+    CALL EB.CO.BATCH.SETUP(CO.CODE, LOCAL.CCY, PERIOD.END, YNO.OF.DECIMALS, "", PROCESS.RECORD)
+*
+    RETURN
+*
+************************************************************************
+*
+MAIN.PROCESS:
+*============
+*
+* Prepare a list of Currency position record keys for the run-date
+*
+    GOSUB FORM.LIST.OF.CCY.POSITION
+*
+* process the work file
+* and then any positions where we find no CAL records
+*
+    GOSUB PROCESS.EOD.REVAL.WORK
+    GOSUB PROCESS.POSITION.LIST
+*
+* Update EOD.ERROR.FILE if any error information present
+*
+    IF YEB.ERR.REC <> "" THEN
+        * set date, routine name etc
+        YEB.ERR.REC<EB.ERR.DET.APPLIC.ID> = 'RE'
+        YEB.ERR.REC<EB.ERR.DET.ROUTINE> = 'EOD.RE.REVALUATION'
+        YEB.ERR.REC<EB.ERR.DET.MODULE> = 'EOD.RE.REVALUATION'
+        YEB.ERR.REC<EB.ERR.DET.ERROR.CODE> = '401'
+        GOSUB WRITE.EOD.ERROR:          ;* GB9600561 This makes the call to FATAL.ERROR
+    END
+*
+    RETURN
+*
+*--------------------------------------------------------------------------
+PROCESS.EOD.REVAL.WORK:
+*=======================
+** Go through the reval work file and compare against the position total
+*
+    ID.LIST = dasEodRevalWorkById
+    THE.ARGS = ''
+    TABLE.SUFFIX = ''
+    CALL DAS ('EOD.REVAL.WORK', ID.LIST, THE.ARGS, TABLE.SUFFIX)
+*
+    YPREV.KEY = "" ; YKEY.CON = "" ; KEYS.TO.PROCESS = 0 ; YPREV.COMPANY = ""
+    LAST.COMPANY = ''         ;* Reset LAST.COMPANY
+    LOOP
+        REMOVE YKEY.CON FROM ID.LIST SETTING Y.DELIM
+    WHILE YKEY.CON:Y.DELIM
+        IF C$MULTI.BOOK THEN
+            Y.CCY.KEY = FIELD(YKEY.CON,'.',1,4)   ;* includes company code
+        END ELSE
+            Y.CCY.KEY = FIELD(YKEY.CON,'.',1,3)   ;* no company code
+            Y.CCY.KEY := ".":ID.COMPANY
+        END
+        KEYS.TO.PROCESS = 1
+        YCURR.COMPANY = Y.CCY.KEY['.',4,1]
+        *
+        * check for change of psuedo ccy.consol key MKT.POSTYPE.CCY
+        *
+        IF YPREV.KEY NE Y.CCY.KEY THEN
+            IF YPREV.KEY = "" THEN      ;* first group
+                GOSUB INIT.TOTALS
+            END ELSE          ;* Second up to penultimate group
+                GOSUB CHECK.TOTALS      ;* of previous group
+                GOSUB INIT.TOTALS       ;* of current group
+            END
+        END
+        IF YPREV.COMPANY AND YPREV.COMPANY NE YCURR.COMPANY THEN
+            IF YEB.ERR.REC <> "" THEN
+                * set date, routine name etc
+                YEB.ERR.REC<EB.ERR.DET.APPLIC.ID> = 'RE'
+                YEB.ERR.REC<EB.ERR.DET.ROUTINE> = 'EOD.RE.REVALUATION'
+                YEB.ERR.REC<EB.ERR.DET.MODULE> = 'EOD.RE.REVALUATION'
+                YEB.ERR.REC<EB.ERR.DET.ERROR.CODE> = '401'
+                GOSUB WRITE.EOD.ERROR:  ;* GB9600561 This makes the call to FATAL.ERROR
+                YEB.ERR.REC = ""
+            END
+        END
+        YPREV.KEY = Y.CCY.KEY
+        YPREV.COMPANY = Y.CCY.KEY['.',4,1]
+        *
+        * update the currency total field
+        *
+        GOSUB PROCESS.WORK.RECORD
+    REPEAT
+*
+    IF KEYS.TO.PROCESS THEN
+        GOSUB CHECK.TOTALS    ;* of last group
+    END
+    RETURN
+*
+************************************************************************
+PROCESS.WORK.RECORD:
+*===================
+*
+    R.EOD.REVAL.WORK = ""
+    CALL F.READ(FN.EOD.REVAL.WORK,YKEY.CON,R.EOD.REVAL.WORK,F.EOD.REVAL.WORK,"")
+*
+    IF R.EOD.REVAL.WORK<1> OR R.EOD.REVAL.WORK<2> THEN
+        *
+        * update the currency and local total fields
+        *
+        Y.TOT.CCY.BAL += R.EOD.REVAL.WORK<1>
+        Y.TOT.CONV.BAL += R.EOD.REVAL.WORK<2>
+        *
+        * store the last consol key and type updated
+        *
+        IF R.EOD.REVAL.WORK<3> AND R.EOD.REVAL.WORK<4> THEN
+            YKEY.CONSOL = R.EOD.REVAL.WORK<3>
+            YCONSOL.TYPE = R.EOD.REVAL.WORK<4>
+            Y.EXCHANGE.RATE = R.EOD.REVAL.WORK<5>
+        END
+    END
+*
+    RETURN
+*
+*-----------------------------------------------------------------------
+PROCESS.POSITION.LIST:
+*=====================
+** Having processed the cal records we could be left with a series of
+** position records that have no corresponding cal records.
+*
+    ID.LIST = POS.SUMMARY<1>
+    LOOP
+        REMOVE Y.CCY.KEY FROM ID.LIST SETTING YD
+    WHILE Y.CCY.KEY:YD
+        GOSUB INIT.TOTALS
+        GOSUB CHECK.TOTALS
+    REPEAT
+*
+    RETURN
+*
+************************************************************************
+FORM.LIST.OF.CCY.POSITION:
+*=========================
+** Go through the position file and build a list of position totals
+** split by mkt . type . ccy and company
+** Store this in an array as follows:
+** POS.SUMMARY<1,x> = Pos index arry
+** POS.SUMMARY<2,xx> = Fgn amount
+** POS.SUMMARY<3,xx> = local amount
+** POS.SUMMARY<4,xx> = Last position key (in case we ever need to adjsut the position)
+*
+* Store record IDs for current run-date and for the Company
+*
+    POS.SUMMARY = ''          ;* Position total information
+    POSITION.LIST = dasAllIds
+    THE.ARGS = ''
+    TABLE.SUFFIX = ''
+    CALL DAS('POSITION',POSITION.LIST,THE.ARGS,TABLE.SUFFIX)
+    LOOP
+        REMOVE POS.KEY FROM POSITION.LIST SETTING POS.MARK
+    WHILE POS.KEY : POS.MARK DO
+        CO.CODE = POS.KEY[1,9]
+        IF CO.CODE NE LAST.COMPANY THEN ;* In multi-book we may have diff local currencies
+            GOSUB GET.LCCY.DETAILS
+            LAST.COMPANY = CO.CODE
+        END
+        IF PROCESS.RECORD THEN
+            IF POS.KEY[21,8] <= PERIOD.END THEN   ;* Ignore forward dated positions
+                *
+                ** In the case of a regen ignore position records where we have not run a regen
+                *
+                IF POS.KEY[15,3] NE LOCAL.CCY THEN          ;* Don't bother storing the local currency
+                    GOSUB PROCESS.POSITION
+                END
+            END
+        END
+    REPEAT
+*
+    RETURN
+*
+*************************************************************************
+*
+OPEN.REQD.FILES:
+*===============
+*
+    YF.EB.EOD.ERROR = ''
+    CALL OPF('F.EB.EOD.ERROR',YF.EB.EOD.ERROR)
+*
+    F.POSITION = ""
+    Y.CCY.POS.FILE = "F.POSITION"
+    CALL OPF(Y.CCY.POS.FILE,F.POSITION)
+*
+    FN.EOD.REVAL.WORK = "F.EOD.REVAL.WORK"
+    F.EOD.REVAL.WORK = ""
+    CALL OPF(FN.EOD.REVAL.WORK,F.EOD.REVAL.WORK)
+
+    FN.CONSOLIDATE.ASST.LIAB = "F.CONSOLIDATE.ASST.LIAB"
+    F.CONSOLIDATE.ASST.LIAB = ""
+    CALL OPF(FN.CONSOLIDATE.ASST.LIAB,F.CONSOLIDATE.ASST.LIAB)
+*
+    RETURN
+*
+*-----------------------------------------------------------------------
+PROCESS.POSITION:
+*================
+** Read the position record and store the totals in position summary
+*
+    CHECK.KEY = POS.KEY[10,1]:".":POS.KEY[11,2]:".":POS.KEY[15,3]:".":CO.CODE
+    LOCATE CHECK.KEY IN POS.SUMMARY<1,1> SETTING POS.POS ELSE
+        POS.SUMMARY<1,POS.POS> = CHECK.KEY
+    END
+    GOSUB READ.CCY.POS.FILE
+*
+** Only include positions updated and authorised in the last
+** day. Anything done online should be ignored
+*
+    IDX = ''
+    LOOP
+        IDX +=1
+        SYS.DATE = Y.CCY.POS.REC<CCY.POS.SYSTEM.DATE,IDX>
+    WHILE SYS.DATE
+        IF SYS.DATE NE "UNAUTH" AND SYS.DATE <= TODAY THEN  ;* BG_100009198
+            POS.SUMMARY<2,POS.POS> += Y.CCY.POS.REC<CCY.POS.SD.AMOUNT.1,IDX>
+            POS.SUMMARY<3,POS.POS> += Y.CCY.POS.REC<CCY.POS.SD.LCY.AMOUNT,IDX>
+            IF Y.CCY.POS.REC<CCY.POS.SD.AMOUNT.1,IDX> THEN
+                POS.SUMMARY<4,POS.POS> = POS.KEY  ;* Store the last key to adjust if needed
+            END
+        END
+    REPEAT
+*
+    RETURN
+************************************************************************
+*
+READ.CCY.POS.FILE:
+*=================
+*
+    READ Y.CCY.POS.REC FROM F.POSITION,POS.KEY ELSE
+        Y.CCY.POS.REC = ""
+    END
+*
+    RETURN
+*
+************************************************************************
+*
+*
+***********************************************************************
+INIT.TOTALS:
+*
+    CO.CODE = Y.CCY.KEY[".",4,1]
+    GOSUB GET.LCCY.DETAILS
+*
+    Y.TEMP.CCY = FIELD(Y.CCY.KEY,".",3)
+    YCCY.DECIMALS = 'NO.OF.DECIMALS'
+    CALL UPD.CCY(Y.TEMP.CCY,YCCY.DECIMALS)
+*
+    Y.TOT.CONV.BAL = 0        ;* Total of Fgn CAL records
+    Y.TOT.CCY.BAL = 0         ;* Total of Lcl amt in cal records
+*
+    YKEY.CONSOL = ""          ;* Consol key to adjust
+    YCONSOL.TYPE = ""         ;* Type to be adjusted
+    Y.EXCHANGE.RATE = ""      ;* Rate for reval entry
+*
+*   Check for change of company
+*
+    BEGIN CASE
+        CASE LAST.COMPANY # ''
+            IF LAST.COMPANY # CO.CODE THEN
+                CALL LOAD.COMPANY(CO.CODE)
+            END
+        CASE 1
+            IF CO.CODE # INITIAL.CO THEN
+                CALL LOAD.COMPANY(CO.CODE)
+            END
+    END CASE
+    LAST.COMPANY = CO.CODE
+    RETURN
+*
+***********************************************************************
+CHECK.TOTALS:
+*
+* Check if position amount and crf amount match . If not write
+* EXCEPTION.LOG and write a record on EB.EOD.ERROR to stop batch
+*
+    IF Y.TEMP.CCY <> LOCAL.CCY THEN
+        *
+        * Extract the position totals from the summary array previously
+        * built and compare to the reval work record totals
+        *
+        LOCATE YPREV.KEY IN POS.SUMMARY<1,1> SETTING POS.POS THEN
+            POS.FGN.TOTAL = POS.SUMMARY<2,POS.POS>
+            POS.LCL.TOTAL = POS.SUMMARY<3,POS.POS>
+            LAST.POS.KEY = POS.SUMMARY<4,POS.POS>
+            *
+            ** Remove the position info from the array. We can check at the end if
+            ** we have position totals with no CRF
+            *
+            FOR IDX = 1 TO 4
+                DEL POS.SUMMARY<IDX,POS.POS>
+            NEXT IDX
+            *
+        END ELSE
+
+            * initialised correct varibale POS.LCL.TOTAL without which previous position's amount was
+            * carried over to next postion record.
+
+            POS.FGN.TOTAL = '' ; POS.LCL.TOTAL = ''
+            LAST.POS.KEY = ''
+        END
+        *
+        ** Do an OCONV/ICONV to make sure that we don't get too many decimals
+        ** used to happen with large amounts in UV but should be okay in Jbase
+        *
+        YCONV.CODE = "MD":YCCY.DECIMALS
+        *
+        * When amounts are checked for equality (NULL is compared with ZERO)
+        * B'cos of this POSTION MISMATCH of amount 0.00 raised - Resolved by
+        * converting null values to zero.
+        *
+
+        IF Y.TOT.CCY.BAL = '' THEN
+            Y.TOT.CCY.BAL = 0
+        END
+        IF POS.FGN.TOTAL = '' THEN
+            POS.FGN.TOTAL = 0
+        END
+        *
+        Y.TOT.CCY.BAL = OCONV(ICONV(Y.TOT.CCY.BAL, YCONV.CODE), YCONV.CODE)
+        POS.FGN.TOTAL = OCONV(ICONV(POS.FGN.TOTAL, YCONV.CODE), YCONV.CODE)
+        *
+        * While processing the Position accounts the raise the adjustment entries only
+        * if the LCY total is not equal to zero and FCY total is zero.
+        *
+        BEGIN CASE
+            CASE PROCESS.ACCOUNT
+                IF Y.TOT.CCY.BAL <> 0 THEN
+                    GOSUB WRITE.POSITION.MISMATCH
+                END ELSE
+                    IF (Y.TOT.CONV.BAL <> 0) AND YKEY.CONSOL THEN
+                        Y.LOCAL.MVE = Y.TOT.CONV.BAL * -1
+                        GOSUB ADJUST.MOVEMENT.ENTRY
+                    END
+                END
+            CASE OTHERWISE
+                IF Y.TOT.CCY.BAL <> POS.FGN.TOTAL THEN
+                    GOSUB WRITE.POSITION.MISMATCH
+                END ELSE
+                    *
+                    * adjust only if the currencies match and the local equivalents don't
+                    *
+                    IF POS.LCL.TOTAL NE Y.TOT.CONV.BAL THEN
+                        IF YKEY.CONSOL THEN
+                            Y.LOCAL.MVE = POS.LCL.TOTAL - Y.TOT.CONV.BAL
+                            GOSUB ADJUST.MOVEMENT.ENTRY
+                        END
+                        ** We don't have any keys to adjust. We could adjust the position
+                        ** record in this case.
+                    END
+                END
+        END CASE
+        *
+    END
+*
+    RETURN
+*
+*-----------------------------------------------------------------------
+WRITE.POSITION.MISMATCH:
+*=======================
+*
+* Write exception log
+*
+    Y.EXC.ERR.CODE = '401'
+    Y.EXC.REC.ID = Y.CCY.KEY
+    Y.EXC.ERR.MSG = "POSITION AMT IS ":POS.FGN.TOTAL:"  CONSOL AMT IS ":Y.TOT.CCY.BAL
+    GOSUB WRITE.EXCEPTION.LOG
+*
+* Store ccys and amounts to write on to EB.EOD.ERROR file
+*
+    YCURRENT.COMPANY = YPREV.KEY['.',4,1]
+    YCCY.MKT = YPREV.KEY['.',1,1]
+    YPOS.TYPE = YPREV.KEY['.',2,1]:".":YPREV.KEY['.',4,1]   ;* add company code
+    YCCY = YPREV.KEY['.',3,1]
+    YEB.ERR.REC = INSERT(YEB.ERR.REC,EB.ERR.DET.RE.CCY.MKT,-1,0,YCCY.MKT)
+    YEB.ERR.REC = INSERT(YEB.ERR.REC,EB.ERR.DET.RE.POS.TYPE,-1,0,YPOS.TYPE)
+    YEB.ERR.REC = INSERT(YEB.ERR.REC,EB.ERR.DET.RE.CURRENCY,-1,0,YCCY)
+    YEB.ERR.REC = INSERT(YEB.ERR.REC,EB.ERR.DET.RE.POSITION.AMT,-1,0,POS.FGN.TOTAL)
+    YEB.ERR.REC = INSERT(YEB.ERR.REC,EB.ERR.DET.RE.CRF.AMT,-1,0,Y.TOT.CCY.BAL)
+*
+    RETURN
+*
+*------------------------------------------------------------------------
+WRITE.EXCEPTION.LOG:
+*===================
+*
+    Y.EXC.FILE = FN.CONSOLIDATE.ASST.LIAB
+    Y.EXC.DEPT.CODE = R.USER<EB.USE.DEPARTMENT.CODE>
+    CALL EXCEPTION.LOG("U","EOD.CRF.REVAL.POST","EOD.CRF.REVAL.POST","RE",Y.EXC.ERR.CODE,"",Y.EXC.FILE,Y.EXC.REC.ID,"",Y.EXC.ERR.MSG,Y.EXC.DEPT.CODE)
+
+    RETURN
+*
+************************************************************************
+*
+ADJUST.MOVEMENT.ENTRY:
+*=====================
+*
+* Reverse last change made in the Consolidate record
+*
+****
+****  Read the consolidate asset liab record for YKEY.CONSOL...
+****  Introduced because the stored variable Y.ASST.CON.REC.PREV may be
+****  different because in some cases, the record may be written to the
+****  file after revaluation without being stored in Y.ASST.CON.REC.PREV.
+****  Could happen in either Contingent revaluation or in case of Local
+****  balance for the last Non contingent asset type being non zero
+****  for a zero currency balance...
+*
+    CAL.REC = '' ; READ.ERR = ''
+    CALL F.READU("F.CONSOLIDATE.ASST.LIAB", YKEY.CONSOL, CAL.REC, F.CONSOLIDATE.ASST.LIAB, "", READ.ERR)
+    IF READ.ERR THEN
+        E = "RE.RTN.MISSING.CONSOL.REC":FM:YKEY.CONSOL
+        GOTO FATAL.ERROR
+    END
+*
+    LOCATE YCONSOL.TYPE IN CAL.REC<RE.ASL.TYPE,1> SETTING YAV.PREV ELSE
+        YAV.PREV = ""
+    END
+    Y.ADJUST.AMT = Y.LOCAL.MVE
+*
+* Update movements entries for adjustment amount
+*
+    IF Y.LOCAL.MVE AND YAV.PREV THEN
+        IF Y.LOCAL.MVE > 0 THEN
+            CAL.REC<RE.ASL.LOCAL.CREDT.MVE,YAV.PREV> += Y.LOCAL.MVE
+        END ELSE
+            CAL.REC<RE.ASL.LOCAL.DEBIT.MVE,YAV.PREV> += Y.LOCAL.MVE
+        END
+    END
+*
+*   Recalculate the local schedule amount after adjustment
+*
+    YAV.CURR = 1
+    LOOP UNTIL CAL.REC<RE.ASL.TYPE,YAV.CURR> = ""
+        GOSUB RECALC.LOCAL.SCHED.AMOUNT
+        YAV.CURR += 1
+    REPEAT
+*
+* Write back the record
+*
+    CALL F.WRITE("F.CONSOLIDATE.ASST.LIAB", YKEY.CONSOL, CAL.REC)
+*
+* output exception log when adjust amt <> 0
+*
+    IF Y.ADJUST.AMT <> "" AND Y.ADJUST.AMT <> 0 THEN
+        Y.EXC.ERR.CODE = '400'
+        Y.EXC.REC.ID = YKEY.CONSOL
+        Y.EXC.ERR.MSG = "LCCY EQUIV ADJUSTED BY ":Y.ADJUST.AMT
+        GOSUB WRITE.EXCEPTION.LOG
+    END
+*
+    GOSUB CREATE.MOVEMENT.ENTRY
+*
+    RETURN
+*
+************************************************************************
+*
+CREATE.MOVEMENT.ENTRY:
+*=====================
+*
+* Prepare parameters for special movement entry update
+*
+    IF Y.LOCAL.MVE <> 0 THEN
+        Y.PARAMS.CON = ""
+        Y.PARAMS.CON<1> = YKEY.CONSOL
+        Y.PARAMS.CON<2> = Y.TEMP.CCY
+        Y.PARAMS.CON<3> = YCONSOL.TYPE
+        Y.PARAMS.CON<4> = ""
+        Y.PARAMS.CON<5> = ""
+        IF Y.LOCAL.MVE > 0 THEN
+            Y.PARAMS.CON<6> = ""
+            Y.PARAMS.CON<7> = Y.LOCAL.MVE
+        END ELSE
+            Y.PARAMS.CON<6> = Y.LOCAL.MVE
+            Y.PARAMS.CON<7> = ""
+        END
+        Y.PARAMS.CON<17> = "REVAL"
+*
+        Y.PARAMS.CON<19> = YSPL.ENT.TXN.CODE
+        Y.PARAMS.CON<20> = Y.EXCHANGE.RATE
+        Y.PARAMS.CON<21> = R.USER<EB.USE.DEPARTMENT.CODE>
+        Y.PARAMS.CON<22> = ""
+        CALL RE.UPDATE.SPEC.ENT(Y.PARAMS.CON,YCONSOL.TYPE,'')
+    END
+*
+    RETURN
+*
+*------------------------------------------------------------------------
+RECALC.LOCAL.SCHED.AMOUNT:
+*=======================
+*** Calculate the local equivalent of the schedule amounts         ***
+    IF CAL.REC<RE.ASL.SCHD.AMOUNT,YAV.CURR> <> "" THEN
+        Y.CALC.LCY.BAL = ""
+        Y.AMT.COUNT = DCOUNT(CAL.REC<RE.ASL.SCHD.AMOUNT,YAV.CURR>,SM)
+        GOSUB GET.CONVERSION.RATE.PREV
+        *
+        FOR Y.ASV = 1 TO Y.AMT.COUNT
+            IF Y.ASV = Y.AMT.COUNT THEN
+                *   For the last sched amount local amount is calculated as the         *
+                *   difference between the total and calculated total to avoid rounding *
+                *   errors .                                                            *
+                Y.TEMP.AMOUNT = Y.TOTAL.LCY.BAL - Y.CALC.LCY.BAL
+                Y.CONV.CODE = "MD":YNO.OF.DECIMALS
+                Y.TEMP.AMOUNT = ICONV(Y.TEMP.AMOUNT, Y.CONV.CODE)
+                Y.TEMP.AMOUNT = OCONV(Y.TEMP.AMOUNT, Y.CONV.CODE)
+                CAL.REC<RE.ASL.SCHD.LCL.AMT,YAV.CURR,Y.ASV> = Y.TEMP.AMOUNT
+            END ELSE
+                Y.TEMP.AMOUNT = CAL.REC<RE.ASL.SCHD.AMOUNT,YAV.CURR,Y.ASV> * Y.CONV.RATE
+                Y.CONV.CODE = "MD":YNO.OF.DECIMALS
+                Y.TEMP.AMOUNT = ICONV(Y.TEMP.AMOUNT, Y.CONV.CODE)
+                Y.TEMP.AMOUNT = OCONV(Y.TEMP.AMOUNT, Y.CONV.CODE)
+                CAL.REC<RE.ASL.SCHD.LCL.AMT,YAV.CURR,Y.ASV> = Y.TEMP.AMOUNT
+                Y.CALC.LCY.BAL += CAL.REC<RE.ASL.SCHD.LCL.AMT,YAV.CURR,Y.ASV>
+            END
+        NEXT Y.ASV
+    END
+*
+    RETURN
+*
+************************************************************************
+GET.CONVERSION.RATE.PREV:
+*==================
+* Calculate the conversion rate based on ccy balance and lcy balance   *
+*
+    Y.TOTAL.CCY.BAL = CAL.REC<RE.ASL.BALANCE,YAV.CURR> + CAL.REC<RE.ASL.DEBIT.MOVEMENT,YAV.CURR> + CAL.REC<RE.ASL.CREDIT.MOVEMENT,YAV.CURR>
+    Y.TOTAL.LCY.BAL = CAL.REC<RE.ASL.LOCAL.BALANCE,YAV.CURR> + CAL.REC<RE.ASL.LOCAL.DEBIT.MVE,YAV.CURR> + CAL.REC<RE.ASL.LOCAL.CREDT.MVE,YAV.CURR>
+    IF Y.TOTAL.CCY.BAL <> 0 AND Y.TOTAL.CCY.BAL <> "" THEN
+        Y.CONV.RATE = Y.TOTAL.LCY.BAL / Y.TOTAL.CCY.BAL
+    END ELSE
+        Y.CONV.RATE = Y.EXCHANGE.RATE
+    END
+    RETURN
+*
+WRITE.EOD.ERROR:
+*---------------
+*
+* GB9600561 Instead of writing out the record the record makes up one of the
+* arguments to the call to FATAL.ERROR. Set the rest of the arguments here
+*
+
+    CALL.ARG = ''
+    CALL.ARG<1> = 'EOD.RE.REVALUATION.POST'
+    CALL.ARG<2> = 'EB'
+    CALL.ARG<3> = 'REVAL.401' ;* Indicates that is a reval error
+    CALL.ARG<4> = 'REVALUATION ERRORS'
+    CALL.ARG<5> = 'NO'        ;* Non critical error
+    CALL.ARG<6> = '401'
+
+    TEXT.SAVE = TEXT
+    TEXT = LOWER( YEB.ERR.REC )
+
+    SAVE.COMPANY = ID.COMPANY
+    ID.COMPANY = YPREV.COMPANY
+    CALL FATAL.ERROR(CALL.ARG)
+    ID.COMPANY = SAVE.COMPANY
+
+    TEXT = TEXT.SAVE
+
+    RETURN
+*************************************************************************
+*
+FATAL.ERROR:
+*===========
+    TEXT = E ; CALL FATAL.ERROR("EOD.RE.REVALUATION.POST")
+*
+************************************************************************
+*
+    END

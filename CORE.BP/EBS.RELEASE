@@ -1,0 +1,1437 @@
+* Version 20 13/04/00  GLOBUS Release No. G13.1.00 31/10/02
+*-----------------------------------------------------------------------------
+* <Rating>11499</Rating>
+*-----------------------------------------------------------------------------
+      PROGRAM EBS.RELEASE
+* Version 20 12/05/97  GLOBUS Release No. 9.1.1 07/09/90
+REM "EBS.RELEASE", 841214-002 * Program release (testing to EBS)
+*
+
+
+* This program forms the final part of the EBS release procedure. It
+* transfers program source form the testing area to the production
+* area PRD. The user must be logged in to this account for
+* compilation and cataloging. The program runs in the following stages:
+*
+*         Compare                compare source and report differences
+*         Transfer               copy source to EBS from test location
+*         Compile/Catalog        compile and locally catalogue
+*         Update vocs            all accounts to point to new version
+*         Delete catalog         delete catalog entries for test/dev
+*         Delete + Update        delete source/object in test/dev accounts
+*                                update control file with release data
+*
+* Compare:  A voc paragraph, %CMPF, is created which runs CMPF (primos
+*           compare file utility) on the source in the test location
+*           and PRD. The differences are reported in a file
+*           program.CMPF held in a ufd EBS.RELEASE.DD/MM/YY. The
+*           files in this ufd are spooled and the end of the compare.
+*           'NEW PROGRAMS' are not included in the compare paragraph.
+*
+* Transfer: The control file is read for each program specified. The
+*           test location is held on the record, so the TEST>BP file
+*           can be opened (voc entry automattically created) and the
+*           source copied to the EBS>BP. A list of all the programs
+*           successfully transferred is maintained along with a list
+*           of all compile-able programs (ie. non insert modules)
+*           Release dates are updated. Program being released are scanned
+*           for refs to external routines, and these routines, if there
+*           any, are temporarily stored until control file is updated in
+*           the delete process. Similarly for Insert modules.
+*
+* Compile:  Compile and locally catalog programs.
+*
+* Update:   Update all remote voc's (held in EBS voc as %ACCOUNT1-n)
+*           to point to the newly catalogued versions. The user is
+*           given the option to add more accounts to the list
+*
+* D/Cat:    Deletes the objects from the catalogue space for the
+*           test and development accounts
+*
+* Delete:   Delete the old source and object from both the test location
+*           and the development location (specified in the control
+*           record). Update the control record with the following
+*           infomation:
+*               Location............ clear development location
+*               Test location....... clear field
+*               Test date........... clear date transferred to test area
+*               Date................ set to current date (release date)
+*               User................>
+*               Reason..............>
+*               Date................> move m/v fields down one
+*               Reference...........>
+*
+*  UPDATE       The release reason file will also be updated with the
+*               reason for the release and the RFM no.   This can then be
+*               used for reporting to customers why programs have been
+*               released.
+*
+* On completion then, the selected programs will be released to EBS, all
+* other versions will be deleted, all accounts will now point to the
+* new programs and the control file will be reset and the history of
+* the program alterations maintained.
+*
+*************************************************************************
+*
+* Modifications
+* -------------
+*
+* 23/07/87 - Problem: Reached the max number of entries allowed in the
+*            BP file (approx 2400).
+*            Modified so that the main production BP is now split into
+*            BP1 & BP2, all progs begining with letters 'A' to 'F' are
+*            stored in BP1 , and the remainder in BP2. However all the
+*            inserts will be kept in both BP's.
+*
+* 10/08/87 - Copy all non-info basic programs to their correct source
+*            files, i.e C.PROGS, F.PROGS, CPL.PROGS.
+*
+*27/03/00 - GB0000586
+*           LABEL NAME should be immediately followed by the colon and
+*           there should not be any space between the colon and the label
+*           name , this could be rectified by just FORMATTING your Program.
+*
+*
+*------------------------ INITIALISE VARIABLES -------------------
+*
+V$BEGIN:                                 ; * START OF PROGRAM
+*
+$INSERT I_F.PROGRAM.CONTROL
+$INSERT I_F.RELEASE.REASON
+      DUMMY = @(0,0)                     ; * Save everyone a pain in the ass.
+      PROMPT ''
+      DIM PROGRAM.LIST(500) ; PL = 0     ; * LIST OF PROGRAMS
+      DIM COMPILE.LIST(500) ; CL = 0     ; * PROGS TO COMPILE
+      DIM ACCOUNT.VOC(50) ; AV = 0       ; * VOCS TO UPDATE
+      DIM DEV.ACCOUNT(50)                ; * VOC.POINTER TO DEV BP
+      DIM PROG.TRAN(500) ; PT = 0        ; * PROGS TRANSFERRED
+      DIM R.REASON(REL.RSN.AUDIT.DATE.TIME)
+*
+      EQU NO.LINES TO 1000               ; * TEST FOR CALLS MADE IN PROGRAM
+      DIM R.PROG( NO.LINES )
+      EQU NEW.LINE TO @FM
+      EQU FIELD.CA TO @FM
+      EQU VALUE.CA TO @VM
+      EQU V$NULL TO ''
+      EQU V$SPACES TO ' '
+      EQU OPEN.BRACKET TO '('
+      EQU SEMI.COLON TO ';'
+      EQU STRING.END TO 999
+*
+      EQU VERSION.HEADER TO '* VERSION'
+      EQU HEADER.LEN TO 9
+*
+      EQU UPPERCASE TO 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'
+      EQU LOWERCASE TO 'abcdefghijklmnopqrstuvwxyz'
+      EQU SPLIT.BP.LETTER TO 'F'         ; * All progs upto this letter stored in BP1
+*
+      C.SUFFIX.LIST = 'CC':@FM:'H':@FM:'SR':@FM:'PMA'
+      FTN.SUFFIX.LIST = 'FTN'
+      CPL.SUFFIX.LIST = 'CPL'
+*
+      WHO = @WHO                         ; * Current account
+*
+      CAT.PREFIX = '*':WHO:'*'           ; * Prefix for catalog entry
+      CAT.PREFIX.LEN = LEN(CAT.PREFIX)
+      TRUNC.PROG.LEN = 32 - CAT.PREFIX.LEN         ; * Length of truncated program name
+*
+      LOCAL.LOCAL = 0                    ; * INITIALISE LOCAL,LOCAL FLAG
+      VOC = 'VOC'                        ; * LOCAL VOC
+      CONTROL.ACCOUNT = 'CONTROL'        ; * CONTROL ACCOUNT
+      F.PROGRAM.CONTROL = '%F.PROGRAM.CONTROL'     ; * CONTROL FILE (POINTER)
+      EBS.BP1 = 'BP1'                    ; * EBS PROGRAM FILE 1
+      EBS.BP2 = 'BP2'                    ; * EBS PROGRAM FILE 2
+      EBS.C.PROGS = 'C.PROGS'            ; * C program file
+      EBS.F.PROGS = 'F.PROGS'            ; * Fortran program file
+      EBS.CPL.PROGS = 'CPL.PROGS'        ; * Cpl program file
+      EBS.ACCOUNT = 'PRD'                ; * EBS ACCOUNT
+*
+*
+      VM = CHAR(253)                     ; * VALUE MARKER
+      CRLF = CHAR(13):CHAR(10)           ; * <CR><LF>
+      CURRENT.DATE = OCONV(DATE(),'D2/E')
+*
+      CURRENT.LOCATION = ''              ; * CURRENT TEST LOCATION
+      ERR = 0                            ; * ERROR FLAG
+*
+      CONTINUING = '...continuing...'    ; * MESSAGE
+*
+*
+*------------------------ INITIALISATION -----------------------------
+*
+      PRINT 'Release programs from testing to ':EBS.ACCOUNT  ; * HEADER
+*
+      IF WHO <> EBS.ACCOUNT
+      THEN                               ; * MUST BE PRD
+         E.TEXT = 'YOU MUST BE LOGGED INTO ':EBS.ACCOUNT:' for compiling'
+         E.TEXT = E.TEXT:' and cataloging'         ; * SET UP MESSAGE
+         GOTO FATAL.ERROR                ; * DIE
+      END
+*
+*
+      OPEN '','&UFD&' TO F.UFD
+      ELSE
+         E.TEXT = 'UNABLE TO OPEN &UFD& '
+         GOTO FATAL.ERROR
+      END
+*
+      OPEN '',VOC TO F.VOC ELSE          ; * OPEN USERS VOC
+         E.TEXT = 'UNABLE TO OPEN ':VOC  ; * ERROR
+         GOTO FATAL.ERROR                ; * DIE
+      END
+*
+      READ R.VOC FROM F.VOC, F.PROGRAM.CONTROL ELSE          ; * IS POITER ON VOC
+         R.VOC = ''                      ; * BUILD POINTER
+         R.VOC<1> = 'F'                  ; * FILE POINTER
+         R.VOC<2> = CONTROL.ACCOUNT:'>F.PROGRAM.CONTROL'     ; * CONTROL FILE
+         R.VOC<3> = CONTROL.ACCOUNT:'>D_F.PROGRAM.CONTROL'   ; * DICTIONARY
+         WRITE R.VOC TO F.VOC, '%F.PROGRAM.CONTROL'          ; * UPDATE VOC
+      END
+*
+      OPEN '',F.PROGRAM.CONTROL TO F.CONTROL ELSE  ; * OPEN CONTROL FILE
+         PRINT 'UNABLE TO OPEN ':F.PROGRAM.CONTROL           ; * ERROR
+         GOTO FINISH                     ; * DIE
+      END
+*
+      OPEN '',EBS.BP1 TO F.EBS.BP1 ELSE  ; * Try & open BP1 file
+         E.TEXT = 'UNABLE TO OPEN ':EBS.BP1        ; * ERROR
+         GOTO FATAL.ERROR                ; * DIE
+      END
+*
+      OPEN '',EBS.BP2 TO F.EBS.BP2 ELSE  ; * Try & open BP2 file
+         E.TEXT = 'UNABLE TO OPEN ':EBS.BP2
+         GOTO FATAL.ERROR
+      END
+*
+      OPEN '',EBS.C.PROGS TO F.EBS.C.PROGS ELSE
+         E.TEXT = 'UNABLE TO OPEN ':EBS.C.PROGS
+         GOTO FATAL.ERROR
+      END
+*
+      OPEN '',EBS.F.PROGS TO F.EBS.F.PROGS ELSE
+         E.TEXT = 'UNABLE TO OPEN ':EBS.F.PROGS
+         GOTO FATAL.ERROR
+      END
+*
+      OPEN '',EBS.CPL.PROGS TO F.EBS.CPL.PROGS ELSE
+         E.TEXT = 'UNABLE TO OPEN ':EBS.CPL.PROGS
+         GOTO FATAL.ERROR
+      END
+*
+* Open release reason file
+*
+      F.RELEASE.REASON = ''
+      OPEN '','F.RELEASE.REASON' TO F.RELEASE.REASON ELSE
+         E.TEXT = 'CANNOT OPEN F.RELEASE.REASON'
+         GOTO FATAL.ERROR
+      END
+*
+* Set up como file for release
+*
+      GOSUB GET.COMO.FNAME
+      EXECUTE 'COMO ON ':COMO.FILE.NAME
+*
+*
+* check if current select list active
+*
+      READNEXT PROGRAM.LIST(1) ELSE
+         GOSUB INPUT.PROGRAMS            ; * ENTER INDIVIDUAL PROGRAMS
+         GOTO GET.DEV.POINTERS           ; * DEV & TEST ACCOUNT PTRS
+      END
+*
+      I = 2                              ; * SELECT LIST ACTIVE - NEXT ELEMENT
+*
+      LOOP
+         READNEXT PROGRAM.LIST(I) ELSE
+            TOTAL.NO.PROGRAMS = I - 1    ; * SIZE OF ARRAY
+            GOTO GET.DEV.POINTERS        ; * DEV & TEST ACCOUNT PTRS
+         END
+         I = I + 1                       ; * INCREMENT ELEMENT
+      REPEAT
+*
+* Select the development & test account pointers from the voc file
+*
+GET.DEV.POINTERS:
+*
+      IF TOTAL.NO.PROGRAMS = 0 THEN GOTO FINISH
+*
+      PRINT
+      PRINT 'Selecting voc for development & test account pointers....'
+*
+      CALL !HUSHIT(1)                    ; * Suppress tty output
+*
+      EXECUTE 'SELECT VOC WITH @ID MATCHING %DEV.ACCOUNT0N'  ; * All %DEV.ACCOUNT...
+      DEV.ACCOUNT.LIST = ''
+      TOTAL.DEV.ACC = 0
+      EOF.LIST = 0
+*
+      LOOP
+         READNEXT VOC.ID ELSE EOF.LIST = 1
+      WHILE NOT(EOF.LIST) DO
+         TOTAL.DEV.ACC += 1
+         DEV.ACCOUNT.LIST<-1> = VOC.ID
+      REPEAT
+*
+      EXECUTE 'SELECT VOC WITH @ID MATCHING %ACCOUNT0N'      ; * All %ACCOUNT... entries
+      DEV.TEST.ACCOUNT.LIST = ''
+      TOTAL.AV = 0
+      EOF.LIST = 0
+*
+      LOOP
+         READNEXT VOC.ID ELSE EOF.LIST = 1
+      WHILE NOT(EOF.LIST) DO
+         TOTAL.AV += 1
+         DEV.TEST.ACCOUNT.LIST<-1> = VOC.ID
+      REPEAT
+*
+      CALL !HUSHIT(0)                    ; * Turn tty output back on
+*
+      PRINT
+*
+INITIALISATION.COMPLETE:
+*
+*
+*--------------------- COMPARE STAGE -----------------------------
+*
+V$COMPARE:
+*
+      PRINT CRLF: 'Source comparision stage... ':
+      PRINT 'Skip (Y/N) <N> ': ; INPUT YN
+      IF YN = 'Y' THEN GOTO TRANSFER
+*
+      COMPARE.COUNT = 0                  ; * NUMBER OF COMPARES
+      GOSUB GET.CMPF.UFD.NAME            ; * Get ufd name to store cmpf reports
+*
+      R.VOC = ''                         ; *  CREATE CMPF PARAGRAPH
+      R.VOC<1> = 'PA'
+      R.VOC<-1> = 'CREATE.FILE ':CMPF.UFD:' 1'     ; * CREATE UFD FOR DIFFERENCE REPORTS
+*
+      FOR I = 1 TO TOTAL.NO.PROGRAMS
+*
+         V$PROGRAM = PROGRAM.LIST(I)     ; * EXTRACT FROM ARRAY
+*                                                  ;* READ CONTROL RECORD
+         READ R.CONTROL FROM F.CONTROL, V$PROGRAM ELSE
+            GOTO NEXT.COMPARE
+         END
+*
+         IF R.CONTROL<PCO.REASON,1> = 'NEW PROGRAM' THEN GOTO NEXT.COMPARE
+         CHECK.PROG.NAME$ = V$PROGRAM    ; * Name of program to check
+         GOSUB CHECK.IF.IB.PROG          ; * Check if info/basic program
+*
+         IF (IB.PROG$) THEN
+            TEST.PROGRAM = R.CONTROL<PCO.TEST.LOCATION>: '>': V$PROGRAM          ; * TEST LOCATION FIELD....FOR INFO/BASIC PROG
+            IF R.CONTROL<PCO.TEST.LOCATION> = '' THEN        ; * Not transferred to testing
+               PRINT 'Program ':V$PROGRAM:'....not in TESTING':CONTINUING
+               GOTO NEXT.COMPARE
+            END
+*
+* Check which production bp file to cmpf program against from.
+*
+            IF V$PROGRAM[1,1] LE SPLIT.BP.LETTER THEN OUR.BP = EBS.BP1           ; * BP1
+               ELSE OUR.BP = EBS.BP2     ; * BP2
+         END
+         ELSE
+            TEST.PROGRAM = R.CONTROL<PCO.LOCATION>: '>': V$PROGRAM
+*
+* Check which file to copy non-info basic prog to
+*
+            BEGIN CASE
+               CASE C.PROG$
+                  OUR.BP = EBS.C.PROGS
+               CASE FTN.PROG$
+                  OUR.BP = EBS.F.PROGS
+               CASE CPL.PROG$
+                  OUR.BP = EBS.CPL.PROGS
+               CASE 1
+                  OUR.BP = 'NOT FOUND'
+            END CASE
+         END
+*
+         EBS.PROGRAM = EBS.ACCOUNT:'>':OUR.BP:'>':V$PROGRAM
+*
+         CMPF.FILE = EBS.ACCOUNT: '>': CMPF.UFD: '>': V$PROGRAM: '.CMPF'
+*
+         R.VOC<-1> = 'CMPF ':EBS.PROGRAM:' ':TEST.PROGRAM:' -REPORT ':CMPF.FILE
+         COMPARE.COUNT = COMPARE.COUNT + 1
+*
+NEXT.COMPARE:
+      NEXT I
+*
+      PRINT COMPARE.COUNT: ' program(s) to compare'
+      IF COMPARE.COUNT = 0 THEN GOTO COMPARE.COMPLETE
+*
+      PRINT 'Processing compares...':
+      R.VOC<-1> = 'DISPLAY spooling comparison reports'
+      R.VOC<-1> = 'HUSH ON'
+      R.VOC<-1> = 'SETPTR ,,,,,,BRIEF,FORM CMPFS'
+      R.VOC<-1> = 'SELECT ': CMPF.UFD: ' BY @ID'
+      R.VOC<-1> = 'SPOOL ': CMPF.UFD     ; * SPOOL CMPF REPORTS
+      R.VOC<-1> = 'HUSH OFF'
+      WRITE R.VOC TO F.VOC, '%CMPF'      ; * STORE PARAGRAPH
+*
+      EXECUTE '%CMPF'                    ; * EXECUTE PARAGRAPH
+*
+      PRINT 'complete'
+*
+COMPARE.COMPLETE:
+*
+*
+*------------------------ TRANSFER STAGE -------------------------
+*
+TRANSFER:                                ; * COPY FROM TEST TO EBS
+*
+      PRINT CRLF:'Transfer stage...'
+      PRINT CRLF:'Starting transfer...'
+*
+      I = 1                              ; * PROGRAM LIST SUBSCRIPT
+      CONTROL.ROUTINE = V$NULL           ; * TEMP STORE FOR CONTROL FILE
+      CONTROL.MODULE.INSERT = V$NULL     ; * TEMP STORE FOR CONTROL FILE
+*
+*
+      LOOP UNTIL I > TOTAL.NO.PROGRAMS   ; * FOR ALL PROGRAMS
+*
+         V$PROGRAM = PROGRAM.LIST(I)
+         I += 1
+*
+         READ R.CONTROL FROM F.CONTROL, V$PROGRAM ELSE       ; * PROGRAM ON CONTROL FILE
+            PRINT V$PROGRAM:' NOT FOUND ON CONTROL FILE'     ; * ERROR
+            GOTO NEXT.PROGRAM            ; * SKIP
+         END
+*
+         CHECK.PROG.NAME$ = V$PROGRAM    ; * Program name to check
+         GOSUB CHECK.IF.IB.PROG          ; * Check if info/basic program name
+*
+         IF (IB.PROG$) THEN
+            TEST.LOCATION = R.CONTROL<PCO.TEST.LOCATION>     ; * LOCATION OF PROG IN TEST
+            IF R.CONTROL<PCO.TEST.LOCATION> = '' THEN        ; * Not transferred to testing
+               PRINT 'Program ':V$PROGRAM:'....not in TESTING':CONTINUING
+               GOTO NEXT.PROGRAM
+            END
+         END
+            ELSE TEST.LOCATION = R.CONTROL<PCO.LOCATION>     ; * Get it from development area
+*
+         IF CURRENT.LOCATION <> TEST.LOCATION THEN GOSUB OPEN.TEST.AC  ; * CHANGE
+         IF ERR > 0 THEN GOTO NEXT.PROGRAM         ; * ERROR ON OPEN - SKIP
+*
+         READ R.PROGRAM FROM F.TEST.BP, V$PROGRAM ELSE       ; * PROG FROM TEST BP
+            PRINT V$PROGRAM:' NOT FOUND IN ':TEST.LOCATION:CONTINUING  ; * ERROR
+            GOTO NEXT.PROGRAM            ; * SKIP
+         END
+*
+         PRINT 'Transferring.... ':V$PROGRAM       ; * PERFORM TRANSFER
+*
+         IF (IB.PROG$) THEN              ; * Info/basic program
+            GOSUB VERSION.IDENT          ; * inserts verion identification.
+*
+            GOSUB SEARCH.PROG.CALLS.OR.INSERTS     ; * TEST PROGRAM FOR CALLS
+*
+            CONTROL.ROUTINE< I -1 >= ROUTINE       ; * STORE ROUTINE FOR UPDATE
+            CONTROL.MODULE.INSERT< I -1 > = MODULE.INSERT    ; * STORES INSERT MODULES
+         END
+*
+         WRITE R.CONTROL TO F.CONTROL, V$PROGRAM   ; * WRITES UPDATED ROUTINES.CALLED FIELD BACK TO CONTROL FILE.
+*
+*
+* Write program to correct source file. All info basic progs will
+* reside in BP1 & BP2 and the other progs (non-info/basic) in
+* one of C.PROGS, F.PROGS, CPL.PROGS depending on the suffix
+* used in the program name.
+*
+         TRANSFER.OK = 1                 ; * Set transfer ok flag
+         BEGIN CASE
+            CASE IB.PROG$                ; * Info/basic program
+               IF V$PROGRAM[1,2] = 'I_' THEN       ; * Insert file
+                  WRITE R.PROGRAM TO F.EBS.BP1,V$PROGRAM     ; * BP1
+                  WRITE R.PROGRAM TO F.EBS.BP2,V$PROGRAM     ; * BP2
+               END
+               ELSE                      ; * Ordinary prog
+                  IF V$PROGRAM[1,1] LE SPLIT.BP.LETTER THEN  ; * Which Bp file
+                     WRITE R.PROGRAM TO F.EBS.BP1,V$PROGRAM  ; * BP1
+                  END
+                  ELSE
+                     WRITE R.PROGRAM TO F.EBS.BP2,V$PROGRAM  ; * BP2
+                  END
+               END
+            CASE C.PROG$                 ; * C program
+               WRITE R.PROGRAM TO F.EBS.C.PROGS,V$PROGRAM
+            CASE FTN.PROG$               ; * FTN program
+               WRITE R.PROGRAM TO F.EBS.F.PROGS,V$PROGRAM
+            CASE CPL.PROG$               ; * CPL program
+               WRITE R.PROGRAM TO F.EBS.CPL.PROGS,V$PROGRAM
+            CASE 1
+               TRANSFER.OK = 0           ; * failed to transfer prog
+         END CASE
+*
+         GOSUB CHECK.REVERSAL.COPY       ; * DELETE ANY EXISTING REVERSAL COPY
+*
+         IF TRANSFER.OK THEN
+            PT = PT + 1 ; PROG.TRAN(PT) = V$PROGRAM          ; * SAVE PROGRAM TRANSFERRED
+*
+            IF INDEX(V$PROGRAM,'I_',1) > 0 THEN GOTO NEXT.PROGRAM      ; * $INSERT
+*
+            IF (IB.PROG$) THEN           ; * Info/basic program....so store in compile list
+               CL = CL + 1
+               COMPILE.LIST(CL) = V$PROGRAM        ; * PROGRAM TO COMPILE
+            END
+         END
+            ELSE PRINT V$PROGRAM:' not transferred':CONTINUING
+*
+NEXT.PROGRAM:                            ; * REPEAT LOOP FOR ALL PROGS
+*
+         ERR = 0                         ; * RESET ERROR
+*
+      REPEAT
+*
+COMPLETE:                                ; * TRANSFER COMPLETE
+*
+      PRINT 'Transfer complete...'
+*
+*
+*------------------------ COMPILATION STAGE ----------------------
+*
+COMPILATION:                             ; * COMPILE FROM LIST
+*
+      PRINT CRLF:'Compilation stage... ':CL:' program(s) to compile'
+*
+      TOTAL.CL = CL                      ; * SAVE NO. TO COMPILE
+*
+      IF TOTAL.CL = 0 THEN GOTO V$DELETE:          ; * NONE TO COMPILE (MAYBE I_XXXX)
+*
+      PRINT 'Proceed <Y/N> (Y) ': ; INPUT YN,1_    ; * GET GO AHEAD
+*
+      IF YN = 'N' THEN GOTO FINISH       ; * ABORT
+*
+      FOR CL = 1 TO TOTAL.CL             ; * FOR ENTIRE COMPILE LIST
+*
+* Check which bp file to use for compile
+*
+         IF COMPILE.LIST(CL)[1,1] LE SPLIT.BP.LETTER THEN OUR.BP = EBS.BP1       ; * BP1
+            ELSE OUR.BP = EBS.BP2        ; * BP2
+*
+         COMMAND = 'BASIC ':OUR.BP:' ':COMPILE.LIST(CL)      ; * COMPILE
+         EXECUTE COMMAND
+         IF @SYSTEM.RETURN.CODE LE 0 THEN
+            PRINT @(-13):'*** COMPILATION FAILURE *** Module ':COMPILE.LIST(CL):@(-14)
+            GOTO FINISH                  ; * ABORT DUE TO COMPILE FAILURE
+         END
+*
+         CAT.ENT = CAT.PREFIX:COMPILE.LIST(CL)     ; * Catalog entry name
+         CAT.ENT.LEN = LEN(CAT.ENT)
+*
+         IF CAT.ENT.LEN > 32 THEN        ; * Catalog entry name overflow
+            TRUNC.PROG.NAME = COMPILE.LIST(CL)[1,TRUNC.PROG.LEN]       ; * Truncate prog name
+            COMMAND = 'CATALOG ':OUR.BP:' ':TRUNC.PROG.NAME:' ':COMPILE.LIST(CL)
+         END
+            ELSE COMMAND = 'CATALOG ':OUR.BP:' ':COMPILE.LIST(CL)
+*
+         EXECUTE COMMAND                 ; * CATALOGUE
+*
+         IF CAT.ENT.LEN > 32 THEN        ; * Had to truncate...so create voc pointer to it
+            R.VOC = ''
+            R.VOC<1> = 'V'
+            R.VOC<2> = CAT.ENT[1,32]
+            R.VOC<3> = 'IB'
+*
+            WRITE R.VOC TO F.VOC,COMPILE.LIST(CL)  ; * Write voc entry for catalog entry
+*
+            DELETE F.VOC,TRUNC.PROG.NAME           ; * Delete truncated prog. name voc entry
+         END
+*
+*
+         OBJ.NAME = '$':COMPILE.LIST(CL)           ; * Program object name
+         EXECUTE 'DELETE ':OUR.BP:' ':OBJ.NAME     ; * Delete object
+*
+      NEXT CL                            ; * REPEAT
+*
+      PRINT CRLF:'Compilation/Cataloging complete...'
+*
+*
+*------------------------ UPDATE VOC -----------------------------
+*
+UPDATE:                                  ; * AUPDATE SYSTEM VOCS
+*
+      PRINT CRLF:'Update test/development vocs'
+      GOSUB DISPLAY.CURRENT.ACCOUNTS     ; * SHOW CURRENT ACCOUNTS
+*
+      PRINT 'Add additional accounts <Y/N> (N) ': ; INPUT YN,1_
+*
+      IF YN <> 'Y' THEN GOTO PROCESS.VOCS          ; * ADD MORE
+*
+NEW.ACCOUNTS:                            ; * ADD NEW ACCOUNTS
+*
+      NA = '@'                           ; * SO LOOP WON'T BOMB
+*
+      LOOP UNTIL NA = ''                 ; * UNTIL NULL INPUT
+*
+         PRINT 'New account ': ; INPUT NA          ; * NEW ACCOUNT
+*
+         IF NA <> ''
+         THEN                            ; * PROVIDING THERE'S INPUT
+            TOTAL.AV = TOTAL.AV + 1      ; * INC TOTAL NUMBER OF VOC'S
+            R.VOC = ''                   ; * CLEAR RECORD
+            R.VOC<1> = 'F'               ; * FILE POINTER
+            R.VOC<2> = NA:'>VOC'         ; * FILE
+            R.VOC<3> = NA:'>D_VOC'       ; * DICTIONARY
+            WRITE R.VOC TO F.VOC, '%ACCOUNT':TOTAL.AV        ; * UPDATE CURRENT VOC
+            ACCOUNT.VOC(TOTAL.AV) = NA   ; * SAVE ACCOUNT IN ARRAY
+            TOTAL.DEV.ACC = TOTAL.DEV.ACC + 1
+            R.VOC = ''
+            R.VOC<1> = 'F'
+            R.VOC<2> = NA:'>BP'
+            R.VOC<3> = NA:'>D_BP'
+            WRITE R.VOC TO F.VOC, '%DEV.ACCOUNT':TOTAL.DEV.ACC
+            DEV.ACCOUNT(TOTAL.DEV.ACC) = NA
+         END
+*
+      REPEAT                             ; * ANY MORE
+*
+PROCESS.VOCS:                            ; * UPDATE USER VOCS
+*
+      FOR AV = 1 TO TOTAL.AV             ; * FOR ALL ACCOUNT.VOC
+*
+         VOC.POINTER = '%ACCOUNT':AV     ; * VOC POINTER
+*
+         OPEN '',VOC.POINTER TO F.REMOTE.VOC ELSE
+            PRINT 'UNABLE TO OPEN ':VOC.POINTER:CONTINUING   ; * OPEN VOC
+            GOTO NEXT.AV                 ; * SKIP
+         END
+*
+         PRINT 'Updating ':ACCOUNT.VOC(AV):' voc...'
+*
+         GOSUB UPDATE.VOC                ; * ROUTINE TO CHANGE VOC
+*
+NEXT.AV:                                 ; * REPEAT
+*
+      NEXT AV
+*
+      PRINT CRLF:'VOC update complete...'          ; * ALL DONE
+*
+*
+*------------------------ DELETE CATALOGUE SPACE -----------------
+*
+DELETE.CATALOG:
+*
+      PRINT CRLF:'Delete the test/development programs from the catalogue'
+      PRINT 'Proceed <Y/N> (Y) ': ; INPUT YN,1_
+*
+      IF YN = 'N' THEN GOTO FINISH       ; * QUIT
+*
+      FOR CL = 1 TO TOTAL.CL             ; * FOR ALL COMPILED PROGRAMS
+*
+         V$PROGRAM = COMPILE.LIST(CL)    ; * EXTRACT PROGRAM
+*
+         READ R.CONTROL FROM F.CONTROL, V$PROGRAM ELSE       ; * READ CONTROL FILE
+            PRINT V$PROGRAM:' NOT FOUND ON CONTROL FILE ':CONTINUING   ; * ERROR
+            GOTO NEXT.DC                 ; * SKIP
+         END
+*
+         CAT.LOCATION = R.CONTROL<PCO.LOCATION>    ; * DEV LOCATION
+         GOSUB CAT.DELETE                ; * DELETE CATALOGUE
+*
+         CAT.LOCATION = R.CONTROL<PCO.TEST.LOCATION>         ; * TEST LOCATION
+         GOSUB CAT.DELETE                ; * DELETE CATALOG
+*
+NEXT.DC:                                 ; * NEXT PROGRAM TO DELETE
+*
+      NEXT CL
+*
+*
+*------------------------ DELETE STAGE ---------------------------
+*
+V$DELETE:                                ; * DELETE OLD SOURCE/OBJECT
+*
+      PRINT CRLF:'Delete source/object from test/development accounts'
+*
+      TOTAL.PT = PT                      ; * SAVE NO. TRANSFERRED
+*
+      PRINT 'Proceed <Y/N> (Y) ': ; INPUT YN,1_    ; * GET GO AHEAD
+*
+      IF YN = 'N' THEN GOTO FINISH       ; * ABORT
+*
+      CURRENT.TEST = '' ; CURRENT.DEV = ''         ; * INITIAL ACCOUNTS
+*
+      FOR PT = 1 TO TOTAL.PT             ; * FOR ALL PROGS TRANSFERRED
+*
+         V$PROGRAM = PROG.TRAN(PT)       ; * EXTRACT PROGRAM
+*
+*
+         READ R.CONTROL FROM F.CONTROL, V$PROGRAM ELSE       ; * GET FROM CONTROL FILE
+            PRINT V$PROGRAM:' NOT FOUND ON CONTROL FILE':CONTINUING    ; * ERROR
+            GOTO NEXT.PT                 ; * SKIP
+         END
+*
+* Update release reason file
+*
+         GOSUB UPDATE.REASON
+*
+         CHECK.PROG.NAME$ = V$PROGRAM    ; * Program name to check
+         GOSUB CHECK.IF.IB.PROG          ; * Check if info/basic prog
+*
+         DEV.LOC = R.CONTROL<PCO.LOCATION> ; TEST.LOC = R.CONTROL<PCO.TEST.LOCATION>       ; * NEW LOCATIONS
+*
+         IF V$PROGRAM[1,2] = 'I_' THEN GOTO DELETE.DEV.INSERT          ; * Delete this Insert... from all Development Accounts.
+*
+         IF (IB.PROG$) THEN              ; * Info/basic prog....so get test location
+            IF TEST.LOC <> CURRENT.TEST
+            THEN
+               CURRENT.TEST = ''         ; * SET UP VOC POINTER
+               R.VOC = ''
+               R.VOC = 'F'               ; * FILE POINTER
+               R.VOC<2> = TEST.LOC       ; * TEST LOCATION
+               WRITE R.VOC TO F.VOC, '%TEMP'       ; * UPDATE VOC
+               OPEN '','%TEMP' TO F.TEST.BP ELSE   ; * OPEN TEST ACCOUNT
+                  PRINT 'UNABLE TO OPEN ':TEST.LOC           ; * ERROR
+                  GOTO NEXT.PT           ; * SKIP
+               END
+               CURRENT.TEST = TEST.LOC   ; * SAVE LOCATION
+            END
+         END
+*
+         IF DEV.LOC <> CURRENT.DEV
+         THEN                            ; * CHANGE IN TEST LOCATION
+            CURRENT.DEV = ''
+            R.VOC = ''                   ; * SET UP VOC
+            R.VOC = 'F'
+            R.VOC<2> = DEV.LOC           ; * DEV LOCATION
+            WRITE R.VOC TO F.VOC, '%TEMP'          ; * UPDATE VOC
+            OPEN '','%TEMP' TO F.DEV.BP ELSE       ; * OPEN DEV BP
+               PRINT 'UNABLE TO OPEN ':DEV.LOC     ; * ERROR
+               GOTO NEXT.PT              ; * SKIP
+            END
+            CURRENT.DEV = DEV.LOC        ; * SAVE DEV LOCATION
+         END
+*
+*
+         LINE = 'Deleting...':V$PROGRAM  ; * DELETE
+         L = LEN(LINE) ; LINE = LINE:SPACE(30-L):TEST.LOC    ; * FORMAT MESSAGE
+         L = LEN(LINE) ; LINE = LINE:SPACE(55-L):DEV.LOC
+         PRINT LINE
+*
+         IF (IB.PROG$) THEN              ; * Info/basic prog....so delete code in test account
+            DELETE F.TEST.BP, V$PROGRAM  ; * DELETE TEST SOURCE
+            DELETE F.TEST.BP, '$':V$PROGRAM        ; * DELETE TEST OBJECT
+         END
+         DELETE F.DEV.BP, V$PROGRAM      ; * DELETE DEV SOURCE
+         DELETE F.DEV.BP, '$':V$PROGRAM  ; * DELETE DEV OBJECT
+*
+*
+CONTROL.FILE.UPDATE:                     ; * UPDATE CONTROL FILE
+*
+         R.CONTROL<PCO.LOCATION> = ''    ; * CLEAR DEV LOCATION
+         R.CONTROL<PCO.TEST.LOCATION> = ''         ; * CLEAR TEST.LOCATION
+         R.CONTROL<PCO.TEST.DATE> = ''   ; * CLEAR TEST DATE
+         R.CONTROL<PCO.DATE,1> = DATE()  ; * HISTORY DATE = RELEASE DATE
+         IF (IB.PROG$) THEN              ; * Info/basic prog...so update
+*            R.CONTROL< PCO.ROUTINES.CALLED > = CONTROL.ROUTINE< PT >  ;* UPDATE ROUTINES CALLED
+*            R.CONTROL< PCO.INSERTS > = CONTROL.MODULE.INSERT< PT >    ;* UPDATES INSERTS USED
+         END
+*
+         FOR I = PCO.USER TO PCO.REFERENCE         ; * HISTORY MV FIELDS
+            R.CONTROL<I> = VM:R.CONTROL<I>         ; * MOVE THEM DOWN ONE
+         NEXT I
+         WRITE R.CONTROL TO F.CONTROL, V$PROGRAM   ; * UPDATE RECORD
+*
+NEXT.PT:                                 ; * FOR PROGS TRANSFERRED
+*
+      NEXT PT
+*
+      PRINT 'Deletion and control file update complete...'   ; * ALL DONE
+      PRINT
+      PRINT 'Spooling release report....'
+      EXECUTE 'RELEASE.REPORT'
+*
+      GOTO FINISH                        ; * SAY GOOD-NIGHT
+*
+*----------------------------Routine to delete I_------------*
+DELETE.DEV.INSERT:
+      LINE = 'Deleting...':V$PROGRAM
+      L = LEN(LINE) ; LINE = LINE:SPACE(55 - L):DEV.LOC
+      PRINT LINE
+      FOR J = 1 TO TOTAL.DEV.ACC
+         VOC.PT = DEV.ACCOUNT.LIST<J>
+*
+         VOC.PT.FOUND = 1                ; * Set voc ptr record exists flag
+         READ VOC.PT.REC FROM F.VOC,VOC.PT ELSE VOC.PT.FOUND = 0       ; * Check if it exists
+*
+         IF VOC.PT.FOUND THEN            ; * Ok..try & open development users bp file
+            OPEN '', VOC.PT TO F.REMOTE.BP ELSE
+               PRINT 'Unable to open':VOC.PT:CONTINUING
+               GOTO NEXT.ITEM
+            END
+            DELETE F.REMOTE.BP,V$PROGRAM
+         END
+NEXT.ITEM:
+      NEXT J
+      GOTO CONTROL.FILE.UPDATE
+*
+*
+*
+*------------------------ SUBROUTINES ----------------------------
+*
+UPDATE.VOC:                              ; * UPDATE THE REMOTE VOC
+*
+      FOR N = 1 TO TOTAL.CL              ; * FOR EACH COMPILED PROG
+*
+         R.VOC = ''                      ; * CLEAR RECORD
+         R.VOC<1> = 'V'                  ; * VERB
+         CAT.ENT = CAT.PREFIX:COMPILE.LIST(N)      ; * Catalog name
+         R.VOC<2> = CAT.ENT[1,32]
+         R.VOC<3> = 'IB'                 ; * CATALOGUE POINTER
+         WRITE R.VOC TO F.REMOTE.VOC, COMPILE.LIST(N)        ; * WRITE TO VOC
+*
+      NEXT N                             ; * NEXT PROGRAM
+*
+      RETURN
+*
+*-----------------------------------------------------------------
+*
+CHECK.REVERSAL.COPY:
+      V.EXIST = 1                        ; * FLAG - TRUE
+      READ R.CHECK FROM F.TEST.BP,'&':V$PROGRAM ELSE         ; * ATTEMPT TO READ REVERSAL COPY
+         V.EXIST = 0                     ; * FLAG - FALSE
+      END
+      IF V.EXIST THEN                    ; * DOES IT EXIST
+         DELETE F.TEST.BP,'&':V$PROGRAM  ; * YES - DELETE ENTRY
+      END
+      RETURN
+*
+*-----------------------------------------------------------------
+*
+DISPLAY.CURRENT.ACCOUNTS:
+*
+      PRINT 'Voc entries will be amended in the following accounts: '
+*
+*
+      FOR I = 1 TO TOTAL.AV
+*
+         REC.FOUND = 1                   ; * Set voc ptr record found flag
+         READ R.VOC FROM F.VOC, DEV.TEST.ACCOUNT.LIST<I> ELSE REC.FOUND = 0      ; * READ VOC POINTER
+*
+         IF REC.FOUND
+         THEN                            ; * POINTER FOUND
+            ENTRY = R.VOC<2>             ; * EXTRACT ENTRY
+            C = COUNT(ENTRY,'>')         ; * NUMBER OF ACCOUNTS >
+            P = INDEX(ENTRY,'>',C-1)     ; * LAST BUT 1 >
+            P1 = INDEX(ENTRY,'>',C)      ; * LAST >
+            ACCOUNT.VOC(I) = ENTRY[P+1,P1-P-1]     ; * ACCOUNT IN BETWEEN
+            PRINT ACCOUNT.VOC(I)         ; * DISPLAY IT
+         END
+*
+      NEXT I
+*
+      IF TOTAL.AV = 0 THEN PRINT 'NO ACCOUNTS SPECIFIED'     ; * NOWT THERE
+*
+      RETURN
+*
+*
+*
+*-----------------------------------------------------------------
+*
+INPUT.PROGRAMS:
+*
+      TOTAL.NO.PROGRAMS = 0              ; * INITIALISE TOTAL
+      I = 1                              ; * INITIALISE SUBSCRIPT
+*
+V$PROMPT:                                ; * LOOP UNTIL NULL INPUT
+*
+      PRINT 'Input program(s) ': ; INPUT LINE      ; * READ A LINE
+*
+      L = LEN(TRIM(LINE))                ; * SIZE OF LINE
+      OCC = 1                            ; * POINT TO 1ST OCCURENCE
+      P = 1                              ; * CURRENT POSITION IN LINE
+*
+      IF L = 0 THEN GOTO GOBACK          ; * NULL INPUT - GO BACK
+*
+      LOOP UNTIL P => L                  ; * PAST END OF LINE
+*
+         P1 =INDEX(LINE,' ',OCC)         ; * LOOK FOR SPACE
+         IF P1 = 0 THEN P1 = L + 1       ; * POINT TO END OF LINE
+         V$PROG = LINE[P,P1-P]           ; * EXTRACT PROGRAM
+         IF V$PROG <> ''
+         THEN
+            PROGRAM.LIST(I) = V$PROG     ; * SAVE PROGRAM NAME
+            I = I + 1                    ; * INCREMENT INDEX
+         END
+         P = P1 + 1                      ; * POINT TO NEXT WORD
+         OCC = OCC + 1                   ; * NEXT OCCURENCE OF SPACE
+*
+      REPEAT
+*
+      GOTO V$PROMPT                      ; * NEXT LINE
+*
+GOBACK:
+*
+      TOTAL.NO.PROGRAMS = I - 1          ; * SAVE NO. OF PROGS
+*
+      RETURN
+*
+*
+*
+*-----------------------------------------------------------------
+*
+OPEN.TEST.AC:                            ; * OPEN TEST BP
+*
+      R.VOC = ''                         ; * CREATE VOC ENTRY
+      R.VOC<1> = 'F'                     ; * FILE POINTER
+      R.VOC<2> = TEST.LOCATION           ; * FROM CONTROL RECORD
+      WRITE R.VOC TO F.VOC, '%TEMP'      ; * WRITE TO VOC
+*
+      OPEN '','%TEMP' TO F.TEST.BP ELSE  ; * OPEN ACCOUNT>BP
+         PRINT 'UNABLE TO OPEN ':TEST.LOCATION     ; * ERROR
+         ERR = 1                         ; * FLAG ERROR - TRANSFER SKIPS PROG
+         GOTO TA.RETURN                  ; * GO BACK
+      END
+*
+      CURRENT.LOCATION = TEST.LOCATION   ; * OK - SAVE NEW LOCATION
+*
+TA.RETURN:
+*
+      RETURN
+*
+*
+*
+*-----------------------------------------------------------------
+*
+CAT.DELETE:                              ; * DELETE PROGRAM FROM CATALOG
+*
+      C = COUNT(CAT.LOCATION,'>')        ; * EXTRACT ACCOUNT
+      P = INDEX(CAT.LOCATION,'>',C-1)    ; * FROM
+      P1= INDEX(CAT.LOCATION,'>',C)      ; * LOCATION PATHNAME
+*
+      ICAT = CAT.LOCATION[P+1,P1-P-1]    ; * CAT NAME = ACCOUNT
+*
+      COMMAND = 'DELETE.CATALOG  *':ICAT:'*':V$PROGRAM
+      EXECUTE COMMAND                    ; * DELETE IT
+*
+      RETURN
+*
+*
+*
+*----------------------------------------------------------------
+*
+VERSION.IDENT:
+*
+* Both Control and Test.BP have already been opened.
+* Subroutine provides Version Identification number and release date.
+* All released programs will have an Version ID line on line 3 of the
+*   program, or line 1 if program is actually a Insert module.
+*
+* Read version number from the program control file field 2, i.e. actual field 3
+      VERSION.NO = R.CONTROL<PCO.VERSION>
+      VERSION.NO = TRIM( VERSION.NO )
+*
+* Read date from real time clock to enter in release line.
+*
+      DAY = DATE()
+      RELEASE.DATE = OCONV(DAY,"D2/E")
+*
+* Creating Version line to be inserted into programs to be released.
+*
+      VERSION.LINE = '* Version ':VERSION.NO:' released on ':RELEASE.DATE
+*
+      PROG.CHEC = TRIM( V$PROGRAM )
+*  IF PROG.CHEC[1,2] = "I_" THEN
+*    CHEC.LINE = 2
+*  END ELSE
+*    CHEC.LINE = 3
+*  END
+      CHEC.LINE = 1
+      LINE = R.PROGRAM< CHEC.LINE >
+*
+      LINE = TRIM( LINE )
+*
+      CONVERT LOWERCASE TO UPPERCASE IN LINE
+*
+      IF LINE[1,HEADER.LEN] = VERSION.HEADER THEN
+         R.PROGRAM< CHEC.LINE > = VERSION.LINE
+      END ELSE
+         R.PROGRAM = INSERT( R.PROGRAM,CHEC.LINE,0,0,VERSION.LINE )
+      END
+
+      RETURN
+
+*------------------------------------------------------------------
+*
+SEARCH.PROG.CALLS.OR.INSERTS:
+*
+* looks at lines of source code for one or more call(s) of external subroutines and creates a list of progs called in ROUTINES
+*
+* change r.program read into a matrix form for effiency.
+*
+      MATPARSE R.PROG FROM R.PROGRAM, NEW.LINE
+* note new.line = @fm
+      PROG.LINE.CA.LEN = INMAT()
+      LARGE.PROG = 0
+*
+* check for overflow condition.
+*
+      IF PROG.LINE.CA.LEN = 0 THEN
+         LARGE.PROG = 1
+         PROG.LINE.CA.LEN = NO.LINES
+      END
+*
+      LINE.CA.CO = 0 ; RO.CO = 0 ; IN.CO = 0
+      ROUTINE = V$NULL ; MODULE.INSERT = V$NULL
+*
+      LOOP
+         LINE.CA.CO = LINE.CA.CO +1
+      UNTIL LINE.CA.CO > PROG.LINE.CA.LEN
+         LINE.CA = R.PROG( LINE.CA.CO )
+         GOSUB SEARCH.LINE.CA.FOR.CALL.OR.INS
+      REPEAT
+*
+* check for overflow into r.prog(0) condition.
+*
+      IF LARGE.PROG = 1 THEN
+         EXTRA.LEN = COUNT( R.PROG(0), @FM ) + ( R.PROG(0) # V$NULL )
+         EXTRA.CO = 0
+         LOOP
+            EXTRA.CO = EXTRA.CO + 1
+         UNTIL EXTRA.CO > EXTRA.LEN
+            LINE.CA = R.PROG(0)< EXTRA.CO >
+            GOSUB SEARCH.LINE.CA.FOR.CALL.OR.INS
+         REPEAT
+      END
+*
+      CONVERT FIELD.CA TO VALUE.CA IN ROUTINE
+      CONVERT FIELD.CA TO VALUE.CA IN MODULE.INSERT
+*
+      RETURN
+*
+*------------------------------------------------------------------------
+*
+SEARCH.LINE.CA.FOR.CALL.OR.INS:
+*
+* Scan line for all refs to CALLs and test against quotes and comments.
+*
+      LOOP
+         MATCH.INSERT = LINE.CA MATCHES "0X'$INSERT '0X"
+         MATCH.CALL = LINE.CA MATCHES "0X'CALL '0X"
+      UNTIL ( MATCH.CALL = 0 ) AND ( MATCH.INSERT = 0 )
+* check against comment.
+*
+         IF MATCH.INSERT AND MATCH.CALL THEN
+* check for both words on same line.
+            IF INDEX(LINE.CA,'CALL ',1) < INDEX(LINE.CA,'$INSERT ',1)
+               THEN MATCH.INSERT = 0     ; * i.e consider call first
+               ELSE MATCH.CALL = 0       ; * i.e consider $insert first
+         END
+*
+         IF MATCH.CALL THEN
+            SCAN.TXT = 'CALL '
+            CALL.OFFSET = 5
+            WORD.LEN = 4
+         END ELSE
+            SCAN.TXT = '$INSERT '
+            CALL.OFFSET = 8
+            WORD.LEN = 7
+         END
+         LINE.CA.OKAY = 1
+         GOSUB TEST.FOR.COMMENT
+         IF LINE.CA.OKAY THEN
+* removes words between quotes
+            GOSUB TEST.QUOTES
+            IF LINE.CA.OKAY THEN
+* remove routine name
+               RE.LINE.CA = TRIM( LINE.CA )
+               ST.ROUTINE.POS = INDEX( RE.LINE.CA,SCAN.TXT,1) + CALL.OFFSET
+*
+* check for allowable preceding characters of CALL command i.e ; or null
+*
+               POSS.CALL = 1
+               IF ST.ROUTINE.POS - WORD.LEN -2 >0 THEN
+* check first char preceeding call
+                  IF ( RE.LINE.CA[ST.ROUTINE.POS -WORD.LEN -2,1] # ';' ) AND ( RE.LINE.CA[ ST.ROUTINE.POS -WORD.LEN -2, 1] # ' ')
+                     THEN POSS.CALL = 0
+               END
+               IF POSS.CALL THEN
+
+                  CALL.REMOVE = RE.LINE.CA[ ST.ROUTINE.POS, STRING.END]
+*
+* find end of string
+*
+                  OK.CHAR = OPEN.BRACKET:SEMI.COLON
+                  TEST.CHAR = '  '
+                  CONVERT OK.CHAR TO TEST.CHAR IN CALL.REMOVE
+                  END.POS = INDEX(CALL.REMOVE,V$SPACES,1)
+                  IF END.POS = 0 THEN END.POS = STRING.END
+*
+                  ST.POS = 1
+                  IF ( CALL.REMOVE[1,1] = '@' ) OR ( CALL.REMOVE[1,1] = '*' )
+                     THEN ST.POS = 2
+                  TEXT.NAME = CALL.REMOVE[ ST.POS, END.POS - ST.POS ]
+*
+* test for duplicate call, if so don't enter in routine called field.
+*
+                  FOUND = 0
+                  GOSUB DUPLICATE.CALLS
+                  IF FOUND = 0 THEN
+                     IF MATCH.INSERT THEN
+                        IN.CO = IN.CO +1
+                        MODULE.INSERT< IN.CO > = TEXT.NAME
+                     END ELSE
+                        RO.CO = RO.CO +1
+                        ROUTINE< RO.CO > = TEXT.NAME
+                     END
+                     MADE.CALL =1
+                  END
+*
+* re-assign line to remainder of line not considered by the match.
+*
+                  LINE.CA = RE.LINE.CA[ ST.ROUTINE.POS + END.POS - ST.POS + 1, STRING.END]
+               END ELSE
+                  LINE.CA = RE.LINE.CA[ ST.ROUTINE.POS, STRING.END]
+               END
+*
+            END
+         END
+      REPEAT
+*
+      RETURN
+*
+*------------------------------------------------------------------------
+*
+DUPLICATE.CALLS:
+*
+* test for duplicate entries in routine.called field var routine.
+*
+      NO.OF.CALLS = COUNT( ROUTINE, @FM ) + ( ROUTINE # V$NULL )
+      CALL.CO = 0
+      FOUND = 0
+      LOOP
+         CALL.CO = CALL.CO + 1
+      UNTIL ( CALL.CO > NO.OF.CALLS ) OR ( FOUND )
+         FOUND = ( ROUTINE< CALL.CO > = TEXT.NAME )
+      REPEAT
+*
+      RETURN
+*
+*------------------------------------------------------------------------
+*
+TEST.FOR.COMMENT:
+*
+* this test for comments in a field of a record program, if field has a comment the subroutine will either return a next.line = 1 for new field, or return the line with the comment portion removed.
+*
+      TEST.LINE.CA = LINE.CA
+      CONVERT V$SPACES TO V$NULL IN TEST.LINE.CA
+      COM.ASTRIX = INDEX(';':TEST.LINE.CA,';*',1)
+      COM.REM = INDEX(';':TEST.LINE.CA,';REM',1)
+*
+* test whether remark operators have been used * or REM.
+      POS.COM = 0
+      IF COM.ASTRIX >0 THEN
+         IF COM.ASTRIX > COM.REM
+            THEN POS.COM = COM.ASTRIX
+            ELSE POS.COM = COM.REM
+      END ELSE
+         IF COM.REM > 0 THEN
+            IF COM.REM > COM.ASTRIX
+               THEN POS.COM = COM.REM
+               ELSE POS.COM = COM.ASTRIX
+         END
+      END
+*
+      IF POS.COM >0 THEN
+         POS.CALL = INDEX(TEST.LINE.CA,SCAN.TXT,1)
+         IF POS.CALL>POS.COM THEN
+* test for comment marker before call or after.
+            RET.POS = INDEX(';':LINE.CA,';',2)
+            IF RET.POS # 0 THEN LINE.CA = LINE.CA[ RET.POS, STRING.END ]
+               ELSE LINE.CA = V$NULL
+            LINE.CA.OKAY = 0
+         END
+      END
+*
+      RETURN
+*
+*------------------------------------------------------------------------
+*
+TEST.QUOTES:
+*
+      QU1.OPEN = INDEX( LINE.CA,"'",1)
+      IF QU1.OPEN > 0 THEN
+         QU1.CLOSE = INDEX( LINE.CA,"'",2)
+         IF QU1.CLOSE >0 THEN
+            LINE.CA =LINE.CA[ 1,QU1.OPEN-1]:LINE.CA[ QU1.CLOSE+1,STRING.END]
+            LINE.CA.OKAY = 0
+         END
+      END ELSE
+         QU2.OPEN = INDEX( LINE.CA,'"',1)
+         IF QU2.OPEN >0 THEN
+            QU2.CLOSE = INDEX( LINE.CA,'"',2)
+            IF QU2.CLOSE > 0 THEN
+               LINE.CA =LINE.CA[ 1,QU2.OPEN-1]:LINE.CA[ QU2.CLOSE+1,STRING.END]
+               LINE.CA.OKAY = 0
+            END
+         END
+      END
+*
+      RETURN
+*
+*
+************************************************************************
+*
+* Routine to check which language program written in depending
+* on the suffix used in the program name.
+*
+* Input: CHECK.PROG.NAME$ - Program name to check
+*
+* Output: IB.PROG$ - If info/basic program set to 1
+*         C.PROG$ - Set to 1 if c program
+*         FTN.PROG$ - Set to 1 if fortran program
+*         CPL.PROG$ - Set to 1 if cpl program
+*
+*
+************************************************************************
+*
+CHECK.IF.IB.PROG:
+*
+      IB.PROG$ = 1                       ; * Default will always be Info/basic program
+*
+* Reset all prog type flags
+*
+      C.PROG$ = 0
+      FTN.PROG$ = 0
+      CPL.PROG$ = 0
+*
+*
+      NUM.DOTS = COUNT(CHECK.PROG.NAME$,'.')       ; * Number of .'s in filename
+*
+      IF NUM.DOTS NE 0 THEN
+         SUFF = FIELD(CHECK.PROG.NAME$,'.',NUM.DOTS+1)       ; * Suffix part only
+         SUFF = TRIM(SUFF)               ; * Get rid of any spaces....just in case
+*
+         IF SUFF NE '' THEN              ; * We've got a suffix
+            SUFF.FOUND = 1               ; * Set for true
+            C.PROG$ = 1                  ; * Set C prog flag
+            LOCATE SUFF IN C.SUFFIX.LIST<1> SETTING DUM.PTR
+            ELSE
+               C.PROG$ = 0               ; * Not a c program
+               FTN.PROG$ = 1             ; * Set fortran prog flag
+               LOCATE SUFF IN FTN.SUFFIX.LIST<1> SETTING DUM.PTR
+               ELSE
+                  FTN.PROG$ = 0          ; * Not a ftn prog
+                  CPL.PROG$ = 1          ; * Set cpl prog flag
+                  LOCATE SUFF IN CPL.SUFFIX.LIST<1> SETTING DUM.PTR
+                  ELSE
+                     CPL.PROG$ = 0       ; * Not a cpl prog
+                     SUFF.FOUND = 0      ; * Suffix not found
+                  END
+               END
+            END
+            IF SUFF.FOUND THEN IB.PROG$ = 0        ; * Found it.....so it's not Info/basic
+         END
+      END
+*
+      RETURN
+*
+*
+*************************************************************************
+*
+* Routine to get the next cmpf ufd name to store the cmpf reports in.
+*
+* The new ufd name is returned in variable CMPF.UFD
+*
+GET.CMPF.UFD.NAME:
+*
+      NEW.UFD = 0                        ; * New cmpf ufd flag
+      UFD.COUNT = 1                      ; * Ufd name suffix
+      UFD.PREFIX = 'EBS.RELEASE'         ; * Ufd prefix name
+*
+      LOOP
+      UNTIL NEW.UFD
+         CMPF.UFD = UFD.PREFIX:UFD.COUNT:'_':CURRENT.DATE    ; * Cmpf ufd name
+         READ R.VOC FROM F.VOC,CMPF.UFD
+            ELSE NEW.UFD = 1             ; * Ok new cmpf ufd
+*
+         IF NOT(NEW.UFD) THEN UFD.COUNT += 1       ; * Try another name
+*
+      REPEAT
+*
+*
+      RETURN
+*
+*-------------------- UPDATE RELEASE REASON FILE -------------------
+*
+UPDATE.REASON:
+*
+* Check whether the record already exists on F.RELEASE.REASON - NOTE:
+* The key on the release reason file is the program name, prefixed by
+* the correct program file name (C.PROGS>, F.PROGS>, CPL.PROGS> or BP>) and
+* "_"s are converted to "-"s
+*
+      CHECK.PROG.NAME$ = V$PROGRAM
+      GOSUB CHECK.IF.IB.PROG
+      BEGIN CASE
+         CASE C.PROG$
+            REL.REASON.KEY = 'C.PROGS>':V$PROGRAM
+         CASE FTN.PROG$
+            REL.REASON.KEY = 'F.PROGS>':V$PROGRAM
+         CASE CPL.PROG$
+            REL.REASON.KEY = 'CPL.PROGS>':V$PROGRAM
+         CASE 1
+            REL.REASON.KEY = 'BP>':V$PROGRAM
+      END CASE
+      CONVERT "_" TO "-" IN REL.REASON.KEY
+      MATREAD R.REASON FROM F.RELEASE.REASON,REL.REASON.KEY ELSE
+*
+* If record does not already exist on the release reason file, add a new
+* record, setting the control fields at the end of the record
+*
+         MAT R.REASON = ''
+         R.REASON(REL.RSN.CURR.NO) = 1
+         R.REASON(REL.RSN.INPUTTER) = '1_SYSTEM'
+         R.REASON(REL.RSN.AUTHORISER) = '1_SYSTEM'
+         R.REASON(REL.RSN.CO.CODE) = 'GB0010001'
+         R.REASON(REL.RSN.DEPT.CODE) = 1
+      END
+*
+* Get data required to update release reason file
+*
+      R.REASON(REL.RSN.APPLICATION) = R.CONTROL<PCO.PRODUCT>
+      CURRENT.REASON = R.CONTROL<PCO.REASON,1>
+      CURRENT.RFM = R.CONTROL<PCO.REFERENCE,1>
+*
+* Split reasons seperated by " / " (transferred) into seperate values
+*
+      TEMP.REASON = ''
+      TEMP.RFM = ''
+      LOOP
+         POS = INDEX(CURRENT.REASON,' / ',1)
+         IF POS THEN
+            TEMP.REASON<1,-1> = CURRENT.REASON[1,POS - 1]
+            CURRENT.REASON = CURRENT.REASON[POS + 3,9999]
+         END ELSE TEMP.REASON<1,-1> = CURRENT.REASON
+      WHILE POS
+      REPEAT
+*
+      LOOP
+         POS = INDEX(CURRENT.RFM,' / ',1)
+         IF POS THEN
+            TEMP.RFM<1,-1> = CURRENT.RFM[1,POS - 1]
+            CURRENT.RFM = CURRENT.RFM[POS + 3,9999]
+         END ELSE TEMP.RFM<1,-1> = CURRENT.RFM
+      WHILE POS
+      REPEAT
+      CURRENT.REASON = TEMP.REASON
+      CURRENT.RFM = TEMP.RFM
+*
+* Remove first character if it is blank from current.rfm
+*
+      MAX.VALUES = COUNT(CURRENT.RFM,VM) + 1
+      FOR AV = 1 TO MAX.VALUES
+         IF CURRENT.RFM<1,AV>[1,1] = ' ' THEN CURRENT.RFM<1,AV> = CURRENT.RFM<1,AV>[2,99]
+      NEXT AV
+*
+* Split reason for release into sub-values, each being no longer than 54
+* characters (NOTE: 54 characters as this is the maximum which can be
+* entered in an example program)
+*
+      CONV.REASON = ''
+      MAX.VALUES = COUNT(TEMP.REASON,VM) + 1
+      FOR AV = 1 TO MAX.VALUES
+         TEMP.REASON = CURRENT.REASON<1,AV>
+         LOOP
+*
+* Remove leading blanks
+*
+            MSG.LEN = LEN(TEMP.REASON)
+            POS = 1
+            LOOP
+            UNTIL POS > MSG.LEN OR TEMP.REASON[POS,1] <> ' '
+               POS += 1
+            REPEAT
+*
+* Break line at a space, if there is one
+*
+            TEMP.REASON = TEMP.REASON[POS,MSG.LEN]
+            IF LEN(TEMP.REASON) > 54 THEN
+               TEMP.TEMP.REASON = TEMP.REASON[1,54]
+               POS = 54
+               LOOP
+               UNTIL POS = 1 OR TEMP.TEMP.REASON[POS,1] = ' '
+                  POS -= 1
+               REPEAT
+               IF POS = 1 THEN POS = 54
+               CONV.REASON<1,AV,-1> = TEMP.REASON[1,POS]
+               TEMP.REASON = TEMP.REASON[POS + 1,MSG.LEN]
+            END ELSE
+               IF TEMP.REASON THEN CONV.REASON<1,AV,-1> = TEMP.REASON
+               TEMP.REASON = ''
+            END
+         UNTIL TEMP.REASON = ''
+         REPEAT
+      NEXT AV
+*
+* Update release reason record
+*
+      NO.OF.REASONS = COUNT(CONV.REASON,VM) + (CONV.REASON <> '')
+      NO.OF.RFMS = COUNT(CURRENT.RFM,VM) + (CURRENT.RFM <> '')
+*
+      IF NO.OF.RFMS < NO.OF.REASONS THEN
+         ADDITIONAL = NO.OF.REASONS - NO.OF.RFMS
+         FOR ADD.COUNT = 1 TO ADDITIONAL
+            CURRENT.RFM<1,-1> = ' '
+         NEXT ADD.COUNT
+      END
+      ELSE
+         IF NO.OF.REASONS < NO.OF.RFMS THEN
+            ADDITIONAL = NO.OF.RFMS - NO.OF.REASONS
+            FOR ADD.COUNT = 1 TO ADDITIONAL
+               CONV.REASON<1,-1> = ' '
+            NEXT ADD.COUNT
+         END
+      END
+*
+      INS CONV.REASON BEFORE R.REASON(REL.RSN.RELEASE.REASON)<1,1>
+      INS CURRENT.RFM BEFORE R.REASON(REL.RSN.RFM.NUMBER)<1,1>
+      FOR REASON.COUNT = 1 TO NO.OF.REASONS
+         INS ' ' BEFORE R.REASON(REL.RSN.REPORTED)<1,1>
+      NEXT REASON.COUNT
+      TEMP.TIME = OCONV(TIME(),'MT')
+      TEMP.DATE = OCONV(DATE(),'D2 E')
+      R.REASON(REL.RSN.DATE.TIME) = TEMP.DATE[7,2]:TEMP.DATE[4,2]:TEMP.DATE[1,2]:TEMP.TIME[1,2]:TEMP.TIME[4,2]
+      MATWRITE R.REASON TO F.RELEASE.REASON,REL.REASON.KEY
+      RETURN
+*
+************************************************************************
+* Routine to get the new como file name for this release
+*
+* Output:
+*         COMO.FILE.NAME - The como file name
+*
+************************************************************************
+*
+GET.COMO.FNAME:
+*
+      NEW.COMO.FILE = 0                  ; * New como file name flag
+      COMO.COUNT = 1                     ; * Como file suffix
+      COMO.PREFIX = 'EBS.RELEASE'
+*
+      LOOP                               ; * Search for new como file name
+      UNTIL NEW.COMO.FILE
+         COMO.FILE.NAME = COMO.PREFIX:COMO.COUNT:'_':CURRENT.DATE:'.COMO'        ; * Como file name
+         READ R.UFD FROM F.UFD,COMO.FILE.NAME ELSE NEW.COMO.FILE = 1
+*
+         IF NOT(NEW.COMO.FILE) THEN COMO.COUNT += 1          ; * Try next one
+*
+      REPEAT
+*
+      RETURN
+*
+*
+*------------------------ PROGRAM CLOSURE ------------------------
+*
+FATAL.ERROR:                             ; * DIE
+*
+      PRINT E.TEXT                       ; * TELL UM WHY
+*
+*
+FINISH:                                  ; * END
+*
+      PRINT
+      PRINT '** E N D **'
+      PRINT
+      EXECUTE 'COMO OFF'
+*
+   END

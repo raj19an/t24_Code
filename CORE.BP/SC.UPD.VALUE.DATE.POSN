@@ -1,0 +1,396 @@
+* Version 17 22/05/01  GLOBUS Release No. G12.0.00 29/06/01
+*-----------------------------------------------------------------------------
+* <Rating>-24</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE SC.UPD.VALUE.DATE.POSN(K.SECURITY.POSITION)
+*=================================================================
+*
+*   ROUTINE TO CALCULATE VALUE.DATE.POSITION
+*                                  .COST       AT ON-LINE
+*
+* ADDED VALUE.DATE.REF.COST    R.B.  5.8.91
+*
+** 24/11/94 - GB9401272
+**            Add loop / remove to speed up processing
+*
+* 03/02/98 - GB9800097
+*            This program was using an active select list. This could
+*            create problems on a multi-threaded batch.
+*
+* 17/05/00 - GB0001117
+*            Up to G11 Temenos Globus has used the Average Purchase price
+*            method to calculate the cost of a security position. At G11
+*            Temenos Globus has been enhaced to also calculate a weighted
+*            cost of a security position which includes purchase & sales.
+*
+*22/08/2001 - CI-10000158
+*             Hard coded extraction of value date is not changed after
+*             the id change of SECURITY.POSITION as part of GB0100224.
+*             It is changed to relect the value date correctly.
+*
+* 20/12/02 - GLOBUS_BG_100003056
+*            Do not include any pending free receipts in the value dated
+*            figures.
+*
+* 07/01/03 - GLOBUS_CI_10006111
+*            Value dated posn field not updated properly in multicompany
+*            environment.
+*
+* 20/03/03 - GLOBUS_CI_10007913
+*            Remove DBR's
+*
+* 13/10/03 - CI_10013531
+*            Value dated positions for forward dates are not updated properly.
+*
+* 30/06/04 - GLOBUS_EN_10002287
+*            Transaction Management changes.
+*
+* 29/07/04 - BG_100007017
+*            Replacing F.READs with CACHE.READ.
+*
+* 15/12/04 - EN_10002382
+*            Securities Phase I non stop processing.
+*
+* 08/04/05 - CI_10029201
+*            Reworked to run from TRN.CON.DATE rather than security position.
+*            This has two effects: TRN.CON.DATE is at fin level hence in
+*            a multicompany environment you are not reading EVERY security
+*            position record for EVERY company. And secondly: The security
+*            position records are only read and updated if the txn is valued
+*            today or forward - which can be found from the SECURITY.TRANS
+*            key stored in TRN.CON.DATE. All of which means considerably less
+*            I/O.
+*
+* 10/05/05 - CI_10030053
+*            Performance changes.Call OPF's and common variables initialisation
+*            moved to .LOAD routine.
+*
+* 25/07/05 - CI_10032660
+*            VALUE.DATE.POSN not update on value date.
+*
+* 29/11/05 - GLOBUS_CI_10036917
+*            no update of value.date position/cost fields if the is only reversed
+*            transactions in the list that have passed their value date and were
+*            reversed after the value date. Must read secuirty.position all the time.
+*
+* 26/01/05 - EN_10002792
+*            Recalculate value dated fields during euro conversion.
+*
+* 04/05/06 - EN_10002900
+*            Compiled due to changes in LOAD and COMMON routine
+*
+* 25/07/06 - GLOBUS_BG_100011716
+*            performance changes, limit writes to only those required.
+*            remove all the ACT. variables and associated code as they
+*            are not used.
+*            remove realised.profit variable as it's not used
+*
+* 26/02/07 - EN_10003206
+*            Securities DAS Routines
+*
+* 07/03/08 - GLOBUS CI_10054039
+*            Sytem Fatal outs while inputting an sec.open.order in multi company
+*            environment.
+*
+* 03/06/08 - CI_10055841 - dadkinson@temenos.com
+*            HD0812095
+*            Incorrect values on Valuation Report
+*=================================================================================
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.SECURITY.TRANS
+    $INSERT I_F.SECURITY.POSITION
+    $INSERT I_F.SC.TRANS.TYPE
+    $INSERT I_F.SC.PARAMETER  ;* BG_100003056
+    $INSERT I_SC.UPD.VALUE.DATE.POSN.COMMON
+    $INSERT I_DAS.TRN.CON.DATE          ;* EN_10003206 S
+    $INSERT I_DAS.COMMON      ;* EN_10003206 E
+*
+    GOSUB INITIALISATION
+
+    GOSUB PROCESS
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+INITIALISATION:
+
+    COB.IS.ON = '' ;* CI_10055841 S
+    NS.INSTALLED = 0
+    ONLINE.SESSION = ''
+    ONLINE.SESSION.DATE = ''
+    AFTER.COB.TXNS.EXISTS = 0
+    CALL SC.GET.SYSTEM.STATUS(ONLINE.SESSION,COB.IS.ON,NS.INSTALLED,ONLINE.SESSION.DATE,'','') ;* CI_10055841 E
+
+    IF NOT(RUNNING.UNDER.BATCH AND COB.IS.ON = 1) THEN
+        CALL SC.UPD.VALUE.DATE.POSN.LOAD
+    END
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+PROCESS:
+
+    IF K.SECURITY.POSITION = 'ALL' THEN
+
+        POSN.LIST = dasAllIds ;* EN_10003206 S
+        CALL DAS('TRN.CON.DATE',POSN.LIST,'','')  ;* EN_10003206 E
+        LOOP
+            REMOVE K.SECURITY.POSITION FROM POSN.LIST SETTING POSN.POS
+        WHILE K.SECURITY.POSITION:POSN.POS DO
+            GOSUB CALC.POSN
+        REPEAT
+    END ELSE
+        GOSUB CALC.POSN
+    END
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+CALC.POSN:
+*
+    CONCAT.IDS = '' ; ETEXT = ''
+* Exclude after cob transactions from TRN.CON.DATE if any.
+    CALL  SC.READ.TRN.CON.DATE(K.SECURITY.POSITION,CONCAT.IDS,ETEXT)
+    IF ETEXT THEN
+        CONCAT.IDS = ''
+    END
+
+*************************************************************************
+* READ ALL TRANSACTIONS FROM HIST FILE AND OBTAIN THE NET
+* NOMINAL VALUE TOTAL FOR TRANSACTIONS PRIOR TO AND INCLUDING
+* TRADE DATE
+* AND ADD THIS FIGURE TO THE CLOSING NOMINAL BALANCE WHICH IS
+* OBTAINED FROM THE SECURITY.POSITION FILE
+*************************************************************************
+
+* CI_10006111 S
+* leave the VALUE.DATED.POSN field as it is if the SAM does not
+* belong that company.
+    R.SECURITY.POSITION = ''
+    LOOP
+        REMOVE HIST.ID FROM CONCAT.IDS SETTING YDELIM
+    WHILE HIST.ID:YDELIM
+        IF R.SECURITY.POSITION EQ '' THEN         ;* CI_10036917 s (moved)
+            GOSUB READ.SECURITY.POSITION
+        END         ;* CI_10036917 e
+        DOT.POS = COUNT(HIST.ID,'.')
+        K.HIST = FIELD(HIST.ID,'.',DOT.POS,2)
+**
+** GB9200077 USE VALUE DATE FROM TRN.CON.DATE
+** ALSO GB9500510 - Performance Improvement
+        VALUE.DATE = FIELD(HIST.ID,'.',9)         ;* CI-10000158
+        DATE.UPDATED = FIELD(HIST.ID,'.',10)
+        IF VALUE.DATE GE TODAY OR DATE.UPDATED EQ TODAY OR EURO.CONVERSION THEN
+            TRANS.REC = '' ; ETEXT = ''
+            CALL F.READ(FN.SECURITY.TRANS,K.HIST,TRANS.REC,F.SECURITY.TRANS,ETEXT)
+            IF ETEXT THEN
+                TRANS.REC=""
+                E="SC.RTN.F.SECURITY.TRANS.REC.MISS":FM:K.HIST
+                GOSUB FATAL.ERR
+            END
+            VALUE.DATE = TRANS.REC<SC.SCT.VALUE.DATE>
+            IF VALUE.DATE GE NEXT.WORKING.DAY THEN
+*********************************
+* IGNORE SECURITY TRANSACTIONS
+* WHICH HAVE BEEN REVERSED
+*********************************
+                IF TRANS.REC<SC.SCT.REVERSAL.DATE> THEN
+                    CONTINUE  ;* BG_100011716
+                END
+* for pending free receipts do not add the figures into the value dated position
+                LOCATE TRANS.REC<SC.SCT.TRANS.TYPE> IN R.SC.PARAMETER<SC.PARAM.SC.TRANS.NAME,1> SETTING CODE.FOUND ELSE
+                    CODE.FOUND = 0      ;* BG_100003056
+                END
+                IF CODE.FOUND THEN
+                    CONTINUE  ;* BG_100011716
+                END
+                GOSUB GET.DR.CR.CODE    ;* Get debit/credit codes
+                GOSUB CALC.NOMINAL      ;* Calcualte the nominal values.
+*
+                COST.REF = COST.REF - TRANS.REC<SC.SCT.COST.INVST.REF.CCY>
+* CI_10013531 S
+* Base currency must be subtracted from Cost.Invs.Base.Ccy
+                COST.BSE = COST.BSE - TRANS.REC<SC.SCT.COST.INVS.BASE.CCY>
+* CI_10013531 E
+                COST = COST - TRANS.REC<SC.SCT.COST.INVST.SEC.CCY>
+* GB0001117 S
+                BOOK.COST = BOOK.COST - TRANS.REC<SC.SCT.BOOK.COST.SEC.CCY>
+                BOOK.COST.REF = BOOK.COST.REF - TRANS.REC<SC.SCT.BOOK.COST.REF.CCY>
+                BOOK.COST.BSE = BOOK.COST.BSE - TRANS.REC<SC.SCT.BOOK.COST.BSE.CCY>
+* GB0001117 E
+            END
+        END
+    REPEAT
+*
+    IF R.SECURITY.POSITION NE '' THEN
+        GOSUB UPDATE.VALUE.DATED.INFO
+        IF NS.PROCESS THEN
+            R.SECURITY.POSITION.ORG = R.SECURITY.POSITION
+            R.SECURITY.POSITION = SAVE.R.SECURITY.POSITION
+            GOSUB UPDATE.VALUE.DATED.INFO         ;* Also write value date positions in main file.
+        END
+        SP.ID = K.SECURITY.POSITION
+        SP.RECORD = R.SECURITY.POSITION
+        SP.RECORD.ORG = R.SECURITY.POSITION.ORG
+        LOCK.AND.READ = 1
+        GOSUB WRITE.SEC.POSITION
+    END
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+UPDATE.VALUE.DATED.INFO:
+
+    R.SECURITY.POSITION<SC.SCP.VALUE.DATED.POSN> = NOMINAL
+    R.SECURITY.POSITION<SC.SCP.VALUE.DATED.COST> = COST
+    R.SECURITY.POSITION<SC.SCP.VALUE.DAT.COST.REF> = COST.REF
+    R.SECURITY.POSITION<SC.SCP.VALUE.DAT.COST.BSE> = COST.BSE
+* GB0001117
+    R.SECURITY.POSITION<SC.SCP.VAL.DAT.BOOK.COST> = BOOK.COST
+    R.SECURITY.POSITION<SC.SCP.VAL.DAT.BKCOST.REF> = BOOK.COST.REF
+    R.SECURITY.POSITION<SC.SCP.VAL.DAT.BKCOST.BSE> = BOOK.COST.BSE
+* GB0001117 E
+*
+    RETURN
+
+*-----------------------------------------------------------------------------
+READ.SECURITY.POSITION:
+* If any transactions after cob affecting the position,
+* look into R.SECURITY.POSITION.ORG which holds pre COB
+* positions.
+
+    SP.ID = K.SECURITY.POSITION
+    LOCK.RECORD = 1      ;     PROCESS.MAIN.SP = 1
+    GOSUB READ.SEC.POSITION
+    R.SECURITY.POSITION = SP.RECORD
+    R.SECURITY.POSITION.ORG = SP.RECORD.ORG
+    ETEXT = READ.ERROR
+    IF ETEXT THEN
+        E = 'SC.RTN.REC.NOT.FOUND.ON.FILE.F.SECURITY.POSITION.1':FM:K.SECURITY.POSITION:VM:'F.SECURITY.POSITION'
+        GOSUB FATAL.ERR
+    END
+    IF NS.PROCESS THEN
+        SAVE.R.SECURITY.POSITION = R.SECURITY.POSITION
+        R.SECURITY.POSITION = R.SECURITY.POSITION.ORG
+    END
+    IF DCOUNT(CONCAT.IDS,VM) = 0 THEN
+        NOMINAL = R.SECURITY.POSITION<SC.SCP.VALUE.DATED.POSN>
+* CI_10013531 S
+* When EOD is run for a company other than the required one, the VALUE.DATED.POSNs
+* are assigned to local variables, which are later assigned to the same, without any change
+        COST = R.SECURITY.POSITION<SC.SCP.VALUE.DATED.COST>
+        COST.REF = R.SECURITY.POSITION<SC.SCP.VALUE.DAT.COST.REF>
+        COST.BSE = R.SECURITY.POSITION<SC.SCP.VALUE.DAT.COST.BSE>
+        BOOK.COST = R.SECURITY.POSITION<SC.SCP.VAL.DAT.BOOK.COST>
+        BOOK.COST.REF = R.SECURITY.POSITION<SC.SCP.VAL.DAT.BKCOST.REF>
+        BOOK.COST.BSE = R.SECURITY.POSITION<SC.SCP.VAL.DAT.BKCOST.BSE>
+* CI_10013531 E
+    END ELSE        ;* CI_10006111 E
+        NOMINAL = R.SECURITY.POSITION<SC.SCP.CLOSING.BAL.NO.NOM>
+* CI_10013531 S (End stmt. commented)
+* CI_10013506 E
+        COST = R.SECURITY.POSITION<SC.SCP.COST.INVST.SEC.CCY>
+        COST.REF = R.SECURITY.POSITION<SC.SCP.COST.INVST.REF.CCY>
+        COST.BSE = R.SECURITY.POSITION<SC.SCP.COST.INVST.BSE.CCY>
+* GB0001117 S
+        BOOK.COST = R.SECURITY.POSITION<SC.SCP.BOOK.COST.SEC.CCY>
+        BOOK.COST.REF = R.SECURITY.POSITION<SC.SCP.BOOK.COST.REF.CCY>
+        BOOK.COST.BSE = R.SECURITY.POSITION<SC.SCP.BOOK.COST.BSE.CCY>
+* GB0001117 E
+    END   ;* CI_10013531 S/E
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+READ.SEC.POSITION:
+
+    REV1 = ''
+    REV2 = ''
+    REV3 = ''
+    REV4 = ''
+    READ.ERROR = ''
+    SP.RECORD = ''
+    SP.RECORD.ORG = ''
+    NS.PROCESS = 0
+    CALL SC.READ.POSITION(SP.ID,LOCK.RECORD,PROCESS.MAIN.SP,REV1,REV2,SP.RECORD,SP.RECORD.ORG,READ.ERROR,REV3,REV4)
+    IF SP.RECORD.ORG NE '' THEN
+        NS.PROCESS = 1
+    END
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+WRITE.SEC.POSITION:
+
+    REV1 = ''
+    REV2 = ''
+    REV3 = ''
+    REV4 = ''
+    MSG = ''
+    CALL SC.WRITE.POSITION(SP.ID,SP.RECORD,SP.RECORD.ORG,LOCK.AND.READ,REV1,REV2,MSG,REV3,REV4)
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+FATAL.ERR:
+*
+    TEXT = E
+    CALL FATAL.ERROR('SC.UPD.VALUE.DATE.POSN')
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+*** <region name= BUILD.CHANGE.FIELDS.DATA>
+BUILD.CHANGE.FIELDS.DATA:
+*** <desc>build change fields list of values.
+* BG_100011716 new subroutine,</desc>
+
+    FIELD.INFO = R.SECURITY.POSITION<SC.SCP.VALUE.DATED.POSN>
+    FIELD.INFO := VM:R.SECURITY.POSITION<SC.SCP.VALUE.DATED.COST>
+    FIELD.INFO := VM:R.SECURITY.POSITION<SC.SCP.VALUE.DAT.COST.REF>
+    FIELD.INFO := VM:R.SECURITY.POSITION<SC.SCP.VALUE.DAT.COST.BSE>
+    FIELD.INFO := VM:R.SECURITY.POSITION<SC.SCP.VAL.DAT.BOOK.COST>
+    FIELD.INFO := VM:R.SECURITY.POSITION<SC.SCP.VAL.DAT.BKCOST.REF>
+    FIELD.INFO := VM:R.SECURITY.POSITION<SC.SCP.VAL.DAT.BKCOST.BSE>
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+*** <region name= GET.DR.CR.CODE>
+GET.DR.CR.CODE:
+*** <desc>Get debit/credit codes
+* BG_100011716 new subroutine</desc>
+
+    R.SC.TRA.CODE = ''        ;* CI_10007913 s
+    YERR = ''
+    CALL CACHE.READ('F.SC.TRA.CODE',TRANS.REC<SC.SCT.TRANS.TYPE>,R.SC.TRA.CODE,YERR)      ;* BG_100011716
+    TRANS.KEY = R.SC.TRA.CODE<1>
+    R.SC.TRANS.TYPE = ''
+    YERR = ''
+    CALL CACHE.READ('F.SC.TRANS.TYPE',TRANS.KEY,R.SC.TRANS.TYPE,YERR) ;* BG_100011716
+    DR.CODE = R.SC.TRANS.TYPE<SC.TRN.SECURITY.DR.CODE>
+    CR.CODE = R.SC.TRANS.TYPE<SC.TRN.SECURITY.CR.CODE>      ;* CI_10007913 e
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+*** <region name= CALC.NOMINAL>
+CALC.NOMINAL:
+*** <desc>Calcualte the nominal values.
+* BG_100011716 new subroutine</desc>
+
+    BEGIN CASE
+    CASE TRANS.REC<SC.SCT.TRANS.TYPE> = DR.CODE
+        NOMINAL = NOMINAL + TRANS.REC<SC.SCT.NO.NOMINAL.TOTAL>
+
+    CASE TRANS.REC<SC.SCT.TRANS.TYPE> = CR.CODE
+        NOMINAL = NOMINAL - TRANS.REC<SC.SCT.NO.NOMINAL.TOTAL>
+
+    END CASE
+
+    RETURN
+*** </region>
+
+END

@@ -1,0 +1,565 @@
+*-----------------------------------------------------------------------------
+* <Rating>-281</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE EB.LIMIT.UPDATE(TXN.ID, TXN.DETAILS, CALL.TYPE, RET.ERROR, LI.OVERRIDES)
+
+*** <region name= Description>
+*** <desc>Task of the sub-routine</desc>
+* Program Description
+*
+** Central routine to manage the update and validation of limits from an application.
+** The routine should be called both at unauthorised and authorised stages of a
+** transaction and will manage the last authorised and unauthorised transaction details.
+** The routine front-ends LIMIT.CHECK and will mean that an application should only need
+** to supply the new transactions details and not have to extract details from old,
+** last versions etc
+**
+** To support this a new work file is introduced - EB.LIMIT.TXN.DATA
+** which for a given transction will hold both last authorised and current unauthorised
+** limit data
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= Arguments>
+*** <desc>Input and out arguments required for the sub-routine</desc>
+* Arguments
+*
+* Input
+*
+* TXN.ID        - Transaction or Contract ID
+* TXN.DETAILS   - Limit details in the format I_LIMIT.HANDOFF
+* CALL.TYPE     - VAL, MVI - called at NAU stage, either the total amt or movement amt
+*                 DEL, MVD - called FOR DELETE of NAU
+*                 REV      - called FOR reversal of A live record
+*                 AUT, MVA - called AT AUT stage
+*                 RPY      - called at AUT stage for repayments
+**
+* Output
+*
+* RET.ERROR    - Error messages, if any, during processing
+**
+* LI.OVERRIDES - Limit overrides
+**
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= Modification History>
+*** <desc>Modifications done in the sub-routine</desc>
+* Modification History
+*
+* 10/10/06 - EN_10003095
+*            Ref : SAR-2006-06-02-0007
+*            New limit processing
+*
+* 15/01/07 - BG_10003114
+*            initialise return error and li overrides
+*
+* 14/05/07 - EN_10003342
+*            Ref : SAR-2005-10-06-0026
+*            Repayment updates handled for input and authorisation stages
+*            Un-necessary logic to RAISE and LOWER txn data is removed
+*
+* 14/08/07 - CI_10050789
+*            Limit changes
+*
+* 22/10/07 - BG_10015530
+*            Don't give override in Delete mode
+*
+* 03/11/07 - BG_100015394
+*            Ref : SAR-2005-10-06-0002
+*            In reversal mode clear out both unauthorised and authorised data
+*            so the record is deleted.
+*
+* 17/04/08 - BG_100018143
+*            Ref : TTS0801442
+*            Get the new limit amount only when NAU.DATA has amount otherwise
+*            it writes incorrect data
+*
+* 06/11/08 - BG_100028985
+*            Ref : HD0828985
+*            New field to added to identify previous NAU limit action
+*            so limit could be called multiple times without corrupting
+*            limit details. Based on the previous call, current details
+*            are either added or subtracted from the previous limit amount.
+*
+* 03/12/08 - BG_100020975
+*            Ref : TTS0804502
+*            A new call type "MVT" is added, to update the Term Maturity Date alone.
+*            It do not restore / delete the previous unauthorised / authorised
+*            amounts.
+*
+* 16/02/09 - CI_10059113
+*            Ref - HD0902492,HD0822929
+*            When the amount is Repayed,the Limit update is Corrected,
+*            for the Input, Delete, Authorize, Reverse, Reverse- Delete, and
+*            Reverse-Authorize Functions.
+*
+* 14/09/10 - Task 76280
+*            Change the reads to Customer to use the Customer
+*            Service api calls
+*
+* 16/07/11 - Task: 245258
+*            Defect: 243845 & Ref: PACS00089276
+*            Assumption for override position was "1" during the call of
+*            LIMIT.CHECK routine which was wrong. Due to this local API routine
+*            overrides are duplicated.
+*
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= Inserts>
+*** <desc>File inserts and common variables used in the sub-routine</desc>
+* Inserts
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_LIMIT.HANDOFF
+    $INSERT I_F.EB.LIMIT.TXN.DATA
+    $INSERT I_CustomerService_Parent
+
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= Main control>
+*** <desc>Main control logic</desc>
+
+    GOSUB INITIALISE
+
+    GOSUB GET.LIMIT.TXN.DATA
+
+    GOSUB PROCESS.LIMIT
+
+    GOSUB WRITE.LIMIT.DATA
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= Initialise>
+*** <desc>File variables and local variables</desc>
+INITIALISE:
+
+    LIM.DELIM = "*" ;* Separator for data
+    CONVERT VM TO LIM.DELIM IN TXN.DETAILS
+    RET.ERROR = ''  ;* Process errors found
+    LI.OVERRIDES = ''
+
+    F.EB.LIMIT.TXN.DATA = ''
+    CALL OPF("F.EB.LIMIT.TXN.DATA", F.EB.LIMIT.TXN.DATA)
+
+    MVMT.CALL.TYPE = CALL.TYPE<2>       ;* Check if movement type is passed by the application
+    CALL.TYPE = CALL.TYPE<1>
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= Get previous information>
+*** <desc>Get the latest limit data for the transaction</desc>
+GET.LIMIT.TXN.DATA:
+
+    R.LIMIT.TXN.DATA = ''
+    CALL F.READU("F.EB.LIMIT.TXN.DATA", TXN.ID, R.LIMIT.TXN.DATA, F.EB.LIMIT.TXN.DATA, "", "")
+*
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= Process limit>
+*** <desc>Process limit</desc>
+PROCESS.LIMIT:
+
+** Basic call types are:
+**  VAL - Input mode, new transaction details should be supplied
+**  RPY - Repayment for a contract should cause limit amount to be reduced for NR contracts
+**  AUT - Authorisation
+**  REV - Reversal
+**  MVI - Based on movement type, update limit for the movement only, do not restore / delete
+**        previous unauthorised / authorised amounts
+**  MVD - Based on movement type, update limit
+**  MVA - Combine both unauthorised and authorised movements
+**  MVT - Based on movement type, update limit for the maturity date only.
+*
+    BEGIN CASE
+    CASE CALL.TYPE = "VAL"
+        GOSUB INPUT.TXN
+    CASE CALL.TYPE = "DEL"
+        GOSUB DELETE.TXN
+    CASE CALL.TYPE = "MVI"
+        GOSUB INPUT.MVMT.TXN
+    CASE CALL.TYPE = "MVT"
+        GOSUB INPUT.MVMT.DATE
+    CASE CALL.TYPE = "MVD"
+        GOSUB DELETE.MVMT.TXN
+    CASE CALL.TYPE MATCHES "AUT":VM:"MVA"
+        GOSUB AUTHORISE.TXN
+    CASE CALL.TYPE = "REV"
+        GOSUB REVERSE.TXN
+    CASE CALL.TYPE = "RPY"
+        GOSUB REPAY.TXN
+    END CASE
+
+    RETURN
+*-----------------------------------------------------------------------------
+
+*** <region name= Input & Repay process>
+*** <desc>Process for input, change-on-change and Repayments</desc>
+INPUT.TXN:
+
+** Remove the last authorised details for change on authorised records
+** otherwise for change on change remove the last NAU update
+** Then add the new details supplied
+*
+    IF R.LIMIT.TXN.DATA<EB.LIM.NAU.DATA> THEN
+        LIMIT.DETAILS = R.LIMIT.TXN.DATA<EB.LIM.NAU.DATA>
+    END ELSE
+        LIMIT.DETAILS = R.LIMIT.TXN.DATA<EB.LIM.AUT.DATA>
+    END
+    LIMIT.ACTION = "DEL"
+    GOSUB UPDATE.LIMIT
+*
+** Add the details supplied and store them in the NAU value
+** Put the new details supplied into the NAU details field
+*
+    LIMIT.DETAILS = TXN.DETAILS
+    LIMIT.ACTION = "VAL"
+    GOSUB UPDATE.LIMIT
+
+    R.LIMIT.TXN.DATA<EB.LIM.NAU.DATA> = TXN.DETAILS
+    R.LIMIT.TXN.DATA<EB.LIM.NAU.LIMIT.ACTION> = CALL.TYPE
+*
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= Delete Process>
+*** <desc>Process for Deletion</desc>
+DELETE.TXN:
+
+** Delete the last unauthorised updates
+** and then reinstate the last authorised details if
+** there are any
+*
+    LIMIT.DETAILS = R.LIMIT.TXN.DATA<EB.LIM.NAU.DATA>
+    LIMIT.ACTION = "DEL"
+    GOSUB UPDATE.LIMIT
+*
+** Put back the last authorised details
+** and remove NAU details from the limit data
+*
+    LIMIT.DETAILS = R.LIMIT.TXN.DATA<EB.LIM.AUT.DATA>
+    LIMIT.ACTION = "VAL"
+    GOSUB UPDATE.LIMIT
+
+    R.LIMIT.TXN.DATA<EB.LIM.NAU.DATA> = ""
+    R.LIMIT.TXN.DATA<EB.LIM.NAU.LIMIT.ACTION> = ""
+*
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= Movement Input>
+*** <desc>Update limit for the movement amount</desc>
+INPUT.MVMT.TXN:
+
+** Application has already worked out the movement amount
+** and the limit call type.
+*
+    LIMIT.DETAILS = TXN.DETAILS
+    LIMIT.ACTION = MVMT.CALL.TYPE
+    GOSUB UPDATE.LIMIT
+
+    IF R.LIMIT.TXN.DATA<EB.LIM.NAU.DATA> THEN     ;* If there is a movement already, add it up!
+        CONVERT LIM.DELIM TO VM IN R.LIMIT.TXN.DATA<EB.LIM.NAU.DATA>
+        CONVERT LIM.DELIM TO FM IN TXN.DETAILS
+
+        BEGIN CASE
+        CASE R.LIMIT.TXN.DATA<EB.LIM.NAU.LIMIT.ACTION> = "VAL"
+            TXN.DETAILS<LIM_AMOUNT> = R.LIMIT.TXN.DATA<EB.LIM.NAU.DATA,LIM_AMOUNT> - TXN.DETAILS<LIM_AMOUNT>  ;* Redcuce the limit amount
+
+        CASE R.LIMIT.TXN.DATA<EB.LIM.NAU.LIMIT.ACTION> = "MVI"
+            TXN.DETAILS<LIM_AMOUNT> = R.LIMIT.TXN.DATA<EB.LIM.NAU.DATA,LIM_AMOUNT> + TXN.DETAILS<LIM_AMOUNT>  ;* Increase the movement amount
+
+        CASE R.LIMIT.TXN.DATA<EB.LIM.NAU.LIMIT.ACTION> = "RPY"
+            TXN.DETAILS<LIM_AMOUNT> = R.LIMIT.TXN.DATA<EB.LIM.NAU.DATA,LIM_AMOUNT> - TXN.DETAILS<LIM_AMOUNT>  ;* Reduce the repayment amount so that the net increase is repay - movement
+        END CASE
+
+        CONVERT VM TO LIM.DELIM IN R.LIMIT.TXN.DATA<EB.LIM.NAU.DATA>
+        CONVERT FM TO LIM.DELIM IN TXN.DETAILS
+    END
+
+    R.LIMIT.TXN.DATA<EB.LIM.NAU.DATA> = TXN.DETAILS
+    R.LIMIT.TXN.DATA<EB.LIM.NAU.LIMIT.ACTION> = CALL.TYPE
+*
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= Movement Input Date>
+*** <desc>Update limit for the movement date</desc>
+INPUT.MVMT.DATE:
+
+** Here the maturity date alone is updated in limit record.
+
+    IF NOT(R.LIMIT.TXN.DATA<EB.LIM.NAU.DATA>) THEN
+        R.LIMIT.TXN.DATA<EB.LIM.NAU.DATA> = R.LIMIT.TXN.DATA<EB.LIM.AUT.DATA>
+    END
+
+    CONVERT LIM.DELIM TO VM IN R.LIMIT.TXN.DATA<EB.LIM.NAU.DATA>
+    CONVERT LIM.DELIM TO FM IN TXN.DETAILS
+    IF TXN.DETAILS<LIM_MAT.DATE> THEN   ;* The date only updated here.
+        R.LIMIT.TXN.DATA<EB.LIM.NAU.DATA,LIM_MAT.DATE> = TXN.DETAILS<LIM_MAT.DATE>
+    END
+    CONVERT VM TO LIM.DELIM IN R.LIMIT.TXN.DATA<EB.LIM.NAU.DATA>
+
+
+    RETURN
+*** </region>
+*--------------------------------------------------------------------------------
+
+*** <region name= Movement Delete>
+*** <desc>Delete limit for the movement amount</desc>
+DELETE.MVMT.TXN:
+
+** Application has already worked out the limit call
+** type
+*
+    LIMIT.DETAILS = R.LIMIT.TXN.DATA<EB.LIM.NAU.DATA>
+    LIMIT.ACTION = MVMT.CALL.TYPE
+    GOSUB UPDATE.LIMIT
+
+    R.LIMIT.TXN.DATA<EB.LIM.NAU.DATA> = ""
+    R.LIMIT.TXN.DATA<EB.LIM.NAU.LIMIT.ACTION> = ""
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= Authorise Process>
+*** <desc>Authorise process</desc>
+AUTHORISE.TXN:
+
+** Move the Unauth Details to the auth details and remove
+** the unauth no call to limits required
+*
+
+* Make sure the repayment amount amount is added back to the outstanding amount
+*
+
+    CONVERT LIM.DELIM TO VM IN R.LIMIT.TXN.DATA<EB.LIM.NAU.DATA>
+    CONVERT LIM.DELIM TO VM IN R.LIMIT.TXN.DATA<EB.LIM.AUT.DATA>
+
+    IF CALL.TYPE EQ "MVA" AND R.LIMIT.TXN.DATA<EB.LIM.NAU.DATA,LIM_AMOUNT> THEN ;* Only when NAU.DATA has amount
+        BEGIN CASE
+        CASE MVMT.CALL.TYPE EQ "MVI"
+            R.LIMIT.TXN.DATA<EB.LIM.NAU.DATA,LIM_AMOUNT> = R.LIMIT.TXN.DATA<EB.LIM.AUT.DATA,LIM_AMOUNT> -  R.LIMIT.TXN.DATA<EB.LIM.NAU.DATA,LIM_AMOUNT>
+        CASE MVMT.CALL.TYPE EQ "RPY"
+            R.LIMIT.TXN.DATA<EB.LIM.NAU.DATA,LIM_AMOUNT> = R.LIMIT.TXN.DATA<EB.LIM.AUT.DATA,LIM_AMOUNT> + R.LIMIT.TXN.DATA<EB.LIM.NAU.DATA,LIM_AMOUNT>
+        END CASE
+    END
+
+    CONVERT VM TO LIM.DELIM IN R.LIMIT.TXN.DATA<EB.LIM.NAU.DATA>
+    CONVERT VM TO LIM.DELIM IN R.LIMIT.TXN.DATA<EB.LIM.AUT.DATA>
+
+    IF R.LIMIT.TXN.DATA<EB.LIM.NAU.DATA> THEN
+        R.LIMIT.TXN.DATA<EB.LIM.AUT.DATA> = R.LIMIT.TXN.DATA<EB.LIM.NAU.DATA>
+        R.LIMIT.TXN.DATA<EB.LIM.NAU.DATA> = ""
+    END
+
+    R.LIMIT.TXN.DATA<EB.LIM.NAU.LIMIT.ACTION> = ""
+
+*
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= Reversal Process>
+*** <desc>Process Reversal</desc>
+REVERSE.TXN:
+
+** Reverse the last authorised details. No need to store the last
+** NAU details for reversal as we are removing. Delete of reversal
+** should reinstate the auth details
+*
+    LIMIT.DETAILS = R.LIMIT.TXN.DATA<EB.LIM.AUT.DATA>
+    LIMIT.ACTION = "DEL"
+    GOSUB UPDATE.LIMIT
+    R.LIMIT.TXN.DATA<EB.LIM.NAU.DATA> = ""
+    R.LIMIT.TXN.DATA<EB.LIM.AUT.DATA> = ""
+    R.LIMIT.TXN.DATA<EB.LIM.NAU.LIMIT.ACTION> = ""
+*
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= Repay Process>
+*** <desc>Process Repayments</desc>
+REPAY.TXN:
+
+** Update limit with the repayment amount and store the current
+** details as unauthorised.
+*
+    LIMIT.DETAILS = TXN.DETAILS
+    LIMIT.ACTION = "VAL"
+    GOSUB UPDATE.LIMIT
+
+    CONVERT LIM.DELIM TO VM IN R.LIMIT.TXN.DATA<EB.LIM.NAU.DATA>
+    CONVERT LIM.DELIM TO VM IN R.LIMIT.TXN.DATA<EB.LIM.AUT.DATA>
+    CONVERT LIM.DELIM TO FM IN TXN.DETAILS
+* Increase the RPY amount and Decrease the MVI amount.
+
+    IF R.LIMIT.TXN.DATA<EB.LIM.NAU.DATA> THEN
+        BEGIN CASE
+        CASE R.LIMIT.TXN.DATA<EB.LIM.NAU.LIMIT.ACTION> = "MVI"
+            TXN.DETAILS<LIM_AMOUNT> = TXN.DETAILS<LIM_AMOUNT> - R.LIMIT.TXN.DATA<EB.LIM.NAU.DATA,LIM_AMOUNT>  ;* Increase the movement amount
+
+        CASE R.LIMIT.TXN.DATA<EB.LIM.NAU.LIMIT.ACTION> = "RPY"
+            TXN.DETAILS<LIM_AMOUNT> = R.LIMIT.TXN.DATA<EB.LIM.NAU.DATA,LIM_AMOUNT> + TXN.DETAILS<LIM_AMOUNT>  ;* Reduce the repayment amount so that the net increase is repay - movement
+        END CASE
+    END
+
+    CONVERT VM TO LIM.DELIM IN R.LIMIT.TXN.DATA<EB.LIM.AUT.DATA>
+    CONVERT VM TO LIM.DELIM IN R.LIMIT.TXN.DATA<EB.LIM.NAU.DATA>
+    CONVERT FM TO LIM.DELIM IN TXN.DETAILS
+
+    R.LIMIT.TXN.DATA<EB.LIM.NAU.DATA> = TXN.DETAILS
+    R.LIMIT.TXN.DATA<EB.LIM.NAU.LIMIT.ACTION> = CALL.TYPE
+*
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= Update Limit>
+*** <desc>Update Limit</desc>
+UPDATE.LIMIT:
+
+** Update limits using LIMIT.CHECK based on the details obtained
+** Determine the call mode based on how we are running (online or COB)
+** and construct the call details
+*
+    IF LIMIT.DETAILS THEN
+        GOSUB DETERMINE.CALL.TIME
+        GOSUB CONSTRUCT.ARGUMENTS
+        GOSUB CALL.LIMIT.CHECK
+    END
+*
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= Check call-time>
+*** <desc>Check input or eod</desc>
+DETERMINE.CALL.TIME:
+
+** Call Time determines how overrides etc are processed
+*
+    BEGIN CASE
+    CASE CALL.TYPE = "DEL"
+        LI.CALL.TIME = "U"
+    CASE CALL.TYPE = "MVD"
+        LI.CALL.TIME = "U"
+    CASE RUNNING.UNDER.BATCH
+        LI.CALL.TIME = 'U'
+    CASE 1
+        LI.CALL.TIME = ''
+    END CASE
+*
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= Compose arguments >
+*** <desc>Build limit check arguments</desc>
+CONSTRUCT.ARGUMENTS:
+
+** Build the arguments from the LIMIT.DETAILS supplied
+*
+    CONVERT LIM.DELIM TO FM IN LIMIT.DETAILS
+    LI.CUST.ID = LIMIT.DETAILS<LIM_CUSTOMER>      ;* Customer of limit
+    LI.LIAB.ID = LIMIT.DETAILS<LIM_LIABILITY>     ;* Liability Number
+    IF LI.LIAB.ID = '' THEN   ;* Get it from the Customer
+        GOSUB GET.LIABILITY.NO
+    END
+
+    LIMIT.REF = LIMIT.DETAILS<LIM_LIMIT.REF>
+    LI.REF.NO = LIMIT.REF[".",1,1]      ;* Limit Ref
+    LI.SER.NO = LIMIT.REF[".",2,1]      ;* Serial number
+    LI.TXN.ID = TXN.ID        ;* Transaction Id plus company
+    LI.MAT.DATE = LIMIT.DETAILS<LIM_MAT.DATE>     ;* Maturity Date
+    LI.TXN.CCY = LIMIT.DETAILS<LIM_CCY> ;* Transaction date
+    LI.TXN.AMT = LIMIT.DETAILS<LIM_AMOUNT>        ;* Transaction amount
+    LI.CREATE.DEFAULT = LIMIT.DETAILS<LIM_CREATE.DEFAULT>   ;* Allow default value to be created
+*
+    BEGIN CASE
+    CASE LIMIT.DETAILS<LIM_OTH.CCY>     ;* Allow other side for FX
+        REVOLVING = LIMIT.DETAILS<LIM_OTH.CCY>
+        LI.TXN.AMT<2> = LIMIT.DETAILS<LIM_OTH.AMOUNT>
+    CASE LIMIT.DETAILS<LIM_COMMIT.TYPE>
+        REVOLVING = LIMIT.DETAILS<LIM_COMMIT.TYPE>
+    CASE 1
+        REVOLVING = ""
+    END CASE
+*
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= Get Liability customer>
+*** <desc>Get Liability customer</desc>
+GET.LIABILITY.NO:
+
+** If no liability number is supplied get it from the CUSTOMER record
+*
+    customerKey = LI.CUST.ID
+    customerParent  = ''
+    CALL CustomerService.getParent(customerKey, customerParent)
+    LI.LIAB.ID = customerParent<Parent.customerLiability>
+*
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= Call Limit Check>
+*** <desc>Call Limit check</desc>
+CALL.LIMIT.CHECK:
+
+    LI.CURR.NO = 0  ;* Current number for overrides
+    LI.RET.ERR = '' ;* Errors returned
+    ETEXT = ''      ;* Can be returned by limits
+    MATBUILD SAVE.R.NEW FROM R.NEW      ;* Store R.NEW as LI processing could change it
+*
+    CALL LIMIT.CHECK(LI.LIAB.ID, LI.CUST.ID, LI.REF.NO, LI.SER.NO, TXN.ID, LI.MAT.DATE, LI.TXN.CCY, LI.TXN.AMT, REVOLVING, "", "", "", "", "", LI.CURR.NO, LI.CREATE.DEFAULT, LI.CALL.TIME, LIMIT.ACTION, LI.RET.ERR)
+*
+    IF LI.RET.ERR AND ETEXT THEN        ;* Return errors
+        RET.ERROR = ETEXT
+    END ELSE
+        LI.OVERRIDES = R.NEW(V-9)       ;* Return overrides
+    END
+*
+    MATPARSE R.NEW FROM SAVE.R.NEW
+*
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= Write Limit Data>
+*** <desc>Write Limit Data</desc>
+WRITE.LIMIT.DATA:
+
+** Update the limit data details. Delete if there is no data in the
+** record
+*
+    IF R.LIMIT.TXN.DATA<EB.LIM.NAU.DATA> OR R.LIMIT.TXN.DATA<EB.LIM.AUT.DATA> THEN
+        CALL F.WRITE("F.EB.LIMIT.TXN.DATA", TXN.ID, R.LIMIT.TXN.DATA)
+    END ELSE
+        CALL F.DELETE("F.EB.LIMIT.TXN.DATA", TXN.ID)
+    END
+*
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+END
+

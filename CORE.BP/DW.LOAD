@@ -1,0 +1,261 @@
+*-----------------------------------------------------------------------------
+* <Rating>295</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE DW.LOAD(SQL.IN,EB.API.ID,RESERVED.1)
+*-----------------------------------------------------------------------------
+*  Program Desc:
+* --------------
+* This is a new routine which is used to execute the SQL statements
+* and load the contents into the DATA warehouse.
+*-----------------------------------------------------------------------------
+* Modification history:
+*
+* 11/07/07 - EN_10003444(SAR-2007-02-27-0005)
+*            Creation.
+*
+* 06/08/07 - EN_10003476
+*            DW Load part of ETL
+*
+* 03/04/08 - EN_10003597
+*            Source destination reconcillation of DataWarehousing and error
+*            handling.
+*
+* 21/05/08 - EN_10003681
+*            ETL changes to update Start Date/End Date  & Business Date
+*            Ref:SAR-2008-05-06-0007.
+*
+* 27/05/08 - BG_100018581
+*            Record key in EB.LOGGING not displayed properly.
+*
+* 30/05/08 - BG_100018625
+*            Special characters transformation problem
+*            REF:TTS0801981
+*
+* 13/06/08 - BG_100018745
+*            For fact tables, do the insert first if insert fails
+*            do the update.
+*
+* 21/03/2011 - RTC 158447
+*              Failure transaction or transaction that has end with error should
+*              not get deleted from the work file so as to allow retry option.
+*              Assign the common variable DW$ONLINE.RESPONSE with the response
+*
+* 23/05/2011 - RTC 206880
+*              Insert all the updates of the transaction at the same time
+*              in ONLINE mode
+*-----------------------------------------------------------------------------
+* Arguments:
+* ---------
+* INCOMING ARGUMENTS:
+*       SQL.IN            - Incoming SQL/SQL list to be loaded into the Warehouse
+*
+*-----------------------------------------------------------------------------
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_DW.COMMON
+    $INSERT I_EB.LOG.MSG
+    $INSERT I_DW.XML.TAGS
+*-----------------------------------------------------------------------------
+*** <region name= DW.LOAD>
+    GOSUB init      ;* do the initialisation
+
+    GOSUB loadSql   ;* load the sql into Warehouse
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= init>
+init:
+***
+*  initialise section of this routine
+*
+    ARGS = SQL.IN   ;* incoming SQL stmts
+    DB.ARGS = ''    ;* init
+
+    IF EB.API.ID THEN         ;*if the EB.API id present then it means a COMMIT operation
+        LOAD.SQL = EB.API.ID  ;*so set the EB.API.ID of commit
+    END ELSE
+        LOAD.SQL = DW$LOAD.SQL          ;* Load
+    END
+
+    SQL.IN = ''
+    NO.OF.QUERY = DCOUNT(ARGS,FM)
+    IF DW$INSTALLED = 'EXPORT' THEN
+        FOR QUERY.COUNT = 1 TO NO.OF.QUERY
+            SQL.IN = SQL.IN : DW$SQL : TRIM(ARGS<QUERY.COUNT>) : DW$SQL.C
+        NEXT QUERY.COUNT
+    END ELSE
+        DW.SQL.DELIM = DW$SQL.C : DW$SQL.DELIM : DW$SQL
+        FOR QUERY.COUNT = 1 TO NO.OF.QUERY
+            CHANGE DW$SQL.DELIM TO DW.SQL.DELIM IN ARGS<QUERY.COUNT>
+            SQL.IN<-1> = DW$SQL : TRIM(ARGS<QUERY.COUNT>) : DW$SQL.C
+        NEXT QUERY.COUNT
+    END
+    ARGS = SQL.IN
+
+    CALLJ.RESPONSE = ''
+    CALLJ.ERROR = ''
+    dbName = ''     ;* data base name
+    dbPassword = '' ;* data base password
+    dbHost = ''     ;* Host IP address
+    dbPort = ''     ;* Host Port number
+    dbSID = ''      ;* data base instance
+    dbReadError = ''          ;* error variable
+    sMessage = ''
+
+    RETURN
+
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name= loadSql>
+loadSql:
+***
+
+** this is the section which loads the SQL stmt's into the Ware House
+*
+
+    IF NOT(DW$DB.CONNECTION.STRING) THEN          ;* No connection string, get it
+        CALL DW.GET.CONNECT.PARAM(dbName,dbPassword,dbHost,dbPort,dbSID,dbReadError)
+        IF NOT(dbReadError) THEN        ;* No read error, build connection string
+            DW$DB.CONNECTION.STRING = DW$PARAMS:' <db-connection username = "':dbName:'" password = "':dbPassword:'" port = "':dbPort:'" hostname = "':dbHost:'" sid = "':dbSID:'" />'        ;*form connection xml
+        END ELSE
+            DW$DB.CONNECTION.STRING = ''          ;* incase of read error
+        END
+    END
+
+    sMessage<EB.LOG.MSG.FILE.NAME> = 'DW.CONNECT.PARAM'     ;*connection parameter application
+    sMessage<EB.LOG.MSG.REC.KEY> = 'SYSTEM'       ;*assign the record key
+
+    IF dbReadError THEN       ;*when the connection parameter record not present
+
+        DW$ETL.ERROR = dbReadError      ;*read error
+        category = 'FATAL'    ;*error is critical
+        sMessage<EB.LOG.MSG.DESC> = "Cannot get the connection parameters"
+        sMessage<EB.LOG.MSG.DETAILS> = ARGS       ;*SQL stmt in msg details
+
+    END ELSE
+        category = 'INFO'     ;*when read is successful
+        sMessage<EB.LOG.MSG.DESC> = "Successfully read the connection parameter record"
+        sMessage<EB.LOG.MSG.DETAILS> = ''
+
+    END
+    GOSUB WRITE.LOG ;*do the write
+
+*we want the java routine to log the SQL execution  then we need to send a Log directory path inside the tag DW$LOG.PATH
+
+    DW.END.XML = DW$AUTO.COMMIT :'true': DW$AUTO.COMMIT.C : DW$LOG.PATH : DW$LOG.PATH.C : DW$PARAMS.C         ;*xml string to be send
+
+    IF DW$DB.CONNECTION.STRING THEN     ;* connection string for the external DB exist
+
+        NO.OF.TABLES = DCOUNT(SQL.IN,FM)          ;*get the count of dw table that needs to be updated
+        FOR TABLE.COUNT = 1 TO NO.OF.TABLES       ;*for each dw table
+
+            SQL.LOAD = ARGS<TABLE.COUNT>          ;*get the sql stmts of a dw table
+            CHANGE DW$SQL.DELIM TO FM IN SQL.LOAD ;*do the conversion from sql delimiters to FM
+            IF DW$TABLE.TYPE<TABLE.COUNT> = "DIMENSION" THEN
+
+                SQL.STMT = SQL.LOAD<1>  ;*to get the record key and file name
+
+                CALLJ.ARGUMENTS = DW$DB.CONNECTION.STRING :DW$SQL.STMTS : SQL.LOAD<1> : DW$SQL.STMTS.C : DW.END.XML      ;* SQL is supplied with connection string in xml format
+                GOSUB CALL.TO.API       ;*exceute the update stmt
+
+                IF  NOT(ROWS.UPDATED) AND NOT(ERR.VALUE) THEN         ;*it means record is not present so do a update and insert as usual
+                    CALLJ.ARGUMENTS = DW$DB.CONNECTION.STRING :DW$SQL.STMTS :SQL.LOAD<2>      ;*sql in xml format to do update and insert
+                    CALLJ.ARGUMENTS := SQL.LOAD<3>: DW$SQL.STMTS.C : DW.END.XML
+                    GOSUB CALL.TO.API   ;*execute the update and insert stmt
+                END
+
+            END ELSE          ;*its a fact table
+                SQL.STMT = SQL.LOAD<2>  ;*to get the record key and file name
+                CALLJ.ARGUMENTS = DW$DB.CONNECTION.STRING :DW$SQL.STMTS :SQL.LOAD<1> : DW$SQL.STMTS.C : DW.END.XML       ;*sql stmt to do insert
+                GOSUB CALL.TO.API       ;*execute the insert stmt
+                IF  NOT(ROWS.UPDATED) AND NOT(ERR.VALUE) THEN       ;*it means insert has failed
+                    CALLJ.ARGUMENTS = DW$DB.CONNECTION.STRING :DW$SQL.STMTS :SQL.LOAD<2>: DW$SQL.STMTS.C : DW.END.XML       ;*so do an update
+                    IF SQL.LOAD<2> NE '' THEN
+                        GOSUB CALL.TO.API   ;*execute the  update stmt for fact table
+                    END
+                END
+
+            END
+
+            DW.TBL.NAME = FIELD(SQL.STMT,' ',2)   ;*get the table name
+            SQL.KEY = TRIM(FIELD(SQL.STMT, DW.TBL.NAME:'_PK = ',2))   ;*get the record key
+            SQL.KEY = FIELD(SQL.KEY,' ',1)
+
+            sMessage<EB.LOG.MSG.FILE.NAME> =  DW.TBL.NAME   ;*dw table name
+            sMessage<EB.LOG.MSG.REC.KEY> =   SQL.KEY[2,LEN(SQL.KEY)-2]          ;*dw table rec key
+
+            IF RESPONSE.XML  NE 'OK'  THEN        ;* if the error is set
+
+                DW$ETL.ERROR = 'Cannot load the SQL into DW'          ;*set the dw error common variable
+                category = 'ERROR'      ;*when unable to load the sql stmt log as error
+                sMessage<EB.LOG.MSG.DESC> = DW$ETL.ERROR
+
+                IF ERR.VALUE THEN
+                    TO.LOG = ERR.VALUE
+                END ELSE
+                    TO.LOG =  CALLJ.RESPONSE
+                END
+                sMessage<EB.LOG.MSG.DETAILS> = ARGS<TABLE.COUNT> :'-':TO.LOG    ;*sql statement along CALLJ response
+            END  ELSE
+                category = 'INFO'       ;*log as info
+                sMessage<EB.LOG.MSG.DESC> = 'SQL successfully loaded into DW'
+                sMessage<EB.LOG.MSG.DETAILS> = ARGS<TABLE.COUNT>
+            END
+
+            GOSUB WRITE.LOG   ;*write to EB.LOGGING
+        NEXT TABLE.COUNT
+    END
+    RETURN
+
+*** </region>
+*-----------------------------------------------------------------------------
+
+*** <region name= Log the information>
+WRITE.LOG:
+*********
+* Form the log message that is to be written to the log file and call the
+*logger routine based on log level
+
+    sMessage<EB.LOG.MSG.ROUTINE>   = 'DW.LOAD'    ;*routine from which error is raised
+    sMessage<EB.LOG.MSG.LOG.PARAM> = 'DW.LOAD.LOG'          ;*parameter file for DW.LOAD
+    sMessage<EB.LOG.MSG.LOG.LEVEL> = category     ;*log level
+
+    CALL DW.RECORD.LOG(sMessage)
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+*** <region name=getTagValues>
+getTagValues:
+*-------------
+
+    TAG.VALUE = ''  ;* initialise
+    CALL OS.GET.TAG.VALUE(SRC.XML,TAG.NAME,TAG.VALUE)       ;* get the tag value
+    CALL CLEAN.XML.TEXT(TAG.VALUE,"REPLACE.CODES","FALSE")  ;* replace xml codes with chars
+
+    RETURN
+*** </region>
+*-------------------------------------------------------------------------------
+CALL.TO.API:
+*-------------
+
+    CALL EB.CALL.JAVA.API(LOAD.SQL,CALLJ.ARGUMENTS,CALLJ.RESPONSE,CALLJ.ERROR)  ;* Call to inject SQL into external database
+
+    SRC.XML = CALLJ.RESPONSE  ;*response is given as input for getting tag value
+
+    TAG.NAME = DW$RESPONSE    ;*response tag
+    GOSUB getTagValues        ;*get the value of response tag
+    RESPONSE.XML = TAG.VALUE  ;*xml response received
+
+    DW$ONLINE.RESPONSE = RESPONSE.XML
+    TAG.NAME = DW$ROWS.UPDATED
+    GOSUB getTagValues        ;*get the value of response tag
+    ROWS.UPDATED = TAG.VALUE  ;*rows updated
+
+    TAG.NAME = DW$ERROR.CODE  ;*get the error code if any
+    GOSUB getTagValues
+    ERR.VALUE = TAG.VALUE
+
+    RETURN
+    END
+

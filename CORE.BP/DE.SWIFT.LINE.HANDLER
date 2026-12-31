@@ -1,0 +1,1355 @@
+* Version 16 16/07/01  GLOBUS Release No. 200508 30/06/05
+*-----------------------------------------------------------------------------
+* <Rating>13284</Rating>
+*-----------------------------------------------------------------------------
+      SUBROUTINE DE.SWIFT.LINE.HANDLER
+* Version 14 05/01/00  GLOBUS Release No. G10.2.01 25/02/00
+*
+* DE.SWIFT.LINE.HANDLER
+*
+* This routine handles communications between the F.COMM.BUFFER file and
+* an ST200 SWIFT device. The protocol used is SWIFT's ATE defined by the
+* ST200.
+*
+* This routine runs on the asynchronous line itself. It is started only
+* by DE.SWIFT.STARTUP called by DE.O.CC.SWIFT. The remote LOGON command
+* actually starts this module.
+*
+* It immediately opens its own comms line and modifies its characteristics
+* as required. The most important changes being raw mode, 2400 baud etc.
+*
+************************************************************************
+*
+* Modification history
+*
+* Written by M.J.Ramsey 14 05 91 in London
+*
+* Modified by A.Holliger 22 12 92 in Luxembourg
+*
+*    Problem : length and check bytes were sometimes understood as
+*              transmission control characters, and LF character,
+*              always changed into CR, was not always changed back.
+*
+*    Solution : I have changed the logic used to read text blocks, the
+*               new loop is based upon the length transmitted as the
+*               second byte of the text block.
+*
+*    All the changes are in PROTOCOL.RECEIVE paragraph, with comments.
+*
+* Modified by A.Holliger 28 12 92 in Luxembourg
+*
+*    Problem : checksum FF (255) from ST200 results in a NAK,
+*              2007 blocks are sometimes received several times, and
+*              messages are sometimes written twice or more.
+*
+*    Solution : Since the FF is not received and is a possible value for
+*    the checksum, test it when block.length = text.length - 1.
+*    2007 blocks received twice do not cause any problem.
+*    Double or incomplete incoming messages were probably due to a write
+*    done even in a NAK context : we test the shutdown flag now (see the
+*    line added after GOSUB PROTOCOL.RECEIVE).
+*
+* 21/06/94 - GB9400815
+*            Allow a BAUD rate setting of 9600 for the line
+*
+* 20/08/96 - GB9601121
+*            Ignore initial shutdown instruction if using ALLIANCE
+*
+* 25/09/96 - GB9601348
+*            Extend the PTERM off list to cater for chnages made
+*            by Vmark for Universe
+*
+* 25/09/96 - GB9601350
+*            Extend the hardcode retry times etc as has been done onsite
+*            at Standrad Bank
+*
+* 27/02/97 - GB9700241
+*            Complete BAUD rate settings 1200 - 19800
+*
+* 01/06/98 - GB9800592
+*            After bidding for the line and listening for any response,
+*            the line handler waits for 3 seconds, then bids again.  It
+*            should always listens before bidding (even the first bid),
+*            and give way to SWIFT if SWIFT is also bidding.
+*            Improve performance by decreasing sleep times, when waiting
+*            for a response.
+*            If SWIFT bids for the line when we want to send a message
+*            ensure that we process their bid immediately, rather than
+*            making them bid again.
+*
+* 06/10/98 - GB9801238
+*            Correct undefined variable message (line 510 -
+*            FIRST.PROTOCOL.RCV)
+*
+* 24/3/00  GB0000576  - JBASE changes.
+*           Concatination of the string along with the result of OCONV
+*           command missed out.
+*           NAP command is changed to SLEEP.
+*
+* 28/07/00 - GB0001672
+*            Test F.DE.PARM for USE.TTYSET.YN and respond
+*            appropriately
+*
+* 05/06/01 - GB0101663
+*            Make the DE.PARM test for 'Y' rather than 'NO'
+*            And use the DE.PARM reade for ttyset
+*
+************************************************************************
+*
+$INSERT I_COMMON
+$INSERT I_EQUATE
+$INSERT I_F.DE.PARM
+      PROMPT ''
+      DUMMY = @(0,0)
+*
+* Open the communications buffer file
+*
+      F.COMM.BUFFER = ''
+      OPEN '','F.COMM.BUFFER' TO F.COMM.BUFFER ELSE STOP
+      SHUTDOWN = 0
+      DIM BLOCKS(256)
+      R.PARM = ''
+      F.PARM = ''
+      OPEN '','F.DE.PARM' TO F.PARM ELSE STOP
+      READ R.PARM FROM F.PARM,'SYSTEM.STATUS' ELSE R.PARM = ''
+*
+* The debug flag when = 1 will write verbose traces to SWIFTLOG in the
+* F.COMM.BUFFER file.
+*
+      IF R.PARM<DE.PAR.DEBUG> = "Y" THEN V$DEBUG = 1 ELSE V$DEBUG = 0
+      FIRST.TIME.RCV3000 = 1             ; * Used to detect ALLIANCE shutdown
+*
+* Attempt to open the tty line connected to the ST200. This is defined in
+* DE.PARM along with the baud rate, data bits, stop bits and parity etc.
+* The tty line number must be defined at Universe level in the &DEVICE&
+* file such as 'TTY02' for line number 2
+*
+      LINECOMM = R.PARM<DE.PAR.SWIFT.LINECOMM>
+      LINE = FIELD(LINECOMM,',',1)
+      BAUD = FIELD(LINECOMM,',',2)
+      DATB = FIELD(LINECOMM,',',3)
+      STPB = FIELD(LINECOMM,',',4)
+      PARY = FIELD(LINECOMM,',',5)
+      IF NOT(NUM(LINE)) OR (BAUD <> '1200' AND BAUD <> '1800' AND BAUD <> '2400' AND BAUD <> '4800' AND BAUD <> '9600' AND BAUD <> '19800') OR (DATB <> '8' AND DATB <> '7') OR (STPB <> '1' AND STPB <> '2') OR (PARY <> '0' AND PARY <> '1' AND PARY <> '2') THEN
+         SHUTDOWN = 1
+      END
+      DEVNAM = 'TTY':FMT(LINE,'2"0"R')
+      F.TTY.LINE = ''
+      OPENDEV DEVNAM TO F.TTY.LINE THEN
+         NOBUF F.TTY.LINE THEN NULL
+      END ELSE
+         SHUTDOWN = 1
+      END
+
+*
+* Get the current terminal settings for the line
+*
+      SETTINGS = ''
+      TTYGET SETTINGS FROM F.TTY.LINE THEN NULL ELSE
+         SHUTDOWN = 1
+      END
+
+      SETTINGS<1,1> = '1'                ; * Mode raw
+      SETTINGS<1,2> = '0'                ; * Timeout input ms
+      FOR X = 1 TO 20
+         SETTINGS<2,X> = '-1'            ; * Undefined chars
+      NEXT X
+      SETTINGS<7,1> = '0'                ; *
+      SETTINGS<3,1> = '1'                ; *
+      SETTINGS<3,2> = '1'                ; *
+      SETTINGS<3,3> = '0'                ; *
+      SETTINGS<4,1> = '0'                ; *
+      SETTINGS<4,2> = '0'                ; *
+      SETTINGS<4,3> = '0'                ; *
+      SETTINGS<4,4> = '0'                ; *
+      SETTINGS<5,1> = '0'                ; *
+      SETTINGS<5,2> = '0'                ; *
+      SETTINGS<5,3> = '0'                ; *
+      SETTINGS<5,4> = '0'                ; *
+      SETTINGS<5,5> = '0'                ; *
+      SETTINGS<5,6> = '0'                ; *
+      SETTINGS<5,7> = '0'                ; *
+      OUTWARD = 1
+*
+** Possible settings for PROTOCOL.BAUD (SETTINGS<10,2>) are:
+**   1200 = 9
+**   1800 = 10
+**   2400 = 11
+**   4800 = 12
+**   9600 = 13
+**  19800 = 14
+*
+      IF BAUD = '1200' AND SETTINGS<10,2> <> '9' THEN SETTINGS<10,2> = '9'
+      IF BAUD = '1800' AND SETTINGS<10,2> <> '10' THEN SETTINGS<10,2> = '10'
+      IF BAUD = '2400' AND SETTINGS<10,2> <> '11' THEN SETTINGS<10,2> = '11'
+      IF BAUD = '4800' AND SETTINGS<10,2> <> '12' THEN SETTINGS<10,2> = '12'
+      IF BAUD = '9600' AND SETTINGS<10,2> <> '13' THEN SETTINGS<10,2> = '13'
+      IF BAUD = '19800' AND SETTINGS<10,2> <> '14' THEN SETTINGS<10,2> = '14'
+      IF DATB <> SETTINGS<10,3> THEN SETTINGS<10,3> = DATB
+      IF STPB <> SETTINGS<10,4> THEN SETTINGS<10,4> = STPB
+      IF PARY <> SETTINGS<10,5> THEN SETTINGS<10,5> = PARY
+
+      SETTINGS<11,1> = '0'
+      SETTINGS<11,2> = '1'
+      SETTINGS<11,3> = '0'
+      USE.TTYSET = R.PARM<DE.PAR.USE.TTYSET>       ; * GB0101663 S/E
+*      CALL DBR('DE.PARM':FM:DE.PAR.USE.TTYSET,'SYSTEM.STATUS',USE.TTYSET)        ; * GB0001672 S
+      IF USE.TTYSET = 'Y' THEN           ; * GB0101663 S/E
+         TTYSET SETTINGS ON F.TTY.LINE THEN NULL ELSE
+            SHUTDOWN = 1
+         END
+      END                                ; * GB0001672 E
+      LOG = ''
+*
+* Very important to perform no conversions on any received characters
+*
+      EXECUTE 'PTERM -CASE NOINVERT'
+      EXECUTE 'PTERM XON OFF'
+      EXECUTE 'PTERM FMC OFF'
+      EXECUTE 'PTERM VMC OFF'
+      EXECUTE 'PTERM SMC OFF'
+      EXECUTE 'PTERM INTR OFF'
+      EXECUTE 'PTERM KILL OFF'
+      EXECUTE 'PTERM LCONT OFF'
+      EXECUTE 'PTERM QUIT OFF'
+      EXECUTE 'PTERM RPRNT OFF'
+      EXECUTE 'PTERM SUSP OFF'
+      EXECUTE 'PTERM WERASE OFF'
+*
+* GB9601348 Add extra ones
+      EXECUTE 'PTERM TMC OFF'
+      EXECUTE 'PTERM EOL OFF'
+      EXECUTE 'PTERM EOF OFF'
+      EXECUTE 'PTERM SQLNULL OFF'
+*
+* Even though in raw mode break should be disabled. Absolutely any
+* character from 0 to 255 may be received across the interface as a
+* checksum or charcount.
+*
+      BREAK OFF
+      ECHO OFF
+      FFFF = CHARX(012):CHARX(012)
+      CR = CHARX(013)
+      LF = CHARX(010)
+      CRCR = CR:CR
+      CRLF = CR:CHARX(010)
+      ACK = CHARX(006)
+      NAK = CHARX(021)
+      EOT = CHARX(004)
+      SOH = CHARX(001)
+      STX = CHARX(002)
+      ETX = CHARX(003)
+      CRCRCV = ''
+      CRCERR = ''
+      LAST.RCVBLK = ''
+      LAST.MSG.IN = ''
+      TRY.FF = 0
+      EXPECTING.SOMETHING = 1
+      IF V$DEBUG THEN
+         LOG:= @FM: '13: DE.SWIFT.LINE.HANDLER is *** ACTIVE *** at ':OCONV(TIME(),'MTS'):'   Time ':OCONV(TIME(),'MTS')
+         READ LOG.SEQ FROM F.COMM.BUFFER,'SWIFTLOG.SEQ'
+            ELSE LOG.SEQ = 0
+         LOG.SEQ += 1
+         WRITE LOG.SEQ TO F.COMM.BUFFER,'SWIFTLOG.SEQ'
+         LOG.NAME = 'SWIFTLOG.':LOG.SEQ
+         WRITE LOG TO F.COMM.BUFFER,LOG.NAME
+      END
+*
+* Read the activity flag with a lock. This will tell other processes like
+* the calling SWIFT phantoms themselves that it is active. If the flag is
+* locked then we must be a duplicate phantom. This is theoretically never
+* possible but then so was the mini skirt back in the twenties. Just to
+* be sure we stop if so.
+*
+      TEMP = ''
+      READU TEMP FROM F.COMM.BUFFER,'SWIFT.ACTIVE' LOCKED
+         STOP
+      END ELSE
+         NULL
+      END
+
+
+*
+* MAIN PROCESSING LOOP
+*
+      LOOP
+*
+*
+* Check for outward traffic with priority
+*
+         IF NOT(SHUTDOWN) THEN GOSUB CHECK.OUTWARD
+*
+* Check for responses to outward messages and/or inward traffic
+*
+         IF NOT(SHUTDOWN) THEN GOSUB CHECK.RESPONSE
+*
+* Check directly for inward messages or ACK/NAK's
+*
+         IF NOT(SHUTDOWN) THEN GOSUB CHECK.INWARD
+      WHILE NOT(SHUTDOWN) DO
+         SLEEP 1
+         IF V$DEBUG THEN WRITE LOG TO F.COMM.BUFFER,LOG.NAME
+      REPEAT
+
+      IF V$DEBUG THEN LOG:= @FM: '35: DE.SWIFT.LINE.HANDLER shutdown at :':OCONV(TIME(),'MTS')       ; * GB0000576
+      IF V$DEBUG THEN WRITE LOG TO F.COMM.BUFFER,LOG.NAME
+      GOTO V$EXIT
+
+************************************************************************
+
+CHECK.OUTWARD:
+
+*
+* subroutine to check the COMM.BUFFER for waiting outward messages. These
+* will be delimited by FFFF. If present then extract the first message
+* and move to the protocol sender.
+*
+      RETRY = 1
+10:
+      BUFFER = ''
+      READU BUFFER FROM F.COMM.BUFFER,'SWIFT.OUT' LOCKED
+* GB9601350
+         IF RETRY > 6 THEN
+            BUFFER = ''
+            RELEASE F.COMM.BUFFER,'SWIFT.OUT'
+            IF V$DEBUG THEN LOG:= @FM: '50: Maximum locks exceeded on SWIFT.OUT':'   Time ':OCONV(TIME(),'MTS')
+         END ELSE
+            RETRY += 1
+            IF V$DEBUG THEN LOG:= @FM: '53: SWIFT.OUT locked ':RETRY:'   Time ':OCONV(TIME(),'MTS')
+            SLEEP 1
+            GOTO 10
+         END
+      END ELSE
+         BUFFER = ''
+      END
+
+*
+* Handle manual shutdown request
+*
+      IF BUFFER[1,16] = '*** SHUTDOWN ***' THEN
+         SHUTDOWN = 1
+         BUFFER = ''
+         DELETE F.COMM.BUFFER,"SWIFT.OUT"
+         RETURN
+      END
+
+      IF BUFFER THEN IF V$DEBUG THEN LOG:= @FM: '66: BUFFER to send : ':BUFFER:'   Time ':OCONV(TIME(),'MTS')
+      IF BUFFER THEN GOSUB PROTOCOL.SEND
+      IF BUFFER[1,13] = '*** ERROR ***' THEN GOSUB ERROR.TO.SWIFT.OUT
+
+      WRITE BUFFER TO F.COMM.BUFFER,'SWIFT.OUT'
+
+      RETURN
+
+************************************************************************
+
+CHECK.RESPONSE:
+
+*
+* subroutine to listen for a response to an outward message. Can also
+* deal with incoming messages if present.
+*
+      BUFFER = ''
+      OUTWARD = 1
+      GOSUB PROTOCOL.RECEIVE
+      IF BUFFER THEN
+         IF V$DEBUG THEN LOG:= @FM: '81: BUFFER received : ':BUFFER:'   Time ':OCONV(TIME(),'MTS')
+*
+* A buffer has been received. If processing an outward message then add
+* this to SWIFT.OUT otherwise if an inward message add to SWIFT.IN
+*
+         IF OUTWARD THEN GOSUB ADD.TO.SWIFT.OUT ELSE GOSUB ADD.TO.SWIFT.IN
+      END
+      OUTWARD = 1
+      RETURN
+
+*************************************************************************
+
+CHECK.INWARD:
+
+*
+* Actually here to handle responses to incoming messages. That is to send
+* responses to the ST200 after it has sent us a message.
+*
+*
+      RETRY = 1
+20:
+      BUFFER = ''
+      READU BUFFER FROM F.COMM.BUFFER,'SWIFT.IN' LOCKED
+* GB9601350
+         IF RETRY > 6 THEN
+            BUFFER = ''
+            RELEASE F.COMM.BUFFER,'SWIFT.IN'
+            IF V$DEBUG THEN LOG:= @FM: '97: Maximum locks exceeded SWIFT.IN':'   Time ':OCONV(TIME(),'MTS')
+         END ELSE
+            RETRY += 1
+            IF V$DEBUG THEN LOG:= @FM: '100: SWIFT.IN locked ':RETRY:'   Time ':OCONV(TIME(),'MTS')
+            SLEEP 1
+            GOTO 20
+         END
+      END ELSE
+         BUFFER = ''
+      END
+
+*
+* Handle manual shutdown request
+*
+      IF BUFFER[1,16] = '*** SHUTDOWN ***' THEN
+         SHUTDOWN = 1
+         BUFFER = ''
+         DELETE F.COMM.BUFFER,"SWIFT.IN"
+         RETURN
+      END
+
+      IF BUFFER THEN IF V$DEBUG THEN LOG:= @FM: '109: BUFFER to send : ':BUFFER:'   Time ':OCONV(TIME(),'MTS')
+      OUTWARD = 0
+      IF BUFFER THEN GOSUB PROTOCOL.SEND
+      IF BUFFER THEN IF V$DEBUG THEN LOG:= @FM: '111: Response after send : ':BUFFER:'   Time ':OCONV(TIME(),'MTS')
+      IF BUFFER[1,13] = '*** ERROR ***' THEN GOSUB ERROR.TO.SWIFT.IN
+
+      WRITE BUFFER TO F.COMM.BUFFER,'SWIFT.IN'
+
+      OUTWARD = 1
+      RETURN
+
+************************************************************************
+
+PROTOCOL.SEND:
+
+*
+* Send the characters in BUFFER to the ST200. Extract up to the FFFF
+* delimiter and bid for the line.
+*
+      BUFFER.ORIG = BUFFER
+      FFPOS = INDEX(BUFFER,FFFF,1)
+      IF FFPOS THEN
+         V$CHARS = BUFFER[1,FFPOS-1]
+         BUFFER = BUFFER[FFPOS+2,LEN(BUFFER)]
+TRY.AGAIN.SEND:
+         GOSUB BID.THE.LINE
+*
+* After a line bid the Return code has the following meanings...
+*
+         BEGIN CASE
+            CASE RC = 0
+*
+* Successful linebid
+*
+               GOSUB CONSTRUCT.BLOCKS
+               GOSUB SEND.BLOCKS
+*
+* After sending the message in blocks we receive another return code
+* with meanings as follows...
+*
+               BEGIN CASE
+                  CASE RC = 0
+*
+* Successful send of all blocks release the line
+*
+                     GOSUB EOT.THE.LINE
+                  CASE RC = 1
+*
+* Protocol timeout. Either ST200 not responding or refusing to go slave
+* Shutdown the routine after releasing the line with EOT.
+*
+                     BUFFER = "*** ERROR *** Protocol send block timeout":FFFF
+                     IF NOT(OUTWARD) THEN BUFFER := BUFFER.ORIG
+                     IF V$DEBUG THEN LOG:= @FM: '136: *** ERROR *** Protocol send block timeout sending ':V$CHARS:'   Time ':OCONV(TIME(),'MTS')
+                     SHUTDOWN = 1 ; GOSUB EOT.THE.LINE
+                     RETURN
+                  CASE RC = 2
+*
+* Unexpected input at port. Nothing we can do about it at the mo
+*
+                  CASE RC = 3
+*
+* Protocol level NAK received from ST200
+*
+                     BUFFER = '*** ERROR *** Protocol NAK from ST200':FFFF
+                     IF V$DEBUG THEN LOG:= @FM: '142: *** ERROR *** Protocol NAK from ST200 sending ':V$CHARS:'   Time ':OCONV(TIME(),'MTS')
+                     SHUTDOWN = 1 ; GOSUB EOT.THE.LINE
+                     RETURN
+               END CASE
+            CASE RC = 1
+*
+* Protocol timeout. Either ST200 not responding or refusing to go slave
+* Shutdown the routine after releasing the line with EOT.
+*
+               BUFFER = "*** ERROR *** Protocol send bid timeout":FFFF
+               IF NOT(OUTWARD) THEN BUFFER := BUFFER.ORIG
+               SHUTDOWN = 1
+               IF V$DEBUG THEN LOG:= @FM: '148: *** ERROR *** Protocol send bid timeout CHARS : ':V$CHARS:'   Time ':OCONV(TIME(),'MTS')
+               RETURN
+            CASE RC = 2
+*
+* Unexpected input at the port. Try to get it. This involves returning
+* to allow the protocol receiver a chance to get it.
+*
+* Could have received SOH. Therefore, return to main loop and
+* CHECK.RESPONSE, to process message from SWIFT
+*
+               BUFFER = BUFFER.ORIG
+            CASE RC = 3
+*
+* Protocol level NAK received from ST200
+*
+               BUFFER = '*** ERROR *** Protocol NAK from ST200 or mainframe not signed on (MFSGON)':FFFF
+               IF V$DEBUG THEN LOG:= @FM: '156: *** ERROR *** Protocol NAK from ST200 sending ':V$CHARS:'   Time ':OCONV(TIME(),'MTS')
+               SHUTDOWN = 1 ; GOSUB EOT.THE.LINE
+               RETURN
+         END CASE
+      END ELSE
+      END
+      RETURN
+
+***********************************************************************
+
+PROTOCOL.RECEIVE:
+
+*
+* Routine to receive data through protocol agreements. Note the lower
+* level call to RCV.THE.LINE which actually does the input.
+*
+* Comms requires a message starts with STX ends with ETX and all exchanges
+* end with a CRC block containing the CRC result of the preceeding blocks
+*
+* If an EOT is not received within 30 secs then the master is released by
+* default on both sides.
+*
+      AWAITING.EOT = 0
+      RECEIVING.TEXT = 0
+      STX.JUST.RECEIVED = 0
+      EOTTRY = 1
+      RCVBLK = ''
+      TEXT.LENGTH = 0
+      CRCRCVDAT = ''
+*
+TRY.AGAIN.RCV:
+*
+      GOSUB RCV.THE.LINE
+*
+PROCESS.DATA.RECEIVED:
+*
+      BEGIN CASE
+*
+         CASE RCVCHR = '' AND RCVBLK = ''
+*
+* Nothing received. If we are in slave mode to the ST200 and awaiting an
+* EOT but not beyond the 30 retry limit then carry on listening.
+*
+            IF AWAITING.EOT THEN
+               EOTTRY += 1
+               IF EOTTRY < 30 THEN GOTO TRY.AGAIN.RCV
+               IF V$DEBUG THEN LOG:= @FM: '422: Timeout awaiting EOT from ST200 data will be nulled CRC error may follow !'
+            END
+            RETURN
+         CASE RECEIVING.TEXT OR RCVCHR[1,1] = STX
+*
+* The ST200 is sending us a text block.
+* If we are not in slave mode NAK and stop,
+* otherwise receive until end of text :
+*
+* Continue receiving until the end of the block, based upon the length
+* found in the byte just after the STX.
+* When the text block is read, if it begins STX and ends ETX then
+* extract the data and check the checksum. If in addition we have
+* a CRC block (header 2007) then extract the CRC result and check it.
+* Otherwise, something has gone wrong : send a NAK and stop.
+*
+            IF NOT(AWAITING.EOT) THEN
+               PRINT NAK:
+               IF V$DEBUG THEN LOG:= @FM: '296: Received STX without preceeding SOH ... error'
+               IF V$DEBUG THEN LOG:= @FM: '193: Sending NAK':'   Time ':OCONV(TIME(),'MTS')
+               SHUTDOWN = 1
+               RETURN
+            END
+*
+            IF RECEIVING.TEXT = 0 THEN
+               RECEIVING.TEXT = 1
+               STX.JUST.RECEIVED = 1
+               IF V$DEBUG THEN LOG:= @FM: '200: Received : ':RCVCHR:'   Time ':OCONV(TIME(),'MTS')
+            END
+            RCVBLK := RCVCHR
+            RCVCHR = ''
+*
+            IF STX.JUST.RECEIVED AND LEN(RCVBLK) > 1 THEN
+               TEXT.LENGTH = SEQX(RCVBLK[2,1]) + 3
+               STX.JUST.RECEIVED = 0
+               IF V$DEBUG THEN LOG:= @FM: '200: Length : ':TEXT.LENGTH:'   Time ':OCONV(TIME(),'MTS')
+            END
+*
+* If the length byte was a LF, it has been changed in a CR :
+* so, we assume it was one if the 13th byte is an ETX.
+*
+            IF TEXT.LENGTH = 16 AND LEN(RCVBLK) > 12 THEN
+               IF RCVBLK[13,1] = ETX THEN
+                  TEXT.LENGTH = 13
+                  RCVBLK[2,1] = LF
+               END
+            END
+*
+* If the checksum byte was a FF, it has been dropped :
+* so, we try to insert it.
+*
+            IF LEN(RCVBLK) = TEXT.LENGTH - 1 AND RCVBLK[1] = ETX THEN
+               RCVBLK[1] = CHARX(255)
+               RCVBLK := ETX
+               TRY.FF = 1
+            END
+*
+            IF LEN(RCVBLK) < TEXT.LENGTH OR STX.JUST.RECEIVED THEN     ; * In case STX received on its own
+               EOTTRY += 1
+               IF EOTTRY < 30 THEN GOTO TRY.AGAIN.RCV
+               IF V$DEBUG THEN LOG:= @FM: '422: Timeout awaiting ETX from ST200 sending NAK and stop !'
+               SHUTDOWN = 1
+               RETURN
+            END
+*
+* If the block received is too long, the ST200 has not waited for our ACK
+* So, maybe it is trying to send again : drop old data.
+*
+            IF LEN(RCVBLK) > TEXT.LENGTH THEN
+               IF V$DEBUG THEN LOG:= @FM: '200: Too long : ':RCVBLK:'   Time ':OCONV(TIME(),'MTS')
+               POS.ETX = INDEX(RCVBLK,ETX:STX,1)
+               IF POS.ETX THEN
+                  RECEIVING.TEXT = 1
+                  STX.JUST.RECEIVED = 1
+                  IF V$DEBUG THEN LOG:= @FM: '200: Dropped : ':RCVBLK[1,POS.ETX]
+                  RCVBLK = RCVBLK[POS.ETX + 1,9999]
+                  GOTO PROCESS.DATA.RECEIVED
+               END
+               POS.ETX = INDEX(RCVBLK,ETX:EOT,1)
+               IF POS.ETX THEN
+                  RECEIVING.TEXT = 0
+                  IF V$DEBUG THEN LOG:= @FM: '204: Dropped : ':RCVBLK[1,POS.ETX]
+                  RCVCHR = RCVBLK[POS.ETX + 1,9999]
+                  RCVBLK = ''
+                  GOTO PROCESS.DATA.RECEIVED
+               END
+               PRINT NAK:
+               IF V$DEBUG THEN LOG:= @FM: '217: Received an invalid block ':RCVBLK:' => NAKing'
+               IF V$DEBUG THEN LOG:= @FM: '218: TEXT.LENGTH = ':TEXT.LENGTH:' Length of RCVBLK = ':LEN(RCVBLK)
+               RCVBLK = ''
+               BUFFER = '*** ERROR *** Critical length or end byte error on received data':FFFF
+               SHUTDOWN = 1
+               RETURN
+            END
+*
+            IF V$DEBUG THEN LOG:= @FM: '201: RCVBLK is : ':RCVBLK
+*
+* If data is a complete packet surrounded by STX and ETX, OK !
+* Otherwise, there is a transmission error !
+*
+            IF RCVBLK[1] <> ETX OR RCVBLK[1,1] <> STX THEN
+               PRINT NAK:
+               IF V$DEBUG THEN LOG:= @FM: '217: Received an invalid end byte on a block ':RCVBLK[1]:' should be ETX => NAKing'
+               IF V$DEBUG THEN LOG:= @FM: '218: TEXT.LENGTH = ':TEXT.LENGTH:' Length of RCVBLK = ':LEN(RCVBLK)
+               RCVBLK = ''
+               BUFFER = '*** ERROR *** Critical length or end byte error on received data':FFFF
+               SHUTDOWN = 1
+               RETURN
+            END
+            RECEIVING.TEXT = 0
+*
+* Check whether this text block has already been received (that might
+* happen if our ACK was sent too late and ST200 has transmitted again)
+*
+            IF RCVBLK = LAST.RCVBLK THEN
+               IF V$DEBUG THEN LOG:= @FM: '200: Already received : ':RCVBLK:'   Time ':OCONV(TIME(),'MTS')
+               RCVBLK = ''
+               GOTO TRY.AGAIN.RCV
+            END
+            LAST.RCVBLK = RCVBLK
+*
+* If message contains #ST it is the start of an inward transmission.
+*
+            IF INDEX(RCVBLK,'#ST',1) THEN OUTWARD = 0
+*
+* Special circumstance where a CRC block has been processed for preceeding
+* data but ST200 has repeated CRC block send. We need only to clear RCVBLK
+*
+            IF CRCRCVDAT = "" AND RCVBLK[3,4] = "2007" THEN
+               RCVBLK = ""
+               GOTO TRY.AGAIN.RCV
+            END
+*
+* Extract the checksum from the block and check it
+*
+            GOSUB CALC.CHECKSUM
+*
+* If block was a 2007 then the CRC result will have been checked as well
+* If there is a CRC error then report and shutdown immediately.
+*
+            IF CRCERR THEN
+               BUFFER = '#ST00000ECRC':FFFF
+               WRITE BUFFER TO F.COMM.BUFFER,'SWIFT.IN'
+               PRINT ACK:
+               IF V$DEBUG THEN LOG:= @FM: '214: Warning, CRC error detected CRCRCV ':CRCRCV:' CRCRES ':CRCRES:' we try again !'
+               RCVBLK = ''
+               BUFFER = ''
+               GOTO TRY.AGAIN.RCV
+            END
+*
+* Checksum error on block
+* If CHK is a CR, it may mean an LF
+* If we are trying with FF and it does not work, try to read again
+*
+            IF CHK = CR AND V$CHECKSUM = LF THEN CHK = V$CHECKSUM
+            IF V$CHECKSUM <> CHK AND TRY.FF = 1 AND V$CHECKSUM = ETX THEN
+               RCVBLK = RCVBLK[1,LEN(RCVBLK)-1]
+               RCVBLK[1] = ETX
+               TRY.FF = 0
+               RECEIVING.TEXT = 1
+               GOTO TRY.AGAIN.RCV
+            END
+*
+            IF V$CHECKSUM <> CHK THEN
+               PRINT NAK:
+               IF V$DEBUG THEN LOG:= @FM: '217: Received an invalid checksum on a block ':SEQX(CHK):' should be ':SEQX(V$CHECKSUM):' NAKing'
+               RCVBLK = '' ; LEFTOVER = ""
+               BUFFER = '*** ERROR *** Critical checksum error on received data':FFFF
+               SHUTDOWN = 1
+               RETURN
+            END
+*
+* Everything OK
+*
+            PRINT ACK:
+            IF V$DEBUG THEN LOG:= @FM: '203: Received a valid block of data ACKing it'
+            BUFFER := RCVBLK
+            RCVBLK = ''
+            EOTTRY = 1
+            GOTO TRY.AGAIN.RCV
+         CASE RCVCHR[1,1] = SOH
+*
+* Received a line bid. If we are not currently in slave mode this is
+* ACK'ed and we go into slave mode. If we are in slave then ignore it
+*
+            IF NOT(AWAITING.EOT) THEN
+               PRINT ACK:
+               IF V$DEBUG THEN LOG:= @FM: '193: Sending ACK':'   Time ':OCONV(TIME(),'MTS')
+               AWAITING.EOT = 1
+            END
+*
+* Clear the received data characters from leading SOH
+*
+            LOOP
+               RCVCHR = RCVCHR[2,999]
+            WHILE RCVCHR[1,1] = SOH
+            REPEAT
+            GOTO PROCESS.DATA.RECEIVED
+         CASE RCVCHR[1,1] = EOT
+*
+* This is what we need to release us from slavery. If we have received
+* a complete and correct exchange the data will already be in the BUFFER.
+* Check for an extraneous CR at the start, move to neutral and return.
+*
+            IF BUFFER THEN
+               IF BUFFER[1,1] = CR THEN BUFFER = BUFFER[2,LEN(BUFFER)]
+               BUFFER := FFFF
+            END
+            AWAITING.EOT = 0
+            RETURN
+         CASE 1
+*
+* That should not happen, but ...
+* If the ST200 is too quick for us, maybe it will outfill the input
+* buffer, and we might (it seems that it happened so on 1992.12.29)
+* lose some of the received characters.
+* If so, and if we are awaiting EOT, wait until we find ETX followed
+* by STX.
+*
+            IF NOT(AWAITING.EOT) THEN
+               PRINT NAK:
+               IF V$DEBUG THEN LOG:= @FM: '296: Received ':RCVBLK:' without preceeding SOH ... error'
+               IF V$DEBUG THEN LOG:= @FM: '193: Sending NAK':'   Time ':OCONV(TIME(),'MTS')
+               SHUTDOWN = 1
+               RETURN
+            END
+*
+            RCVBLK := RCVCHR
+            RCVCHR = ''
+            IF V$DEBUG THEN LOG:= @FM: '200: Input overflow : ':RCVBLK:'   Time ':OCONV(TIME(),'MTS')
+            POS.ETX = INDEX(RCVBLK,ETX:STX,1)
+            IF POS.ETX THEN
+               RCVBLK = RCVBLK[POS.ETX + 1,9999]
+               RECEIVING.TEXT = 1
+               STX.JUST.RECEIVED = 1
+               IF V$DEBUG THEN LOG:= @FM: '200: Retry with : ':RCVBLK:'   Time ':OCONV(TIME(),'MTS')
+               GOTO PROCESS.DATA.RECEIVED
+            END
+            POS.ETX = INDEX(RCVBLK,ETX:EOT,1)
+            IF POS.ETX THEN
+               RECEIVING.TEXT = 0
+               RCVCHR = RCVBLK[POS.ETX + 1,9999]
+               IF V$DEBUG THEN LOG:= @FM: '205: Retry with : ':RCVCHR:'   Time ':OCONV(TIME(),'MTS')
+               RCVBLK = ''
+               GOTO PROCESS.DATA.RECEIVED
+            END
+            GOTO TRY.AGAIN.RCV
+      END CASE
+      RETURN
+************************************************************************
+ADD.TO.SWIFT.IN:
+
+*
+* Puts data back into SWIFT.IN.RES This may be inward messages or SWIFT
+* ACK/NAK's
+*
+30:
+      REPLY = ''
+      READU REPLY FROM F.COMM.BUFFER,'SWIFT.IN.RES' LOCKED
+* GB9601350
+         IF RETRY > 6 THEN
+            RELEASE F.COMM.BUFFER,'SWIFT.IN.RES'
+            IF V$DEBUG THEN LOG:= @FM: '193: Maximum locks exceeded on SWIFT.IN.RES':'   Time ':OCONV(TIME(),'MTS')
+            BUFFER = ''
+         END ELSE
+            RETRY += 1
+            SLEEP 1
+            IF V$DEBUG THEN LOG:= @FM: '198: SWIFT.IN.RES locked ':RETRY:'   Time ':OCONV(TIME(),'MTS')
+            GOTO 30
+         END
+      END ELSE
+         REPLY = ''
+      END
+*
+* Maybe ST200 is sending the same message again because the
+* DE.I.ST200.ATE.UNIX program was not quick enough to respond.
+* In that case, just drop the new received message.
+*
+      IF BUFFER[1,8] = LAST.MSG.IN THEN
+         IF V$DEBUG THEN LOG:= @FM: 'Duplicate message encoutered: ':BUFFER:' ignored.'
+         BUFFER = ''
+      END
+         ELSE LAST.MSG.IN = BUFFER[1,8]
+*
+* All is OK, add the message
+*
+      REPLY := BUFFER
+      IF V$DEBUG THEN LOG:= @FM: '205: Added to SWIFT.IN.RES':'   Time ':OCONV(TIME(),'MTS')
+      WRITE REPLY TO F.COMM.BUFFER,'SWIFT.IN.RES'
+      RETURN
+
+************************************************************************
+
+ADD.TO.SWIFT.OUT:
+
+*
+* Puts data back into SWIFT.OUT.RES This may be responses to outgoing
+* messages (switch ACK/NAK).
+*
+40:
+      REPLY = ''
+      READU REPLY FROM F.COMM.BUFFER,'SWIFT.OUT.RES' LOCKED
+* GB9601350
+         IF RETRY > 6 THEN
+            RELEASE F.COMM.BUFFER,'SWIFT.OUT.RES'
+            BUFFER = ''
+            IF V$DEBUG THEN LOG:= @FM: '219: Maximum locks exceeded on SWIFT.OUT.RES':'   Time ':OCONV(TIME(),'MTS')
+         END ELSE
+            RETRY += 1
+            SLEEP 1
+            IF V$DEBUG THEN LOG:= @FM: '223: SWIFT.OUT.RES locked ':RETRY:'   Time ':OCONV(TIME(),'MTS')
+            GOTO 40
+         END
+      END ELSE
+         REPLY = ''
+      END
+      REPLY := BUFFER
+      IF V$DEBUG THEN LOG:= @FM: '230: Added to SWIFT.OUT.RES':'   Time ':OCONV(TIME(),'MTS')
+      WRITE REPLY TO F.COMM.BUFFER,'SWIFT.OUT.RES'
+      RETURN
+
+*************************************************************************
+
+BID.THE.LINE:
+
+*
+* This subroutine will bid for mastery of the comms line by repeatedly
+* sending an SOH character until it is recognised by the ST200 (ACK'ed)
+* If unsuccessful we retry every 3 seconds. The ST200 retries every 1
+* second under similar circumstances. This is so that if a bid
+* collision occurs the ST200 will be the first to gain control.
+* Therefore, we will always listen before bidding, and give way to
+* SWIFT if they are also bidding
+*
+* A return code is passed back indicating success etc
+*
+      IF V$DEBUG THEN LOG:= @FM: '340: Bidding for the line'
+      RCVCHR = ''
+      BIDTRY = 1
+      LOOP
+      WHILE RCVCHR[1,1] <> ACK AND BIDTRY < 7 DO
+*
+* Before bidding for the line, listen, to see if SWIFT is also bidding.
+* If SWIFT is bidding, give way.  Only if SWIFT is not bidding should
+* we try and bid for the line (send SOH) and then listen for the
+* reply
+*
+         GOSUB RCV.THE.LINE
+         IF RCVCHR = '' THEN
+            PRINT SOH:
+            IF V$DEBUG THEN LOG:= @FM: '318: Sending SOH':'   Time ':OCONV(TIME(),'MTS')
+            EXPECTING.SOMETHING = 0
+            GOSUB RCV.THE.LINE
+         END
+*
+         BEGIN CASE
+            CASE RCVCHR[1,1] = ACK
+               RC = 0
+*
+* Successful reception of ACK to our bid
+*
+               IF V$DEBUG THEN LOG:= @FM: '354: ACK Received returning from line bid'
+               RETURN
+            CASE RCVCHR[1,1] = NAK
+*
+* ST200 has directly refused our bid. This indicates a protocol failure
+*
+               RC = 3
+               IF V$DEBUG THEN LOG:= @FM: '359: NAK Received returning from line bid'
+               RETURN
+            CASE RCVCHR[1,1] = SOH
+*
+* ST200 is bidding aswell. We must give way to it.
+*
+               RC = 2
+               RETURN
+
+            CASE 1
+*
+* No response from ST200. We will rebid later. The sleep here is 2 secs
+* and is added with the sleep 1 in RCV.THE.LINE to make the 3 needed.
+*
+               SLEEP 3
+               IF V$DEBUG THEN LOG:= @FM: '373: Rebidding'
+               BIDTRY += 1
+               IF BIDTRY >= 7 THEN RC = 1
+         END CASE
+      REPEAT
+
+      RETURN
+
+*************************************************************************
+
+CONSTRUCT.BLOCKS:
+
+*
+* Constructs the block format of the message. Data portions of a block
+* cannot exceed 246 bytes. The last block is always the CRC 2007 with
+* our calculated CRC result. Every block carries its own character
+* counter and checksum.
+*
+      IF V$DEBUG THEN LOG:= @FM: '386: Constructing blocks'
+      MAT BLOCKS = ''
+      NUMBLK = 0
+      CRCRCVDAT = V$CHARS
+      GOSUB CALC.CRC
+      CRCRCVDAT = ''
+      LOOP
+      WHILE V$CHARS DO
+         NUMBLK += 1
+         CHRLEN = LEN(V$CHARS)
+         IF CHRLEN > 246 THEN
+            TOT = 0
+*
+* Data exceeds 246. The header 2001 denotes first of multiple blocks
+*
+            TMP = '2001':V$CHARS[1,246]
+            FOR L = 1 TO 250 ; TOT += SEQX(TMP[L,1]) ; NEXT L
+            CHK = MOD(TOT,256)
+            CHK = CHARX(CHK)
+            BLOCKS(NUMBLK) = STX:CHARX(251):TMP:CHK:ETX
+            V$CHARS = V$CHARS[247,LEN(V$CHARS)]
+         END ELSE
+            TOT = 0
+*
+* Data is less than 246 bytes. The 2003 header denotes first or only
+*
+            TMP = '2003':V$CHARS[1,CHRLEN]
+            FOR L = 1 TO CHRLEN+4 ; TOT += SEQX(TMP[L,1]) ; NEXT L
+            CHK = MOD(TOT,256)
+            IF V$DEBUG THEN LOG:= @FM: 'Block checksum will be ':CHK
+            IF V$DEBUG THEN LOG:= @FM: 'Block without checksum ':STX:CHARX(CHRLEN+5):TMP:ETX
+            TMP = STX:CHARX(CHRLEN+5):TMP:CHARX(CHK):ETX
+            BLOCKS(NUMBLK) = TMP
+            V$CHARS = ''
+         END
+      REPEAT
+      NUMBLK += 1
+*
+* Now add the CRC block
+*
+      CRCRES = '2007':CRCRES
+      TOT = 0
+      FOR L = 1 TO 8 ; TOT += SEQX(CRCRES[L,1]) ; NEXT L
+      CHK = MOD(TOT,256)
+      CHK = CHARX(CHK)
+      BLOCKS(NUMBLK) = STX:CHARX(009):CRCRES:CHK:ETX
+
+      IF V$DEBUG THEN
+         LOG:= @FM: '408: There are ':NUMBLK:' blocks to send'
+         FOR L = 1 TO NUMBLK
+            TMP = ''
+            FOR P = 1 TO LEN(BLOCKS(L))
+               TMP = TMP: '<':SEQX(BLOCKS(L)[P,1]):'>'
+            NEXT P
+            LOG:= @FM: 'Block ':L:' : ':TMP
+         NEXT L
+      END
+
+      RETURN
+
+*************************************************************************
+
+SEND.BLOCKS:
+
+*
+* Physically send the blocks to the ST200.
+*
+      RC = 0
+      FOR X = 1 TO NUMBLK
+         BLKTRY = 1
+RESEND.BLOCK:
+* GB9601350
+         IF BLKTRY > 45 THEN
+            RC = 1 ; GOSUB EOT.THE.LINE
+            RETURN
+         END
+         PRINT BLOCKS(X):
+         IF V$DEBUG THEN LOG:= @FM: '426: Sent block ':X
+TRY.AGAIN.BLOCK:
+*
+* Get a response to the block. This must be an ACK but may take a while
+* to come back so we can retry a few times if necessary.
+*
+         GOSUB RCV.THE.LINE
+         BEGIN CASE
+            CASE RCVCHR = ''
+*
+* Nothing received. Try resending block every 5 seconds upto max 8 times
+*
+               BLKTRY += 1
+               IF BLKTRY/5 = INT(BLKTRY/5) THEN GOTO RESEND.BLOCK
+               GOTO TRY.AGAIN.BLOCK
+            CASE RCVCHR = ACK
+*
+* Block ACK'ed OK
+*
+               RC = 0
+            CASE RCVCHR = NAK
+*
+* ST200 has NAK'ed our block. This is rather nasty.
+* We can try to resend the block but only a certain number of times.
+* Otherwise we return with a fail code.
+*
+               BLKTRY += 5
+* GB9601350
+               IF BLKTRY < 25 THEN GOTO RESEND.BLOCK
+               RC = 3 ; GOSUB EOT.THE.LINE
+               RETURN
+            CASE 1
+               RC = 2 ; GOSUB EOT.THE.LINE
+               RETURN
+         END CASE
+*
+* Next block
+*
+      NEXT X
+
+      RETURN
+
+*************************************************************************
+
+EOT.THE.LINE:
+
+      PRINT EOT:
+      IF V$DEBUG THEN LOG:= @FM: '369: Releasing line with EOT':'   Time ':OCONV(TIME(),'MTS')
+
+      RETURN
+
+*************************************************************************
+
+*************************************************************************
+
+RCV.THE.LINE:
+
+*
+* This bit actually listens to the ST200. If there are characters in the
+* port it gets them and appends them to the RCVCHR variable. If not then
+* it sleeps for 1 second and tries again once. After that it returns with
+* the variable empty.
+*
+      IF V$DEBUG THEN LOG:= @FM: '319: Listening':'   Time ':OCONV(TIME(),'MTS')
+      RCVCHR = ''
+      INPUT C,-1
+*
+* Only NAP if we're expecting something (don't sleep if we're just
+* checking that the line's free)
+*
+      IF EXPECTING.SOMETHING THEN
+         IF NOT(C) THEN SLEEP 1          ; * GB0000576
+      END ELSE EXPECTING.SOMETHING = 1
+      LOOP INPUT C,-1 UNTIL NOT(C)
+         INPUT C,1
+         IF C = "" THEN C = CHARX(013)
+         RCVCHR := C
+      REPEAT
+      IF RCVCHR THEN
+         IF V$DEBUG THEN LOG:= @FM: '398: RCV.THE.LINE got ':RCVCHR:'   Time ':OCONV(TIME(),'MTS')
+      END
+      RETURN
+
+*************************************************************************
+
+ERROR.TO.SWIFT.OUT:
+
+      SAVE.BUFFER = BUFFER
+      BUFFER = BUFFER[1,INDEX(BUFFER,FFFF,1)+1]
+      GOSUB ADD.TO.SWIFT.OUT
+      BUFFER = BUFFER[INDEX(BUFFER,FFFF,1)+2,LEN(BUFFER)]
+      RETURN
+
+*************************************************************************
+
+ERROR.TO.SWIFT.IN:
+
+      SAVE.BUFFER = BUFFER
+      BUFFER = BUFFER[1,INDEX(BUFFER,FFFF,1)+1]
+      GOSUB ADD.TO.SWIFT.IN
+      BUFFER = BUFFER[INDEX(BUFFER,FFFF,1)+2,LEN(BUFFER)]
+      RETURN
+
+*************************************************************************
+
+CALC.CHECKSUM:
+
+*
+* Decodes a received checksum and calculates what we think it should be
+*
+* Calculates a checksum to add to outgoing data
+*
+      RETRY.CHECKSUM = 0
+RETRY.CALC.CHECKSUM:
+      V$CHECKSUM = ''
+      CRCERR = 0
+      CRCRCV = ""
+      CRCRES = ""
+      ML = 0
+      IF V$DEBUG THEN LOG:= @FM: 'Decoding checksum for received block'
+*
+* Message length is indicated by a single character following the STX.
+*
+      ML = SEQX(RCVBLK[2,1])
+*
+* Remove the STX and the message length character and the trailing ETX
+*
+      RCVBLK = RCVBLK[3,LEN(RCVBLK)-3]
+*
+* Checksum is now the last character
+*
+      CHK = RCVBLK[1]
+      IF V$DEBUG THEN LOG:= @FM: 'Message length ':LEN(RCVBLK):' must be ':ML:' sequence of CHK is ':SEQX(CHK)
+*
+* This the old way to handle checksum FF : now useless.
+      IF ML <> LEN(RCVBLK) THEN
+         IF RETRY.CHECKSUM = 0 THEN
+            RCVBLK = STX:CHARX(ML):RCVBLK:CHARX(255):ETX
+            RETRY.CHECKSUM = 1
+            IF V$DEBUG THEN LOG:= @FM: 'Checksum converted to special 255 and retryed'
+            CRCERR = 0
+            IF V$DEBUG THEN WRITE "Special 255 check" TO F.COMM.BUFFER,"SPECIAL.255"
+            GOTO RETRY.CALC.CHECKSUM
+         END
+         CRCERR = 1
+         RETURN
+      END
+* Drop it ? I leave it for the moment.
+*
+*
+* Remove the checksum itself
+*
+      RCVBLK = RCVBLK[1,LEN(RCVBLK)-1]
+*
+* When data is received CRLF appears as CRCR. Convert it since the ST200
+* will have based its checksum and CRC calculations on original CRLF.
+*
+      LOOP
+         L = INDEX(RCVBLK,CRCR,1)
+      WHILE L DO
+         RCVBLK = RCVBLK[1,L-1]:CRLF:RCVBLK[L+2,LEN(RCVBLK)]
+      REPEAT
+      TOT = 0
+*
+* Special if first character is a CR and second is not. Thus a CRLF has
+* been split across two blocks - very nasty - will throw checksum by 3.
+*
+      IF RCVBLK[5,1] = CHARX(013) AND RCVBLK[6,1] <> CHARX(010) THEN
+         RCVBLK = RCVBLK[1,4]:CHARX(010):RCVBLK[6,256]
+      END
+      FOR L = 1 TO LEN(RCVBLK)
+         TOT += SEQX(RCVBLK[L,1])
+      NEXT L
+      V$CHECKSUM = MOD(TOT,256)
+      V$CHECKSUM = CHARX(V$CHECKSUM)
+      CRCERR = 0
+*
+* 6 lines added to accept the blocks with FF for checksum
+*
+      IF CHK = CHARX(255) THEN
+         IF V$DEBUG THEN LOG:= @FM: 'Checksum found equal to special 255'
+         IF V$DEBUG THEN WRITE "Special 255 checksum" TO F.COMM.BUFFER,"SPECIAL.255"
+         V$CHECKSUM = CHK
+      END
+      BEGIN CASE
+*
+* If block header is 2007 we have a CRC result to calculate aswell
+*
+         CASE RCVBLK[1,4] = '2007'
+*
+* Extract the received CRC result
+*
+            CRCRCV = RCVBLK[5,4]
+            CRCERR = 0
+            GOSUB CALC.CRC
+            IF CRCRES <> CRCRCV THEN CRCERR = 1 ELSE CRCERR = 0
+            CRCRCVDAT = ''
+            RCVBLK = ''
+         CASE RCVBLK[1,4] = '1000' OR RCVBLK[1,4] = '3000'
+*
+* Received block is a startup or shutdown exchange. If shutdown then
+* set our flag SHUTDOWN to stop the routine. Otherwise when ST200 stops
+* we will terminate on our next attempt to talk reporting a bid timeout
+* or something else not strictly true.
+* Under ALLIANCE a shutdwon (3000) is received immediately and should be
+* ignored
+*
+            IF RCVBLK[1,4] = '3000' THEN
+               IF R.PARM<DE.PAR.SWIFT.HARDWARE> = "ALLIANCE" AND FIRST.TIME.RCV3000 THEN   ; * First occurence
+                  FIRST.TIME.RCV3000 = ""          ; * Will shutdown next time
+               END ELSE
+                  SHUTDOWN = 1
+               END
+            END
+*
+            RCVBLK = ''
+            CRCRCVDAT = ''
+            CRCERR = 0
+         CASE 1
+*
+* Return received block without the STX,ETX,CHK etc. If however the last
+* block currently in CRCRCVDAT is identical then replace the contents of
+* the crc calculator since this is a repeated transmission from ST200.
+* Actually this is a little more complicated than that because the last
+* block may be repeated due to a timing lapse and may be the last of a
+* genuinely multiblocked incoming message. Check if the last RCVBLK is
+* identical to the current.
+*
+            RCVBLK = RCVBLK[5,LEN(RCVBLK)]
+            IF CRCRCVDAT[LEN(RCVBLK)] = RCVBLK THEN
+               NULL
+            END ELSE
+               CRCRCVDAT := RCVBLK
+            END
+      END CASE
+      IF V$DEBUG THEN LOG:= @FM: 'Done - block returned as ':RCVBLK
+      RETURN
+
+*************************************************************************
+
+CALC.CRC:
+
+*
+* Calculate the CRC result for outgoing data or decode it for received
+* data.
+*
+      IF V$DEBUG THEN LOG:= @FM: 'Calculating CRC result for ':CRCRCVDAT
+      CRCRES = ''
+      LX = LEN(CRCRCVDAT)
+*
+* CRC mask
+*
+      CX = "0000000111000000"
+*
+* In assembler like manner we clear the AX and BX registers
+*
+* The CRC used is a standard 16-Polynomial. This is what the SWIFT manual
+* says. If you dont know what one is then join the club, neither did I
+* and it took over a week to figure it out. It is only possible to
+* illustrate this in assembler (8086). The principles use a poly of
+* X16+X15+X2+1
+* All I can do is explain each of the following lines...
+*
+* Two 2 byte registers AX and BX contain a binary string of two bytes.
+* Set these to zero initially. AX then contains the running CRC and BX
+* each successive character of the data.
+*
+      AX = "0000000000000000"
+      BX = "0000000000000000"
+      NL = "00000000"
+      FOR XX = 1 TO LX
+         ZX = CRCRCVDAT[XX,1]
+* Add the binary of the next datachar plus null to BX
+         BX = OCONV(ZX,'MB0C'):NL
+* Put numeric value of BX into RX
+         RX = ICONV(BX,'MB')
+* Put numeric value of AX into TX
+         TX = ICONV(AX,'MB')
+* Perform bitwise exclusive OR between RX and TX leaving result in RX
+         RX = BITXOR(RX,TX)
+* FMT this to binary 16 bits and put it back into BX
+         BX = FMT(OCONV(RX,'MB'),'16"0"R')
+* Shift AX right 8 bits
+         AX = AX[9,8]:NL
+* If parity of BX left 8 bits is even then jump else execute the following
+         IF COUNT(BX[1,8],'1')/2 <> INT(COUNT(BX[1,8],'1')/2) THEN
+* Put numeric value of BX into RX
+            RX = ICONV(AX,'MB')
+* Put numeric value of CX into TX
+            TX = ICONV(CX,'MB')
+* Perform bitwise exclusive OR between RX and TX leaving result in RX
+            RX = BITXOR(RX,TX)
+* FMT this to binary 16 bits and put it back into AX
+            AX = FMT(OCONV(RX,'MB'),'16"0"R')
+         END
+* Shift BX right 8 bits
+         BX = NL:BX[1,8]
+* Rotate BX right 1 bit
+         BX = BX[1]:BX[1,15]
+* Put numeric value of BX into RX
+         RX = ICONV(BX,'MB')
+* Put numeric value of AX into TX
+         TX = ICONV(AX,'MB')
+* Perform bitwise exclusive OR between RX and TX leaving result in RX
+         RX = BITXOR(RX,TX)
+* FMT this to binary 16 bits and put it back into AX
+         AX = FMT(OCONV(RX,'MB'),'16"0"R')
+* Rotate BX right 1 bit
+         BX = BX[1]:BX[1,15]
+* Put numeric value of BX into RX
+         RX = ICONV(BX,'MB')
+* Put numeric value of AX into TX
+         TX = ICONV(AX,'MB')
+* Perform bitwise exclusive OR between RX and TX leaving result in RX
+         RX = BITXOR(RX,TX)
+* FMT this to binary 16 bits and put it back into AX
+         AX = FMT(OCONV(RX,'MB'),'16"0"R')
+      NEXT X
+*
+* Split 16 bit CRC binary into 4 twos complement words. Add ascii 32
+* to each (00100000) to move into printable character range and place
+* these into the CRC result.
+*
+      FOR XX = 1 TO 4
+         CRCRES := CHARX(ICONV("10":AX[XX*4-3,4],'MB'))
+      NEXT XX
+      IF V$DEBUG THEN LOG:= @FM: 'Result CRCRES = ':CRCRES
+      RETURN
+
+*************************************************************************
+V$EXIT:
+
+      CLOSE F.COMM.BUFFER
+      STOP
+   END

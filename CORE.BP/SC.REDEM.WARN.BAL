@@ -1,0 +1,374 @@
+* Version 11 22/05/01  GLOBUS Release No. G12.0.00 29/06/01
+*-----------------------------------------------------------------------------
+* <Rating>-155</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE SC.REDEM.WARN.BAL
+*     Last updated by SECURITIES (ANDREAS) at 16:09:53 on 07/04/1986.
+*************************************************************************
+*
+* THIS ROUTINE EXTRACTS BALANCES FOR THOSE SECURITIES IDENTIFIED IN
+* THE INPUT REQUEST FILE AS READY FOR SOME FORM OF REDEMPTION
+*
+* THE REQUEST RECORD IS ALSO UPDATED WITH TOTAL NO.NOMINAL
+*
+* A BALANCES RECORD IS CREATED FOR EACH POSITION RECORD FOR THE REQUESTED
+* SECURITY/DEPOSITORY
+*
+* THE BALANCES RECORD IS WRITTEN TO F.REDEM.WARN.BAL
+*
+* PIF GB9300081; Read of CONCAT files corrected for 11.2.1 (pete 14.01.93)
+*
+* 21/03/01 - GB0100224
+*            Add the sub account from SECURITY.POSITION to the key of
+*            REDEMPTION.CUS
+*
+* 24/09/02 - EN_10001219
+*            Conversion of error messages to error codes.
+*
+* 14/10/03 - CI_10013551
+*            The Customer part of the id in SC.REDEM.WARN.BAL has been
+*            replaced by the SAM id.
+*
+* 21/12/04 - EN_10002382
+*            SC phase I non stop processing.
+* 25/01/05 - BG_100007935
+*            Do not process broker position.
+*
+* 05/04/05 - GLOBUS_EN_10002471
+*            Remove pos.con.dp
+*
+* 22/04/05 - GLOBUS_EN_10002479
+*            remove pos.con.sec
+*
+* 05/07/05 - CI_10031990
+*            SC.REDEM.WARN.BAL selects REDEMPTION.WARN for processing
+*            and writes to the file REDEM.WARN.BAL,But
+*            SC.BR.WARN.REP is generating null report
+*
+* 24/08/06 - GLOBUS_EN_10003050
+*            Removal of -777 & -999 SECURITY.POSITION records
+*
+* 06/02/07 - CI_10047029
+*            Invalid variable used.
+*
+* 28/02/07 - EN_10003206
+*            Securities DAS Routines
+*
+* 30/01/08 - CI_10053492
+*            Report BOND.REDEMPTION.WARN.LIST created with incorrect data
+*
+*************************************************************************
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.CURRENCY
+    $INSERT I_F.REDEMPTION.CUS
+    $INSERT I_F.REDEMPTION.DET
+    $INSERT I_F.SECURITY.MASTER
+    $INSERT I_F.SEC.ACC.MASTER
+    $INSERT I_F.NOMINEE.CODE
+    $INSERT I_F.SECURITY.POSITION
+    $INSERT I_F.SECURITY.TRANS
+    $INSERT I_F.SC.TRANS.TYPE
+    $INSERT I_EOD.REDEM.WARN.LIST.COMMON          ;* CI_10031990
+    $INSERT I_DAS.SECURITY.POSITION     ;* EN_10003206 S
+    $INSERT I_DAS.COMMON      ;* EN_10003206 E
+*************************************************************************
+*
+    EXT.DATE = ""   ;REM TEMPORARY FOR TESTING
+    R.BAL = "F.REDEM.WARN.BAL"
+    REDEMPTION.REQ = "F.REDEMPTION.WARN"
+    ACC.NO = "" ; CUST = ""
+    CUR = "" ; ECUR = "" ; RATE = ""
+    TRANS.REC = ""
+    YFILENAME = "F.REDEM.WARN.BAL"
+    FN.SECURITY.POSITION = "F.SECURITY.POSITION"  ;* EN_10002479
+    F.SECURITY.POSITION = ""
+    CALL OPF(FN.SECURITY.POSITION,F.SECURITY.POSITION)      ;* EN_10002479
+    F.REDEMPTION.REQ = ""
+    CALL OPF(REDEMPTION.REQ,F.REDEMPTION.REQ)
+    F.REDEM.WARN.BAL = ""
+    CALL OPF(R.BAL,F.REDEM.WARN.BAL)
+    PT = "."
+    CFILE3 = "F.TRN.CON.DATE"
+    F.CONCAT4 = ""
+    CALL OPF(CFILE3,F.CONCAT4)
+    HIST.TRANS = "F.SECURITY.TRANS"
+    F.SECURITY.TRANS = ""
+    CALL OPF(HIST.TRANS,F.SECURITY.TRANS)
+
+    CMMD = 'SELECT ':REDEMPTION.REQ
+    LIST.NAME = '' ; SELECTED = '' ; SYSTEM.RETURN.CODE = ''
+    CALL EB.READLIST(CMMD,ID.REQ.LIST,LIST.NAME,SELECTED,SYSTEM.RETURN.CODE)
+    LOOP
+        REMOVE ID.REQ FROM ID.REQ.LIST SETTING REQ.POS
+    WHILE ID.REQ:REQ.POS DO
+        GOSUB REQ.INPUT
+    REPEAT
+
+    RETURN
+*----------------
+REQ.INPUT:
+*----------------
+    READU REDEMPTION.REQ FROM F.REDEMPTION.REQ,ID.REQ ELSE
+        RETURN
+    END
+    SEC = FIELD(ID.REQ,'.',1)
+    DEP = FIELD(ID.REQ,'.',2)
+    RTYPE = FIELD(ID.REQ,'.',3)
+    EXT.DATE = FIELD(ID.REQ,'.',4)
+*    LIST.TYPE = 'SECURITY'    ;* EN_10002479 s
+*    SELECTION.ARGUMENTS = SEC
+*    CALL SC.GET.SECURITY.POSITION.LIST(LIST.TYPE,FN.SECURITY.POSITION,SELECTION.ARGUMENTS,RETURNED.LIST)
+
+    RETURNED.LIST    = dasSecurityPositionCustomerSecurity  ;* EN_10003206 S
+    THE.ARGS         = ID.COMPANY
+    THE.ARGS<2>      = SEC
+    DAS.TABLE.SUFFIX = ""
+
+    CALL DAS('SECURITY.POSITION', RETURNED.LIST, THE.ARGS, DAS.TABLE.SUFFIX)
+    IF E THEN
+        RETURNED.LIST = ""
+    END   ;* EN_10003206 E
+
+    IF DEP NE '' THEN
+        GOSUB FILTER.BY.DEP
+    END   ;* EN_10002479 e
+
+    IF RETURNED.LIST = "" THEN
+        RETURN      ;* EN_10002479
+    END
+    NOMINAL.TOTAL = 0
+    LOOP  ;* EN_10002471 s
+        REMOVE ID.SECURITY.POSITION FROM RETURNED.LIST SETTING MORE.ISP         ;* EN_10002479
+    WHILE ID.SECURITY.POSITION:MORE.ISP ;* EN_10002471 e
+        GOSUB READ.SECURITY.POSITION
+        IF BANK.MAN[1,1] = 'Y' THEN
+            GOSUB READ.TRANS$HIS
+            IF NOMINAL THEN
+                GOSUB SETUP.REDEMPTION.BAL ; GOSUB WRITE.REDEMPTION.BAL
+                NOMINAL.TOTAL += NOMINAL
+            END
+        END
+    REPEAT          ;* EN_10002471
+****************************************
+*  UPDATE TOTAL.NO.NOMINAL
+****************************************
+*
+    REDEMPTION.REQ<SC.RRQ.TOTAL.NO.NOMINAL> = NOMINAL.TOTAL
+    WRITE REDEMPTION.REQ TO F.REDEMPTION.REQ,ID.REQ
+    RETURN
+
+*-------------------
+FILTER.BY.DEP:
+*************************************************************************
+* IF DEPOSITORY CODE IS GIVEN THEN OBTAIN THE SECURITY.POSITION FILE
+* ID FROM THE FOLLOWING CONCAT FILE
+*************************************************************************
+*-------------------
+*
+    NEW.RETURNED.LIST = ''    ;* EN_10002479 s
+    LOOP
+        REMOVE ID.SECURITY.POSITION FROM RETURNED.LIST SETTING MORE.ID
+    WHILE ID.SECURITY.POSITION:MORE.ID
+        IF DEP = FIELD(ID.SECURITY.POSITION,'.',3) THEN
+            NEW.RETURNED.LIST<-1> = ID.SECURITY.POSITION
+        END
+    REPEAT
+
+    RETURNED.LIST = NEW.RETURNED.LIST   ;* EN_10002479 e
+
+    RETURN
+*-------------------
+READ.SECURITY.POSITION:
+*-------------------
+
+    SP.ID = ID.SECURITY.POSITION
+    LOCK.RECORD = 0
+    PROCESS.MAIN.SP = 0
+    GOSUB READ.SEC.POSITION
+    SECURITY.REC = SP.RECORD
+
+    DEPO = SECURITY.REC<SC.SCP.DEPOSITORY>
+    BANK.MAN = ''
+    IF SECURITY.REC<SC.SCP.NOMINEE.CODE> THEN
+        R.NOMINEE.CODE = '' ; YERR1 = ''
+        CALL F.READ('F.NOMINEE.CODE',SECURITY.REC<SC.SCP.NOMINEE.CODE>,R.NOMINEE.CODE,'',YERR1)
+        BANK.MAN = R.NOMINEE.CODE<SC.NOM.BANK.SUPERVISED>
+        IF YERR1 THEN
+            BANK.MAN = "Y"
+        END
+    END ELSE
+        BANK.MAN = 'Y'
+    END
+    RETURN
+*
+*=====================
+    READ.TRANS$HIS:
+*=====================
+*
+* OBTAIN SECURITY.TRANS (HIST) ID FROM THE FOLLOWING CONCAT FILE
+* ID FOR CONCAT FILE WILL BE SAME ID AS FOR SECURITY.POSITION FILE
+*
+    CALL SC.READ.TRN.CON.DATE(ID.SECURITY.POSITION,CONCAT.IDS,READ.ERROR)
+    IF READ.ERROR THEN
+        CONCAT.IDS = ""
+    END
+*
+* READ ALL TRANSACTIONS FROM HIST FILE AND OBTAIN THE NET
+* NOMINAL VALUE TOTAL FOR TRANSACTIONS PRIOR TO AND INCLUDING
+* TRADE DATE
+* AND ADD THIS FIGURE TO THE CLOSING NOMINAL BALANCE WHICH IS
+* OBTAINED FROM THE SECURITY.POSITION FILE
+*
+    ZZ = COUNT(CONCAT.IDS,FM) + 1
+    NOMINAL = SECURITY.REC<SC.SCP.CLOSING.BAL.NO.NOM>
+    DEPO = SECURITY.REC<SC.SCP.DEPOSITORY>
+*
+    IF CONCAT.IDS = "" THEN
+        RETURN
+    END
+*
+    IF NOT(DEPO) THEN
+        RETURN
+    END
+*
+    LOOP  ;* EN_10002471 s
+        REMOVE HIST.ID FROM CONCAT.IDS SETTING MORE.HIST
+    WHILE HIST.ID:MORE.HIST   ;* EN_10002471 e
+        DOT.POS = COUNT(HIST.ID,'.')
+        K.HIST = FIELD(HIST.ID,'.',DOT.POS,2)
+        READ TRANS.REC FROM F.SECURITY.TRANS,K.HIST ELSE
+            E = 'SC.RTN.REC.NOT.FOUND.FILE.F.SECURITY.TRANS':FM:K.HIST:VM:'F.SECURITY.TRANS'
+            TRANS.REC = ''
+        END
+        IF TRANS.REC<SC.SCT.DATE.UPDATED> = '' THEN
+*********************************
+* IGNORE SECURITY TRANSACTIONS
+* WHICH HAVE BEEN REVERSED .
+*********************************
+            IF TRANS.REC<SC.SCT.REVERSAL.DATE> THEN
+                CONTINUE
+            END
+*****************************************
+* OBTAIN TRANSACTION TYPE DR/CR CODES
+*****************************************
+            TRANS.KEY = '' ; CR.CODE = '' ; DR.CODE = ''
+            R.TRA.CODE = '' ; YERR6 = ''
+            CALL F.READ('F.SC.TRA.CODE',TRANS.REC<SC.SCT.TRANS.TYPE>,R.TRA.CODE,'',YERR6)
+            TRANS.KEY = R.TRA.CODE<SC.TRN.SECURITY.DR.CODE>
+            IF YERR6 THEN
+                E = YERR6
+                GOSUB FATAL.ERROR
+            END
+            R.TRANS.TYPE = '' ; YERR7 = ''
+            CALL F.READ('F.SC.TRANS.TYPE',TRANS.KEY,R.TRANS.TYPE,'',YERR7)
+            DR.CODE = R.TRANS.TYPE<SC.TRN.SECURITY.DR.CODE>
+            CR.CODE = R.TRANS.TYPE<SC.TRN.SECURITY.CR.CODE>
+            IF YERR7 THEN
+                E = YERR7
+                GOSUB FATAL.ERROR
+            END
+            IF TRANS.REC<SC.SCT.TRANS.TYPE> = DR.CODE THEN
+                NOMINAL = NOMINAL + TRANS.REC<SC.SCT.NO.NOMINAL.TOTAL>
+            END
+            IF TRANS.REC<SC.SCT.TRANS.TYPE> = CR.CODE THEN
+                NOMINAL = NOMINAL - TRANS.REC<SC.SCT.NO.NOMINAL.TOTAL>
+            END
+        END
+    REPEAT          ;* EN_10002471
+    RETURN
+*
+*************************************************************************
+* WRITE REDEMPTION.CUS RECORD USING REDEMPTION.ID
+*************************************************************************
+*-------------------
+WRITE.REDEMPTION.BAL:
+*-------------------
+    F.REDEM.WARN.BAL = ""
+    CALL OPF(R.BAL,F.REDEM.WARN.BAL)
+* CI_10013551 S
+    REDEMPTION.ID = SEC:PT:DEPO:PT:RTYPE:PT:EXT.DATE:PT:SEC.ACC:PT:SECURITY.REC<SC.SCP.NOMINEE.CODE>
+* CI_10013551 E
+    REDEMPTION.ID := '.':SECURITY.REC<SC.SCP.SUB.ACCOUNT>   ;*GB0100224
+    WRITE REDEMPTION.BAL TO F.REDEM.WARN.BAL,REDEMPTION.ID
+*CI_10031990 S
+    IF RUNNING.UNDER.BATCH THEN
+        IF REDEM.WARN.ID.LIST THEN
+            POS = ''
+            LOCATE REDEMPTION.ID IN REDEM.WARN.ID.LIST<1> BY 'AR' SETTING POS ELSE
+                REDEM.WARN.ID.LIST = INSERT(REDEM.WARN.ID.LIST,POS;REDEMPTION.ID)
+            END
+        END ELSE
+            REDEM.WARN.ID.LIST = REDEMPTION.ID
+        END
+    END
+*CI_10031990 E
+    RETURN
+*************************************************************************
+* SET UP BALANCES RECORD READY TO WRITE TO F.REDEM.WARN.BAL
+*************************************************************************
+*-------------------
+SETUP.REDEMPTION.BAL:
+*-------------------
+    REDEMPTION.BAL = ""
+    SEC.ACC = SECURITY.REC<SC.SCP.SECURITY.ACCOUNT>
+    REDEMPTION.BAL<SC.BAL.ACC.NO> = ""
+    REDEMPTION.BAL<SC.BAL.ACCOUNT.CURR> = ""
+    R.SM = '' ; YERR2 = ''
+    CALL F.READ('F.SECURITY.MASTER',SEC,R.SM,'',YERR2)
+    ECUR = R.SM<SC.SCM.SECURITY.CURRENCY>
+    IF YERR2 THEN
+        E = YERR2
+        GOSUB FATAL.ERROR
+    END
+    REDEMPTION.BAL<SC.BAL.REFERENCE.CUR> = ECUR
+    REDEMPTION.BAL<SC.BAL.REF.BASE.RATE> = ""
+    REDEMPTION.BAL<SC.BAL.REDEM.BASE.RATE> = ""
+    REDEMPTION.BAL<SC.BAL.NOMINAL.BAL> = NOMINAL
+    Z = 0
+    REDEMPTION.BAL<SC.BAL.GROSS.AMT> = Z ; REDEMPTION.BAL<SC.BAL.FOREIGN.CHGES.AMT> = Z ; REDEMPTION.BAL<SC.BAL.NOMINAL.REDEEMED> = Z
+    REDEMPTION.BAL<SC.BAL.COMMISSION.AMT> = Z
+    REDEMPTION.BAL<SC.BAL.NET.AMT> = Z ; REDEMPTION.BAL<SC.BAL.NET.AMT.ACC.CUR> = Z
+    REDEMPTION.BAL<SC.BAL.COMMISSION.BCUR> = Z ; REDEMPTION.BAL<SC.BAL.NET.AMT.BCUR> = Z
+    REDEMPTION.BAL<SC.BAL.ACC.RED.RATE> = ""
+    REDEMPTION.BAL<SC.BAL.RECORD.STATUS> = "INAU" ; REDEMPTION.BAL<SC.BAL.INPUTTER> = TNO:"_":OPERATOR
+    TIME.STAMP = TIMEDATE()
+    REDEMPTION.BAL<SC.BAL.DATE.TIME> = R.DATES(1)[3,6]:TIME.STAMP[1,2]:TIME.STAMP[4,2]
+    REDEMPTION.BAL<SC.BAL.AUTHORISER> = ""
+    REDEMPTION.BAL<SC.BAL.CURR.NO> = "1"
+    REDEMPTION.BAL<SC.BAL.SECURITY.ACC> = SEC.ACC
+*************************************
+* OBTAIN CUSTOMER NO VIA SECURITIES A/C
+*************************************
+    R.SAM = '' ; YERR8 = ''
+    CALL F.READ('F.SEC.ACC.MASTER',SEC.ACC,R.SAM,'',YERR8)
+    CUST = R.SAM<SC.SAM.CUSTOMER.NUMBER>
+    CALL DBR("SEC.ACC.MASTER":FM:SC.SAM.CUSTOMER.NUMBER,SEC.ACC,CUST)
+    IF YERR8 THEN
+        E = YERR8
+        GOSUB FATAL.ERROR
+    END
+    RETURN
+
+********************
+READ.SEC.POSITION:
+********************
+
+    REV1 = ''
+    REV2 = ''
+    REV3 = ''
+    REV4 = ''
+    READ.ERROR = ''
+    SP.RECORD = ''
+    SP.RECORD.ORG = ''
+
+    CALL SC.READ.POSITION(SP.ID,LOCK.RECORD,PROCESS.MAIN.SP,REV1,REV2,SP.RECORD,SP.RECORD.ORG,READ.ERROR,REV3,REV4)
+
+    RETURN
+
+*-------------------
+FATAL.ERROR:
+*-------------------
+    TEXT = E
+    CALL FATAL.ERROR('SC.REDEM.WARN.BAL')
+END

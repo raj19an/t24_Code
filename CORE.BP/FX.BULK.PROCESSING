@@ -1,0 +1,404 @@
+* Version 7 07/06/01  GLOBUS Release No. G12.0.00 29/06/01
+*-----------------------------------------------------------------------------
+* <Rating>-120</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE FX.BULK.PROCESSING(YID.FXBULK, YCMD)
+*
+* Separate routine for FX Bulk processing since the FOREX is too long.
+*
+* This routine will be entered only when the FX.BULK.DEAL or FX.BULK.REFERENCE
+* fields are input into.
+*
+* Incoming:
+*
+* YID.FXBULK The deal number of the Bulk deal
+*            If this is null no processing will be done.
+*
+* YCMD       Can be one of the following:
+*            'PROC' - Process 'Client' deal. Will read the main Bulk deal
+*                     and update Outstanding CCY BOUGHT, CCY SOLD etc.
+*                     It will also update R.NEW with the relevant fields.
+*                     NOTE: Bulk deal is updated at INPUT and not Auth.
+*            'VAL'  - Validate the fields required for this Client deal.
+*                     Check for:
+*                      1. Buy and Sell ccys in Client deal are opposite
+*                         to the Bulk deal.
+*                      2. The client deal and Bulk deal must have the same
+*                         deal type.
+*                      3. Call STORE.OVERRIDE if either FX.AMT.BOUGHT.OS or
+*                         FX.AMT.SOLD.OS on the Bulk deal could go negative
+*                         as a result of this deal.
+*                         This is done by setting TEXT so that FOREX can
+*                         call STORE.OVERRIDE
+*            'UPD'  - The Bulk FX record will have to be updated with the
+*                     correct outstanding amounts.
+*
+* R.NEW       Used by this routine
+*
+* R.NEW.LAST - Used by this routine during Delete, Reverse etc. The old
+*              amounts could have changed and the Bulk deal will have to
+*              be updated accordingly.
+
+
+* Outgoing:
+
+* R.NEW     This routine will change R.NEW in the 'Client' deal when the
+*           command is 'PROC'.
+* ETEXT     Any errors found.
+* TEXT      Text will be set for overrides if any.
+*           When TEXT is set AF,AV,AS will be set for STORE.OVERRIDE.
+*           NOTE : This is set in the format:
+*                  <Field>:VM:Override text:FM:<Field>:VM:Text...
+*                  This is because STORE.OVERRIDE can not be called from
+*                  this routine and has to be called from FOREX.
+
+
+*************************************************************************
+* 24/10/94    PIF GB9401173
+*             Only copy from the nostro deal record if the receiving
+*             field is null.
+* 08/12/94    PIF GB9401306
+*             Display outstanding amount if the DISPLAY.OUTST flag on
+*             FX.PARAMETERS is set to 'Y'.
+*
+* 23/09/02 - GLOBUS_EN_10001203
+*          Conversion Of all Error Messages to Error Codes
+*
+*
+* 25/09/02 - GLOBUS_EN_10001053
+*            For an enhancement related to pooling bulk orders, changes
+*            has been done to this routine.
+*
+* 19/12/08 - BG_100016645
+*            Rating Reduction for FX routines
+*
+*************************************************************************
+*
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.SPF
+    $INSERT I_IO.EQUATE
+    $INSERT I_F.FX.PARAMETERS
+    $INSERT I_F.FOREX
+
+
+    IF YID.FXBULK = '' THEN
+        RETURN
+    END
+
+    GOSUB INITIALISE
+
+    BEGIN CASE
+
+    CASE YCMD = 'PROC'
+        GOSUB PROC.PROCESSING
+
+    CASE YCMD = 'VAL'
+        GOSUB VAL.PROCESSING
+
+    CASE YCMD = 'UPD'
+        GOSUB UPD.PROCESSING
+
+    END CASE
+
+    RETURN
+
+*----------------------------------------------------------------------
+
+INITIALISE:
+*---------
+
+
+* Initialise variables
+
+    ETEXT = ''
+    TEXT = ''
+    IF ID.OLD = '' AND R.NEW.LAST(FX.CURR.NO) = '' THEN
+        YCHG = 0
+    END ELSE
+        YCHG = 1
+    END
+
+* Open required files
+
+    F.FX.PARAMETERS = 'F.FX.PARAMETERS' ; YF.FX.PARAMETERS = ''
+    CALL OPF(F.FX.PARAMETERS, YF.FX.PARAMETERS)
+
+    F.FOREX = 'F.FOREX' ; YF.FOREX = ''
+    CALL OPF(F.FOREX,YF.FOREX)
+
+
+* Set up the fields that have to be copied over from the Bulk deal
+* separated by FMs in the array YFLD.FM to YFLD.TO
+
+    YFLD.FM = ''
+    YFLD.TO = ''
+
+    YR.FX.PARAMETERS = '' ; YERROR = ''
+    CALL F.READ(F.FX.PARAMETERS, 'FX.PARAMETERS', YR.FX.PARAMETERS, YF.FX.PARAMETERS, YERROR)
+    IF YERROR # '' THEN
+        ETEXT ='FX.RTN.UNABLE.READ.FX.PARAMETERS.REC.F.FX.PARAMETERS'
+        GOSUB FATAL.ERROR
+    END
+
+    LOCATE 'BULK' IN YR.FX.PARAMETERS<FX.P.DEAL.TYPE,1> SETTING BULK.POS ELSE
+        BULK.POS = 0
+    END
+    IF BULK.POS = 0 THEN
+        ETEXT ='FX.RTN.DEAL.TYPE.BULK.NOT.DEFINED.ON.FX.PARAMETERS'
+        GOSUB PROGRAM.ABORT
+    END
+
+* The fields to be defaulted from and to are in the array YFLD.FM
+* and YFLD.TO separated by FMs. Multi values will be representd
+* as NN.NN and we will have to get at thje correct Multivalue.
+* This is to cater for FX.LOCAL.REF fields.
+
+    YFLD.FM = YR.FX.PARAMETERS<FX.P.DFLT.FLD.FRM,BULK.POS>
+    YFLD.TO = YR.FX.PARAMETERS<FX.P.DFLT.FLD.TO,BULK.POS>
+    YFLD.FM = RAISE(YFLD.FM) ; YFLD.TO = RAISE(YFLD.TO)     ;* SM to VM
+    YFLD.FM = RAISE(YFLD.FM) ; YFLD.TO = RAISE(YFLD.TO)     ;* VM to FM
+*
+* If Display Outstanding flag set to 'YES' then display the outstanding
+* buy and sell amounts.
+*
+    DISPLAY.OUTST.FLAG = YR.FX.PARAMETERS<FX.P.DISPLAY.OUTST>
+
+* Load the Nostro deal into the Dynamic array YR.FXBULK<>
+* Use READU - Someone else could update it.
+
+    YR.FXBULK = '' ; YERROR = ''
+    CALL F.READU(F.FOREX, YID.FXBULK, YR.FXBULK, YF.FOREX, YERROR, 'I')
+    IF YERROR = "RECORD LOCKED" THEN
+        ETEXT = "FX.RTN.FOREX":FM:YID.FXBULK:VM:YERROR
+        GOSUB PROGRAM.ABORT
+    END
+
+    IF YR.FXBULK = '' THEN
+        ETEXT = "FX.RTN.REC.NOT.FOUND.FOREX.FILE":FM:YID.FXBULK
+        GOSUB PROGRAM.ABORT
+    END
+
+    IF YR.FXBULK<FX.BULK.DEAL> # 'Y' THEN
+        ETEXT = 'FX.RTN.REC.NOT.SETUP.BULK.DEAL':FM:YID.FXBULK
+        GOSUB PROGRAM.ABORT
+    END
+
+    RETURN
+*----------------------------------------------------------------------
+
+PROC.PROCESSING:
+*--------------
+
+
+    YCTR = 0
+    LOOP REMOVE YFLD.NO FROM YFLD.FM SETTING YEOL
+    WHILE YEOL:YFLD.NO
+        YCTR += 1
+        YAF.TO = FIELD(YFLD.TO<YCTR>,'.',1)
+        YAV.TO = FIELD(YFLD.TO<YCTR>,'.',2)
+        IF YAV.TO = '' THEN
+            YAV.TO = '0'
+        END
+        YAS.TO = FIELD(YFLD.TO<YCTR>,'.',3)
+        IF YAS.TO = '' THEN
+            YAS.TO = '0'
+        END
+
+        YAF.FM = FIELD(YFLD.FM<YCTR>,'.',1)
+        YAV.FM = FIELD(YFLD.FM<YCTR>,'.',2)
+        IF YAV.FM = '' THEN
+            YAV.FM = '0'
+        END
+        YAS.FM = FIELD(YFLD.FM<YCTR>,'.',3)
+        IF YAS.FM = '' THEN
+            YAS.FM = '0'
+        END
+
+        IF R.NEW(YAF.TO)<1,YAV.TO,YAS.TO> = "" THEN
+            R.NEW(YAF.TO)<1,YAV.TO,YAS.TO> = YR.FXBULK<YAF.FM,YAV.FM,YAS.FM>
+        END
+
+    REPEAT
+
+
+    IF DISPLAY.OUTST.FLAG = 'YES' THEN
+        GOSUB OUTST.DISPLAY
+    END
+*
+    RETURN
+*---------------------------------------------------------------------
+
+VAL.PROCESSING:
+*-------------
+
+* For an enhancement related to FX BULK POOLING Changes have been
+* done to this routine.
+* The condition for checking the BOUGHT and SOLD currency with
+* repect to the MASTER deal, is stopped, if the processing is done
+* through FX.BULK.ORDER.
+    IF R.NEW(FX.FX.ORDER.ID) EQ '' THEN
+        IF R.NEW(FX.CURRENCY.BOUGHT) # YR.FXBULK<FX.CURRENCY.SOLD> THEN
+            ETEXT ='FX.RTN.CCY.BOUGHT.LG.FX.CURRENCY.SOLD.ON.BULK.DEAL'
+            GOSUB PROGRAM.ABORT
+        END
+
+        IF R.NEW(FX.CURRENCY.SOLD) # YR.FXBULK<FX.CURRENCY.BOUGHT> THEN
+            ETEXT ='FX.RTN.CCY.SOLD.LG.FX.CURRENCY.BOUGHT.ON.BULK.DEAL'
+            GOSUB PROGRAM.ABORT
+        END
+    END
+
+    IF R.NEW(FX.DEAL.TYPE) # YR.FXBULK<FX.DEAL.TYPE> THEN
+        ETEXT ='FX.RTN.DEAL.TYPE.LG.FX.DEAL.TYPE.ON.BULK.DEAL'
+        GOSUB PROGRAM.ABORT
+    END
+
+    BEGIN CASE
+    CASE V$FUNCTION = 'D' OR V$FUNCTION = 'R'
+
+    CASE V$FUNCTION = 'I' AND R.NEW.LAST(FX.INPUTTER) # ''
+        IF (YR.FXBULK<FX.AMT.BOUGHT.OS> + R.NEW.LAST(FX.AMOUNT.SOLD) - R.NEW(FX.AMOUNT.SOLD) < 0) THEN
+            TEXT<-1> = FX.AMOUNT.SOLD:VM:'AMT.SOLD EXCEEDS OUTSTANDING AMT BOUGHT ON BULK DEAL'
+            AF = FX.AMOUNT.SOLD
+        END
+
+        IF (YR.FXBULK<FX.AMT.SOLD.OS> + R.NEW.LAST(FX.AMOUNT.BOUGHT) - R.NEW(FX.AMOUNT.BOUGHT) < 0) THEN
+            TEXT<-1> = FX.AMOUNT.BOUGHT:VM:'AMT.BOUGHT EXCEEDS OUTSTANDING AMT SOLD ON BULK DEAL'
+            AF = FX.AMOUNT.BOUGHT
+        END
+
+    CASE OTHERWISE
+        IF (YR.FXBULK<FX.AMT.BOUGHT.OS> - R.NEW(FX.AMOUNT.SOLD) < 0) THEN
+            TEXT<-1> = FX.AMOUNT.SOLD:VM:'AMT.SOLD EXCEEDS OUTSTANDING AMT BOUGHT ON BULK DEAL'
+            AF = FX.AMOUNT.SOLD
+        END
+
+        IF (YR.FXBULK<FX.AMT.SOLD.OS> - R.NEW(FX.AMOUNT.BOUGHT) < 0) THEN
+            TEXT<-1> = FX.AMOUNT.BOUGHT:VM:'AMT.BOUGHT EXCEEDS OUTSTANDING AMT SOLD ON BULK DEAL'
+            AF = FX.AMOUNT.BOUGHT
+        END
+    END CASE
+
+    RETURN
+*---------------------------------------------------------------------
+
+UPD.PROCESSING:
+*-------------
+
+    IF V$FUNCTION = 'I' THEN
+        IF NOT(YCHG) THEN
+* First time Input. Reduce the outs amounts
+            YR.FXBULK<FX.AMT.BOUGHT.OS> -= R.NEW(FX.AMOUNT.SOLD)
+            YR.FXBULK<FX.AMT.SOLD.OS> -= R.NEW(FX.AMOUNT.BOUGHT)
+
+            CALL F.WRITE(F.FOREX, YID.FXBULK, YR.FXBULK)
+        END ELSE
+* Change of Input.
+* Add the previous amts from R.NEW.LAST and reduce it from R.NEW
+            IF R.NEW(FX.BULK.REFERENCE) = R.NEW.LAST(FX.BULK.REFERENCE) THEN
+                YR.FXBULK<FX.AMT.BOUGHT.OS> += R.NEW.LAST(FX.AMOUNT.SOLD)
+                YR.FXBULK<FX.AMT.SOLD.OS> += R.NEW.LAST(FX.AMOUNT.BOUGHT)
+
+                YR.FXBULK<FX.AMT.BOUGHT.OS> -= R.NEW(FX.AMOUNT.SOLD)
+                YR.FXBULK<FX.AMT.SOLD.OS> -= R.NEW(FX.AMOUNT.BOUGHT)
+
+                CALL F.WRITE(F.FOREX, YID.FXBULK, YR.FXBULK)
+            END ELSE
+                YID.FX.OLD.BULK = R.NEW.LAST(FX.BULK.REFERENCE)
+                YR.FX.OLD.BULK = '' ; YERROR = ''
+                CALL F.READU(F.FOREX, YID.FX.OLD.BULK, YR.FX.OLD.BULK, YF.FOREX, YERROR, 'I')
+                IF YERROR = "RECORD LOCKED" THEN
+                    ETEXT = "FX.RTN.FOREX":FM:YID.FX.OLD.BULK:VM:YERROR
+                    GOSUB PROGRAM.ABORT
+                END
+                YR.FX.OLD.BULK<FX.AMT.BOUGHT.OS> += R.NEW.LAST(FX.AMOUNT.SOLD)
+                YR.FX.OLD.BULK<FX.AMT.SOLD.OS> += R.NEW.LAST(FX.AMOUNT.BOUGHT)
+                CALL F.WRITE(F.FOREX, YID.FX.OLD.BULK, YR.FX.OLD.BULK)
+*
+                YR.FXBULK<FX.AMT.BOUGHT.OS> -= R.NEW(FX.AMOUNT.SOLD)
+                YR.FXBULK<FX.AMT.SOLD.OS> -= R.NEW(FX.AMOUNT.BOUGHT)
+
+                CALL F.WRITE(F.FOREX, YID.FXBULK, YR.FXBULK)
+            END
+        END
+    END
+
+    IF V$FUNCTION = 'D' THEN
+        GOSUB CHECK.DELETION
+    END
+
+    IF V$FUNCTION = 'R' THEN
+* Reversal Input
+* The Bulk FX deals outs amts have to be increased
+        YR.FXBULK<FX.AMT.BOUGHT.OS> += R.NEW(FX.AMOUNT.SOLD)
+        YR.FXBULK<FX.AMT.SOLD.OS> += R.NEW(FX.AMOUNT.BOUGHT)
+
+        CALL F.WRITE(F.FOREX, YID.FXBULK, YR.FXBULK)
+    END
+
+    GOSUB OUTST.DISPLAY
+
+    RETURN
+
+*---------------------------------------------------------------------
+CHECK.DELETION:
+*--------------
+    IF R.NEW(FX.RECORD.STATUS) = 'RNAU' THEN
+* Deletion of a reversal
+* The 'R' Input would haveincreased the outs amts on the Bulk deal.
+* The amts will have to be reduced again to bring it back to the
+* original figures.
+        YR.FXBULK<FX.AMT.BOUGHT.OS> -= R.NEW(FX.AMOUNT.SOLD)
+        YR.FXBULK<FX.AMT.SOLD.OS> -= R.NEW(FX.AMOUNT.BOUGHT)
+
+        CALL F.WRITE(F.FOREX, YID.FXBULK, YR.FXBULK)
+    END ELSE
+* Deletion of Unauth record
+* The Bulk FX is already updated. So add the amts back from R.NEW
+        YR.FXBULK<FX.AMT.BOUGHT.OS> += R.NEW(FX.AMOUNT.SOLD)
+        YR.FXBULK<FX.AMT.SOLD.OS> += R.NEW(FX.AMOUNT.BOUGHT)
+
+        CALL F.WRITE(F.FOREX, YID.FXBULK, YR.FXBULK)
+    END
+
+    RETURN
+
+*---------------------------------------------------------------------
+OUTST.DISPLAY:
+*-------------
+    BOUGHT.OS = YR.FXBULK<FX.AMT.BOUGHT.OS>
+    BOUGHT.CCY = YR.FXBULK<FX.CURRENCY.BOUGHT>
+    TMP.CCY = BOUGHT.CCY
+    TMP.AMT = BOUGHT.OS
+    GOSUB USE.NO.OF.DECIMALS
+    BOUGHT.OS = TMP.AMT
+    NO.DEC = LEN(FIELD(BOUGHT.OS,'.',2))
+    CRT @(57,1):FMT(BOUGHT.OS,"18R,":NO.DEC):" ":BOUGHT.CCY:
+*
+    SOLD.OS = YR.FXBULK<FX.AMT.SOLD.OS>
+    SOLD.CCY = YR.FXBULK<FX.CURRENCY.SOLD>
+    TMP.CCY = SOLD.CCY
+    TMP.AMT = SOLD.OS
+    GOSUB USE.NO.OF.DECIMALS
+    SOLD.OS = TMP.AMT
+    NO.DEC = LEN(FIELD(SOLD.OS,'.',2))
+    CRT @(57,2):FMT(SOLD.OS,"18R,":NO.DEC):" ":SOLD.CCY:
+    RETURN
+*---------------------------------------------------------------------
+
+    $INSERT I_USE.NO.OF.DECIMALS
+
+*---------------------------------------------------------------------
+
+FATAL.ERROR:
+*----------
+
+    TEXT = ETEXT
+
+    CALL FATAL.ERROR("FX.BULK.PROCESSING")
+
+*---------------------------------------------------------------------
+PROGRAM.ABORT:
+
+END

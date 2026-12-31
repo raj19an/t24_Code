@@ -1,0 +1,532 @@
+* Version 5 15/05/01  GLOBUS Release No. G12.0.00 29/06/01
+*-----------------------------------------------------------------------------
+* <Rating>-182</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE E.PM.NOS.TXNS
+
+* This routine is similar to E.PM.GET.TXN.DTLS but is specific to the
+* PM.NOS enquiry. Signs on the amounts are reversed so that a credit to
+* a NOSTRO or a credit balance is displayed as a -ve. In addition a total
+* per transaction is calculated.
+*
+* A list of PM.DLY.POSN.CLASS ids (in date order per ccy) is passed
+* in and a sorted list of transactions and their respective amounts
+*
+*  INPUT
+*  =====
+*  ENQ.KEYS     -  Record ID for PM.DLY.POSN.CLASS
+*
+*  OUTPUT
+*  ======
+*  R.RECORD     - A record in the format of PM.DLY.POSN.CLASS with the
+*                 following additional associated multi value fields
+*                 R.RECORD<10> = List of TXn ids
+*                         <11> = List of position classes
+*                         <12> = List os transaction amounts
+*                         <13> = list of totals per transaction
+*                         <14> = List of formated transaction amounts
+*                         <15> = List of formated closing balances
+
+* 24/02/97 - GB9700212
+*            The program used to stop looking for multiple amount
+*            entries once a match was found. It has now been changed
+*            to create multiple entries for multiple amounts on the
+*            PM.TRAN.ACTIVITY file for a particular TXN.ID
+*
+* 13/08/97 - GB9700938
+*            Format to 19 digits and corect decimal places.
+*            Add the Days closing balance calcualtion and
+*            formatting to this program
+*            Do not chnage sign for addition to balnce
+*            depending upon formatting onlt do this at
+*            print time
+*
+* 22/01/08 - CI_10053403
+*            We don't need the cycle.data variable anymore
+*
+* 26/03/10 - Defect-32890/Task-34246
+*            EXECUTE changed to DAS
+*
+* 19/11/10 - Defect 102382 / Task 109383
+*           Transaction reference for entitlements are referred incorrectly.
+*
+* 12/07/11 - Defect 240827 / Task 242920
+*            For the  Enquiry PM.NOS, during drill down to the second level,
+*            System is taking take time to display the records.
+*
+* 28/11/11 - Defect 303719 / Task 315980
+*            PM.NOS enquiry keeps timing out when navigated to last page and display
+*           “Connection Timeout or invalid message returned from JMS queue” in Browser.
+*
+* 15/12/11 - Defect 321974 / Task 324587
+*            Drilldown to PM.NOS enquiry doesn't show all the informations.
+*
+************************************************************************************************
+
+    COM /E.PMGTA/ FLD.LIST, F.PM.DPC, F.PM.TRAN.ACTIVITY, SIGN, RUNNING.BALANCE, CCY.DECIMALS, DPC.KEYS
+
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_ENQUIRY.COMMON
+    $INSERT I_F.COMPANY
+    $INSERT I_F.PM.TRAN.ACTIVITY
+    $INSERT I_F.PM.DLY.POSN.CLASS
+    $INSERT I_F.PM.ENQ.PARAM
+    $INSERT I_DAS.PM.DRILL.DOWN
+
+* split O.DATA
+    OPEN.BALANCE = FIELD(O.DATA, ">", 2)
+    TYPE = FIELD(O.DATA, ">", 1)
+    IF TYPE = "SETUP" THEN
+        GOSUB SETUP.COMMON
+        RETURN
+    END
+*
+* Initialise the fields to be used on R.RECORD.
+*
+
+    R.RECORD<10> = ""         ;* TXN id
+    R.RECORD<11> = ""         ;* TXN position class
+    R.RECORD<12> = ""         ;* TXN amounts
+    R.RECORD<13> = ""         ;* TXN totals
+    R.RECORD<14> = ""         ;* TXN formated amounts
+    R.RECORD<15> = ""         ;* Closing formated balance
+
+    ROUND.TYPE = 1
+
+* Add the current ID back into ENQ.KEYS.
+
+    CHECK.DATE = FIELD(ID, ".", 6)
+    SAVE.ID = ID
+    INS ID BEFORE ENQ.KEYS<1>
+
+* Now loop through each of the PM.DLY.POSN.CLASS ids passed until the
+* date changes. For all DPC records for a given date (CHECK.DATE)
+* assemble a list of transcations and their details and return in
+* R.RECORD.
+
+    PREV.ID = ""
+    EXIT.LOOP = ""
+    LOOP
+*
+* GB9600737
+*
+        DP.ID = ENQ.KEYS<1>
+        DPC.ID = FIELD(DP.ID,'*',1)
+        MNE = FIELD(DP.ID,'*',2)
+*
+* GB9600737
+*
+        DPC.CLASS = FIELD(DPC.ID, ".", 1)
+        DPC.DATE = FIELD(DPC.ID, ".", 6)
+        DPC.CURRENCY = FIELD(DPC.ID,".",5)
+        IF DPC.DATE > CHECK.DATE THEN
+            EXIT.LOOP = 1
+        END ELSE
+            DEL ENQ.KEYS<1>
+        END
+    UNTIL EXIT.LOOP OR DPC.ID = ""
+        IF DPC.ID[1,2] = "AC" THEN
+            GOSUB READ.DPC.REC
+            GOSUB GET.AC.TXNS
+        END ELSE
+            GOSUB SELECT.DRILL.DOWN
+        END
+    REPEAT
+
+* GB9700938 Format TXN total before storing it.
+    GOSUB CALC.TXN.TOTALS
+
+    ID = SAVE.ID
+    O.DATA = ID
+
+    VM.COUNT = DCOUNT(R.RECORD<10>, VM)
+    RETURN
+
+
+**************************************************************************
+*                           INTERNAL ROUTINES
+**************************************************************************
+
+
+GET.AC.TXNS:
+*===========
+
+* There are no PM.TRAN.ACTIVITY records for accounts therefore store
+* details based on the PM.DLY.POSN.CLASS record under the general
+* transaction ref of the position class.
+
+
+    TXN.AMT = 0
+    VM.POS = 0
+    NO.VMS = DCOUNT(DPC.REC<PM.DPC.ASST.LIAB.CD>, VM)
+    LOOP
+        VM.POS += 1
+        ASST.OR.LIAB = DPC.REC<PM.DPC.ASST.LIAB.CD, VM.POS>
+        AMT.STR = DPC.REC<PM.DPC.AMT.CODE, VM.POS>
+        LOCATE "1" IN AMT.STR<1> SETTING YY THEN
+
+* Display credit movments as negative, ie money out of Nostro.
+
+            IF ASST.OR.LIAB = 2 THEN
+                TXN.AMT -= DPC.REC<PM.DPC.AMOUNT, VM.POS, YY>
+            END ELSE
+                TXN.AMT += DPC.REC<PM.DPC.AMOUNT, VM.POS, YY>
+            END
+        END
+    UNTIL VM.POS = NO.VMS
+    REPEAT
+
+* Use the position class as the transaction ID.
+
+    LOCATE DPC.CLASS IN R.RECORD<10,1> BY "AR" SETTING POS ELSE
+        NULL
+    END
+    INS DPC.CLASS BEFORE R.RECORD<10,POS>
+    INS DPC.CLASS BEFORE R.RECORD<11,POS>
+    INS TXN.AMT BEFORE R.RECORD<12,POS>
+
+* GB9700938 call Format.amount
+    FORM.AMT = TXN.AMT
+    GOSUB FORMAT.AMOUNT
+    INS FORM.AMT BEFORE R.RECORD<14,POS>
+
+    RETURN
+
+***********************************************************************
+SELECT.DRILL.DOWN:
+******************
+
+    DPC.CHK = DPC.ID['.',1,6]
+    LOCATE DPC.CHK:MNE IN DPC.KEYS SETTING DP.POS THEN
+        RETURN
+    END
+    DPC.KEYS<-1> = DPC.CHK:MNE
+    COMP.LIST = DPC.ID['.',1,6]
+    CONVERT "." TO FM IN COMP.LIST
+* DAS
+    FN.PM.DRILL.DOWN = "F.PM.DRILL.DOWN"
+    F.PM.DRILL.DOWN = ""
+    CALL OPF(FN.PM.DRILL.DOWN,F.PM.DRILL.DOWN)
+
+    THE.ARGS = ''
+    DAS.TABLE.SUFFIX = ''
+    PM.LIST = ''
+    THE.ARGS<1> = "@ID"
+    THE.ARGS<2> = "LK"
+    THE.ARGS<3> = DPC.CHK:"..."
+
+    PM.LIST = dasPmDrillDownGeneralSel
+    CALL DAS("PM.DRILL.DOWN",PM.LIST,THE.ARGS,DAS.TABLE.SUFFIX)
+
+    LOOP
+        REMOVE DP.ID FROM PM.LIST SETTING PM.POS
+    WHILE DP.ID : PM.POS
+        TXN.ID = FIELD(DP.ID,"-",2,99)
+        GOSUB STORE.TXN.DTLS
+    REPEAT
+
+*
+    RETURN
+**************************************************************************
+
+
+STORE.TXN.DTLS:
+*==============
+
+    TXN.REC = ""
+    TXN.AMT = 0
+
+*
+    GOSUB READ.PMT
+*
+    IF PM.TRAN.REC THEN
+        GOSUB GET.TXN.AMOUNT
+    END
+*
+*-------------
+
+    RETURN
+
+**********************************************************
+READ.PMT:
+*********
+    PM.TRAN.REC = ""
+    IF MNE = R.COMPANY(EB.COM.FINANCIAL.MNE) THEN
+*If file variables are null re initialise the common variable( and do OPF) before READ from PM.TRAN.ACTIVITY.
+        IF NOT(FILEINFO(F.PM.TRAN.ACTIVITY,0)) THEN
+            GOSUB SETUP.COMMON
+        END
+
+        READ PM.TRAN.REC FROM F.PM.TRAN.ACTIVITY, TXN.ID ELSE
+            CALL F.DELETE(FN.PM.DRILL.DOWN,DP.ID)
+            RETURN
+        END
+    END ELSE
+        PM.CO2.TRAN.FILE = "F":MNE:".PM.TRAN.ACTIVITY"
+        FCO2.PM.TRAN = ""
+        CALL OPF(PM.CO2.TRAN.FILE, FCO2.PM.TRAN)
+        READ PM.TRAN.REC FROM FCO2.PM.TRAN, TXN.ID ELSE
+            CALL F.DELETE(FN.PM.DRILL.DOWN,DP.ID)
+            RETURN
+        END
+    END
+    RETURN
+
+CALC.TXN.TOTALS:
+*===============
+
+    TXN.LIST = R.RECORD<10>
+    AMT.LIST = R.RECORD<12>
+    PREV.TXN = TXN.LIST<1,1>
+    POS = 0
+    TXN.TOTAL = ""
+    LOOP
+        POS += 1
+        REMOVE TXN FROM TXN.LIST SETTING DELIM
+        REMOVE AMT FROM AMT.LIST SETTING NAFF
+        IF TXN NE PREV.TXN THEN
+* GB970938 Formatt TXN.TOyal before storing it
+            FORM.AMT = TXN.TOTAL
+            GOSUB FORMAT.AMOUNT
+            INS FORM.AMT BEFORE R.RECORD<13,POS-1>
+            TXN.TOTAL = AMT
+        END ELSE
+            TXN.TOTAL += AMT
+        END
+        PREV.TXN = TXN
+* GB970938 Update Running.balance and format it and store it
+        RUNNING.BALANCE += AMT
+        FORM.AMT = RUNNING.BALANCE
+        GOSUB FORMAT.AMOUNT
+        INS FORM.AMT BEFORE R.RECORD<15, POS>
+    WHILE DELIM
+    REPEAT
+
+* GB970938 Formatt TXN.TOyal before storing it
+    FORM.AMT = TXN.TOTAL
+    GOSUB FORMAT.AMOUNT
+    INS FORM.AMT BEFORE R.RECORD<13, POS>
+
+    RETURN
+
+
+
+READ.DPC.REC:
+*
+* GB9600737
+*
+    IF MNE = R.COMPANY(EB.COM.MNEMONIC) THEN
+*If file variables are null re initialise the common variable( and do OPF) before READ from DPC
+        IF NOT(FILEINFO(F.PM.DPC,0)) THEN
+            GOSUB SETUP.COMMON
+        END
+        READ DPC.REC FROM F.PM.DPC, DPC.ID ELSE
+            DPC.REC = ""
+        END
+    END ELSE
+*
+* For the secondary companies open the file with the menmonic set
+*
+        PM.CO2.DPC.FILE = "F":MNE:".PM.DLY.POSN.CLASS"
+        FCO2.PM.DPC = ""
+        CALL OPF(PM.CO2.DPC.FILE, FCO2.PM.DPC)
+        READ DPC.REC FROM FCO2.PM.DPC, DPC.ID ELSE
+            DPC.REC = ""
+        END
+    END
+*
+* GB9600737
+*
+
+    RETURN
+
+
+GET.TXN.AMOUNT:
+*==============
+
+    OK = ""
+    XX = 0
+    NO.OF.POSN.CLASS = DCOUNT(PM.TRAN.REC<PM.POSN.CLASS>,VM)
+    LOOP
+        XX += 1
+        COMP.LIST = COMP.LIST
+        FLD.LIST = FLD.LIST
+        LOOP
+            REMOVE COMP.ID FROM COMP.LIST SETTING DELIM
+            REMOVE COMP.FLD FROM FLD.LIST SETTING DELIM2
+            OK = COMP.ID = PM.TRAN.REC<COMP.FLD, XX>
+        UNTIL DELIM = 0 OR NOT(OK)
+        REPEAT
+
+        GOSUB UPDATE.TXN.AMT.IN.R.RECORD
+
+    UNTIL (OK OR PM.TRAN.REC<PM.CURRENCY, XX> = "") AND XX GE NO.OF.POSN.CLASS
+    REPEAT
+
+    RETURN
+
+*-------------------------------
+UPDATE.TXN.AMT.IN.R.RECORD:
+*-------------------------------
+
+* Display credit movments as negative, ie money out of Nostro.
+
+    IF OK THEN
+        TXN.AMT = PM.TRAN.REC<PM.CCY.AMT, XX>
+        TXN.FAMT = PM.TRAN.REC<PM.CCY.AMT, XX>
+
+        CALL EB.ROUND.AMOUNT(DPC.CURRENCY, TXN.FAMT, ROUND.TYPE, "")
+
+* GB9700938 Always use SIGN info and only reverse TXN.AMT for Liabs
+        IF PM.TRAN.REC<PM.ASST.LIAB.CD,XX> = 2 THEN
+            TXN.AMT = TXN.AMT * -1
+            TXN.FAMT = FMT(SIGN<3,1>:FMT(TXN.FAMT,'R':CCY.DECIMALS:','),'R#19'):SIGN<3,2>
+        END ELSE
+            TXN.FAMT = FMT(SIGN<4,1>:FMT(TXN.FAMT,'R':CCY.DECIMALS:','),'R#19'):SIGN<4,2>
+        END
+    END ELSE
+        TXN.AMT = 0
+        TXN.FAMT = " "
+    END
+
+    IF TXN.AMT NE 0 THEN
+
+        IF MNE = R.COMPANY(EB.COM.FINANCIAL.MNE) THEN
+            LOCATE TXN.ID IN R.RECORD<10,1> BY "AR" SETTING POS ELSE
+                NULL
+            END
+            INS TXN.ID BEFORE R.RECORD<10,POS>
+        END ELSE
+            LOCATE TXN.ID:'\':MNE IN R.RECORD<10,1> BY "AR" SETTING POS ELSE
+                NULL
+            END
+            INS TXN.ID:'\':MNE BEFORE R.RECORD<10,POS>
+        END
+*
+* GB9600737
+*
+        INS DPC.CLASS BEFORE R.RECORD<11,POS>
+        INS TXN.AMT BEFORE R.RECORD<12,POS>
+        INS TXN.FAMT BEFORE R.RECORD<14,POS>
+
+    END
+
+    RETURN
+
+*--------------------------------------------------------------------------------------------------
+SETUP.COMMON:
+*============
+
+    FLD.LIST = PM.POSN.CLASS
+    FLD.LIST<-1> = PM.CURRENCY.MARKET
+    FLD.LIST<-1> = PM.DEALER.DESK
+    FLD.LIST<-1> = PM.POSN.TYPE
+    FLD.LIST<-1> = PM.CURRENCY
+    FLD.LIST<-1> = PM.VALUE.DATE
+
+
+    PM.DPC.FILE = "F.PM.DLY.POSN.CLASS"
+    F.PM.DPC = ""
+    CALL OPF(PM.DPC.FILE, F.PM.DPC)
+
+    PM.TRAN.ACTIVITY.FILE = "F.PM.TRAN.ACTIVITY"
+    F.PM.TRAN.ACTIVITY = ""
+    CALL OPF(PM.TRAN.ACTIVITY.FILE, F.PM.TRAN.ACTIVITY)
+
+* GB9700938 Move setting of PM.PArms to setup routine
+*  also set SIGN for when no param record so that
+*  processing can be the same.
+*
+** Open PM.ENQ.PARAM file
+*
+    F.PM.ENQ.PARAM = ""
+    CALL OPF("F.PM.ENQ.PARAM",F.PM.ENQ.PARAM)
+
+*
+** Read the enquiry parameter for PM.NOS
+*
+    PM.ENQ.PARAM.ID = "PM.NOS"
+    READ.ERR = ""
+    CALL F.READ("F.PM.ENQ.PARAM",
+    PM.ENQ.PARAM.ID,
+    R.PM.ENQ.PARAM,
+    F.PM.ENQ.PARAM,
+    READ.ERR)
+
+    IF READ.ERR THEN
+        R.PM.ENQ.PARAM = ""
+    END
+
+*
+* Extract positive and negative indicators from the Parameter file
+*
+    Y = 0
+    SIGN = ''
+    IF R.PM.ENQ.PARAM THEN
+        FOR X = PM.ENQ.TAK.SIGN TO PM.ENQ.DIF.PLAC.SIGN
+            Y+= 1
+            BEGIN CASE
+            CASE R.PM.ENQ.PARAM<X> = 'BRACKETS'
+                SIGN<Y,1> = '('
+                SIGN<Y,2> = ')'
+            CASE R.PM.ENQ.PARAM<X> = 'MINUS'
+                SIGN<Y,1> = '-'
+                SIGN<Y,2> = SPACE(1)
+            CASE R.PM.ENQ.PARAM<X> = 'PLUS'
+                SIGN<Y,1> = '+'
+                SIGN<Y,2> = SPACE(1)
+            CASE 1
+                SIGN<Y,1> = SPACE(1)
+                SIGN<Y,2> = SPACE(1)
+            END CASE
+        NEXT X
+    END ELSE
+        SIGN<3,1> = '-'
+        SIGN<3,2> = SPACE(1)
+        SIGN<4,1> = '+'
+        SIGN<4,2> = SPACE(1)
+    END
+
+* GB9700938 set Running.Balance
+    RUNNING.BALANCE = OPEN.BALANCE
+
+
+* GB9700938 Set Number of decimals
+    CCY = FIELD(ID, ".", 5)
+    CCY.DECIMALS = "NO.OF.DECIMALS"
+    CALL UPD.CCY(CCY,CCY.DECIMALS)
+
+    RETURN
+
+*
+*------------------------------------------------------------
+*
+FORMAT.AMOUNT:
+*-------------
+
+    CALL EB.ROUND.AMOUNT(DPC.CURRENCY,
+    FORM.AMT,
+    ROUND.TYPE,
+    "")
+
+    IF FORM.AMT THEN
+        IF FORM.AMT < 0 THEN
+            FORM.AMT  = FORM.AMT * -1
+            FORM.AMT = FMT(SIGN<3,1>:FMT(FORM.AMT,'R':CCY.DECIMALS:','),'R#19'):SIGN<3,2>
+        END ELSE
+            FORM.AMT = FMT(SIGN<4,1>:FMT(FORM.AMT,'R':CCY.DECIMALS:','),'R#19'):SIGN<4,2>
+        END
+    END ELSE
+        FORM.AMT = FMT(" ":FMT(FORM.AMT,'R':CCY.DECIMALS:','),'R#19'):" "
+    END
+*
+* Set DPC.KEYS
+    DPC.KEYS = ""
+
+    RETURN
+*
+*------------------------------------------------------------
+*
+END
+

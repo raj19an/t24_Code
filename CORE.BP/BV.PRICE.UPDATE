@@ -1,0 +1,679 @@
+*-----------------------------------------------------------------------------
+* <Rating>1746</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE BV.PRICE.UPDATE(BV.PRICE.UPDATE.PRE.WRK.ID)
+*-----------------------------------------------------------------------------
+*
+*This is the record routine of BV.PRICE.UPDATE
+*                   1. Update AM.VEH file with new price
+*                   2. Update BV.REPORT.LOG.
+*                       No locking contention because all the threads are processing unique portfolios in parallel.
+*                       If SEP.DEPOSITRY in SC.PARAMETER is set to yes, then two session may process same portfolio which has positions
+*                       held with different depository.
+*                        In that case pass sessio id along with portfolio else pass only portfolio id to AM.UPD.BV.REPORT.LOG
+*                   3. For this a new field BV.REPORT.LOG in AM.PARAMETER is added ,it can be ON or OFF .
+*                        If it is OFF then BV.REPORT.LOG need not to be updated so return.If it is ON then it will update
+*                   4. Update  BV.COMP.TRANS.
+*                        If its batch do not lock BV.COMP.TRANS and the write the record to BV.PRICE.UPDATE.WRK
+*                         with id as BV.COMP.TRANS:.*.:SESSION.NO
+*
+*
+*--------------------------------------------------------------------------------
+*26/03/07 - EN_10003272
+*           Performance Changes - Performance COB routines
+*
+* 29/03/07 - EN_10003244
+*            Online backvalue service.
+*
+* 29/05/07 - CI_10049399
+*            Position not recalculated after security price change.
+*
+* 1/04/08  - CI_10054506
+*            COB FATAL ERROR.
+*
+* 09/04/08 - CI_10054635
+*            AM Backvalue updating Estimated Income incorrectly.
+*
+* 11/12/08 - CI_10059397
+*            Drilldown links for the enquiry BV.REPORT.LOG.SUMMARY.
+*
+* 01/04/09 - CI_10061822
+*            Estimated income is calculated based on estimation during
+*            backvalue process which should be calculated using Nominals.
+*
+* 30/06/09 - CI_10064134
+*            FATAL ERROR in AM.BACKVALUE.SERVICE
+*
+* 30/08/10 - RTC 81330
+*            The MKT.PRICE.DTE field of each AM.VEH record gets updated with
+*            the date on which the AM.VEH record got created for a back dated price
+*            change.
+*
+* 20/06/11 - RTC 229359
+*			 The MARKET.PRICE field in AM.VEH.MM file is update with incorrect number of decimals during the
+*			 back value price change process.
+*
+* 18/11/11 - Defect_303888 Task_310935
+*            Performance problem, batch job taking longer time to complete. Control list is removed and the read to the
+*            work file SC.VEH.SEC.DATE.COM is moved to process routine.
+*
+* 21/12/11 - RTC 318404 TASK 327816
+*            Back value price change for a DX contract is not affecting AM.VEH.MM records of DX.
+*
+*--------------------------------------------------------------------------------
+
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_BV.PRICE.UPDATE.COMMON
+    $INSERT I_F.AM.VEH
+    $INSERT I_F.SECURITY.MASTER
+    $INSERT I_F.SECURITY.SUPP
+    $INSERT I_BATCH.FILES
+    $INSERT I_F.SEC.ACC.MASTER
+    $INSERT I_AM.BACKVALUE.COMMON       ;* EN_1003244
+    $INSERT I_F.COMPANY
+    $INSERT I_F.DX.CONTRACT.MASTER
+    $INSERT I_F.DX.PARAMETER
+
+* SC.VEH.SEC.DATE.CON will have an entry if a portfolio has a position on that
+* particular security on that particluar day.
+
+* SC.VEH.SEC.DATE.CON will contain all am.veh keys with id as 'security_no.date'
+* The ID of BV.PRICE.UPDATE.PRE.WRK & SC.VEH.SEC.DATE.CON are same.
+
+* R.SC.VEH.SEC.DATE.CON will be the am.veh ids
+* AM.VEH.KEY looks like '50030-1.100041-000..20030430.301.30.D'
+
+    IF RIGHT(BV.PRICE.UPDATE.PRE.WRK.ID,2) EQ 'DX' THEN
+        GOSUB DX.INITIALISE
+        GOSUB UPD.VEH.MM
+    END ELSE
+
+        CALL F.READ(FN.SC.VEH.SEC.DATE.CON,BV.PRICE.UPDATE.PRE.WRK.ID,R.SC.VEH.SEC.DATE.CON,F.SC.VEH.SEC.DATE.CON,SC.VEH.SEC.DATE.CON.ERR)
+
+        IF NOT(SC.VEH.SEC.DATE.CON.ERR) THEN
+            * Get the back date security price from BV.PRICE.UPDATE.PRE.WRK
+            CALL F.READ(FN.BV.PRICE.UPDATE.PRE.WRK,BV.PRICE.UPDATE.PRE.WRK.ID,R.BV.PRICE.UPDATE.PRE.WRK,F.BV.PRICE.UPDATE.PRE.WRK,BV.PRICE.UPDATE.PRE.WRK.ERR)
+            IF NOT(BV.PRICE.UPDATE.PRE.WRK.ERR) THEN
+                NEW.PRICE.PCCY = FIELD(R.BV.PRICE.UPDATE.PRE.WRK,'*',3)
+                PC.DATE = FIELD(R.BV.PRICE.UPDATE.PRE.WRK,'*',2)
+            END
+            RND.FMT = 9             ;*Initialising the variable used for rounding the values
+
+            VEH.COUNT = DCOUNT(R.SC.VEH.SEC.DATE.CON,FM)
+            FOR VEH = 1 TO VEH.COUNT
+                AM.VEH.ID = R.SC.VEH.SEC.DATE.CON<VEH>
+                PORT.ID = FIELD(AM.VEH.ID,'.',1)
+                SEC.NO = FIELD(AM.VEH.ID,'.',2)
+                UPD.DATE = FIELD(AM.VEH.ID,'.',4)
+                GOSUB PROCESS.LOOP
+            NEXT VEH
+        END
+
+        RETURN
+
+*------------
+PROCESS.LOOP:
+*------------
+
+        **
+        **Open am.veh files
+        **
+
+        GOSUB OPEN.AM.VEH.MM
+
+        GOSUB OL.VAL.CHECK        ;*online backvlaue recalculation check
+
+        IF NOT(PROCESS.PORT) THEN ;* either portfolio not selected or LAUCNH.DATE does match with backvalue date.
+            RETURN
+        END
+        **
+        **Get the security details from sec.no
+        **
+
+        GOSUB GET.SEC.DETAILS
+
+        **
+        **To check whether the Portfolio has been selected during ONLINE launch
+        **
+
+        IF FLAG.EXCH.PRICE EQ 'ONLINE' THEN ;* EN_10003244
+            GOSUB CHECK.PROCESSED
+        END ELSE
+            GOSUB CHECK.BV.SEC.PRICE
+        END
+
+
+        GOSUB GET.NEW.PRICE
+
+        TEMP.SEC.NO = SEC.NO
+        SEC.NO<2> = PORT.ID
+        CALL SC.PARAM.ASSET.VAL(SEC.NO,PERCENTAGE,MULTI.FACTOR,MARGIN.RATE)
+        SEC.NO = TEMP.SEC.NO
+        GOSUB UPDATE.AM.VEH.MM
+
+        GOSUB PROCESS.REC.AM.PORT.CON
+
+        GOSUB UPD.BV.REPORT.LOG
+
+        **
+        **If the Price change Flag is set to ONLINE update the concat file
+        **
+
+        IF FLAG.SEC.PRICE EQ 'ONLINE' THEN  ;* EN_10003244
+            CON.PRC.ID = PORT.ID:'*PRC*':UPD.DATE[1,6]
+            CALL AM.UPD.CCY.PRC.PROCESSED(CON.PRC.ID,UPD.DATE)
+        END
+
+        GOSUB PROCESS.REC.BV.COMP.TRANS
+
+        RETURN
+
+        *-------------------------
+PROCESS.REC.BV.COMP.TRANS:
+        *-------------------------
+
+        **
+        **From BV.COMP.ID.ARR update BV.PRICE.UPDATE.WRK with id as BV.COMP.ID:'*':SESSION.NO if its batch else write the id to BV.COMP.TRANS if its online
+        **
+
+        RETRY = ''
+        TOT.COMP = DCOUNT(BV.COMP.ID.ARR,FM)
+        FOR CNT.COMP = 1 TO TOT.COMP
+            BV.COMP.ID = BV.COMP.ID.ARR<CNT.COMP>
+            BV.COMP.REC = BV.COMP.REC.ARR<CNT.COMP>
+
+            BV.PRI.UPD.ID = BV.COMP.ID:'*':SESSION.NO
+            CALL F.READU(FN.BV.PRICE.UPDATE.WRK, BV.PRI.UPD.ID, R.BV.PRI.UPD,F.BV.PRICE.UPDATE.WRK,BV.PRI.ERR,RETRY)
+            R.BV.PRI.UPD<1,-1> = BV.COMP.REC
+            CALL F.WRITE(FN.BV.PRICE.UPDATE.WRK,BV.PRI.UPD.ID,R.BV.PRI.UPD)
+        NEXT CNT.COMP
+
+        RETURN
+
+        *-----------------
+UPD.BV.REPORT.LOG:
+        *-----------------
+
+        **
+        **New field BV.REPORT.LOG is introduced in AM.PARAMETER.It can be ON or OFF.
+        **If it is ON then update BV.REPORT.LOG else no need to update BV.REPORT.LOG.
+        **AM.UPD.BV.REPORT.LOG routine updates BV.REPORT.LOG
+        **If SEP.DEPOSITORY in SC.PARAMETER is set to YES then in AM.VEH 2 ids will be there for same portfolio like
+        **50023-1.100040-000.depository1.YYYYMMDD.301.30.1 and 50023-1.100040-000.depository2.YYYYMMDD.301.30.1
+        **In that case 2 session may process same portfolio,in that case to avoid locking pass session no with portfolio
+        **to AM.UPD.BV.REPORT.LOG.
+        **
+
+        PORTFOLIO.ID = ''
+        ID.BVPC = SEC.NO:".":PC.DATE
+
+        PORTFOLIO.ID = PORT.ID
+        IF SEP.DEPOSITORY EQ "YES" THEN
+            PORTFOLIO.ID = PORT.ID:'*':SESSION.NO
+        END
+        CALL AM.UPD.BV.REPORT.LOG(PORTFOLIO.ID,TODAY,UPD.DATE,ID.BVPC,'SCPC','PCH')
+
+        RETURN
+
+        *-----------------------
+PROCESS.REC.AM.PORT.CON:
+        *------------------------
+
+        **
+        **AM.PORTFOLIO.CONCAT will have all portfolios which has AM.COMPOSITE.Its id is portfolio id and has AM.COMPOSITE values(USDGROWTH1 or USDGROWTH2)
+        **as data. Have 2 array one for id and other for record.Example of how id looks like ,
+        **                          BV.COMP.ID     =  USDGROWTH1.YYYYMMDD
+        **                          BV.COMP.REC.ID =  USDGROWTH1.YYYYMMDD.50023-1
+        **                          BV.COMP.ID.ARR =  USDGROWTH1.YYYYMMDD :FM: USDGROWTH2.YYYYMMDD ...
+        **                          BV.COMP.REC.ARR=  USDGROWTH1.YYYYMMDD.50023-1 :FM: USDGROWTH2.YYYYMMDD:50023-1
+        **
+        **
+        BV.COMP.ID.ARR = ''
+        CALL F.READ(FN.AM.PORTFOLIO.CONCAT,PORT.ID,R.AM.PORTFOLIO.CONCAT,F.AM.PORTFOLIO.CONCAT,AM.PORTFOLIO.CONCAT.ERR)
+        LOOP
+            REMOVE PORT.COMP.ID FROM R.AM.PORTFOLIO.CONCAT SETTING Y.POS
+        WHILE PORT.COMP.ID:Y.POS
+            TOT.COMP = DCOUNT(R.AM.PORTFOLIO.CONCAT,FM)
+            FOR CNT = 1 TO TOT.COMP
+                BV.COMP.ID = R.AM.PORTFOLIO.CONCAT<CNT>:'.':UPD.DATE[1,6]
+                BV.COMP.REC.ID = BV.COMP.ID:'.':PORT.ID
+                GOSUB LOCATING.BV.COMP.REC
+            NEXT CNT
+        REPEAT
+
+        RETURN
+
+        *--------------------
+LOCATING.BV.COMP.REC:
+        *--------------------
+
+        LOCATE BV.COMP.ID IN BV.COMP.ID.ARR<1> SETTING FOUND.COMP THEN
+            LOCATE BV.COMP.REC.ID IN BV.COMP.REC.ARR<FOUND.COMP,1> SETTING FOUND.PORT ELSE
+                BV.COMP.REC.ARR<FOUND.COMP> := VM:BV.COMP.REC.ID
+            END
+        END ELSE
+            IF BV.COMP.ID.ARR THEN
+                BV.COMP.ID.ARR :=FM: BV.COMP.ID
+                BV.COMP.REC.ARR:=FM: BV.COMP.REC.ID
+            END ELSE
+                BV.COMP.ID.ARR = BV.COMP.ID
+                BV.COMP.REC.ARR = BV.COMP.REC.ID
+            END
+        END
+
+        RETURN
+        *----------------
+UPDATE.AM.VEH.MM:
+        *----------------
+
+        CALL F.READ(FN.AM.VEH.MM,AM.VEH.ID,R.AM.VEH,F.AM.VEH.MM,READ.ERR)
+
+        IF NOT(READ.ERR) THEN
+            CHECK.VEH.DATE = UPD.DATE
+
+            **
+            **If UPD.DATE less than BV.REVAL.DATE then return
+            **
+
+            IF CHECK.VEH.DATE LT AM.PAR.REVAL.DATE THEN
+                RETURN
+            END
+
+            **
+            **If its batch update SYS.ID with 'SYSTEM*':SESSION.NO else with  TNO:'*':'SYSTEM'
+            **
+
+            SYS.ID = 'SYSTEM*':SESSION.NO
+
+            **
+            **BV.ONLINE.CLEAR.WRK gets updated with portfolio number with id as SYS.ID
+            **
+
+            CALL CONCAT.FILE.UPDATE('F.BV.ONLINE.CLEAR.WRK',SYS.ID,PORT.ID,'I','AR')
+
+            **
+            **Recalculate AM.VEH values using new price and update it in AM.VEH
+            **
+
+            NO.NOMINAL = R.AM.VEH<AM.VEH.NO.NOMINAL>
+            COST.PRICE = R.AM.VEH<AM.VEH.COST.PRICE>
+
+            ACT.PRICE = NEW.MKT.PRICE * MULTI.FACTOR / PERCENTAGE
+
+            IF FUTURES THEN
+                COST.ACT.PRICE = COST.PRICE * MULTI.FACTOR / PERCENTAGE
+                ESTIMATION = (ACT.PRICE - COST.ACT.PRICE) * NO.NOMINAL
+            END ELSE
+                ESTIMATION = NO.NOMINAL * ACT.PRICE
+            END
+
+            IF SM.FACTOR THEN
+                ESTIMATION = ESTIMATION * SM.FACTOR
+            END
+
+            IF R.SM<SC.SCM.BOND.OR.SHARE> EQ 'B' THEN
+                ESTIMATED.INCOME = NO.NOMINAL * SM.INTEREST.RATE / 100 ;* CI_10054635 -S/E
+            END ELSE
+                ESTIMATED.INCOME = ESTIMATION * PRICE.EARN.RATIO / 100
+            END
+
+            SEC.CCY = R.SM<SC.SCM.SECURITY.CURRENCY>
+            CALL SC.FORMAT.CCY.AMT(SEC.CCY,ESTIMATION)
+
+            R.AM.VEH<AM.VEH.MARKET.PRICE> = NEW.MKT.PRICE
+            R.AM.VEH<AM.VEH.ESTIMATION> = ESTIMATION
+            R.AM.VEH<AM.VEH.ESTIMTED.INCOME> = ESTIMATED.INCOME
+            R.AM.VEH<AM.VEH.MKT.PRICE.DTE> = PC.DATE
+            R.AM.VEH<AM.VEH.BACKVALUE.DATE,-1> = TODAY
+
+            GOSUB UPDATE.REF.CCY.VALUES
+
+
+        END
+
+        CALL F.WRITE(FN.AM.VEH.MM,AM.VEH.ID,R.AM.VEH)
+
+        RETURN
+
+        *---------------------
+DX.INITIALISE:
+        *---------------------
+
+        VEH.DATE.CON.ID = FIELD(BV.PRICE.UPDATE.PRE.WRK.ID,'*',1)
+        CONTRACT.ID = FIELD(VEH.DATE.CON.ID,'.',1)
+        DX.CONTRACT.ID = FIELD(VEH.DATE.CON.ID,'-',1)
+        UPD.DATE = FIELD(VEH.DATE.CON.ID,'.',2)
+        END.DATE = FIELD(BV.PRICE.UPDATE.PRE.WRK.ID,'*',2)
+        NEW.PRICE = FIELD(BV.PRICE.UPDATE.PRE.WRK.ID,'*',3)
+        INT.PRICE = FIELD(BV.PRICE.UPDATE.PRE.WRK.ID,'*',4)
+        PRICE.DATE = FIELD(BV.PRICE.UPDATE.PRE.WRK.ID,'*',5)
+
+        CALL F.READ(FN.DX.CONTRACT.MASTER,DX.CONTRACT.ID,R.DX.CONTRACT.MASTER,F.DX.CONTRACT.MASTER,DX.ERR)
+        CONTRACT.TYPE = R.DX.CONTRACT.MASTER<DX.CM.CONTRACT.TYPE>
+        LOT.SIZE = R.DX.CONTRACT.MASTER<DX.CM.CONTRACT.SIZE>
+        TICK.SIZE = R.DX.CONTRACT.MASTER<DX.CM.TICK.SIZE>
+
+        RETURN
+        *---------------------
+UPD.VEH.MM:
+        *---------------------
+
+        LOOP
+        UNTIL UPD.DATE EQ END.DATE
+            GOSUB OPEN.AM.VEH.MM
+            VEH.DATE.CON.ID = CONTRACT.ID:'.':UPD.DATE
+            CALL F.READ(FN.DX.VEH.DATE.CON,VEH.DATE.CON.ID,R.DX.VEH.DATE.CON,F.DX.VEH.DATE.CON,DX.VEH.ERR)
+            IF NOT(DX.VEH.ERR) THEN
+                VEH.COUNT = DCOUNT(R.DX.VEH.DATE.CON,FM)
+                FOR VEH = 1 TO VEH.COUNT
+                    AM.VEH.ID = R.DX.VEH.DATE.CON<VEH>
+                    PORT.ID = FIELD(AM.VEH.ID,'.',1)
+                    GOSUB CHECK.BV.SEC.PRICE
+
+                    GOSUB GET.VEH.DETS
+                    MARKET.PRICE = INT.PRICE
+                    IF R.DX.PARAMETER<DX.PAR.SC.ASSET.UPD> = 'TRANSACTIONAL' AND CONTRACT.TYPE EQ 'FUTURES' THEN
+                        MARKET.PRICE = (NEW.PRICE - COST.PRICE) * LOT.SIZE
+                    END
+                    GOSUB CALC.DX.ESTIMATION
+
+                    GOSUB GET.SAM.DETS
+                    CCY1 = SEC.CCY
+                    CCY2 = REF.CCY
+                    BUY.AMT = ESTIMATION
+                    SELL.AMT = ''
+                    GOSUB CONVERT.AMTS
+                    EST.REF.CCY = SELL.AMT
+
+                    CALL SC.FORMAT.CCY.AMT(SEC.CCY,ESTIMATION)
+                    R.AM.VEH<AM.VEH.MARKET.PRICE> = NEW.PRICE
+                    R.AM.VEH<AM.VEH.ESTIMATION> = ESTIMATION
+                    R.AM.VEH<AM.VEH.VALUE.REF.CCY> = EST.REF.CCY
+                    R.AM.VEH<AM.VEH.MKT.PRICE.DTE> = PRICE.DATE
+                    CALL F.WRITE(FN.AM.VEH.MM,AM.VEH.ID,R.AM.VEH)
+                NEXT VEH
+            END
+            CALL CDT(YREGION,UPD.DATE,'+1W')
+        REPEAT
+
+        RETURN
+
+        *--------------------
+GET.VEH.DETS:
+        *--------------------
+
+        BUY.SELL = ''
+        CALL F.READ(FN.AM.VEH.MM,AM.VEH.ID,R.AM.VEH,F.AM.VEH.MM,READ.ERR)
+        NO.NOMINAL = R.AM.VEH<AM.VEH.NO.NOMINAL>
+        COST.PRICE = R.AM.VEH<AM.VEH.COST.PRICE>
+        IF NO.NOMINAL < 0 THEN
+            BUY.SELL = 'SELL'
+        END
+        IF R.DX.PARAMETER<DX.PAR.SC.ASSET.UPD> = 'TRANSACTIONAL' THEN
+            IF BUY.SELL EQ 'SELL' THEN
+                COST.PRICE = COST.PRICE + TICK.SIZE
+            END ELSE
+                COST.PRICE = COST.PRICE - TICK.SIZE
+            END
+        END
+        SEC.CCY = R.AM.VEH<AM.VEH.SECURITY.CCY>
+
+        RETURN
+
+        *--------------------
+GET.SAM.DETS:
+        *--------------------
+
+        CALL F.READ(FN.SEC.ACC.MASTER,PORT.ID,R.SAM,F.SEC.ACC.MASTER,SEC.ACC.ERR)
+        REF.CCY = R.SAM<SC.SAM.REFERENCE.CURRENCY>
+
+        RETURN
+        *--------------------
+CONVERT.AMTS:
+        *--------------------
+
+        IF CCY1 AND CCY2 THEN
+            BUY.CCY = ''
+            BUY.CCY<1,1> = CCY1
+            BUY.CCY<1,2> = UPD.DATE
+            SELL.CCY = CCY2
+            BV.REF.ESTM = ''
+            CALL @BV.EXCHRATE('1',BUY.CCY,BUY.AMT,SELL.CCY,SELL.AMT,'','','','','')
+            RND.REF.AMT = SELL.AMT
+            CALL EB.ROUND.AMOUNT(SELL.CCY,RND.REF.AMT, 1, '')
+            SELL.AMT = RND.REF.AMT
+        END
+
+        RETURN
+
+        *--------------------
+CALC.DX.ESTIMATION:
+        *--------------------
+
+        IF R.DX.PARAMETER<DX.PAR.EST.METHOD> EQ "ONE" THEN
+
+            IF CONTRACT.TYPE = "OPTION" AND R.DX.CONTRACT.MASTER<DX.CM.PREM.POST.TIME> = "TRADE" THEN
+                ESTIMATION = MARKET.PRICE * NO.NOMINAL
+            END ELSE
+                IF R.DX.PARAMETER<DX.PAR.SC.ASSET.UPD> EQ 'TRANSACTIONAL' THEN
+                    ESTIMATION = MARKET.PRICE * NO.NOMINAL
+                END ELSE
+                    ESTIMATION = (MARKET.PRICE - COST.PRICE) * NO.NOMINAL
+                END
+            END
+        END ELSE
+            IF CONTRACT.TYPE = "FUTURE" THEN
+                ESTIMATION = NO.NOMINAL * R.DX.CONTRACT.MASTER<DX.CM.TICK.VALUE,1> * (MARKET.PRICE - COST.PRICE) / R.DX.CONTRACT.MASTER<DX.CM.TICK.SIZE>
+            END ELSE
+                ESTIMATION = NO.NOMINAL * R.DX.CONTRACT.MASTER<DX.CM.TICK.VALUE,1> * MARKET.PRICE / R.DX.CONTRACT.MASTER<DX.CM.TICK.SIZE>
+            END
+        END
+
+        RETURN
+
+        *---------------------
+UPDATE.REF.CCY.VALUES:
+        *---------------------
+
+        **
+        **Here reference currency value is updated in AM.VEH files
+        **
+
+        VEH.INT.AMT = R.AM.VEH<AM.VEH.ACCRUED.INT>
+        YCCY = R.AM.VEH<AM.VEH.SECURITY.CCY>
+
+        REF.CCY = ''
+
+        CALL F.READ(FN.SEC.ACC.MASTER,PORT.ID,R.SAM,F.SEC.ACC.MASTER,SEC.ACC.ERR)
+
+        REF.CCY = R.SAM<SC.SAM.REFERENCE.CURRENCY>
+
+        PROCESS.DATE = UPD.DATE
+
+        IF REF.CCY AND YCCY THEN
+            BUY.CCY = ''
+            BUY.CCY<1,1> = YCCY
+            BUY.CCY<1,2> = PROCESS.DATE
+            BV.REF.ESTM = ''
+            CALL @BV.EXCHRATE('1',BUY.CCY,ESTIMATION,REF.CCY,BV.REF.ESTM,'','','','','')
+            RND.REF.AMT = BV.REF.ESTM
+            CALL EB.ROUND.AMOUNT(REF.CCY, RND.REF.AMT, 1, '')
+            R.AM.VEH<AM.VEH.VALUE.REF.CCY> = RND.REF.AMT
+            BUY.CCY = ''
+            BUY.CCY<1,1> = YCCY
+            BUY.CCY<1,2> = PROCESS.DATE
+            BV.REF.INT = ''
+            CALL @BV.EXCHRATE('1',BUY.CCY,VEH.INT.AMT,REF.CCY,BV.REF.INT,'','','','','')
+            R.AM.VEH<AM.VEH.ACCR.INT.REF.CCY> = BV.REF.INT
+        END
+
+        RETURN
+
+        *---------------
+GET.SEC.DETAILS:
+        *---------------
+
+        CALL BV.GET.SM.HIST(UPD.DATE,SEC.NO,R.SM,RET.CODE)
+        IF RET.CODE EQ 3 THEN
+            TEXT = 'UNABLE TO READ SECURITY.MASTER HISTORY - BV.GET.SM.HIST'
+            GOSUB FATAL.ERROR
+        END
+
+        FUTURES = 0
+        ASSET.TYPE.CODE = ''
+        INTERFACE = 'FU'
+        CALL CACHE.READ(FN.VAL.INTERFACE,INTERFACE,R.VAL.INTERFACE,VAL.INTERFACE.ERR)
+        ASSET.TYPE.CODE = R.VAL.INTERFACE<1>
+
+        IF NOT(VAL.INTERFACE.ERR) THEN
+            R.ASSET.BREAK = ''
+            ETEXT = ''
+
+            CALL CACHE.READ(FN.ASSET.BREAK,ASSET.TYPE.CODE,R.ASSET.BREAK,ASSET.BREAK.ERR)
+            *Lines Deleted    CI_10054506 -S/E
+            LOCATE R.SM<SC.SCM.SUB.ASSET.TYPE> IN R.ASSET.BREAK<1> SETTING POS THEN
+                FUTURES = 1
+            END    ;* CI_10054506 -S
+            *Lines Deleted    CI_10054506 -E
+        END
+
+        IF R.SM<SC.SCM.BOND.OR.SHARE> EQ 'B' THEN
+            SM.INTEREST.RATE = R.SM<SC.SCM.INTEREST.RATE,1>
+            FOR SMDT = 2 TO DCOUNT(R.SM<SC.SCM.INTEREST.RATE>,VM)
+                IF R.SM<SC.SCM.RATE.CH.DATE,SMDT> LT UPD.DATE THEN
+                    SM.INTEREST.RATE = R.SM<SC.SCM.INTEREST.RATE,SMDT>
+                END
+            NEXT SMDT
+        END ELSE
+            CALL F.READ(FN.SECURITY.SUPP,SEC.NO,R.SECURITY.SUPP,F.SECURITY.SUPP,SECURITY.SUPP.ERR)
+            PRICE.EARN.RATIO = R.SECURITY.SUPP<SC.SSP.PRICE.EARN.RATIO>
+        END
+
+        FACTOR.CNT = DCOUNT(R.SM<SC.SCM.FACTOR>,VM)
+        SM.FACTOR = R.SM<SC.SCM.FACTOR,1>
+        FOR CNT = FACTOR.CNT TO 1 STEP -1
+        WHILE R.SM<SC.SCM.CPN.DATE,CNT> NE ''
+            IF R.SM<SC.SCM.CPN.DATE,CNT> LE UPD.DATE THEN       ;*PROCESS.DATE TO UPD.DATE
+                SM.FACTOR = R.SM<SC.SCM.FACTOR,CNT>
+            END
+        NEXT
+        IF NOT(SM.FACTOR) THEN
+            SM.FACTOR = 1
+        END
+
+        RETURN
+
+        *-------------
+GET.NEW.PRICE:
+        *-------------
+
+        **
+        **If PRICE.CURRENCY and SECURITY.CURRENCY are different then price should be converted to security currency  using exchrate
+        **
+
+        IF R.SM<SC.SCM.PRICE.CURRENCY> NE R.SM<SC.SCM.SECURITY.CURRENCY> THEN
+
+            BUY.CCY<1,1> = R.SM<SC.SCM.PRICE.CURRENCY>
+            BUY.CCY<1,2> = UPD.DATE
+            BUY.AMT = NEW.PRICE.PCCY
+            SELL.CCY = R.SM<SC.SCM.SECURITY.CURRENCY>
+            SELL.AMT = ''
+            RET.CODE = ''
+            ETEXT = ''
+            CALL @BV.EXCHRATE('1',BUY.CCY,BUY.AMT,SELL.CCY,SELL.AMT,'','','','',RET.CODE)
+            IF ETEXT THEN
+                TEXT = ETEXT
+                GOSUB FATAL.ERROR             ;*CI_10064134 S/E
+            END
+
+            NEW.MKT.PRICE = SELL.AMT
+        END ELSE
+            NEW.MKT.PRICE = NEW.PRICE.PCCY
+        END
+        NEW.MKT.PRICE = NEW.MKT.PRICE RND.FMT
+
+        RETURN
+
+        *---------------
+CHECK.PROCESSED:
+        *---------------
+
+        **
+        ** AM.CHECK.PROCESSED will read the concat file AM.CCY.PRC.PROCESSED and check if the required date exists or not
+        ** The concat file ID of the format SAM.ID*CCY. If an exact match for the given date exists then 'Y' is returned else
+        ** 'N' is returned.
+        **
+
+        RET.FLAG = ''
+        CON.CCY.ID = PORT.ID:'*CCY*':UPD.DATE
+
+        CALL AM.CHECK.PROCESSED(CON.CCY.ID,RET.FLAG)
+
+        IF RET.FLAG EQ 'Y' THEN
+            BV.EXCHRATE = 'AM.EXCHRATE'
+        END ELSE
+            BV.EXCHRATE = 'EXCHRATE'
+        END
+
+        RETURN
+
+
+        *------------------
+CHECK.BV.SEC.PRICE:
+        *------------------
+
+        IF FLAG.SEC.PRICE EQ 'ONLINE' THEN  ;* EN_10003244
+            BV.EXCHRATE = 'AM.EXCHRATE'
+        END ELSE
+            BV.EXCHRATE = 'EXCHRATE'
+        END
+
+        RETURN
+        *--------------
+OPEN.AM.VEH.MM:
+        *--------------
+
+        **
+        **AM.OPEN.VEH routine is used to open am.veh files corresponding to teh month
+        **
+
+        FN.AM.VEH.MM = 'F.AM.VEH'
+        F.AM.VEH.MM = ''
+        CALL AM.OPEN.VEH(FN.AM.VEH.MM,UPD.DATE,F.AM.VEH.MM,"")
+
+        RETURN
+
+        *-----------
+FATAL.ERROR:
+        *-----------
+
+        CALL FATAL.ERROR('BV.PRICE.UPDATE')
+
+        RETURN
+
+
+        *-----------------------------------------------------------------------------
+
+*** <region name= OL.VAL.CHECK>
+OL.VAL.CHECK:
+*** <desc>online backvlaue recalculation check </desc>
+
+        PROCESS.PORT = 1          ;* EN_10003244 Begins
+
+        IF OL.BACKVALUATION THEN
+            PROCESS.PORT = 0
+            LAUNCH.DATE = ''
+            CALL AM.OL.PORT.CHECK(PORT.ID,PROCESS.PORT,LAUNCH.DATE,'','','')        ;* Check whether the portoflio is selected during launch
+
+            IF LAUNCH.DATE NE 'ALL' THEN    ;* Specific launch date given in OBL
+                LOCATE PC.DATE IN LAUNCH.DATE<1> SETTING FOUND ELSE       ;* Price change date not found in launch date.
+                    PROCESS.PORT = 0
+                END
+            END         ;* EN_10003244 Ends
+        END
+        RETURN
+*** </region>
+
+    END
+

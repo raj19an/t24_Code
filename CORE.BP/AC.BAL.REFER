@@ -1,0 +1,250 @@
+* Version 8 15/05/01  GLOBUS Release No. G13.0.00 26/06/02
+*-----------------------------------------------------------------------------
+* <Rating>1758</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE AC.BAL.REFER (YID.ACCT)
+* Version 7 11/04/00  GLOBUS Release No. G10.2.01 25/02/00
+* Version 9.1.0A released on 29/09/89
+REM SUBROUTINE EOD.BALANCE.REFER
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.ACCOUNT
+    $INSERT I_F.REFERAL
+    $INSERT I_F.ACCOUNTING.REFER
+    $INSERT I_CustomerService_AccountOfficer
+    $INSERT I_AccountService_OnlineActualBalance
+    $INSERT I_AC.BAL.REFER.COMMON
+    $INSERT I_F.DATES
+******************************************************************
+* This program is the Accounting End-Of-Day Referal check
+* program.
+* Its function is :
+*          To check if any Balance Comparison referal conditions
+*          are met for any account which has had entries passed
+*          across it today and to output a refer record for the
+*          account if this is the case.
+******************************************************************************
+* 03/07/2002 - GLOBUS_EN_10000883
+*
+* 15/05/06 - EN_10002924
+*            Use core routine and set the flag ENT.TODAY.UPDATE in
+*            in ACCOUNT.PARAMETER to get OPEN.ACTUAL.BAL and OPEN.CLEARED.BAL
+*            to avoid the usage of OPEN balances fields in ACCOUNT application
+*            and hence allow removal of ACCT.ENT.TODAY .
+*
+* 23/08/06 - BG_100011892
+*            Get balance as per the updation in EOD.ACCT.ACTIVITY
+*
+*
+*01/08/08 - EN_10003635
+*             References to OPEN.ACTUAL.BAL has been removed sinces updates
+*           to OPEN.ACTUAL.BAL has been made optional in ACCOUNT.PARAMETER.
+*
+* 04/10/10 - Task - 84420
+*            Replace the enterprise(customer service api)code into  Banking framework related
+*            routines which reads CUSTOMER.
+*
+* 19/05/11 - Enhancement - 182581 / Task- 191536
+*            Moving Balances to ECB from Account Balance Fields.
+*
+**********************************************************************************
+* MULTI-THREADING
+* ===============
+* During EOD, this main routine will be processed in many threads
+* simultaneously. From the LIST file, each ID is passed to this
+* routine for processing. This routine is invoked
+* from another routine BATCH.JOB.CONTROL which controls the
+* multi-threading process.
+*
+    YCUST.OPEN = 0
+
+* Read each account which has had entries today and
+*  which has a referal code present.
+*
+    accountKey = YID.ACCT
+    response.Details = ''
+
+    READ YR.ACCOUNT FROM F.ACCOUNT, YID.ACCT ELSE YR.ACCOUNT = ""
+        IF YR.ACCOUNT = "" THEN
+            TEXT = "MISSING FILE=F.ACCOUNT ID= ":YID.ACCT
+            GOTO FATAL.ERROR
+        END
+        *
+        * Get balances
+        GOSUB GET.ACCOUNT.BALANCES
+        YOPEN.ACTUAL.BAL = YBALANCE
+        *
+REFER.CHECK:
+        *
+        * Check Referal Code
+        *
+        IF YR.ACCOUNT<AC.REFERAL.CODE> = "" THEN
+            DELETE F.EOD.BAL.REFER, YID.ACCT
+            RETURN
+        END
+        LOOP UNTIL YR.ACCOUNT<AC.REFERAL.CODE,1> = "" DO
+            YID.REFERAL = YR.ACCOUNT<AC.REFERAL.CODE,1>
+            DEL YR.ACCOUNT<AC.REFERAL.CODE,1,0>
+            READ YR.REFERAL FROM F.REFERAL, YID.REFERAL ELSE
+                TEXT = "MISSING FILE=F.REFERAL ID= ":YID.REFERAL
+                GOTO FATAL.ERROR
+            END
+            IF YR.REFERAL<AC.REF.BALANCE.SIGN> = "" THEN
+                GOTO NEXT.REFERAL
+            END
+            CALL  AccountService.getOnlineActualBalance(accountKey,onlineActualBal, response.Details)
+            IF onlineActualBal<Balance.onlineActualBal> = 0 THEN
+                GOTO NEXT.REFERAL
+            END
+            BEGIN CASE
+                CASE YR.REFERAL<AC.REF.BALANCE.SIGN>[1,1] = "C"
+                    IF onlineActualBal<Balance.onlineActualBal> < 0 THEN
+                        GOTO NEXT.REFERAL
+                    END ELSE
+                        YACCT.ACT.BAL = onlineActualBal<Balance.onlineActualBal>
+                        GOTO CHECK.ACCT.CCY
+                    END
+                CASE YR.REFERAL<AC.REF.BALANCE.SIGN>[1,1] = "D"
+                    IF onlineActualBal<Balance.onlineActualBal> >= 0 THEN
+                        GOTO NEXT.REFERAL
+                    END ELSE
+                        YACCT.ACT.BAL = onlineActualBal<Balance.onlineActualBal>*(-1)
+                    END
+            END CASE
+            *
+            * Check if the Account currency matches the currency of the referal
+            * table
+            *
+CHECK.ACCT.CCY:
+            IF YR.ACCOUNT<AC.CURRENCY> = YR.REFERAL<AC.REF.CURRENCY> THEN
+                GOTO CHECK.BAL.COMPARISON
+            END ELSE
+                *
+                * Convert the amount passed to the currency of the referal
+                YCCY = YR.ACCOUNT<AC.CURRENCY>
+                YAMOUNT = YACCT.ACT.BAL
+                YREFER.CCY = YR.REFERAL<AC.REF.CURRENCY>
+                YCONV.AMT = ""
+                YCCY.MKT = 1
+                CALL EXCHRATE(YCCY.MKT,YCCY,YAMOUNT,YREFER.CCY,YCONV.AMT,"","","","","")
+                IF ETEXT = "" THEN
+                    YACCT.ACT.BAL = YCONV.AMT
+                END ELSE
+                    E = ETEXT
+                    GOTO FATAL.ERROR
+                END
+            END
+            *
+CHECK.BAL.COMPARISON:
+            BEGIN CASE
+                CASE YR.REFERAL<AC.REF.BALANCE.COMPARISON> = "GE"
+                    IF YACCT.ACT.BAL GE YR.REFERAL<AC.REF.BALANCE> THEN
+                        GOSUB ACCOUNT.REFER.WRITE
+                    END ELSE
+                        GOTO NEXT.REFERAL
+                    END
+                CASE YR.REFERAL<AC.REF.BALANCE.COMPARISON> = "GT"
+                    IF YACCT.ACT.BAL GT YR.REFERAL<AC.REF.BALANCE> THEN
+                        GOSUB ACCOUNT.REFER.WRITE
+                    END ELSE
+                        GOTO NEXT.REFERAL
+                    END
+                CASE YR.REFERAL<AC.REF.BALANCE.COMPARISON> = "LE"
+                    IF YACCT.ACT.BAL LE YR.REFERAL<AC.REF.BALANCE> THEN
+                        GOSUB ACCOUNT.REFER.WRITE
+                    END ELSE
+                        GOTO NEXT.REFERAL
+                    END
+                CASE YR.REFERAL<AC.REF.BALANCE.COMPARISON> = "LT"
+                    IF YACCT.ACT.BAL LT YR.REFERAL<AC.REF.BALANCE> THEN
+                        GOSUB ACCOUNT.REFER.WRITE
+                    END ELSE
+                        GOTO NEXT.REFERAL
+                    END
+            END CASE
+***********************************************************************
+            *
+NEXT.REFERAL:
+        REPEAT
+        *
+        RETURN
+**************************************************************************************************
+GET.ACCOUNT.BALANCES:
+********************
+        * Get OPEN.ACTUAL.BAL using the core routine
+        BALANCE.DATE = R.DATES(EB.DAT.TODAY)
+        YBALANCE = ""
+        CR.MVMT = ""
+        DR.MVMT = ""
+        ERR = ""
+        CALL EB.GET.ACCT.BALANCE(YID.ACCT,YR.ACCOUNT,"BOOKING",BALANCE.DATE,"",YBALANCE,CR.MVMT,DR.MVMT,ERR)
+        RETURN
+****************************************************************************************************
+ACCOUNT.REFER.WRITE:
+        *
+        * Write ACCOUNTING.REFER file
+        *
+        YR.ACCOUNTING.REFER = ""
+        CURRTIME.SEQ = ''
+        CALL ALLOCATE.UNIQUE.TIME(CURRTIME.SEQ)
+        RTIME = CURRTIME.SEQ
+        * create unique record key
+
+        YREFER.RID = R.DATES(1):R.DATES(2):RTIME
+        * Account Number
+        YR.ACCOUNTING.REFER<AC.ACC.REF.ACCOUNT.NUMBER> = YID.ACCT
+        * Account Officer
+        IF YR.ACCOUNT<AC.ACCOUNT.OFFICER> <> '' THEN
+            YR.ACCOUNTING.REFER<AC.ACC.REF.ACCOUNT.OFFICER> = YR.ACCOUNT<AC.ACCOUNT.OFFICER>
+        END ELSE
+*************************************************************************
+****  Use account officer from customer record if not present in the ****
+****  account record.                                                ****
+*************************************************************************
+            IF YCUST.OPEN = 0 THEN
+                YCUST.OPEN = 1
+            END
+
+            customerKey = YR.ACCOUNT<AC.CUSTOMER>
+            customerAccountOfficer = ''
+            CALL CustomerService.getAccountOfficer(customerKey, customerAccountOfficer)
+            * account officer of the customer
+            YACCT.OFF = customerAccountOfficer<AccountOfficer.accountOfficer>
+
+            IF ETEXT THEN
+                TEXT = "MISSING FILE=F.CUSTOMER ID= ":YR.ACCOUNT<AC.CUSTOMER>
+                GOTO FATAL.ERROR
+            END
+
+            YR.ACCOUNTING.REFER<AC.ACC.REF.ACCOUNT.OFFICER> = YACCT.OFF
+        END
+        * Customer Code
+        YR.ACCOUNTING.REFER<AC.ACC.REF.CUSTOMER> = YR.ACCOUNT<AC.CUSTOMER>
+        * Category Code
+        YR.ACCOUNTING.REFER<AC.ACC.REF.PRODUCT.CATEGORY> = YR.ACCOUNT<AC.CATEGORY>
+        * Account Currency
+        YR.ACCOUNTING.REFER<AC.ACC.REF.CURRENCY> = YR.ACCOUNT<AC.CURRENCY>
+        IF YOPEN.ACTUAL.BAL = 0 OR YOPEN.ACTUAL.BAL = "" THEN
+            YR.ACCOUNTING.REFER<AC.ACC.REF.ACTUAL.BALANCE> = ""
+        END ELSE
+            * Account Actual Balance
+            YR.ACCOUNTING.REFER<AC.ACC.REF.ACTUAL.BALANCE> = YOPEN.ACTUAL.BAL
+        END
+        * Transaction Amount
+        YR.ACCOUNTING.REFER<AC.ACC.REF.AMOUNT> = ""
+        * Transaction Code
+        YR.ACCOUNTING.REFER<AC.ACC.REF.TRANSACTION.CODE> = ""
+        * Transaction Reference
+        YR.ACCOUNTING.REFER<AC.ACC.REF.USER.REFERENCE> = ""
+        * Referral Description
+        YR.ACCOUNTING.REFER<AC.ACC.REF.REFERAL.CODE> = YID.REFERAL
+        WRITE YR.ACCOUNTING.REFER TO F.ACCOUNTING.REFER,YREFER.RID
+        *
+        RETURN
+**************************************************************************
+FATAL.ERROR:
+        CALL FATAL.ERROR("EOD.ACCT.REFER")
+        RETURN
+**************************************************************************
+    END
+

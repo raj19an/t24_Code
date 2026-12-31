@@ -1,0 +1,885 @@
+* Version 15 02/06/00  GLOBUS Release No. G12.1.00 30/10/01
+*-----------------------------------------------------------------------------
+* <Rating>2119</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE FD.POOL.ORDER
+
+*
+** This routine is called at authorisation of the FD.FID ORDER record
+** it will try to automatically pool the fiduciary orders by CCY,
+** VALUE DATE and MATURITY DATE. NOTICE and MANUAL FIXED type orders
+** are assigned a separte FD.POOL.GROUP id.
+*
+** 18/05/93 - GB9300876
+**            Ensure that the amount used to create the FID Placement is
+**            correctly formatted.
+**
+** 26/05/93 - GB9300927
+**            Do not process orders with a pooling status of REPLACE
+**
+** 22/07/93 - GB9301221
+**            Journal the writes to LOCKING with the next Fiduciary and
+**            FD.POOL.GROUP id.
+**
+** 11/10/93 - GB9301406
+**            Remove split orders from the group
+**
+** 04/09/96 - gb9601219
+**            Allow the pooling of NOTICE contracts and introduce a new
+**            status field, FURTHER.POOLING to see if additional orders
+**            can be added to the pool group
+**
+** 17/09/96 - GB9601303
+**            When the pooling type is changed redo the checking for
+**            the match to a group
+**
+** 26/09/96 - GB9601323
+**            When adding the order to an existing placement ensure the
+**            value marks are to the principal change multi value group,
+**            otherwise the layout of the group becmoes invalid.
+**
+** 27/09/96 - gb9601359
+**            When an order is split a pool group record is written out
+**            which only contains a status. Do not write this record and
+**            remove the old pool group reference from the order.
+**
+** 07/10/96 - GB9601392
+**            Change of pooling to NONE should remove from the old group
+**            and then create a new group, not remove from old group and
+**            then try and find a matching group.
+**            Also, check the PREVENT.POOLING field when pooling into an existing placement
+**            If this is set to YES then do not allow pooling into that group.
+*
+** 30/04/97 - GB9700531
+**            Do not update the FD.POOL.GROUP.XREF file when removing an order
+**            from a group (unless it is the last order) as this causes the old
+**            pool group to be written out under the new XREF key.
+**            This results in the modified order being pooled back to the orignal group !
+**
+** 30/04/97 - GB9700534
+**            New functionality of additional pooling fields added.
+**            Take the current fields on the FD.PARAMETER file and
+**            evaluate these. These to form part of the key to the
+**            FD.POOL.GROUP.XREF file.
+*                                                                                  *
+*  23/04/01 - GB0101147                                                            *
+*             implement new functionnality for interest rate                       *
+*             If the ORDER is FD.FID.SUBTYPE is OUT then the normal process is done *
+*             and if SUBTYPE is IN then we give the interest rate and bid rate     *
+*             calculated by the subroutine FD.DEFINE.INTRATE                       *
+*                                                                                  *
+*  24/04/01 - GB0101146 - LAM                                                      *
+*             Get the preferred bank in FD.FID.ORDER is defined in POOLING.FIELDS  *
+*                                                                                  *
+*  01/06/01 - GLOBUS_EN_10000144                                                   *
+*             Pooling improvment - Customer with a preferred bank can be           *
+*             pooled with a customer with no preferred bank                        *
+*                                                                                  *
+*  01/06/01 - GLOBUS_EN_10000384                                                   *
+*             Pooling improvment - One order can be add if RECORD.STATUS is        *
+*             already approved                                                     *
+*                                                                                  *
+*  28/02/02 - G10220212/GLOBUS_EN_10000629                                         *
+*             Bug on Reverse of Notice pooling                                     *
+*
+*  05/02/08 - CI_10053575
+*             When the FD.FIDUCIARY is in INAU and you APPROVE a new FD.FID.ORDER,
+*             the FD.POOL.GROUP is updated but the FD.FIDUCIARY is not.
+*
+* 08/01/09 - CI_10059973
+*            System doesn't display full content in DEALER.NOTES field of
+*            FD.POOL.GROUP when DEAL.INSTR is multivalued in FD.FID.ORDER.
+*
+************************************************************************************
+
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.FD.FID.ORDER
+    $INSERT I_F.FD.POOL.GROUP
+    $INSERT I_F.FD.PARAMETER
+    $INSERT I_F.FD.FIDUCIARY
+    $INSERT I_F.CUSTOMER
+    $INSERT I_F.FD.BALANCES
+    $INSERT I_F.FD.TXN.CODES
+    $INSERT I_FID.COMMON
+    $INSERT I_F.DATES
+    $INSERT I_F.COMPANY
+    $INSERT I_F.USER
+    $INSERT I_F.FD.CUST.DETAILS
+    $INSERT I_F.STANDARD.SELECTION
+*************************************************************************
+*
+* Get the standard selection details for FD.FID.ORDER to use in processing
+* of additional pooling fields.
+*
+    R.SS = ''
+    CALL GET.STANDARD.SELECTION.DETS('FD.FID.ORDER', R.SS)
+    EVALUATED.FIELDS = ''
+*
+    DIM FD.FID.REC(FD.AUDIT.DATE.TIME)
+    DIM R.OLD.PLACEMENT(FD.AUDIT.DATE.TIME)
+    UPDATE.GROUP.IND = 1      ;* Set if new group to update XREF
+*
+    BEGIN CASE
+    CASE FD$R.ORDER(FD.ORD.RECORD.STATUS)[1,3] MATCHES "INA":VM:"CNA" ;* NEW/CHANGE
+*
+        IF ID.OLD = "" THEN   ;* New record being input
+*
+            BEGIN CASE
+            CASE FD$R.ORDER(FD.ORD.POOLING.STATUS) = "REPLACE"
+            CASE FD$R.ORDER(FD.ORD.POOLING) = "AUTO"
+                GOSUB CHECK.FOR.GROUP.MATCH
+            CASE 1
+                GOSUB CREATE.NEW.GROUP
+            END CASE
+*
+        END ELSE
+*
+            BEGIN CASE
+*
+** If a NEW GROUP number has been entered this must take precedence over
+** a change in group caused by a change in VALUE and or MAT.DATE.
+*
+            CASE FD$R.ORDER(FD.ORD.POOLING.STATUS) = "SPLIT"
+                GOSUB REMOVE.FROM.OLD.GROUP
+                FD$R.ORDER(FD.ORD.POOLED.GROUP) = ''
+*
+            CASE FD$R.ORDER(FD.ORD.POOLING.STATUS) NE "REPLACE" AND R.OLD(FD.ORD.POOLING.STATUS) = "REPLACE"
+                GOSUB ADD.TO.NEW.GROUP
+*
+            CASE FD$R.ORDER(FD.ORD.POOLED.GROUP) = "" AND R.OLD(FD.ORD.POOLED.GROUP)      ;* Removal of Order
+                GOSUB REMOVE.FROM.OLD.GROUP
+                GOSUB CHECK.FOR.GROUP.MATCH
+*
+            CASE FD$R.ORDER(FD.ORD.POOLED.GROUP) NE R.OLD(FD.ORD.POOLED.GROUP)  ;* Group changed
+                GOSUB REMOVE.FROM.OLD.GROUP
+* GLOBUS_EN_10000144s
+*                     UPDATE.GROUP.IND = 1
+* GLOBUS_EN_10000144e
+                GOSUB ADD.TO.NEW.GROUP
+*
+            CASE FD$R.ORDER(FD.ORD.VALUE.DATE) NE R.OLD(FD.ORD.VALUE.DATE)
+                GOSUB REMOVE.FROM.OLD.GROUP
+                GOSUB CHECK.FOR.GROUP.MATCH
+*
+            CASE FD$R.ORDER(FD.ORD.MATURITY.DATE) NE R.OLD(FD.ORD.MATURITY.DATE)
+                GOSUB REMOVE.FROM.OLD.GROUP
+                GOSUB CHECK.FOR.GROUP.MATCH
+*
+            CASE FD$R.ORDER(FD.ORD.AMOUNT) NE R.OLD(FD.ORD.AMOUNT)
+                GOSUB ADJUST.GROUP.RECORD
+*
+            CASE FD$R.ORDER(FD.ORD.DEALER.INSTR) NE R.OLD(FD.ORD.DEALER.INSTR)
+                GOSUB ADJUST.GROUP.RECORD
+*
+            CASE FD$R.ORDER(FD.ORD.POOLING) <> R.OLD(FD.ORD.POOLING) AND R.OLD(FD.ORD.POOLING) AND FD$R.ORDER(FD.ORD.POOLING) = "NONE"
+                GOSUB REMOVE.FROM.OLD.GROUP
+                GOSUB CREATE.NEW.GROUP
+*
+* Check the additional pooling fields.
+* If they have changed then remove from the old group
+* and find the new group.
+*
+            CASE OTHERWISE
+                FIELDS.CHANGED = ''
+                GOSUB CHECK.ADDITIONAL.FIELDS
+                IF FIELDS.CHANGED THEN
+                    GOSUB REMOVE.FROM.OLD.GROUP
+                    GOSUB CHECK.FOR.GROUP.MATCH
+                END
+            END CASE
+*
+** The order may also have been approved as well as changing group and
+** amount. Perform the group update last.
+*
+            IF FD$R.ORDER(FD.ORD.POOLING.STATUS) NE R.OLD(FD.ORD.POOLING.STATUS) THEN     ;* See if APPROVED
+                IF NOT(FD$R.ORDER(FD.ORD.FIDUCIARY.NO)) AND FD$R.ORDER(FD.ORD.POOLING.STATUS) <> "SPLIT" THEN ;* Amendment of prin
+                    GOSUB UPDATE.GROUP.STATUS
+                    IF FD$R.ORDER(FD.ORD.POOLING.STATUS) = "CANCEL" THEN FD$R.ORDER(FD.ORD.POOLING.STATUS) = "OPEN"
+                END
+            END
+*
+        END
+*
+    CASE FD$R.ORDER(FD.ORD.RECORD.STATUS)[1,3] = "RNA"      ;* REVERSAL
+*
+        IF FD$R.ORDER(FD.ORD.POOLING.STATUS) NE "REPLACE" THEN
+            GOSUB REMOVE.FROM.OLD.GROUP
+        END
+*
+    END CASE
+*
+    RETURN
+*
+*-----------------------------------------------------------------------
+* S U B R O U T I N E S
+*-----------------------------------------------------------------------
+CHECK.FOR.GROUP.MATCH:
+*====================
+** The details in FD$R.ORDER (ccy, value and mat dates) will be checked
+** aginst FD.POOL.GROUP.XREF to see if any other group exists
+** if so the group must be OPEN and not a manual type group. A new
+** group will be generated if no match is found.
+*
+
+* GB9601219 If it is a notice contract check for a match with an existing placement first
+* Such a group exists if the value date in the concat file key is null.
+*
+
+    MATCHING.GROUP = ''
+*
+
+
+    IF FD$R.ORDER(FD.ORD.MATURITY.DATE) < 1000 THEN
+        YXREF.ID = FD$R.ORDER(FD.ORD.CURRENCY):"--":FD$R.ORDER(FD.ORD.MATURITY.DATE)
+        GOSUB SET.ADDITIONAL.FIELDS
+        GOSUB PERFORM.CHECK
+    END
+
+    IF NOT(MATCHING.GROUP) THEN
+        YXREF.ID = FD$R.ORDER(FD.ORD.CURRENCY):"-":FD$R.ORDER(FD.ORD.VALUE.DATE):"-":FD$R.ORDER(FD.ORD.MATURITY.DATE)
+        GOSUB SET.ADDITIONAL.FIELDS
+        GOSUB PERFORM.CHECK
+    END
+*
+    IF NOT(MATCHING.GROUP) THEN         ;* Create a new one
+        GOSUB CREATE.NEW.GROUP
+    END ELSE        ;* Add this contract to the record
+        FD$R.ORDER(FD.ORD.POOLED.GROUP) = YPOOL.GRP.ID
+        GOSUB ADD.TO.NEW.GROUP
+    END
+*
+    RETURN
+*
+**************
+PERFORM.CHECK:
+**************
+*
+    YXREF.LIST = "" ; YERR = ""
+    MATCHING.GROUP = ""
+    CALL F.READ("F.FD.POOL.GROUP.XREF", YXREF.ID, YXREF.LIST, F.FD.POOL.GROUP.XREF, YERR)
+    IF NOT(YERR) THEN
+        LOOP
+            REMOVE YPOOL.GRP.ID FROM YXREF.LIST SETTING YD
+            YFD.POOL.GROUP.REC = "" ; YERR = ""
+            CALL F.READU("F.FD.POOL.GROUP", YPOOL.GRP.ID, YFD.POOL.GROUP.REC, F.FD.POOL.GROUP, "", YERR)
+            IF NOT(YERR) THEN
+*
+* Check that updates are allowed into the record and it isnt a manual group
+* Also check that the value date of order is the same or after that of the group.
+* This has to be done when pooling to existing contracts is allowed.
+*
+************** GLOBUS_EN_10000384
+                IF FD$R.PARAMETER(FD.PAR.FURTHER.POOLING) = "Y" THEN
+                    CHECK.STATUS = "CLOSED"
+                END ELSE
+                    CHECK.STATUS = "APPROVED"
+                END
+
+*IF YFD.POOL.GROUP.REC<FD.PG.FURTHER.POOLING> = "YES" AND YFD.POOL.GROUP.REC<FD.PG.MANUAL> = "NO" AND FD$R.ORDER(FD.ORD.VALUE.DATE) >= YFD.POOL.GROUP.REC<FD.PG.VALUE.DATE> AND YFD.POOL.GROUP.REC<FD.PG.GROUP.STATUS> <> "APPROVED" THEN
+                IF YFD.POOL.GROUP.REC<FD.PG.FURTHER.POOLING> = "YES" AND YFD.POOL.GROUP.REC<FD.PG.MANUAL> = "NO" AND FD$R.ORDER(FD.ORD.VALUE.DATE) >= YFD.POOL.GROUP.REC<FD.PG.VALUE.DATE> AND YFD.POOL.GROUP.REC<FD.PG.GROUP.STATUS> <> CHECK.STATUS THEN
+************** GLOBUS_EN_10000384
+*
+* Also check that if it is going into an existing group then it is not back valued
+*
+                    BEGIN CASE
+                    CASE YFD.POOL.GROUP.REC<FD.PG.GROUP.STATUS> = 'EXIST'
+                        IF FD$R.ORDER(FD.ORD.VALUE.DATE) >= TODAY THEN
+
+*
+* Check that the PREVENT.POOLING flag is not set to YES
+*
+                            CHECK.ARG = ''
+                            CHECK.ARG<1> = 'FD.FIDUCIARY'
+                            CHECK.ARG<2> = FD.PREVENT.POOLING
+                            FD.ID = YFD.POOL.GROUP.REC<FD.PG.FIDUCIARY.NO>
+                            PREVENT.POOLING = ''
+                            CALL DBR(CHECK.ARG, FD.ID, PREVENT.POOLING)
+                            IF PREVENT.POOLING <> 'YES' THEN
+                                MATCHING.GROUP = 1          ;* Match found !
+                            END
+                        END
+
+                    CASE OTHERWISE
+                        MATCHING.GROUP = 1        ;* Match found !
+                    END CASE
+*
+                END
+            END
+            IF NOT(MATCHING.GROUP) THEN CALL F.RELEASE("F.FD.POOL.GROUP", YPOOL.GRP.ID, F.FD.POOL.GROUP)
+        WHILE YD AND NOT(MATCHING.GROUP)
+        REPEAT
+*
+    END
+*
+    RETURN
+*
+*----------------------------------------------------------------------
+CREATE.NEW.GROUP:
+*================
+** A NEW pooling group will be generated if a NOTICE, or MANUAL contract
+** is authorised for the first time, a new AUTO contract with no other
+** matching group is found.
+*
+** The new group ids are held in the LOCKING record "FD.POOL.GROUP".
+*
+*      IF FD$TYPE = "FIXED" THEN         ;* Only for FIXED
+    UPDATE.GROUP.IND = 1      ;* Update the XREF file
+*      END
+*
+
+
+READ.LOCKING:
+    YR.LOCKING = "" ; YERR = ""
+    CALL F.READU("F.LOCKING", FD.POOL.GROUP.FILE, YR.LOCKING, F.LOCKING, YERR, "")
+    IF YERR THEN
+        YR.LOCKING = STR("0",11)
+    END ELSE
+        YR.LOCKING = YR.LOCKING<1>
+    END
+    IF YR.LOCKING[1,5] NE R.DATES(EB.DAT.JULIAN.DATE)[3,5] THEN
+        YR.LOCKING = R.DATES(EB.DAT.JULIAN.DATE)[3,5]:"00000"
+    END
+    YSEQ.NO = YR.LOCKING[5] ; YSEQ.NO += 1
+    YFD.POOL.GRP.ID = YR.LOCKING[1,5]:FMT(YSEQ.NO,"5'0'R")  ;* NEXT group id
+    YR.LOCKING = YFD.POOL.GRP.ID
+    CALL F.WRITE("F.LOCKING", FD.POOL.GROUP.FILE, YR.LOCKING)
+*
+    YFD.POOL.GROUP.REC = "" ; YERR = ""
+    CALL F.READU("F.FD.POOL.GROUP", YFD.POOL.GRP.ID, YFD.POOL.GROUP.REC, F.FD.POOL.GROUP, "", YERR)
+*
+    YFD.POOL.GROUP.REC<FD.PG.CURRENCY> = FD$R.ORDER(FD.ORD.CURRENCY)
+    YFD.POOL.GROUP.REC<FD.PG.VALUE.DATE> = FD$R.ORDER(FD.ORD.VALUE.DATE)
+    YFD.POOL.GROUP.REC<FD.PG.MATURITY.DATE> = FD$R.ORDER(FD.ORD.MATURITY.DATE)
+    YFD.POOL.GROUP.REC<FD.PG.AMOUNT> = FD$R.ORDER(FD.ORD.AMOUNT)
+    IF FD$R.ORDER(FD.ORD.POOLING) = "NONE"
+    THEN YFD.POOL.GROUP.REC<FD.PG.FURTHER.POOLING> = "NO"
+    ELSE YFD.POOL.GROUP.REC<FD.PG.FURTHER.POOLING> = "YES"
+    IF FD$R.ORDER(FD.ORD.POOLING) = "AUTO" THEN
+        YFD.POOL.GROUP.REC<FD.PG.MANUAL> = "NO"
+    END ELSE
+        YFD.POOL.GROUP.REC<FD.PG.MANUAL> = "Y"
+    END
+    YFD.POOL.GROUP.REC<FD.PG.GROUP.STATUS> = "OPEN"
+    YFD.POOL.GROUP.REC<FD.PG.ORDER.NO> = ID.NEW
+    YFD.POOL.GROUP.REC<FD.PG.ORDER.AMT> = FD$R.ORDER(FD.ORD.AMOUNT)
+    YFD.POOL.GROUP.REC<FD.PG.ORDER.STATUS> = FD$R.ORDER(FD.ORD.POOLING.STATUS)
+    YFD.POOL.GROUP.REC<FD.PG.DEALER.NOTES> = LOWER(FD$R.ORDER(FD.ORD.DEALER.INSTR))       ;* Change the multi value delimiter into sub value delimiter
+    GOSUB WRITE.POOL.GROUP.RECORD
+*
+    FD$R.ORDER(FD.ORD.POOLED.GROUP) = YFD.POOL.GRP.ID       ;* Put back in FD$R.ORDER
+*
+    RETURN
+*
+*----------------------------------------------------------------------
+REMOVE.FROM.OLD.GROUP:
+*=====================
+*
+    YFD.POOL.GROUP.REC = "" ; YFD.POOL.GRP.ID = R.OLD(FD.ORD.POOLED.GROUP)
+    CALL F.READU("F.FD.POOL.GROUP", YFD.POOL.GRP.ID, YFD.POOL.GROUP.REC, F.FD.POOL.GROUP, "", "")
+    LOCATE ID.NEW IN YFD.POOL.GROUP.REC<FD.PG.ORDER.NO,1> SETTING YPOS THEN
+        DEL YFD.POOL.GROUP.REC<FD.PG.ORDER.NO,YPOS>
+        DEL YFD.POOL.GROUP.REC<FD.PG.ORDER.STATUS,YPOS>
+        DEL YFD.POOL.GROUP.REC<FD.PG.ORDER.AMT,YPOS>
+        DEL YFD.POOL.GROUP.REC<FD.PG.DEALER.NOTES, YPOS>
+        YFD.POOL.GROUP.REC<FD.PG.AMOUNT> = YFD.POOL.GROUP.REC<FD.PG.AMOUNT> - R.OLD(FD.ORD.AMOUNT)  ;* Back out amt
+        IF YFD.POOL.GROUP.REC<FD.PG.ORDER.NO> THEN
+*
+** By reversing an element from the group, all statuses could then be
+** APPROVED. In this case the group must then be CLOSED and the FD
+** FIDUCIARY contract should be created.
+*
+            GOSUB CHECK.GROUP.CLOSED
+            SAVE.UPDATE.GROUP.IND = UPDATE.GROUP.IND
+            UPDATE.GROUP.IND = ''       ;* Don't update the xref file.
+            GOSUB WRITE.POOL.GROUP.RECORD         ;* Update the old record
+            UPDATE.GROUP.IND = SAVE.UPDATE.GROUP.IND
+        END ELSE    ;* Get rid of the old rec
+            YXREF.ID = R.OLD(FD.ORD.CURRENCY):"-":R.OLD(FD.ORD.VALUE.DATE):"-":R.OLD(FD.ORD.MATURITY.DATE)
+*
+* Set the additional fields from the pool group record, not the parameter record.
+*
+            NO.OF.FIELDS = DCOUNT(YFD.POOL.GROUP.REC<FD.PG.POOLING.FIELDS>,VM)
+            FOR I = 1 TO NO.OF.FIELDS
+                YXREF.ID := '*' : YFD.POOL.GROUP.REC<FD.PG.EVAL.POOL.FLDS, I>
+            NEXT I
+            GOSUB REMOVE.FROM.XREF
+*
+            CALL F.DELETE("F.FD.POOL.GROUP", YFD.POOL.GRP.ID)
+        END
+    END ELSE
+        CALL F.RELEASE("F.FD.POOL.GROUP", YFD.POOL.GRP.ID, F.FD.POOL.GROUP)
+    END
+*
+    RETURN
+*
+*-----------------------------------------------------------------------
+ADD.TO.NEW.GROUP:
+*================
+** Add the order to the new FD.POOL.GROUP record.
+** The user may have specified a NEW group, in which case we
+** should go into the CREATE.NEW.GROUP processing
+*
+    IF FD$R.ORDER(FD.ORD.POOLED.GROUP) = "NEW" THEN
+        GOSUB CREATE.NEW.GROUP
+    END ELSE
+*
+** Update the amounts and add the order no to the details
+*
+        YFD.POOL.GROUP.REC = "" ; YFD.POOL.GRP.ID = FD$R.ORDER(FD.ORD.POOLED.GROUP)
+        CALL F.READU("F.FD.POOL.GROUP", YFD.POOL.GRP.ID, YFD.POOL.GROUP.REC, F.FD.POOL.GROUP, "", "")
+        YFD.POOL.GROUP.REC<FD.PG.AMOUNT> = YFD.POOL.GROUP.REC<FD.PG.AMOUNT> + FD$R.ORDER(FD.ORD.AMOUNT)
+        LOCATE ID.NEW IN YFD.POOL.GROUP.REC<FD.PG.ORDER.NO,1> BY "AR" SETTING YPOS ELSE
+            INS ID.NEW BEFORE YFD.POOL.GROUP.REC<FD.PG.ORDER.NO,YPOS>
+            INS FD$R.ORDER(FD.ORD.POOLING.STATUS) BEFORE YFD.POOL.GROUP.REC<FD.PG.ORDER.STATUS,YPOS>
+            INS FD$R.ORDER(FD.ORD.AMOUNT) BEFORE YFD.POOL.GROUP.REC<FD.PG.ORDER.AMT,YPOS>
+            INS LOWER(FD$R.ORDER(FD.ORD.DEALER.INSTR)) BEFORE YFD.POOL.GROUP.REC<FD.PG.DEALER.NOTES,YPOS>
+        END
+        GOSUB WRITE.POOL.GROUP.RECORD
+    END
+*
+    RETURN
+*
+*-----------------------------------------------------------------------
+ADJUST.GROUP.RECORD:
+*===================
+** This will adjust the amount due to a change in the order record
+** Always use the group no from R.OLD as the GROUP No may change as well
+*
+    YFD.POOL.GRP.ID = R.OLD(FD.ORD.POOLED.GROUP) ; YERR = ""
+    YFD.POOL.GROUP.REC = ""
+    CALL F.READU("F.FD.POOL.GROUP", YFD.POOL.GRP.ID, YFD.POOL.GROUP.REC, F.FD.POOL.GROUP, "", YERR)
+    IF NOT(YERR) THEN
+        YFD.POOL.GROUP.REC<FD.PG.AMOUNT> = YFD.POOL.GROUP.REC<FD.PG.AMOUNT> - R.OLD(FD.ORD.AMOUNT) + FD$R.ORDER(FD.ORD.AMOUNT)
+        LOCATE ID.NEW IN YFD.POOL.GROUP.REC<FD.PG.ORDER.NO,1> SETTING YPOS THEN
+            YFD.POOL.GROUP.REC<FD.PG.ORDER.AMT,YPOS> = FD$R.ORDER(FD.ORD.AMOUNT)
+            YFD.POOL.GROUP.REC<FD.PG.DEALER.NOTES,YPOS> = LOWER(FD$R.ORDER(FD.ORD.DEALER.INSTR))
+        END
+        GOSUB WRITE.POOL.GROUP.RECORD
+    END
+*
+    RETURN
+*
+*-----------------------------------------------------------------------
+UPDATE.GROUP.STATUS:
+*==================
+** When an order is APPROVED, the group status should be set to
+** APPROVED so that no new orders are added to the group whilst
+** the dealer approving them. When all orders in the group are
+** APPROVED, the status is set to CLOSED and the FD.FIDUCIARY placement
+** contract is generated on HLD. Only when this is authorised is the
+** status on the FD.FID.ORDER set to CLOSED.
+*
+    YFD.POOL.GRP.ID = FD$R.ORDER(FD.ORD.POOLED.GROUP)
+    YFD.POOL.GROUP.REC = "" ; YERR = ""
+    CALL F.READU("F.FD.POOL.GROUP", YFD.POOL.GRP.ID, YFD.POOL.GROUP.REC, F.FD.POOL.GROUP, "", YERR)
+    IF FD$R.ORDER(FD.ORD.POOLING.STATUS) NE "CANCEL" THEN
+        IF YFD.POOL.GROUP.REC<FD.PG.GROUP.STATUS> <> "EXIST" THEN YFD.POOL.GROUP.REC<FD.PG.GROUP.STATUS> = "APPROVED"   ;* Flag group as unavailable
+    END
+    LOCATE ID.NEW IN YFD.POOL.GROUP.REC<FD.PG.ORDER.NO,1> SETTING YPOS THEN
+        IF FD$R.ORDER(FD.ORD.POOLING.STATUS) = "CANCEL" THEN
+            YFD.POOL.GROUP.REC<FD.PG.ORDER.STATUS,YPOS> = "OPEN"      ;* Reopen
+            GOSUB CHECK.REOPEN.GROUP
+        END ELSE    ;* Order is being approved
+            IF YFD.POOL.GROUP.REC<FD.PG.GROUP.STATUS> = 'EXIST' THEN
+                IF YFD.POOL.GROUP.REC<FD.PG.ORDER.STATUS,YPOS> = 'OPEN' THEN
+                    YFD.POOL.GROUP.REC<FD.PG.ORDER.STATUS,YPOS> = 'EXIST APPROVED'
+                END
+            END ELSE
+                YFD.POOL.GROUP.REC<FD.PG.ORDER.STATUS,YPOS> = "APPROVED"
+            END
+            GOSUB CHECK.GROUP.CLOSED
+        END
+    END ELSE NULL
+    GOSUB WRITE.POOL.GROUP.RECORD
+*
+    RETURN
+*
+*-----------------------------------------------------------------------
+CHECK.GROUP.CLOSED:
+*==================
+*
+* Check to see if any of the orders are set to EXIST APPROVED. This means add
+* the order onto the placement as a prin increase
+*
+    LOCATE ID.NEW IN YFD.POOL.GROUP.REC<FD.PG.ORDER.NO,1> SETTING YPOS THEN     ;*G10220212/GLOBUS_EN_10000629
+
+        IF YFD.POOL.GROUP.REC<FD.PG.ORDER.STATUS,YPOS> = "EXIST APPROVED" THEN
+
+            GOSUB ADD.TO.EXIST.PLACEMENT
+
+        END ELSE
+            IF INDEX(YFD.POOL.GROUP.REC<FD.PG.ORDER.STATUS>,"OPEN",1) = 0 THEN  ;* all approved
+
+
+                IF YFD.POOL.GROUP.REC<FD.PG.FIDUCIARY.NO> = "" THEN
+                    GOSUB CREATE.FD.FIDUCIARY.REC
+                    YXREF.ID = FD$R.ORDER(FD.ORD.CURRENCY):"-":FD$R.ORDER(FD.ORD.VALUE.DATE):"-":FD$R.ORDER(FD.ORD.MATURITY.DATE)
+                    GOSUB SET.ADDITIONAL.FIELDS
+                    GOSUB REMOVE.FROM.XREF
+                    YFD.POOL.GROUP.REC<FD.PG.GROUP.STATUS> = "CLOSED"
+                    YFD.POOL.GROUP.REC<FD.PG.FURTHER.POOLING> = "NO"  ;* No further pooling now.
+                END
+            END
+        END
+    END
+*
+    RETURN
+*
+*----------------------------------------------------------------------
+ADD.TO.EXIST.PLACEMENT:
+
+* Add this new order onto the placement as a principal increase
+* First read the placement record.
+
+    PLCMT.ID = YFD.POOL.GROUP.REC<FD.PG.FIDUCIARY.NO>
+
+* To throw error when a new FD.FID.ORDER is inputted,
+* when the corresponding FD.FIDUCIARY is in INAU status
+
+    DIM R.FDP(FD.AUDIT.DATE.TIME)       ;* CI_10053575 S
+    MAT R.FDP = ""
+    YERR1 = ""
+    CALL F.MATREAD("F.FD.FIDUCIARY$NAU", PLCMT.ID, MAT R.FDP , FD.AUDIT.DATE.TIME, F.FD.FIDUCIARY$NAU, YERR1)
+    IF YERR1 EQ "" THEN
+        E = "FD.FFO.UNAUTH.FD.FIDUCIARY.REC.EXISTS":FM:PLCMT.ID
+        RETURN
+    END   ;* CI_10053575 E
+
+    CALL F.MATREAD("F.FD.FIDUCIARY", PLCMT.ID, MAT FD$R.PLACEMENT, FD.AUDIT.DATE.TIME, F.FD.FIDUCIARY, YERR)
+
+* Then save the old version. This is needed for the call to FD.AUTH.AND.HIST.WRITE
+
+    MAT R.OLD.PLACEMENT = MAT FD$R.PLACEMENT
+* Then update fields
+
+    LOCATE FD$R.ORDER(FD.ORD.VALUE.DATE) IN FD$R.PLACEMENT(FD.CHANGE.DATE)<1,1> BY 'AR' SETTING YPOS ELSE
+        INS FD$R.ORDER(FD.ORD.VALUE.DATE) BEFORE FD$R.PLACEMENT(FD.CHANGE.DATE)<1,YPOS>
+        INS '' BEFORE FD$R.PLACEMENT(FD.ORDER.ID)<1,YPOS>
+        INS '' BEFORE FD$R.PLACEMENT(FD.PRIN.CHANGE)<1,YPOS>
+        INS '' BEFORE FD$R.PLACEMENT(FD.CHNG.STATUS)<1,YPOS>
+    END
+
+    INS ID.NEW BEFORE FD$R.PLACEMENT(FD.ORDER.ID)<1,YPOS,1>
+    INS FD$R.ORDER(FD.ORD.AMOUNT) BEFORE FD$R.PLACEMENT(FD.PRIN.CHANGE)<1,YPOS,1>
+    INS "REQUESTED" BEFORE FD$R.PLACEMENT(FD.CHNG.STATUS)<1,YPOS,1>
+
+    YTXT = "AMENDING FIDUCIARY & ":FM:PLCMT.ID
+    CALL DISPLAY.MESSAGE(YTXT, '6')
+
+* Finally make the call to update the placement record.
+
+    CALL FD.AUTH.AND.HIST.WRITE("FD.FIDUCIARY", PLCMT.ID, MAT R.OLD.PLACEMENT, "")
+
+    RETURN
+*----------------------------------------------------------------------
+CHECK.REOPEN.GROUP:
+*=================
+** If the previous status has been CANCELled, the group may be able to
+** be reopened for further autometic pooling
+*
+    IF INDEX(YFD.POOL.GROUP.REC<FD.PG.ORDER.STATUS>,"APPROVED",1) = 0 THEN
+        YFD.POOL.GROUP.REC<FD.PG.GROUP.STATUS> = "OPEN"
+    END
+*
+    RETURN
+*
+*-----------------------------------------------------------------------
+CREATE.FD.FIDUCIARY.REC:
+*=======================
+** Create the new fiduciary record here on HLD.
+*
+    FID.ID = ""     ;* Next id
+READ.NEXT.FD.ID:
+    FID.ID = "" ; YERR = ""
+    CALL F.READU("F.LOCKING", FD.FIDUCIARY.FILE, FID.ID, F.LOCKING, YERR, "")
+    IF YERR THEN
+        FID.ID = "FD":STR("0",10)
+    END ELSE
+        FID.ID = FID.ID<1>
+    END
+*
+    JDATE = FID.ID[3,5]
+    IF JDATE NE R.DATES(EB.DAT.JULIAN.DATE)[3,5] THEN
+        FID.ID = "FD":R.DATES(EB.DAT.JULIAN.DATE)[3,5]:"00000"
+    END
+    V$SEQ = FMT(FID.ID[8,5] + 1,"5'0'R")
+    FID.ID[8,5] = V$SEQ
+    CALL F.WRITE("F.LOCKING", FD.FIDUCIARY.FILE, FID.ID)
+*
+    MAT FD.FID.REC = "" ; YERR = ""
+    CALL F.MATREADU("F.FD.FIDUCIARY$NAU", FID.ID, MAT FD.FID.REC, FD.AUDIT.DATE.TIME, F.FD.FIDUCIARY$NAU, "", YERR)
+    IF YERR NE "" THEN
+        TEXT = "FD.FIDUCIARY CONTRACT & ALREADY EXISTS":FM:FID.ID
+        CALL FATAL.ERROR("FD.POOL.ORDER")
+    END ELSE
+*
+** If there is only 1 order in the group, and that customer has a
+** preferred BANK, use this as the FID.BANK
+*
+**************************** GB0101146s
+        IF DCOUNT(YFD.POOL.GROUP.REC<FD.PG.ORDER.NO>,VM) = 1 THEN
+            FD.FID.REC(FD.FID.BANK) = FD$R.ORDER(FD.ORD.FID.BANK)
+        END ELSE
+            LOCATE "FID.BANK" IN YFD.POOL.GROUP.REC<FD.PG.POOLING.FIELDS,1> SETTING IDX.FID.BANK ELSE IDX.FID.BANK = 0
+            IF IDX.FID.BANK <> 0 THEN FD.FID.REC(FD.FID.BANK) = YFD.POOL.GROUP.REC<FD.PG.EVAL.POOL.FLDS,IDX.FID.BANK>
+        END
+**************************** GB0101146e
+*
+        IF YFD.POOL.GROUP.REC<FD.PG.MATURITY.DATE> < 1000 THEN
+            FD.FID.REC(FD.FID.TYPE) = "NOTICE"
+        END ELSE
+            FD.FID.REC(FD.FID.TYPE) = "FIXED"
+        END
+        FD.FID.REC(FD.CURRENCY) = YFD.POOL.GROUP.REC<FD.PG.CURRENCY>
+        YTEMP.AMT = YFD.POOL.GROUP.REC<FD.PG.AMOUNT>
+        CALL EB.ROUND.AMOUNT(YFD.POOL.GROUP.REC<FD.PG.CURRENCY>, YTEMP.AMT, "", "")
+        FD.FID.REC(FD.AMOUNT) = YTEMP.AMT
+        FD.FID.REC(FD.DEAL.DATE) = TODAY
+        FD.FID.REC(FD.VALUE.DATE) = YFD.POOL.GROUP.REC<FD.PG.VALUE.DATE>
+        FD.FID.REC(FD.ORIG.MAT.DATE) = YFD.POOL.GROUP.REC<FD.PG.MATURITY.DATE>
+        FD.FID.REC(FD.MATURITY.DATE) = YFD.POOL.GROUP.REC<FD.PG.MATURITY.DATE>
+        FD.FID.REC(FD.DEALER.DESK) = R.USER<EB.USE.DEALER.DESK>
+        FD.FID.REC(FD.POOLED.GROUP) = YFD.POOL.GRP.ID
+        FD.FID.REC(FD.ORDER.NOS) = YFD.POOL.GROUP.REC<FD.PG.ORDER.NO>
+        FD.FID.REC(FD.ORDER.AMT) = YFD.POOL.GROUP.REC<FD.PG.ORDER.AMT>
+        FD.FID.REC(FD.SPEC.INSTR) = YFD.POOL.GROUP.REC<FD.PG.DEALER.NOTES>
+
+
+        FD.FID.REC(FD.RECORD.STATUS) = "FHLD"
+        FD.FID.REC(FD.INPUTTER) = TNO:"_":OPERATOR
+        FD.FID.REC(FD.CO.CODE) = ID.COMPANY
+**************GB0101146s**********
+        LOCATE "FID.SUBTYPE" IN YFD.POOL.GROUP.REC<FD.PG.POOLING.FIELDS,1> SETTING SUBTYPE.POSN ELSE SUBTYPE.POSN = 0
+
+        IF SUBTYPE.POSN <> 0 THEN
+            FD.FID.REC(FD.FID.SUBTYPE) = YFD.POOL.GROUP.REC<FD.PG.EVAL.POOL.FLDS,SUBTYPE.POSN>
+        END ELSE
+            FD.FID.REC(FD.FID.SUBTYPE) = FD$R.ORDER(FD.ORD.FID.SUBTYPE)
+        END
+**************GB0101146e**********
+
+**************GB0101147s**********
+        IF FD.FID.REC(FD.FID.SUBTYPE) MATCHES "IN":VM:"CD" THEN
+            IF FD$R.ORDER(FD.ORD.RATE.CATEG) = "MANUAL" THEN
+                FD.FID.REC(FD.MANUAL.INTEREST) = "Y"
+            END ELSE
+                FD.FID.REC(FD.MANUAL.INTEREST) = "NO"
+            END
+            IF FD.FID.REC(FD.FID.TYPE) = "FIXED" THEN FD.FID.REC(FD.MANUAL.INTEREST) = ""
+            FD.FID.REC(FD.INTEREST.RATE) = FD$R.ORDER(FD.ORD.INTEREST.RATE)
+            FD.FID.REC(FD.BID.RATE) = FD$R.ORDER(FD.ORD.BID.RATE)
+            FD.FID.REC(FD.INT.DAY.BASIS) = FD$R.ORDER(FD.ORD.INT.DAY.BASIS)
+        END
+**************GB0101147e**********
+*
+** Set up the date and date
+*
+        TIME.STAMP = TIMEDATE()
+        V$DATE=OCONV(ICONV(FIELD(TIME.STAMP,' ',2,3),'D'),'D2/E')
+        DATE.TIME=V$DATE[7,2]:V$DATE[4,2]:V$DATE[1,2]:TIME.STAMP[1,2]:TIME.STAMP[4,2]
+        FD.FID.REC(FD.DATE.TIME) = DATE.TIME
+*
+        CALL F.MATWRITE("F.FD.FIDUCIARY$NAU", FID.ID, MAT FD.FID.REC, FD.AUDIT.DATE.TIME)
+*
+        YTXT = "CREATING FIDUCIARY & ON HOLD":FM:FID.ID
+        CALL DISPLAY.MESSAGE(YTXT, '6')
+*
+        YFD.POOL.GROUP.REC<FD.PG.FIDUCIARY.NO> = FID.ID
+*
+    END
+*
+    RETURN
+*
+*-----------------------------------------------------------------------
+WRITE.POOL.GROUP.RECORD:
+*=======================
+*
+    EVALUATED.FIELDS = ''
+    IF UPDATE.GROUP.IND AND FD$R.ORDER(FD.ORD.POOLING) <> "NONE" THEN ;* Update XREF
+        IF YFD.POOL.GROUP.REC<FD.PG.GROUP.STATUS> <> "EXIST"
+        THEN YXREF.ID = FD$R.ORDER(FD.ORD.CURRENCY):"-":FD$R.ORDER(FD.ORD.VALUE.DATE):"-":FD$R.ORDER(FD.ORD.MATURITY.DATE)
+        ELSE YXREF.ID = FD$R.ORDER(FD.ORD.CURRENCY):"--":FD$R.ORDER(FD.ORD.MATURITY.DATE)
+        GOSUB SET.ADDITIONAL.FIELDS
+        YFD.GROUP.XREF.REC = "" ; YERR = ""
+        CALL F.READU("F.FD.POOL.GROUP.XREF", YXREF.ID, YFD.GROUP.XREF.REC, F.FD.POOL.GROUP.XREF, "", YERR)
+        LOCATE YFD.POOL.GRP.ID IN YFD.GROUP.XREF.REC<1> BY "AR" SETTING YPOS ELSE
+            INS YFD.POOL.GRP.ID BEFORE YFD.GROUP.XREF.REC<YPOS>
+        END
+        CALL F.WRITE("F.FD.POOL.GROUP.XREF", YXREF.ID, YFD.GROUP.XREF.REC)
+    END
+*
+* Insert the evaluated additional pooling fields
+*
+    UPDATE.RECORD = 0
+
+    IF EVALUATED.FIELDS THEN
+* GLOBUS_EN_10000144s
+*         LOCATE "FID.BANK" IN POOLING.FIELDS<1,1> SETTING IDX.FID.BANK ELSE IDX.FID.BANK = 0
+*         IF IDX.FID.BANK <> 0 THEN
+*            IF YFD.POOL.GROUP.REC<FD.PG.EVAL.POOL.FLDS> = "" THEN
+*               UPDATE.RECORD = 1
+*            END ELSE
+*               IF YFD.POOL.GROUP.REC<FD.PG.EVAL.POOL.FLDS,IDX.FID.BANK> = "" THEN
+*                  * DELETE GROUP ID IN OLD YXREF
+*                  YFD.POOL.GRP.ID = R.NEW(FD.ORD.POOLED.GROUP)
+*
+*                  YXREF.ID = R.OLD(FD.ORD.CURRENCY):"-":R.OLD(FD.ORD.VALUE.DATE):"-":R.OLD(FD.ORD.MATURITY.DATE)
+*                  NO.OF.FIELDS = DCOUNT(YFD.POOL.GROUP.REC<FD.PG.POOLING.FIELDS>,VM)
+*                  FOR I = 1 TO NO.OF.FIELDS
+*                     YXREF.ID := '*' : YFD.POOL.GROUP.REC<FD.PG.EVAL.POOL.FLDS, I>
+*                  NEXT I
+*                  GOSUB REMOVE.FROM.XREF
+*
+*                  UPDATE.RECORD = 1
+*               END ELSE
+*                  UPDATE.RECORD = 0
+*               END
+*            END
+*         END ELSE
+*            UPDATE.RECORD = 1
+*         END
+*
+*         IF UPDATE.RECORD = 1 THEN
+        YFD.POOL.GROUP.REC<FD.PG.POOLING.FIELDS> = POOLING.FIELDS
+        YFD.POOL.GROUP.REC<FD.PG.EVAL.POOL.FLDS> = EVALUATED.FIELDS
+*         END
+* GLOBUS_EN_10000144e
+    END
+    CALL F.WRITE("F.FD.POOL.GROUP", YFD.POOL.GRP.ID, YFD.POOL.GROUP.REC)
+*
+    RETURN
+*
+*-----------------------------------------------------------------------
+REMOVE.FROM.XREF:
+*===============
+** Delete the details from the XREF file so that no un-necessary checks
+** are made when pooling
+*
+    YXREF.REC = ""
+    CALL F.READU("F.FD.POOL.GROUP.XREF", YXREF.ID, YXREF.REC, F.FD.POOL.GROUP.XREF, "", "")
+    LOCATE YFD.POOL.GRP.ID IN YXREF.REC<1> SETTING YPOS THEN
+        DEL YXREF.REC<YPOS>
+        IF YXREF.REC THEN
+            CALL F.WRITE("F.FD.POOL.GROUP.XREF", YXREF.ID, YXREF.REC)
+        END ELSE
+            CALL F.DELETE("F.FD.POOL.GROUP.XREF", YXREF.ID)
+        END
+    END ELSE        ;* Release the record
+        CALL F.RELEASE("F.FD.POOL.GROUP.XREF", YXREF.ID, F.FD.POOL.GROUP.XREF)
+    END
+*
+    UPDATE.GROUP.IND = ''
+
+    RETURN
+
+*************************************************************************
+SET.ADDITIONAL.FIELDS:
+
+    EVALUATED.FIELDS = ''
+    POOLING.FIELDS = ''
+*
+* Set each additional field in turn.
+*
+    NO.OF.FIELDS = DCOUNT(FD$R.PARAMETER(FD.PAR.POOLING.FIELDS), VM)
+
+    FOR I = 1 TO NO.OF.FIELDS
+        FIELD.NAME = FD$R.PARAMETER(FD.PAR.POOLING.FIELDS)<1,I>
+
+        GOSUB EVAL.FIELD
+        YXREF.ID := '*' : EVAL.FIELD
+*EVALUATED.FIELDS<-1> = EVAL.FIELD
+*POOLING.FIELDS<-1> = FIELD.NAME
+        EVALUATED.FIELDS := EVAL.FIELD:FM
+        POOLING.FIELDS := FIELD.NAME:FM
+    NEXT I
+    EVALUATED.FIELDS = LOWER(EVALUATED.FIELDS)    ;* Used to update the FD.POOL.GROUP record
+    POOLING.FIELDS = LOWER(POOLING.FIELDS)
+
+    RETURN
+*
+*************************************************************************
+*
+EVAL.FIELD:
+*
+* Local reference processing here
+*
+    EVAL.FIELD = ''
+    LOCAL.REF.FLAG = ''
+    LOCAL.REF.NO = ''
+    IF FIELD.NAME[1,10] = 'LOCAL.REF-' THEN
+        SEARCH.NAME = 'LOCAL.REF'
+        LOCAL.REF.NO = FIELD.NAME[11, LEN(FIELD.NAME)]
+        LOCAL.REF.FLAG = 1
+    END ELSE
+        SEARCH.NAME = FIELD.NAME
+    END
+*
+    LOCATE SEARCH.NAME IN R.SS<SSL.SYS.FIELD.NAME,1> SETTING FOUND.POS THEN
+        FIELD.NO = R.SS<SSL.SYS.FIELD.NO,FOUND.POS>
+        IF LOCAL.REF.FLAG THEN
+            EVAL.FIELD = FD$R.ORDER(FIELD.NO)<1,LOCAL.REF.NO>
+        END ELSE
+            EVAL.FIELD = FD$R.ORDER(FIELD.NO)
+        END
+    END
+
+    RETURN
+*
+*************************************************************************
+*
+CHECK.ADDITIONAL.FIELDS:
+*
+* Loop through each additional pooling field to see if the
+* value has changed. If just one value has changed then get out of the loop !
+*
+* Read the pool group record set on the order
+
+    POOL.GROUP.ID = FD$R.ORDER(FD.ORD.POOLED.GROUP)
+    R.CHECK.POOL.GROUP = ''
+    CALL F.READ('F.FD.POOL.GROUP', POOL.GROUP.ID, R.CHECK.POOL.GROUP, F.FD.POOL.GROUP, YERR)
+    IF R.CHECK.POOL.GROUP THEN
+        NO.OF.FIELDS = DCOUNT(FD$R.PARAMETER(FD.PAR.POOLING.FIELDS), VM)
+        I = 0
+*
+* Now do the loop
+*
+        LOOP
+            I += 1
+        WHILE I <= NO.OF.FIELDS AND NOT(FIELDS.CHANGED)
+            FIELD.NAME = FD$R.PARAMETER(FD.PAR.POOLING.FIELDS)<1,I>
+
+*
+* If the name of the field has changed set the flag
+* eg sector changed to industry, but value of sector = value of industry !
+*
+            IF R.CHECK.POOL.GROUP<FD.PG.POOLING.FIELDS,I> <> "" THEN
+                IF FIELD.NAME <> R.CHECK.POOL.GROUP<FD.PG.POOLING.FIELDS,I> THEN
+                    FIELDS.CHANGED = 1
+                END ELSE
+*
+* If the field value has changed then set the flag !
+*
+                    GOSUB EVAL.FIELD
+                    IF EVAL.FIELD <> R.CHECK.POOL.GROUP<FD.PG.EVAL.POOL.FLDS, I> THEN
+* GLOBUS_EN_10000144s
+*                     BEGIN CASE
+*                        CASE FIELD.NAME = "FID.BANK"
+*                           IF (EVAL.FIELD <> "") AND (R.CHECK.POOL.GROUP<FD.PG.EVAL.POOL.FLDS, I> <> "") THEN
+*                              FIELDS.CHANGED = 1
+*                           END
+*                        CASE OTHERWISE
+                        FIELDS.CHANGED = 1
+*                     END CASE
+* GLOBUS_EN_10000144e
+                    END
+                END
+            END
+        REPEAT
+    END
+
+    RETURN
+*
+*************************************************************************
+*
+END

@@ -1,0 +1,587 @@
+*-----------------------------------------------------------------------------
+* <Rating>190</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE AZ.PROCESS.OVERDUES(MAIN.AC.ID,TR.AMT.TYPE,IN.TRAN.AMOUNT,PROCESS.OD.DATE,ENTRIES,SUB.ENTRIES,STAGE)
+
+*------------------------------------------------------------------------*
+* This routine creates a sub account for OD.INTEREST and Builds the statement
+* entries. This routine is called both in ONLINE and COB mode. In COB, it is
+* called from AZ.CREATE.OD.PD.FT routine.
+*
+* Arguments
+* Input :
+*       MAIN.AC.ID      =  AZ account id
+*       TR.AMT.TYPE     = Transaction amount type PR/IN
+*       TRAN.AMOUNT     =  If Transaction amount is +ve build credit entries else build Debit entries
+*                          If Null then default amount from Statement entry.
+*       IN.TRAN.AMOUNT  =  If Transaction amount is +ve build credit entries else build Debit entries
+*                          If Null then default amount from Statement entry.
+*                          IN.TRAN.AMOUNT<1> = Total Repay amount
+*                          IN.TRAN.AMOUNT<2> = N Schedule amount
+*                          IN.TRAN.AMOUNT<3> = P Schedule amount
+*                          Both 2 & 3 updated when the repayment type is 'ANNUITY'
+*       ENTRIES         =  Statement Entry for Repay account(Main entry)
+*       STAGE           =  EB accounting Stage
+* Output :
+*       SUB.ENTRIES     = Return the entries for Repay account and OD.INT account.
+*
+*
+*------------------------------------------------------------------------*
+* Modification History :
+*-----------------------
+* 05/06/2004 - EN_10002223 / EN_10002232
+*              New routine created.
+*
+* 26/10/04 - CI_10024253
+*            IRA and OD.IN using the Same sub account or different sub accounts.
+*            In online, If OD.IN exist then use the negative balance sub account else use the null account
+*            In cob, If IRA exist then use the IRA sub account else
+*                       If OD.IN exist then use the negative balance sub account else use the null account
+*
+* 08/09/05 - BG_100009353
+*            Bug fixes CD of EN_10002652
+*            Enable the ASP during cob. If SUB.ENTRIES contain the value 'ASP' then this routine
+*            calling from cob for settle the overdue amounts.
+*            Here AZ build the following entries
+*              Dt repay account (Incoming entry account number) for OD.INTEREST amount
+*              Cr AZ account for OD.INTEREST amount (AZ account has been changed because once agian calling this routine thru EB.ACCOUNTING)
+*              and Call the EB.ACCOUNTING routine inside this routine
+*
+* 10/10/06 - CI_10044703
+*            When AZ OFS is run as a service then RUNNING.UNDER.BATCH is set to '1' in online.
+*            So RUNNING.UNDER.BATCH is replaced with SPF operation mode.
+*
+* 23/05/11 - Enhancement - 182581 / Task- 191536
+*            Moving Balances to ECB from Account Balance Fields.
+*
+*------------------------------------------------------------------------*
+*
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.ACCOUNT
+    $INSERT I_F.STMT.ENTRY
+    $INSERT I_F.AZ.OVERDUES
+    $INSERT I_F.AZ.PRODUCT.PARAMETER    ;* CI_10024253 - S/E
+    $INSERT I_AZ.ACCOUNT.COMMON         ;* BG_100009353 - S/E
+    $INSERT I_F.SPF ;* CI_10044703 -S/E
+    $INSERT I_AccountService_WorkingBalance
+*
+* Main Para:
+*-----------
+    CALL.FROM.COB = ''        ;* BG_100009353 - S
+    IF SUB.ENTRIES EQ 'ASP' THEN        ;* Calling from ASP during COB
+        CALL.FROM.COB = SUB.ENTRIES
+        SUB.ENTRIES = ''
+    END   ;* BG_100009353 - E
+
+    GOSUB INITIALISE          ;* Initialise the variable
+
+    IF STAGE[1,1] EQ 'A' THEN ;* find the value of TR.AMOUNT and VALUE.DATE during AUT stage
+        CALL AZ.OVERDUES.READ.WRITE(MAIN.AC.ID,'WRITE','',STAGE)
+        SUB.ENTRIES = LOWER(ENTRIES)
+    END ELSE
+        GOSUB OPEN.PARA
+        GOSUB READ.PARA
+        GOSUB GET.TRAN.AMOUNT
+        GOSUB PROCESS.PARA
+    END
+    RETURN
+
+INITIALISE:
+*----------
+* Here Initialise the variable first time
+    ENTRY = ENTRIES ;* Copy the incoming entry
+    R.ENTRIES = ''
+    TR.AMOUNT = ''
+    OD.INT.AMOUNT = ''
+    TR.OD.AMOUNT = ''
+    TR.REPAY.AMT = ''
+    SUB.AC.ID = ''
+    AMT.TYPE    = TR.AMT.TYPE
+    TRAN.AMOUNT = IN.TRAN.AMOUNT<1>
+    TRAN.IN.AMOUNT = IN.TRAN.AMOUNT<2>
+    TRAN.PR.AMOUNT = IN.TRAN.AMOUNT<3>
+    IF NOT(TRAN.PR.AMOUNT) AND AMT.TYPE = 'PR' THEN
+        TRAN.PR.AMOUNT = ABS(TRAN.AMOUNT)
+    END
+    IF NOT(TRAN.IN.AMOUNT) AND AMT.TYPE = 'IN' THEN
+        TRAN.IN.AMOUNT = ABS(TRAN.AMOUNT)
+    END
+    APP.ID = ''     ;* CI_10024253 - S
+    R.APP = ''
+    IRA.PROCESS = ''          ;* CI_10024253 - E
+    DIM SAVE.AZ.PARAM(C$SYSDIM)         ;* BG_100009353 - S/E
+    RETURN
+
+GET.TRAN.AMOUNT:
+*--------------
+
+    IF ENTRY THEN
+        IF ENTRY<AC.STE.AMOUNT.FCY> THEN
+            Y.TRAN.AMOUNT = ENTRY<AC.STE.AMOUNT.FCY>
+        END ELSE
+            Y.TRAN.AMOUNT = ENTRY<AC.STE.AMOUNT.LCY>
+        END
+    END
+
+    IF TRAN.AMOUNT THEN
+        IF TRAN.AMOUNT GE 0 THEN
+            SIGN = 1          ;* Build the Credit entries
+        END ELSE
+            SIGN = -1         ;* Build the debit entries
+        END
+        IF ABS(TRAN.AMOUNT) NE ABS(Y.TRAN.AMOUNT) THEN
+            CHK.AMOUNT = ABS(TRAN.AMOUNT)
+            GOSUB GET.LOCAL.CURRENCY.AMOUNT
+            IF AC.CCY NE LCCY THEN
+                ENTRY<AC.STE.AMOUNT.FCY> = CHK.AMOUNT * SIGN
+                ENTRY<AC.STE.EXCHANGE.RATE> = RATE1
+            END
+            ENTRY<AC.STE.AMOUNT.LCY> = C.CHK.AMOUNT * SIGN
+        END
+        Y.TRAN.AMOUNT = TRAN.AMOUNT
+    END ELSE
+        IF Y.TRAN.AMOUNT GE 0 THEN
+            SIGN = 1          ;* Build the Credit entries
+        END ELSE
+            SIGN = -1         ;* Build the debit entries
+        END
+    END
+    TR.AMOUNT = ABS(Y.TRAN.AMOUNT)
+
+    RETURN
+
+OPEN.PARA:
+*---------
+* Opening the files here.
+
+    FN.AC.SUB.ACCOUNT = 'F.AC.SUB.ACCOUNT'
+    FV.AC.SUB.ACCOUNT = ''
+    CALL OPF(FN.AC.SUB.ACCOUNT, FV.AC.SUB.ACCOUNT)
+
+    FN.ACCOUNT = 'F.ACCOUNT'
+    FV.ACCOUNT = ''
+    CALL OPF(FN.ACCOUNT, FV.ACCOUNT)
+
+    FN.AZ.OVERDUES = 'F.AZ.OVERDUES'
+    FV.AZ.OVERDUES = ''
+    CALL OPF(FN.AZ.OVERDUES, FV.AZ.OVERDUES)
+
+    FN.AZ.PRODUCT.PARAMETER = 'F.AZ.PRODUCT.PARAMETER'
+    FV.AZ.PRODUCT.PARAMETER = ''
+    CALL OPF(FN.AZ.PRODUCT.PARAMETER, FV.AZ.PRODUCT.PARAMETER)
+
+    RETURN
+
+READ.PARA:
+*--------
+* Read a ACCOUNT and AC.SUB.ACCOUNT files using MAIN.AC.ID(az account id)
+
+    CALL F.READ(FN.ACCOUNT,MAIN.AC.ID,R.MAIN.REC,FV.ACCOUNT,ERR)      ;* Read ACCOUNT file
+    AC.CCY = R.MAIN.REC<AC.CURRENCY>
+    MARKET = R.MAIN.REC<AC.CURRENCY.MARKET>
+
+    APP.ID = R.MAIN.REC<AC.ALL.IN.ONE.PRODUCT>    ;* CI_10024253 - S
+    CALL EB.READ.PARAMETER(FN.AZ.PRODUCT.PARAMETER,'N','',R.APP,APP.ID,FV.AZ.PRODUCT.PARAMETER,ERR) ;* Read sub account file
+    IRA.PROCESS = R.APP<AZ.APP.IRA.PROCESS>       ;* CI_10024253 - E
+
+    CALL F.READ(FN.AC.SUB.ACCOUNT, MAIN.AC.ID, R.AC.SUB.ACCOUNT,FV.AC.SUB.ACCOUNT,ERR)    ;* Read sub account file
+    IF R.AC.SUB.ACCOUNT THEN
+        *        SUB.AC.ID = R.AC.SUB.ACCOUNT<1,1>         ;* Sub account already exist ;* CI_10024253 - S/E
+        GOSUB CHECK.SUB.ACCOUNT         ;* CI_10024253 - S/E
+    END
+
+    RETURN
+
+PROCESS.PARA:
+*------------
+
+    BEGIN CASE
+        CASE AMT.TYPE = 'IN'
+            GOSUB PROCESS.IN.PARA
+        CASE AMT.TYPE = 'PR'
+            GOSUB PROCESS.PR.PARA
+        CASE 1
+    END CASE
+
+    RETURN
+
+PROCESS.IN.PARA:
+*---------------
+* Raise credit or debit entries
+* Debit the sub account if the transaction amount is negative balance
+* Credit the sub account if the transaction amount is Positive balances
+
+    IF SIGN < 0 THEN
+        GOSUB DEBIT.OD.INT.ENTRIES
+    END ELSE
+        GOSUB CREDIT.OD.INT.ENTRIES
+    END
+
+    RETURN
+
+PROCESS.PR.PARA:
+*---------------
+* This para check the repay account and build the entries or update the overdues file.
+
+    GOSUB CHECK.REPAY.AMOUNT  ;* Check repay account balance
+    IF TR.OD.AMOUNT THEN      ;* Raise the Overdue Principal
+        IF TR.OD.AMOUNT GT TRAN.PR.AMOUNT THEN    ;* Only in annuity this should be true...
+            * If Overdue amount is greater than Principal amount then control comes this part.
+            * Here the overdues amount contain full P schedule amount (Principal Overdues)
+            * and Part or full N schedule amount (Interest Overdues)
+            * Principal Overdues amount update the overdues file with out build the entries
+            * Interest overdues amount update the overdues with Build the entries
+
+            * Change the AMT.TYPE is 'PR' for principal overdues updation
+            AMT.TYPE = 'PR'
+            OD.PR.AMOUNT = TRAN.PR.AMOUNT * SIGN
+            CALL AZ.UPDATE.OVERDUES(MAIN.AC.ID,AMT.TYPE,OD.PR.AMOUNT,PROCESS.OD.DATE,STAGE)
+
+            * Change the AMT.TYPE is 'IN' for principal overdues updation
+            AMT.TYPE = 'IN'
+            TR.OD.AMOUNT = TR.OD.AMOUNT - TRAN.PR.AMOUNT    ;* Interest Overdues amount
+            IF NOT(SUB.AC.ID) THEN      ;* Sub account does not exist
+                * Whenever a new sub account is created, ETEXT will be set to RECORD NOT FOUND
+                * Hence always clear the ETEXT.
+                CALL SUB.ACC.CREATE(R.MAIN.REC, MAIN.AC.ID, SUB.AC.ID)
+                IF ETEXT = 'RECORD NOT FOUND' THEN ETEXT = ''
+            END
+            DR.TXN.CODE = ''
+            CALL AZ.GET.TXN.CODE('INT.REPAY',DR.TXN.CODE,'')
+            ENTRY<AC.STE.TRANSACTION.CODE> = DR.TXN.CODE
+            GOSUB BUILD.ENTRIES         ;* Build entries
+            IF R.ENTRIES THEN
+                SUB.ENTRIES = R.ENTRIES ;* Return the build entries
+            END
+        END ELSE    ;* Here update the PR overdues only
+            * This end else case update the Overdue amount for principal and Build the entires for
+            * Repayment amount that contain Full N schedule and Part Principal. So after the Overdues
+            * updations assign null value in TR.OD.AMOUNT becuase this field riase the entry for
+            * Interest Overdues in BASE.ENTRIES para
+            TR.OD.AMOUNT = TR.OD.AMOUNT * SIGN    ;* Principal overdues
+            CALL AZ.UPDATE.OVERDUES(MAIN.AC.ID,AMT.TYPE,TR.OD.AMOUNT,PROCESS.OD.DATE,STAGE)
+            IF TR.REPAY.AMT THEN
+                TR.OD.AMOUNT = ''       ;* Entries not build for Principal overdues
+                GOSUB BUILD.ENTRIES     ;* Build entries
+                IF R.ENTRIES THEN
+                    SUB.ENTRIES = R.ENTRIES       ;* Return the build entries
+                END
+            END ELSE
+                SUB.ENTRIES = ''        ;* Amount not found in Repay account
+            END
+        END
+    END ELSE
+        SUB.ENTRIES = LOWER(ENTRY)
+    END
+
+    RETURN
+
+DEBIT.OD.INT.ENTRIES:
+*-------------------
+* This Para build the debit entries during online or EOD
+* If sub-account not present then Create a sub account and
+* Build debit entries for the sub account.
+
+    IF NOT(SUB.AC.ID) THEN    ;* Sub account does not exist
+        * Whenever a new sub account is created, ETEXT will be set to RECORD NOT FOUND
+        * Hence always clear the ETEXT.
+        CALL SUB.ACC.CREATE(R.MAIN.REC, MAIN.AC.ID, SUB.AC.ID)
+        IF ETEXT = 'RECORD NOT FOUND' THEN ETEXT = ''
+    END
+
+    GOSUB CHECK.REPAY.AMOUNT  ;* Check repay account balance
+    GOSUB BUILD.ENTRIES       ;* Build entries
+
+    IF R.ENTRIES THEN
+        SUB.ENTRIES = R.ENTRIES         ;* Return the build entries
+    END ELSE
+        SUB.ENTRIES = LOWER(ENTRY)      ;* Return the incoming entries
+    END
+
+    RETURN
+
+
+CREDIT.OD.INT.ENTRIES:
+*--------------------
+* Rasing credit entries for Online repayment.
+
+    IF SUB.AC.ID THEN         ;* If Sub account found build the entry here else return the same entry
+        GOSUB CHECK.OD.INT.AMOUNT       ;* Check the OD.INTEREST amount in AZ.OVERDUES file
+        GOSUB BUILD.ENTRIES   ;* Build the entries
+    END ELSE        ;* Retrun the incoming entry
+        R.ENTRIES <-1> = LOWER(ENTRIES)
+    END
+
+    IF R.ENTRIES THEN
+        SUB.ENTRIES = R.ENTRIES         ;* Return the build entries
+    END ELSE
+        SUB.ENTRIES = LOWER(ENTRY)      ;* Return the incoming entries
+    END
+
+    RETURN
+
+
+CHECK.REPAY.AMOUNT:
+*-----------------
+* Get working balance of repay account.
+* Case 1
+*        If working balance is Negative then debit the entire amount from overdues
+* Case 2
+*        If working balance is Positive and if greater than Transaction amount
+*           then debit the entire transaction amount from repay account
+* Case 3
+*        If working balance is Positive and if less than Transaction amount
+*           then debit the Repay account for the working balance and debit overdues
+*           for Remaining amount.
+
+    REP.ACCT = ENTRY<AC.STE.ACCOUNT.NUMBER>
+*
+    accountKey = REP.ACCT
+    GOSUB GET.WORKING.BAL
+    WORK.BAL = workingBal<Balance.workingBal>  ;* Get working balance
+*
+    IF WORK.BAL > 0  THEN     ;* If Working balance is +ve balance
+        IF WORK.BAL < TR.AMOUNT THEN    ;* If Working balance less than repay amount
+            TR.REPAY.AMT = WORK.BAL
+            TR.OD.AMOUNT = TR.AMOUNT - WORK.BAL   ;* find the difference amount between repay amount and working balances
+        END ELSE    ;* Working balance is -ve balance
+            TR.REPAY.AMT = TR.AMOUNT
+        END
+    END ELSE
+        TR.OD.AMOUNT = TR.AMOUNT
+    END
+
+    RETURN
+
+CHECK.OD.INT.AMOUNT:
+*------------------*
+* Get Overdue Interest for the PROCESS.OD.DATE, from AZ.OVERDUES file.
+* Get entire overdue amount from AZ.OVERDUES if PROCESS.OD.DATE is Null.
+* Case 1
+*        If OD interest is not found or overdue record not found then
+*           credit the entire amount to repay account
+* Case 2
+*        If the OD interest is less than Transaction amount
+*           Credit the OD interest amount to Overdues and
+*           Credit the Remaining amount to Repay account
+* Case 3
+*        If the OD interest is Greater than Transaction amount
+*           then credit the entire amount to Overdue
+
+*    CALL F.READ(FN.AZ.OVERDUES,MAIN.AC.ID,R.AZ.OVERDUES,FV.AZ.OVERDUES,ERR)
+    R.AZ.OVERDUES = ''        ;* BG_100009353 - S/E // Initialise the variable
+    CALL AZ.OVERDUES.READ.WRITE(MAIN.AC.ID,'READ',R.AZ.OVERDUES,STAGE)          ;** NASH - S/E **
+    IF R.AZ.OVERDUES THEN
+        R.AZ.OVERDUES = RAISE(R.AZ.OVERDUES)
+    END ELSE
+        R.AZ.OVERDUES = ''
+    END
+
+    IF R.AZ.OVERDUES THEN
+        IF PROCESS.OD.DATE THEN         ;* Process the overdue amount for Process od date
+            ALL.OD.DATE = RAISE(R.AZ.OVERDUES<AZ.OVE.OD.DATE>)
+            LOCATE PROCESS.OD.DATE IN ALL.OD.DATE<1> SETTING OD.POS THEN        ;* find the position of the Overdue date
+                OD.INT.AMOUNT = R.AZ.OVERDUES<AZ.OVE.OD.INTEREST,OD.POS>
+            END
+        END ELSE    ;* Process the entire overdue interest amount
+            OD.INT.AMOUNT = SUM(R.AZ.OVERDUES<AZ.OVE.OD.INTEREST>)
+        END
+        IF OD.INT.AMOUNT THEN ;* Overdue Interest amount
+            IF OD.INT.AMOUNT < TR.AMOUNT THEN     ;* Overdue Interest amount is less than Incoming Tr amount
+                TR.OD.AMOUNT = OD.INT.AMOUNT      ;* Raise the Sub account entry for this amount
+                TR.REPAY.AMT = TR.AMOUNT - TR.OD.AMOUNT     ;* Raise the repay account entry for the remaining amount
+            END ELSE          ;* Overdue Interest amount Greater than Incoming Tr amount
+                TR.OD.AMOUNT = TR.AMOUNT          ;* Build Overdue entry for Total Incoming amount
+            END
+        END ELSE    ;* Overdue Interest not found
+            TR.REPAY.AMT = TR.AMOUNT    ;* Credit Total Incoming amount to Repay account
+        END
+    END ELSE        ;* Overdues Record not found
+        TR.REPAY.AMT = TR.AMOUNT        ;* Credit Total Incoming amount to Repay account
+    END
+
+    RETURN
+
+
+GET.LOCAL.CURRENCY.AMOUNT:
+*------------------------*
+* Find the local currency amount
+
+    IF AC.CCY NE LCCY THEN    ;* Forign currency
+        C.CHK.AMOUNT = ''     ;* Local currency amount
+        YDIF.AMT = ''
+        YDIF.RTE = ''
+        RATE1 = ''
+        IF CHK.AMOUNT NE '' THEN
+            CALL MIDDLE.RATE.CONV.CHECK(CHK.AMOUNT,AC.CCY,RATE1,MARKET,C.CHK.AMOUNT,YDIF.AMT,YDIF.RTE)
+        END
+    END ELSE        ;* Local currency
+        C.CHK.AMOUNT = CHK.AMOUNT       ;* Local & Forign currency amount are same
+    END
+
+    RETURN
+
+FIND.OUTPUT.VALUE:
+*-----------------
+
+    VALUE.DATE = ENTRY<AC.STE.VALUE.DATE>         ;* Transaction value date
+    IF ENTRY<AC.STE.AMOUNT.FCY> THEN
+        TR.AMOUNT = ABS(ENTRY<AC.STE.AMOUNT.FCY>) ;* foreign currency amount
+    END ELSE
+        TR.AMOUNT = ABS(ENTRY<AC.STE.AMOUNT.LCY>) ;* Local currency amount
+    END
+
+    RETURN
+
+
+BUILD.ENTRIES:
+*------------
+    ENTRY<AC.STE.ACCOUNT.OFFICER> = R.MAIN.REC<AC.ACCOUNT.OFFICER>    ;* Move the account officer
+* Repay Account entry
+*    IF TR.REPAY.AMT AND TR.AMOUNT NE TR.REPAY.AMT THEN      ;* BG_100009353 - S Repay amount is not equal to Total repay amount
+* Build the excess amount entry for repay account in Online only.
+* In ASP during COB, here we build the deibt entry of repay account then call the EB.ACCOUNTING
+    IF TR.REPAY.AMT AND TR.AMOUNT NE TR.REPAY.AMT AND NOT(CALL.FROM.COB) THEN   ;* BG_100009353 - E Repay amount is not equal to Total repay amount
+        CHK.AMOUNT = TR.REPAY.AMT
+        GOSUB GET.LOCAL.CURRENCY.AMOUNT
+        IF AC.CCY NE LCCY THEN
+            ENTRY<AC.STE.AMOUNT.FCY> = CHK.AMOUNT * SIGN
+            ENTRY<AC.STE.EXCHANGE.RATE> = RATE1
+        END
+        ENTRY<AC.STE.AMOUNT.LCY> = C.CHK.AMOUNT * SIGN
+        R.ENTRIES<-1> = LOWER(ENTRY)
+    END
+
+* OD.INTEREST account entry
+    IF TR.OD.AMOUNT THEN      ;* Raise the Overdue interest for Sub Account
+        IF TR.OD.AMOUNT NE TR.AMOUNT THEN         ;* Overdue Interst amount and Total repay amounts are not equal
+            CHK.AMOUNT = TR.OD.AMOUNT
+            GOSUB GET.LOCAL.CURRENCY.AMOUNT
+            IF AC.CCY NE LCCY THEN
+                ENTRY<AC.STE.AMOUNT.FCY> = CHK.AMOUNT * SIGN
+                ENTRY<AC.STE.EXCHANGE.RATE> = RATE1
+            END
+            ENTRY<AC.STE.AMOUNT.LCY> = C.CHK.AMOUNT * SIGN
+        END
+
+        IF CALL.FROM.COB THEN ;* BG_100009353 - S // This process done ASP during COB
+            * Here we change the transaction code. Because all the component settled by the own txn code (i.e. IN - INTEREST.TXN, OD.PR using OD.INTEREST.TXN code)
+            DR.TXN.CODE = ''
+            CR.TXN.CODE = ''
+            MAT SAVE.AZ.PARAM = MAT AZ$PARAMETER
+            MATPARSE AZ$PARAMETER FROM R.APP      ;* Assign the APP record into common variable
+            CALL AZ.GET.TXN.CODE('ODIN',DR.TXN.CODE, CR.TXN.CODE)
+            MAT AZ$PARAMETER = MAT SAVE.AZ.PARAM  ;* Restore the common variable
+
+            * Repay account debit transaction entry for overdue interest
+            * The incoming entry always having the repay account number during cob. So here don't change the STAT.ENTRY account number
+
+            IF ENTRY<AC.STE.AMOUNT.FCY> THEN
+                ENTRY<AC.STE.AMOUNT.FCY> = CHK.AMOUNT * -1
+            END
+            ENTRY<AC.STE.AMOUNT.LCY> = C.CHK.AMOUNT * -1
+            ENTRY<AC.STE.TRANSACTION.CODE> = DR.TXN.CODE
+            R.ENTRIES<-1> = LOWER(ENTRY)
+
+            * OD interest Credit Transaction entry
+            IF ENTRY<AC.STE.AMOUNT.FCY> THEN
+                ENTRY<AC.STE.AMOUNT.FCY> = CHK.AMOUNT * SIGN
+            END
+            ENTRY<AC.STE.AMOUNT.LCY> = C.CHK.AMOUNT * SIGN
+            ENTRY<AC.STE.TRANSACTION.CODE> = CR.TXN.CODE
+        END         ;* BG_100009353 - E
+
+        IF CALL.FROM.COB THEN ;* BG_100009353 - S
+            * The credit account number is always AZ id. Because once again this routine calling from EB.ACCOUNTING.
+            * That time the account number will changed. So here we build the credit entry for AZ id
+            ENTRY<AC.STE.ACCOUNT.NUMBER> = MAIN.AC.ID
+        END ELSE    ;* BG_100009353 - E
+            ENTRY<AC.STE.ADDL.TRANS.REF> = 'ODIN'
+            ENTRY<AC.STE.ACCOUNT.NUMBER> = SUB.AC.ID        ;* Assign the sub account in Transaction account number
+            ENTRY<AC.STE.MASTER.ACCOUNT> = MAIN.AC.ID       ;* Assign the az account in Master account field
+        END         ;* BG_100009353 - S/E
+        R.ENTRIES<-1> = LOWER(ENTRY)
+
+        IF CALL.FROM.COB THEN ;* BG_100009353 - E
+            * Calling the EB.ACCOUNTING during ASP-COB using SA0 mode
+            CALL EB.ACCOUNTING(AC,'SAO',R.ENTRIES,'')
+        END ELSE
+            GOSUB UPDATE.OVERDUES       ;* Update overdues
+        END         ;* BG_100009353 - E
+
+    END
+
+    RETURN
+
+UPDATE.OVERDUES:
+*--------------
+*   Update AZ.OVERDUES file
+
+    IF ENTRY<AC.STE.AMOUNT.FCY> THEN
+        UPDATE.AMOUNT = ENTRY<AC.STE.AMOUNT.FCY>
+    END ELSE
+        UPDATE.AMOUNT = ENTRY<AC.STE.AMOUNT.LCY>
+    END
+
+    CALL AZ.UPDATE.OVERDUES(MAIN.AC.ID,AMT.TYPE,UPDATE.AMOUNT,PROCESS.OD.DATE,STAGE)
+
+    RETURN
+
+* CI_10024253 - S/E
+CHECK.SUB.ACCOUNT:
+*-----------------
+*            IRA and OD.IN using the Same sub account or different sub accounts.
+*            In online, If OD.IN exist then use the negative balance sub account else use the null account
+*            In cob, If IRA exist then use the IRA sub account else
+*                       If OD.IN exist then use the negative balance sub account else use the null account
+
+    NO.OF.SUB.AC = DCOUNT(R.AC.SUB.ACCOUNT,FM)
+    SUB.AC.NO = 0
+    SUB.AC.POS = ''
+    LOOP
+        SUB.AC.NO += 1
+    UNTIL SUB.AC.NO GT NO.OF.SUB.AC
+        TEMP.AC.NO = R.AC.SUB.ACCOUNT<SUB.AC.NO>
+        *
+        accountKey = TEMP.AC.NO
+        GOSUB GET.WORKING.BAL
+        WORK.BAL = workingBal<Balance.workingBal>
+        BEGIN CASE
+            CASE NOT(WORK.BAL)
+                IF NOT(SUB.AC.POS) THEN
+                    SUB.AC.POS = SUB.AC.NO
+                END
+            CASE WORK.BAL GT 0
+                IF IRA.PROCESS AND R.SPF.SYSTEM<SPF.OP.MODE> EQ "B" THEN
+                    SUB.AC.POS = SUB.AC.NO
+                    *               EXIT
+                END
+            CASE WORK.BAL LT 0
+                SUB.AC.POS = SUB.AC.NO
+                EXIT
+        END CASE
+    REPEAT
+    IF SUB.AC.POS THEN
+        SUB.AC.ID = R.AC.SUB.ACCOUNT<SUB.AC.POS>
+    END ELSE
+        SUB.AC.ID = ''
+    END
+    RETURN
+
+* CI_10024253 - S/E
+*--------------------------------------------------------------------------
+GET.WORKING.BAL:
+*---------------
+*--
+*get balance using service routine.
+    response.Details = ''
+    workingBal = ''
+    CALL AccountService.getWorkingBalance(accountKey, workingBal, response.Details)
+    RETURN
+*----------------------------------------------------------------------------
+
+    END
+
+*---------------------------- End of Routine ----------------------------*
+

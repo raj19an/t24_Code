@@ -1,0 +1,383 @@
+*-----------------------------------------------------------------------------
+* <Rating>-289</Rating>
+*-----------------------------------------------------------------------------
+      SUBROUTINE EB.CODE.REVIEW(CODE,RATING)
+* Routine to examine the code and return a rating based on the following factors:
+* Size - number of lines of code
+* Paragraphs - number of paragraphs (Labels))
+* Paragraph depth - number of lines of code in paragraphs
+* Nesting - number of nested IFs, Case etc
+* Nested depth - number of lines of code in IFs etc
+* Comments - lines of comments both in-line & online
+* Non Standard - occurences of non-standard expressions
+* Gotos - Occurences of GOTO statements that are not in a LOCKED clause
+*
+* Each factor is given a weighting (which maybe negative) which is multiplied by
+* number of occurences (or whatever) and the result accumulated into a rating.
+*
+* Arguments
+* CODE      dynamic array of code to be analysed
+* RATING    ""      rating will be returned as a simple number & report will be printed
+*           XML     rating will be returned as simple xml structure <Rating>nnn</Rating>
+*           DETAIL  all weightings will be returned as xml as follows:
+*
+* <RatingDetail>
+*   <CodeLines>      Code lines greater than 600
+*   <ParaLines>      Lines in paragraph greater than 100
+*   <Nests>          Nests deeper than 3
+*   <Conditions>     Lines in conditions greater than 40
+*   <Gotos>          Gotos
+*   <SameLine>       Code after THEN/ELSE on same line
+*   <Labels>         Number of labels
+*   <Comments>       Number of comments
+*   <CurrentRating>  Current rating
+*   <Rating>         New rating
+* </RatingDetail>
+*-----------------------------------------------------------------------------
+* MODIFICATION HISTORY
+*
+* 25/05/06 - EN_10002946
+*            Created.
+*-----------------------------------------------------------------------------
+$INSERT I_COMMON
+$INSERT I_EQUATE
+*-----------------------------------------------------------------------------
+* Extract every line from the code and determine what it is and what we should
+* do with it
+
+      GOSUB INITIALISATION
+
+      LOOP REMOVE LINE FROM CODE SETTING D WHILE LINE:D       ;* For every line of code
+         GOSUB PREPARE.LINE    ;* Remove spaces, quoted characters etc
+         LOOP REMOVE STATEMENT FROM NEW.LINE SETTING D WHILE STATEMENT:D         ;* Maybe more than one statement separated by ";"
+            STATEMENT = TRIM(STATEMENT) ;* Remove leading & trailing spaces
+            BEGIN CASE
+               CASE STATEMENT[1,1] = "*" OR STATEMENT[1,1] = "!" OR STATEMENT[1,3]="REM"         ;* Comment
+                  GOSUB COUNT.COMMENTS    ;* Keep a count of the comments
+               CASE STATEMENT[1] = ":"     ;* Label
+                  GOSUB NEW.LABEL         ;* Record number of labels
+               CASE STATEMENT = ""         ;* Blank line
+                  NULL          ;* Ignore it
+               CASE STATEMENT[1,7] = "$INSERT"       ;* Insert statement
+                  NULL          ;* Ignore it
+               CASE STATEMENT[1,10] = 'SUBROUTINE' OR STATEMENT[1,7] = 'PROGRAM'   ;* First line
+                  NULL          ;* Ignore it
+               CASE OTHERWISE    ;* Must be a bit of code
+                  GOSUB ANALYSE.CODE      ;* Examine statement
+            END CASE
+         REPEAT
+*         CRT FMT(RATING,'7"0"R'):' ':FMT(NEST.LEVEL,'5"0"R'):' ':LINE
+      REPEAT
+
+      GOSUB FINALISE.RATING     ;* Number of comments, lines of code etc
+      GOSUB STORE.RATING         ;* Put the rating in the code
+      GOSUB PRODUCE.REPORT      ;* Report on findings
+
+      RETURN
+*-----------------------------------------------------------------------------
+INITIALISATION:
+
+      RATING.DETAIL = RATING   ;* Passed from calling routine
+      RATING = 0      ;* To begin with
+      SQ = "'"        ;* A single quote
+      DQ = '"'        ;* A double quote
+      PARA.LINES = 0  ;* Reset each time there's a label
+      NEST.LEVEL = 0  ;* Count of number of nested IFs etc
+      NEST.LINES = 0  ;* Number of lines in the nest
+      FIRST.CODE.LINE = 0       ;* Set when we see the first line of code - comments count after that
+      RTAG.OPEN = '<Rating>'   ;* Tag to store rating in code
+      RTAG.CLOSE = '</Rating>'  ;* And its closing tag
+
+      MAX.CODE.LINES = 600      ;* No weighting for code less than this
+      MAX.PARA.LINES = 100      ;* No weighting for paragraphs less than this
+      MAX.NEST = 3    ;* Allowed upto 3 levels of nesting
+      MAX.NEST.LINES = 40       ;* Only allowed N lines of code in a IF
+
+      NEST.START = 'FOR LOOP THEN ELSE LOCKED BEGIN'          ;* Words which start a nest
+      CONVERT ' ' TO @VM IN NEST.START    ;* For match
+      NEST.END = 'NEXT REPEAT END'        ;* Words which end a nest
+      CONVERT ' ' TO @VM IN NEST.END      ;* For match
+      NEST.TERMINATORS = 'THEN ELSE LOCKED'         ;* There should be no words after these - otherwise they are self terminating
+      CONVERT ' ' TO @VM IN NEST.TERMINATORS
+
+* Weightings
+* ==========
+      W.LABEL = -10   ;* New labels negative weighting
+      W.SIZE = 10     ;* Number of lines of code
+      W.COMMENTS = -1 ;* Number of comments
+      W.PARA = 5      ;* Depth of paragraph
+      W.NEST = 50     ;* Nests greater than max
+      W.NEST.LINES = 5          ;* Too many lines in a IF
+      W.GOTO = 100    ;* Use of GOTO outside locked clause
+      W.NON.STANDARD = 100      ;* Code on same line as THEN, ELSE
+
+* Totals
+*=======
+      T.COMMENT = 0   ;* Number of comment lines
+      T.PARA    = 0   ;* Lines greater than para max
+      T.NEST.LINES    = 0       ;* Lines greater that nest max
+      T.NEST = 0      ;* Number of nests greater than max
+      T.CODE    = 0   ;* Lines of code greater than max
+      T.LABEL = 0     ;* Number of labels
+      T.GOTO = 0      ;* Number of goto's (ok in LOCKED clause)
+      T.NON.STANDARD = 0        ;* Number of non-standard code occurrences
+
+      RETURN
+*-----------------------------------------------------------------------------
+PREPARE.LINE:
+* Remove quoted characters & separate statements
+
+      OPEN.QUOTE = "" ;* Set to " or ' depending on which one is opened
+      LINE.LENGTH = LEN(LINE)   ;* Analyse each character
+      NEW.LINE = ""   ;* Returned for analysis
+
+      FOR CIDX = 1 TO LINE.LENGTH   ;* Examine each character in the line
+         C = LINE[CIDX,1]   ;* Pull out character
+         BEGIN CASE
+            CASE C = SQ AND OPEN.QUOTE = SQ ;* Close single quote
+               OPEN.QUOTE = ""
+            CASE C = DQ AND OPEN.QUOTE = DQ ;* Close double quote
+               OPEN.QUOTE = ""
+            CASE C = SQ AND OPEN.QUOTE = "" ;* Open single quote
+               OPEN.QUOTE = SQ
+            CASE C = DQ AND OPEN.QUOTE = "" ;* Open double quote
+               OPEN.QUOTE = DQ
+            CASE OPEN.QUOTE       ;* Ignore characters in quotes
+            CASE C = ';'          ;* New statement
+               NEW.LINE := @FM   ;* Replace with field mark for remove
+            CASE OTHERWISE        ;* Just a normal character
+               NEW.LINE := C     ;* Build statement
+         END CASE
+      NEXT CIDX
+
+      RETURN
+*-----------------------------------------------------------------------------
+NEW.LABEL:
+* New label found - decrement rating
+
+      IF PARA.LINES GT MAX.PARA.LINES THEN          ;* Too many lines in the paragraph
+         PARA.LINES -= MAX.PARA.LINES    ;* Just use excess to increment rating
+         T.PARA += PARA.LINES  ;* For report
+      END
+
+      PARA.LINES = 0  ;* Reset for paragraph depth
+      T.LABEL +=1     ;* For report
+
+      RETURN
+*-----------------------------------------------------------------------------
+COUNT.COMMENTS:
+* Increment the number of comments - but check that it's an actual comment
+
+      IF DCOUNT(STATEMENT," ") GE 3 AND FIRST.CODE.LINE THEN  ;* Probably a comment
+         T.COMMENT +=1         ;* For report
+      END
+
+      RETURN
+*-----------------------------------------------------------------------------
+ANALYSE.CODE:
+* Extract each word in the code and see if it begins or ends a nest
+
+      CONVERT ' ' TO @FM IN STATEMENT     ;* So we can remove each word
+      NEST.WORD = ""  ;* Word that started the nest
+      FIRST.CODE.LINE = 1       ;* Found our first line of code - comments count now
+
+      LOOP REMOVE CODE.WORD FROM STATEMENT SETTING D WHILE CODE.WORD:D  ;* Look at each word
+         BEGIN CASE
+            CASE CODE.WORD MATCHES NEST.START         ;* Starting a nest
+               NEST.WORD = CODE.WORD       ;* Check to make sure there's no words after THEN & ELSE
+               NEST.LEVEL +=1    ;* Keep track of the number of levels in the nest
+               IF NEST.LEVEL GT MAX.NEST THEN        ;* Exceeded max
+                  T.NEST += 1   ;* For report
+               END
+            CASE CODE.WORD MATCHES NEST.END ;* Ending nest
+               NEST.LEVEL -=1    ;* Back one level
+               NEST.WORD = ""    ;* Don't look at next word as a terminator
+               IF NEST.LEVEL = 0 THEN      ;* End of nest
+                  IF NEST.LINES GT MAX.NEST.LINES THEN        ;* Too many lines in this if
+                     T.NEST.LINES += NEST.LINES    ;* For report
+                  END
+                  NEST.LINES = 0          ;* Reset ready for next nest
+               END
+            CASE NEST.WORD AND NEST.WORD MATCHES NEST.TERMINATORS         ;* This means we're on a line with the THEN, ELSE etc
+               NEST.LEVEL -=1    ;* Code after THEN, ELSE etc terminates the nest
+               NEST.WORD = ""
+               T.NON.STANDARD +=1          ;* Code should be on a separate line to THEN, ELSE etc
+         END CASE
+         IF CODE.WORD = "GOTO" AND NEST.WORD # "LOCKED" THEN ;* Goto but not in locked clause
+            T.GOTO +=1        ;* Goto counter
+         END
+      REPEAT
+
+      IF NEST.LEVEL > 0 THEN    ;* Inside a nest
+         NEST.LINES +=1        ;* Number of lines in the nest
+      END
+
+      T.CODE +=1      ;* Number of code lines
+      PARA.LINES +=1  ;* Keep a count of the number of lines in this paragraph
+
+      RETURN
+*-----------------------------------------------------------------------------
+FINALISE.RATING:
+
+      IF T.CODE > MAX.CODE.LINES THEN     ;* Exceed code max
+         T.CODE = T.CODE - MAX.CODE.LINES          ;* Just excess
+         RATING += T.CODE * W.SIZE       ;* Increment rating
+      END ELSE
+         T.CODE = 0  ;* No excessive code line
+      END
+
+      RATING += T.COMMENT * W.COMMENTS    ;* Comments
+      RATING += T.GOTO * W.GOTO ;* GOTOs not in LOCKED clause
+      RATING += T.PARA * W.PARA ;* Excessive lines in paragraphs
+      RATING += T.LABEL * W.LABEL         ;* Decrement rating with number of labels
+      RATING += T.NEST * W.NEST ;* IFs too deep
+      RATING += T.NEST.LINES * W.NEST.LINES         ;* Too many lines in IF clauses
+      RATING += T.NON.STANDARD * W.NON.STANDARD     ;* Non standard code lines
+
+      RETURN
+*-----------------------------------------------------------------------------
+PRODUCE.REPORT:
+
+      R.LINE = ""     ;* Report on calculation
+      R.VALUE = ""
+      R.RATING = ""
+      R.XML = ""
+
+      R.LINE<-1> = 'Lines greater than code max <':MAX.CODE.LINES:'>'
+      R.VALUE<-1> =T.CODE
+      R.RATING<-1> =T.CODE*W.SIZE
+      R.XML<-1> = 'CodeLines'
+
+      R.LINE<-1> = 'Lines greater than paragraph max <':MAX.PARA.LINES:'>'
+      R.VALUE<-1>= T.PARA
+      R.RATING<-1>=T.PARA*W.PARA
+      R.XML<-1> = 'ParaLines'
+
+      R.LINE<-1> = 'Nested conditions greater than max <':MAX.NEST:'>'
+      R.VALUE<-1>= T.NEST
+      R.RATING<-1>=T.NEST*W.NEST
+      R.XML<-1> = 'Nests'
+
+      R.LINE<-1> = 'Condition lines greater than max <':MAX.NEST.LINES:'>'
+      R.VALUE<-1>= T.NEST.LINES
+      R.RATING<-1>=T.NEST.LINES*W.NEST.LINES
+      R.XML<-1> = 'Conditions'
+
+      R.LINE<-1> = 'GOTOs (not in LOCKED clause)'
+      R.VALUE<-1> = T.GOTO
+      R.RATING<-1>=T.GOTO * W.GOTO
+      R.XML<-1> = 'Gotos'
+
+      R.LINE<-1> = 'Code on same line as THEN/ELSE'
+      R.VALUE<-1> = T.NON.STANDARD
+      R.RATING<-1> = T.NON.STANDARD*W.NON.STANDARD
+      R.XML<-1> = 'SameLine'
+
+      R.LINE<-1> = 'Number of labels'
+      R.VALUE<-1> = T.LABEL
+      R.RATING<-1>= T.LABEL*W.LABEL
+      R.XML<-1> = 'Labels'
+
+      R.LINE<-1> = 'Number of comments'
+      R.VALUE<-1>= T.COMMENT
+      R.RATING<-1>=T.COMMENT*W.COMMENTS
+      R.XML<-1> = 'Comments'
+
+      R.LINE<-1> = 'Rating'
+      R.VALUE<-1> = RATING
+      R.RATING<-1> = RATING
+      R.XML<-1> = 'Rating'
+
+      R.LINE<-1> = 'Current Rating'
+      R.VALUE<-1> = CURRENT.RATING
+      R.RATING<-1> = CURRENT.RATING
+      R.XML<-1> = 'CurrentRating'
+
+      BEGIN CASE
+         CASE RATING.DETAIL = ""   ;* Print the details
+            RIDX = 0
+            LOOP RIDX+=1 UNTIL R.LINE<RIDX> = ""
+               CRT FMT(R.LINE<RIDX>,'40R'):' ':         ;* Name
+               CRT FMT(R.VALUE<RIDX>,'7"0"R'):' ':      ;* Value
+               CRT FMT(R.RATING<RIDX>,'9R')
+            REPEAT
+         CASE RATING.DETAIL = 'XML'   ;* Just return rating
+            RATING = '<Rating>':RATING:'</Rating>'
+         CASE RATING.DETAIL = 'DETAIL'   ;* The works
+            RATING = "<RatingDetail>"   ;* Open the group
+            RIDX = 0
+            LOOP RIDX+=1 UNTIL R.RATING<RIDX> = ""   ;* Extract all values
+               TAG = R.XML<RIDX>   ;* Get the tag
+               RATING:= '<':TAG:'>'   ;* Open tag
+               RATING:= R.RATING<RIDX>   ;* The value
+               RATING:= '</':TAG:'>'   ;* Close tag
+            REPEAT
+            RATING:= '</RatingDetail>'   ;* And finally close the group
+      END CASE
+
+   RETURN
+*-----------------------------------------------------------------------------
+STORE.RATING:
+* Store the rating details in the code as <Rating>nnnn</Rating>. Do this as early
+* after the program/subroutine as possible.
+*
+   RPOS1 = INDEX(CODE,RTAG.OPEN,1)     ;* See if we can find the <Rating> tag
+   CURRENT.RATING = ''
+   
+   IF RPOS1 = 0 THEN                   ;* Rating tag not present (yet)
+       GOSUB INSERT.RATING.TAG         ;* Put this into the code
+   END ELSE
+       GOSUB UPDATE.RATING.TAG         ;* update rating tag line
+   END
+
+   RETURN
+
+*-----------------------------------------------------------------------------
+UPDATE.RATING.TAG:
+* update rating tag
+*
+* Find it's position first
+   RATING.LINE = DCOUNT(CODE[1,RPOS1],@FM)
+   
+* Before we update it we extract the existing rating:
+   THE.RATING.LINE = CODE<RATING.LINE>
+   RPOS1 = INDEX(THE.RATING.LINE,RTAG.OPEN,1)                  ;* Find the <Rating> tag on the detected line
+   RPOS2 = INDEX(THE.RATING.LINE,RTAG.CLOSE,1)                 ;* And find the close tag
+   
+   IF RPOS1 AND RPOS2 THEN                                     ;* Everything ready to go
+      CODE.EXTRACT = THE.RATING.LINE[1,RPOS2-1]                ;* Everything upto the start of the close tag
+      CURRENT.RATING = CODE.EXTRACT[RPOS1+LEN(RTAG.OPEN),99]   ;* Now drop everything upto the end of the open tag
+  END
+
+   * Replace the full line
+   CODE<RATING.LINE> = '* ':RTAG.OPEN:RATING:RTAG.CLOSE
+   
+   RETURN
+*-----------------------------------------------------------------------------
+INSERT.RATING.TAG:
+* Put the rating tag in the code for the first time
+* We check to see whether the first 2 lines are the program or
+* subroutine statement, if so then add the rating on the line ABOVE
+* if not just add it at the top.
+
+* IMPORTANT: If this code is modified then DevStudio in ToolBox
+* MUST also be modified as this code is replicated within it
+* ANY change to this code must also be mirrored in DevStudio
+
+    RLINE = '*': STR('-',77)  ;* A line of eighty -s
+    RLINE<2> = '* ': RTAG.OPEN:RATING:RTAG.CLOSE  ;* Followed by the Tag itself
+    RLINE<3> = '*': STR('-',77)         ;* A line of eighty -s
+    INS.LINE.NO = 1
+    BEGIN CASE
+        CASE COUNT(CODE<1>,'SUBROUTINE') OR COUNT(CODE<1>,'PROGRAM')
+            INS.LINE.NO = 1
+        CASE COUNT(CODE<2>,'SUBROUTINE') OR COUNT(CODE<2>,'PROGRAM')
+            INS.LINE.NO = 2
+        CASE 1
+         * It's already set to 1
+    END CASE
+    INS RLINE BEFORE CODE<INS.LINE.NO>  ;* And put it in the code
+
+    RETURN
+*-----------------------------------------------------------------------------
+   END

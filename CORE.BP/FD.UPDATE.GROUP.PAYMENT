@@ -1,0 +1,261 @@
+*-----------------------------------------------------------------------------
+* <Rating>1049</Rating>
+*-----------------------------------------------------------------------------
+* Version 2 07/06/01  GLOBUS Release No. G12.0.00 29/06/01
+*************************************************************************
+* FD.UPDATE.GROUP.PAYMENT
+*************************************************************************
+    SUBROUTINE FD.UPDATE.GROUP.PAYMENT(ID.PAYMENT)
+*************************************************************************
+* DESCRIPTION : Select GROUP.PAYMENT with AUTO.CHG.RATE EQ Y, and update
+*               BID.RATE with the BID.RATE of the PERIODIC.INTEREST
+*************************************************************************
+*
+* 28/03/02      EN_10000569
+*               the job is multithreaded
+* 11/06/02       BG_100001317
+*                Initialise YDATE to TODAY.
+* 10/10/02 - BG_100002349
+*            Declare PERIODIC.INTEREST as Common
+*
+* 02/05/03 - EN_10001749
+*            Negative Rates can be accepted in BID.RATE and the
+*            OFFER.RATE fields of the PERIODIC.INTEREST Table.
+*            The Negative Rates are to be used by the MM / SW
+*            modules only - so if a Negative Rate is encountered
+*            make it Zero.
+*
+* 12/01/04 - BG_100005977
+*            The reading of FD.PARAMETER file is done through
+*            EB.READ.PARAMETER in stead of DBR. The changes
+*            are made to read FD.PARAMETER file in a MulitBook
+*            Environment
+* 22/09/04 - BG_100007279
+*            Replacement of READ statements with CACHE.READ*
+*
+* 05/05/08 - CI_10055177
+*            Bid rate is taken wrongly when there is some change in
+*            periodic interest table during the day
+*
+* 09/07/08 - CI_10056561
+*            Bid rate should be taken from 'R'emaining slab of REST.PERIOD
+*            in PERIODIC.INTEREST table for all Notice type FD contracts
+*
+*************************************************************************
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.PERIODIC.INTEREST
+    $INSERT I_F.FD.PARAMETER
+    $INSERT I_F.FD.GROUP.PAYMENT
+    $INSERT I_F.SPF
+    $INSERT I_FD.UPDATE.GROUP.PAYMENT.COMMON
+
+    GOSUB INITIALISE
+    GOSUB CHANGE.DEVIATION
+    RETURN
+
+*************************************************************************
+CHANGE.DEVIATION:
+*************************************************************************
+
+******* READ THE RESULT OF GROUP PAYMENT FOR UPDATE THE RATE IF DIFFERENT ***************
+
+    CCY = FIELD(ID.PAYMENT,".",2)
+    YPERIOD = FIELD(ID.PAYMENT,".",3):"D"
+
+    MAT FD$R.GROUP.PAYMENT = "" ; YERR = ""
+    CALL F.MATREAD("F.FD.GROUP.PAYMENT", ID.PAYMENT, MAT FD$R.GROUP.PAYMENT, FD.GP.AUDIT.DATE.TIME, FD.GROUP.PAYMENT, YERR)
+
+    GOSUB DEFINE.KEY.INTEREST
+    IF YERR THEN RETURN       ;* EN_10000569
+
+    YOLD.RATE = FD$R.GROUP.PAYMENT(FD.GP.CURRENT.INT.RATE)
+
+    GOSUB GET.BID.RATE
+    IF YERR THEN RETURN       ;* EN_10000569
+
+    IF YOLD.RATE <> YBID.RATE THEN
+        MAT FD$R.GROUP.PAYMENT.OLD = MAT FD$R.GROUP.PAYMENT
+
+        GOSUB UPDATE.BID.RATE ;*Update GROUP.PAYMENT
+
+        TD.TODAY = "" ; YERR = ""
+        CALL F.READ(F.FD.GROUP.TODAY.FILE, ID.PAYMENT, TD.TODAY, F.FD.GROUP.TODAY, YERR)
+        IF YERR THEN
+            CALL F.MATWRITE("F.FD.GROUP.TODAY", ID.PAYMENT, MAT FD$R.GROUP.PAYMENT.OLD, FD.GP.AUDIT.DATE.TIME)
+        END
+        GOSUB WRITE.AND.HIST
+        CALL F.MATWRITE("F.FD.GROUP.PAYMENT", ID.PAYMENT, MAT FD$R.GROUP.PAYMENT, FD.GP.AUDIT.DATE.TIME)
+    END
+
+    V$EXIT:
+    RETURN
+
+*************************************************************************
+*************************************************************************
+UPDATE.BID.RATE:
+*************************************************************************
+
+    LOCATE TODAY IN FD$R.GROUP.PAYMENT(FD.GP.NEW.RATE.EFF)<1> SETTING YDAY.POS ELSE
+
+        IF FD$R.GROUP.PAYMENT(FD.GP.NEW.INT.RATE) = "" THEN
+            FD$R.GROUP.PAYMENT(FD.GP.NEW.INT.RATE) = YBID.RATE
+            FD$R.GROUP.PAYMENT(FD.GP.NEW.RATE.EFF) = TODAY
+        END ELSE
+            TEMP.RATE = CONVERT(VM,FM,FD$R.GROUP.PAYMENT(FD.GP.NEW.INT.RATE))
+            TEMP.DATE = CONVERT(VM,FM,FD$R.GROUP.PAYMENT(FD.GP.NEW.RATE.EFF))
+
+            YRATE.COUNT = DCOUNT(TEMP.RATE,FM)
+
+            IF YRATE.COUNT = 1 THEN
+                IF TODAY LT TEMP.DATE<1> THEN POS = 1 ELSE POS = 2
+            END ELSE
+                POS = 0
+
+                FOR ZI = 1 TO YRATE.COUNT
+                    IF TODAY LT TEMP.DATE<ZI> THEN
+                        POS = ZI
+                        EXIT
+                    END
+                NEXT ZI
+
+                IF POS = 0 THEN POS = YRATE.COUNT + 1
+            END
+
+            RESULT = INSERT(TEMP.RATE, POS, 0, 0, YBID.RATE)
+            FD$R.GROUP.PAYMENT(FD.GP.NEW.INT.RATE) = CONVERT(FM,VM,RESULT)
+
+            RESULT = INSERT(TEMP.DATE, POS, 0, 0, TODAY)
+            FD$R.GROUP.PAYMENT(FD.GP.NEW.RATE.EFF) = CONVERT(FM,VM,RESULT)
+        END
+    END
+
+    RETURN
+
+*************************************************************************
+*************************************************************************
+GET.BID.RATE:
+*************************************************************************
+    YBID.RATE = "" ; YERR = ""
+    LOCATE 'R' IN TD.RATE.INTEREST<PI.REST.PERIOD,1> SETTING YPOS THEN          ;* Take the rate from remaining period slab
+        YCOUNT.AMT = DCOUNT(TD.RATE.INTEREST<PI.AMT,YPOS>,@SM)
+        YBID.RATE = TD.RATE.INTEREST<PI.BID.RATE,YPOS,YCOUNT.AMT>
+
+        RATE.TO.CHECK = YBID.RATE       ;* EN_10001749s
+        GOSUB CHECK.RATE
+        YBID.RATE = RATE.TO.CHECK       ;* EN_10001749e
+
+    END
+
+    IF YBID.RATE = "" THEN YERR = 1
+
+    RETURN
+
+*************************************************************************
+*************************************************************************
+DEFINE.KEY.INTEREST:
+*************************************************************************
+*Search the key  for PERIODIC INTEREST
+    TD.RATE.INTEREST = "" ; YERR = ""
+
+    CRATE = DCOUNT(RATE.CODE, FM)
+
+    FOR XR = 1 TO CRATE
+        KEY.RATE = RATE.CODE<XR>:CCY:YDATE
+        CALL CACHE.READ('F.PERIODIC.INTEREST', KEY.RATE, TD.RATE.INTEREST,YERR) ;* BG_100007279 S/E
+        IF TD.RATE.INTEREST <> "" THEN EXIT
+    NEXT XR
+
+    IF TD.RATE.INTEREST = "" THEN YERR = 1
+
+    RETURN
+*************************************************************************
+INITIALISE:
+*************************************************************************
+
+*************** ALL VARIABLE*************************
+    DIM FD$R.GROUP.PAYMENT.OLD(FD.GP.AUDIT.DATE.TIME)
+    DIM FD$R.GROUP.PAYMENT(FD.GP.AUDIT.DATE.TIME)
+    DIM DIM.PARAM.REC(C$SYSDIM)         ;* BG_100005977
+
+    MAT FD$R.GROUP.PAYMENT.OLD = ""
+    MAT FD$R.GROUP.PAYMENT = ""
+
+    EOD.USER = "GROUP.PAYMENT"
+    KEY.RATE = ""
+    YDATE = TODAY   ;* BG_100001317 S/E
+    RATE.TO.CHECK = '' ; APPL.SELECTED = ''       ;* EN_10001749s/e
+
+****SEARCH THE RATE CODE TO APPLY FOR PERIODIC INTEREST*********
+
+* BG_100005977 S
+    FN.FD.PARAMETER = "F.FD.PARAMETER"
+    F.FD.PARAMETER = ""
+    CALL OPF(FN.FD.PARAMETER, F.FD.PARAMETER)
+
+    R.FD.PARAM = ""
+    FILEID = "F.FD.PARAMETER"
+    REC.LOCK = "N"
+    MAT DIM.PARAM.REC = ""
+    DYN.PARAM.REC = ""
+    PARAM.ID = "SYSTEM"
+    F.FILEID = F.FD.PARAMETER
+    YERR = ""
+    CALL EB.READ.PARAMETER(FILEID,REC.LOCK,MAT DIM.PARAM.REC,DYN.PARAM.REC,PARAM.ID,F.FILEID,YERR)
+    R.FD.PARAM = DYN.PARAM.REC
+    RATE.CODE = R.FD.PARAM<FD.PAR.RATE.TYPE>
+* BG_100005977 E
+    IF NOT(RATE.CODE) THEN RATE.CODE = "01"
+    CONVERT VM TO FM IN RATE.CODE
+    RETURN
+
+*************************************************************************
+WRITE.AND.HIST:
+*************************************************************************
+    REC.LEN = FD.GP.AUDIT.DATE.TIME
+    DIM YREC(REC.LEN)
+*DIM R.OLD.REC(REC.LEN)
+    MAT YREC = MAT FD$R.GROUP.PAYMENT
+
+    YREC(REC.LEN - 7) += 1    ;* Current no
+    TIME.STAMP = TIMEDATE()
+    X = OCONV(DATE(),"D-")
+    X = X[9,2]:X[1,2]:X[4,2]:TIME.STAMP[1,2]:TIME.STAMP[4,2]
+
+    IF R.SPF.SYSTEM<SPF.DATE.TIME.MV> = "YES" THEN
+        INS X BEFORE YREC(REC.LEN-5)<1,1>
+    END ELSE
+        YREC(REC.LEN - 5) = X ;* Date time stamp
+    END
+*
+    IF R.SPF.SYSTEM<SPF.DATE.TIME.MV> = "YES" THEN
+        INS TNO:"_":OPERATOR:"_A_":R.NEW(REC.LEN-8) BEFORE YREC(REC.LEN-6)<1,1>
+    END ELSE
+        INS TNO:"_":OPERATOR BEFORE YREC(REC.LEN-6)<1,1>
+    END
+
+    IF NOT(EOD.USER) THEN
+        IF YREC(REC.LEN - 4) = "" THEN
+            YREC(REC.LEN - 4) = TNO:"_":OPERATOR  ;* Authoriser
+        END
+    END ELSE
+        YREC(REC.LEN - 4) = "SY_":EOD.USER
+    END
+
+    RETURN
+
+    $INSERT I_GOSUB.CHECK.RATE          ;* EN_10001749s/e
+*
+*************************************************************************
+
+*************************************************************************
+*************************************************************************
+FATAL.ERROR:
+*************************************************************************
+    CALL FATAL.ERROR("FD.UPDATE.GROUP.PAYMENT")
+
+    RETURN
+*
+*************************************************************************
+    RETURN
+END

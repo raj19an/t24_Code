@@ -1,0 +1,244 @@
+*-----------------------------------------------------------------------------
+* <Rating>-69</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE SC.DIARY.REVERSAL.SELECT
+*----------------------------------------------------------------------------
+* Select routine for the job SC.DIARY.REVERSAL
+* The routine selects the DIARY Ids to be processed from SC.DIA.REV.WORK.
+* Then builds a list of all unauthorised entitlements from SC.CON.ENTITLEMENT
+* to be deleted and a list of all authorised entitlements from CONCAT.DIARY
+* to be reversed and passes it for multi-threaded processing.
+*----------------------------------------------------------------------------
+* 21/02/05 - EN_10002433
+*            Diary Reversals converted into a T24 service.
+*
+* 21/11/05 - CI_10036607
+*            Not all entitlements reversed when more than one diary is reversed at once
+*
+* 01/12/05 - CI_10037007
+*            Corp service crashes during rights reversal.
+*
+* 15/12/05 - CI_10037335
+*            Variable initialisation done correctly.
+*
+* 04/01/05 - CI_10037810
+*            Entitlements getting created in IHLD due to validation errors are not
+*            deleted during Diary reversal.A separate select is done to handle them.
+*
+* 11/11/06 - CI_10045446
+*            Crash out occurs while reversing diary having IHLD entitlements
+*
+* 14/05/07 - EN_10003330
+*            DB Benchmark changes to improve corporate action scalability
+*
+* 19/10/09 - 5872: Code RELEASE statements to address locking issues
+*            dadkinson@temenos.com
+*
+* 29/09/10 - TASK 90045
+*            Routine added for cross compilation
+*
+* 11/04/11 - DEFECT:181176 TASK:189756
+*            ENTITLEMENT deletion with service for a DIARY when rerun.
+*
+* 20/05/11 - DEFECT:209189 TASK:213408
+*            ENTL.CREATED field of DIARY is defaulted to zero after Diary Rerun.
+*
+*--------------------------------------------------------------------------------------
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.DIARY
+    $INSERT I_BATCH.FILES
+    $INSERT I_SC.DIARY.REVERSAL.COMMON
+    $INSERT I_F.DIARY.TYPE
+    $INSERT I_DAS.COMMON
+    $INSERT I_DAS.SC.DIA.REV.WORK
+    $INSERT I_DAS.ENTITLEMENT
+
+
+    GOSUB INITIALISE
+
+    IF NOT( CONTROL.LIST ) THEN
+        GOSUB BUILD.CONTROL.LIST
+    END
+
+    GOSUB BUILD.LIST.FILE
+
+    RETURN
+
+INITIALISE:
+
+    RETURN
+
+BUILD.CONTROL.LIST:
+
+    SEL.LIST = ''
+    SC.DIA.REV.LIST = dasAllRevWorkIds
+    THE.ARGS = ''
+    CALL DAS('SC.DIA.REV.WORK',SC.DIA.REV.LIST,THE.ARGS,'')
+    SEL.LIST = SC.DIA.REV.LIST
+
+    DIARY.ID.LIST = ''
+    DIARY.CNT = DCOUNT(SEL.LIST,FM)     ;* CI_10036607 S
+
+* For every Diary id in the workfile, the control list is built with two ids
+* to be processed i.e Diary id concatenated with functions 'D' and 'R'
+* This is done to process the deletion of entitlements before the reversals.
+
+    FOR CNTR = 1 TO DIARY.CNT
+        IF DIARY.ID.LIST THEN
+            DIARY.ID.LIST:= FM : SEL.LIST<CNTR> : '*' : 'D'
+            DIARY.ID.LIST:= FM : SEL.LIST<CNTR> : '*' : 'R'
+        END ELSE
+            DIARY.ID.LIST = SEL.LIST<CNTR> : '*' : 'D'
+            DIARY.ID.LIST:= FM : SEL.LIST<CNTR> : '*' : 'R'
+        END         ;* CI_10036607 E
+    NEXT CNTR
+
+    CONTROL.LIST = DIARY.ID.LIST
+
+    RETURN
+
+BUILD.LIST.FILE:
+
+    REC.ID = '' ; DIARY.ID = '' ; FUNC = ''
+    REC.ID = CONTROL.LIST<1,1>
+    DIARY.ID = FIELD(REC.ID,'*',1)
+    FUNC = FIELD(REC.ID,'*',2)
+
+    IF NOT(DIARY.ID) AND NOT(FUNC) THEN
+        RETURN
+    END
+    R.DIARY = '' ; DIARY.ERR = '' ; RETRY = '' ; DIARY.TYPE = ''
+    CALL F.READU(FN.DIARY, DIARY.ID, R.DIARY, FV.DIARY, DIARY.ERR, RETRY)
+    DIARY.TYPE = R.DIARY<SC.DIA.EVENT.TYPE>
+
+    IF NOT(R.DIARY) THEN
+        R.DIARY.HIS = '' ; DIARY.ERR = ''
+        CALL EB.READ.HISTORY.REC(FV.DIARY.HIS, DIARY.ID, R.DIARY.HIS, DIARY.ERR)
+
+        * Move the Diary History record to live, since all entitlements will only refer the Diary record in live.
+        * Restore it back to history in the post job.
+
+        IF R.DIARY.HIS THEN
+            DIARY.ID.HIS = DIARY.ID
+            DIARY.ID = FIELD(DIARY.ID.HIS,';',1)
+            R.DIARY.HIS<SC.DIA.RECORD.STATUS> = ''
+            R.DIARY.HIS<SC.DIA.RERUN> = ''
+            CALL F.WRITE(FN.DIARY, DIARY.ID, R.DIARY.HIS)
+            CALL F.DELETE(FN.DIARY.HIS, DIARY.ID.HIS)
+            DIARY.TYPE = R.DIARY.HIS<SC.DIA.EVENT.TYPE>
+        END ELSE
+            CALL F.RELEASE(FN.DIARY, DIARY.ID, FV.DIARY)
+        END
+    END ELSE
+        CALL F.RELEASE(FN.DIARY, DIARY.ID, FV.DIARY)
+    END
+
+    ERR = '' ; R.DIARY.TYPE = '' ; RIGHTS = 0
+    CALL F.READ(FN.DIARY.TYPE,DIARY.TYPE,R.DIARY.TYPE,FV.DIARY.TYPE,ERR)
+
+    IF R.DIARY.TYPE<SC.DRY.RIGHTS>[1,1] = 'Y' THEN
+        RIGHTS = 1
+    END
+    ENTL.LIST = ''
+
+    BEGIN CASE
+
+        CASE FUNC EQ 'D'
+            GOSUB DELETE.PROCESS
+        CASE FUNC EQ 'R'
+            GOSUB REVERSAL.PROCESS
+    END CASE
+
+    IF ENTL.LIST THEN
+        CALL BATCH.BUILD.LIST('', ENTL.LIST)      ;* Pass the list formed for Multi-threaded processing.
+    END
+
+    RETURN
+*--------------
+DELETE.PROCESS:
+*--------------
+    R.SC.CON.ENTITLEMENT = '' ; SC.CON.ENT.ERR = ''
+    CALL F.READ(FN.SC.CON.ENTITLEMENT, DIARY.ID, R.SC.CON.ENTITLEMENT, FV.SC.CON.ENTITLEMENT, SC.CON.ENT.ERR)
+
+* Entitlement Id is concatenated with function 'D' or 'R' to indicate
+* the record routine that the entitlement is for Deletion or Reversal.
+
+    IF R.SC.CON.ENTITLEMENT THEN
+        ENTL.CNT = DCOUNT(R.SC.CON.ENTITLEMENT,FM)
+        IF RIGHTS THEN
+            T24.FUNCTION = 'D.OR.R'
+        END ELSE
+            T24.FUNCTION = 'D'
+        END
+        FOR CNTR = 1 TO ENTL.CNT
+            IF ENTL.LIST THEN
+                ENTL.LIST:= VM : R.SC.CON.ENTITLEMENT<CNTR> :'*':T24.FUNCTION
+            END ELSE
+                ENTL.LIST = R.SC.CON.ENTITLEMENT<CNTR> : '*' :T24.FUNCTION
+            END
+        NEXT CNTR
+    END
+
+* Entitlements getting created in IHLD due to validation errors wont get updated in SC.CON.ENTITLEMENT.
+* This is because the journal updates dont happen at the entitlement application level during OFS processing,
+* Whereas the actual entitlement record goes into IHLD because of the GTS.CONTROL setting at the OFS version level.
+* Hence one more select on ENTITLEMENT$NAU file is done to pick up such entitlements.
+
+* CI_10037810 S
+
+    ENTL.SEL.LIST = '' ; THE.ARGS = ''
+    ENTL.SEL.LIST = dasEntitlementHeldDiaryList
+    THE.ARGS<1> = DIARY.ID
+    TABLE.SUFFIX = '$NAU'
+    CALL DAS('ENTITLEMENT',ENTL.SEL.LIST,THE.ARGS,TABLE.SUFFIX)
+
+    IF ENTL.LIST THEN
+        LOOP
+            REMOVE ENTL.NAU.ID FROM ENTL.SEL.LIST SETTING ENTL.POS
+        WHILE ENTL.NAU.ID : ENTL.POS DO
+            LOCATE ENTL.NAU.ID IN R.SC.CON.ENTITLEMENT<1> SETTING ENTL.FOUND ELSE
+                ENTL.LIST:= VM : ENTL.NAU.ID :'*': 'D'
+            END
+        REPEAT
+    END ELSE
+        LOOP
+            REMOVE ENTL.NAU.ID FROM ENTL.SEL.LIST SETTING ENTL.POS
+        WHILE ENTL.NAU.ID : ENTL.POS DO
+            IF ENTL.LIST THEN
+                ENTL.LIST:= VM : ENTL.NAU.ID :'*': 'D'
+            END ELSE
+                ENTL.LIST = ENTL.NAU.ID : '*' : 'D'
+            END
+        REPEAT
+    END
+* CI_10037810 E
+    RETURN
+*------------------------------------------------------------------------------
+REVERSAL.PROCESS:
+*----------------
+    CALL F.DELETE(FN.SC.DIA.REV.WORK, DIARY.ID)   ;* Delete the DIARY Id from the workfile.
+    IF  R.DIARY<SC.DIA.RERUN> NE "YES" THEN
+        R.CONCAT.DIARY = '' ; CONCAT.DIARY.ERR = ''
+        CALL F.READ(FN.CONCAT.DIARY, DIARY.ID, R.CONCAT.DIARY, FV.CONCAT.DIARY, CONCAT.DIARY.ERR)
+
+        IF R.CONCAT.DIARY THEN
+            ENTL.CNT = DCOUNT(R.CONCAT.DIARY,FM)
+            FOR CNTR = 1 TO ENTL.CNT
+                IF ENTL.LIST THEN
+                    ENTL.LIST:= VM : R.CONCAT.DIARY<CNTR> :'*': 'R'
+                END ELSE
+                    ENTL.LIST = R.CONCAT.DIARY<CNTR> : '*' : 'R'
+                END
+            NEXT CNTR
+        END
+        * Update the DIARY Id in the post job workfile.
+    END ELSE
+        DIARY.ID = DIARY.ID:'*':'RERUN'
+    END
+    R.SC.DIA.REV.WORK.POST = ''
+    CALL F.WRITE(FN.SC.DIA.REV.WORK.POST, DIARY.ID, R.SC.DIA.REV.WORK.POST)
+    RETURN
+*------------------------------------------------------------------------------
+    END
+

@@ -1,0 +1,227 @@
+*-----------------------------------------------------------------------------
+* <Rating>-93</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE EOD.CRF.PL.UPDATE.SELECT
+
+*  The routine needs to cater for both large numbers of keys and sites with
+*  small numbers of keys. With a small number of keys the number of locking
+*  collisions could be high, with large numbers this is unlikely
+*  So the routine will pre-process the keys itself and sort them into an
+*  array by consol key to avoid locks. If this array exceeds more than a
+*  specific size (eg 500) we call BBL and then build another array. This
+*  will prevent large numbers of keys becoming a bottleneck in the build of
+*  the array.
+*-----------------------------------------------------------------------------
+* Modification log:
+* -----------------
+*
+* 29/03/05 - EN_10002464
+*            Multi Threaded Changes
+*
+* 06/07/05 - BG_100009052
+*            Should call BATCH.BUILD.LIST
+*
+* 15/01/07 - EN_10003112
+*            This routine will be called within the batch PL.MOVE.TO.AL as part of the
+*            PL.CLOSE.OUT process.
+*            The changes done here,if for the job to cater for both PL.CLOSE.OUT process and
+*            and the daily process.
+*
+* 23/04/07 - BG_100013447
+*            Change of field name
+*
+* 25/06/07 - CI_10046340
+*            Restrict the number of parts to 500
+*
+* 28/09/07 - CI_10051622 / REF:HD0716878
+*            P&L CRF records were not recreated after regen of CRF base
+*
+* 04/04/08 - BG_100017464
+*            Increase the number of records per consol.key
+*
+* 24/07/09 - BG_100024643
+*            Max Cache size is soft coded to take from SPF record.
+*
+**************************************************************************************
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.SPF
+    $INSERT I_EOD.CRF.PL.UPDATE.COMMON
+    $INSERT I_F.PL.CLOSE.PARAMETER
+    $INSERT I_F.COMPANY
+    $INSERT I_BATCH.FILES
+    $INSERT I_DAS.PL.CONSOL.UPDATE.WORK
+    $INSERT I_DAS.PL.CONSOL.UPDATE.WORK.NOTES
+    $INSERT I_DAS.COMMON
+
+    REGEN.FLAG = ''
+    IF BATCH.DETAILS<3> = "REGEN" THEN  ;* running second time to check for regen
+        RECON.KEY = "RE.CONTRACT.RECON.BUILD-":R.COMPANY(EB.COM.FINANCIAL.COM)
+        READ RECON.REC FROM F.LOCKING, RECON.KEY ELSE
+            RETURN  ;* No regen has taken place
+        END
+
+        REGEN.FLAG = 1
+        IF C$MULTI.BOOK THEN
+            IF R.COMPANY(EB.COM.FINANCIAL.COM) = ID.COMPANY THEN
+                CO.LIST = "":VM:ID.COMPANY
+            END ELSE
+                CO.LIST = ID.COMPANY
+            END
+        END ELSE
+            CO.LIST = ''
+        END
+    END
+
+    GOSUB INITIALISE
+
+    GOSUB SEL.FILE
+
+    GOSUB BUILD.LIST
+
+    RETURN
+*----------------------------------------------------------
+INITIALISE:
+*=========
+
+    MAX.LIST.SIZE = INT(R.SPF.SYSTEM<SPF.CACHE.SIZE> / 6)
+
+    IF MAX.LIST.SIZE > 500 THEN
+        MAX.LIST.SIZE = 500
+    END
+    
+    MAX.CONTRACT.LIST.SIZE = 200
+    DIM ID.LIST.STORE(MAX.LIST.SIZE)    ;* Stores array of keys
+    LIST.PARAMS = ''
+
+    CONTRACT.DELIM = "!"
+    KEY.DELIM = "|"
+*
+    GOSUB INIT.WORK.LIST
+*
+    RETURN
+*-----------------------------------------------------------------------
+INIT.WORK.LIST:
+*
+** Intialise the details passed to BBL
+*
+    WORK.LIST = ''
+    ID.LIST = ''
+    MAT ID.LIST.STORE = ''
+    NEXT.ID.LIST.POS = ''
+    WORK.POS = 1
+*
+    RETURN
+*-------------------------------------------------------------
+SEL.FILE:
+*=======
+
+    NO.OF.REC ='';   READ.ERR = ''
+    SEL.LIST = ""
+
+    BEGIN CASE
+    CASE  INDEX(BATCH.INFO<1>,"PL.MOVE.TO.AL",1)
+
+* The Das routine will return the select statement that will then be passed
+* to Batch.Build.List.
+
+        IF R.PLC.PARAM<PL.PAR.CLOSE.OUT.RUN> EQ 'Y' THEN
+            SEL.LIST = DAS.PL.CONSOL.UPDATE.WORK$ID.CONTAINS          ;* with processing date from PL.CLOSE.PARAMETER
+            REQD.ARGS =R.PLC.PARAM<PL.PAR.PROCESSING.DATE>
+            CALL DAS('PL.CONSOL.UPDATE.WORK',SEL.LIST,REQD.ARGS,"")
+        END
+    CASE OTHERWISE
+
+        SEL.LIST = DAS$ALL.IDS
+        REQD.ARGS = ""
+        CALL DAS('PL.CONSOL.UPDATE.WORK',SEL.LIST,REQD.ARGS,"")
+    END CASE
+
+    RETURN
+*------------------------------------------------------------
+BUILD.LIST:
+*=========
+
+    LOOP
+        REMOVE FULL.WORK.ID FROM SEL.LIST SETTING WRK.POS
+    WHILE FULL.WORK.ID:WRK.POS
+
+        PROCESS.COMP = 1
+        WORK.ID = FULL.WORK.ID["*",1,1]
+        REST.ID = FULL.WORK.ID["*",2,99]
+
+        IF REGEN.FLAG THEN
+            CO.CODE = FIELD(WORK.ID, '.', 14, 1)
+            IF NOT(CO.CODE MATCHES CO.LIST) THEN
+                CONTINUE      ;* For REGEN alone, this job runs at FRP level.
+            END
+        END
+*
+** For multi-book sites check to see if we should be processing this company
+** at all as it could be Global Processing
+*
+        IF C$MULTI.BOOK AND R.SPF.SYSTEM<SPF.GLOBAL.PROCESS> = 'Y' THEN
+            NO.OF.DOTS = COUNT(WORK.ID,".")
+            CO.CODE = WORK.ID[".",NO.OF.DOTS+1,1]
+            LOCATE CO.CODE IN C$COMP.EOD.LIST<1,1> SETTING PROCESS.COMP ELSE
+                PROCESS.COMP = ''
+            END
+        END
+
+        IF PROCESS.COMP THEN
+            LOCATE WORK.ID IN WORK.LIST<1,1> SETTING WORK.POS THEN
+                GOSUB ADD.CONTRACT
+            END ELSE          ;* New key to the list
+                GOSUB NEW.WORK.ITEM
+            END
+        END
+    REPEAT
+
+    IF ID.LIST.STORE(1) THEN
+        GOSUB CALL.BBL        ;* Update with the last few keys
+    END
+
+    RETURN
+*----------------------------------------------------------------------------
+ADD.CONTRACT:
+*
+    WORK.LIST<3,WORK.POS> += 1
+    IF WORK.LIST<3,WORK.POS> > MAX.CONTRACT.LIST.SIZE THEN
+        GOSUB NEW.WORK.ITEM
+    END ELSE
+        ID.LIST.POS = WORK.LIST<2,WORK.POS>
+        ID.LIST.STORE(ID.LIST.POS) := CONTRACT.DELIM:REST.ID
+    END
+*
+    RETURN
+*----------------------------------------------------------------------------
+NEW.WORK.ITEM:
+*
+    GOSUB NEW.ID.LIST
+    WORK.LIST<1,WORK.POS> = WORK.ID
+    WORK.LIST<2,WORK.POS> = NEXT.ID.LIST.POS
+    WORK.LIST<3,WORK.POS> = 1
+*
+    RETURN
+*----------------------------------------------------------------------------
+NEW.ID.LIST:
+*
+    NEXT.ID.LIST.POS += 1
+    IF NEXT.ID.LIST.POS > MAX.LIST.SIZE THEN
+        GOSUB CALL.BBL
+        NEXT.ID.LIST.POS += 1
+    END
+    ID.LIST.STORE(NEXT.ID.LIST.POS) = WORK.ID:KEY.DELIM:REST.ID
+*
+    RETURN
+*----------------------------------------------------------------------------
+CALL.BBL:
+*
+    MATBUILD ID.LIST FROM ID.LIST.STORE
+    CALL BATCH.BUILD.LIST(LIST.PARAMS, ID.LIST)
+    GOSUB INIT.WORK.LIST
+    RETURN
+*----------------------------------------------------------------------------
+
+*** </region>
+END

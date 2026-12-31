@@ -1,0 +1,1120 @@
+*
+*-----------------------------------------------------------------------------
+* <Rating>9225</Rating>
+*-----------------------------------------------------------------------------
+    PROGRAM EB.CREATE.FILE
+*
+*************************************************************************
+*
+* Routine to create files in the main data account. The data account
+* pathname is taken from the SYSTEM record in the F.SPF file. If the
+* current account is not the main data account, then the file will be
+* created locally, copied to the main data account and the local file
+* deleted.
+*
+*
+*************************************************************************
+*
+*
+*
+*   MODIFICATIONS
+*   -------------
+*   CI_10052767 - EB.CREATE.FILE fails in orale area due to ',' in second argument of FMT.
+*
+* 26/03/08 - CI_10054374
+*                   When a directory is created using CREATE.FILES from T24 application prompt, dict file should be
+*                   created in bnk.dict as a j4 file.
+*                   Ref: HD0804394
+*
+* 08/08/08 - CI_10057221
+*            For RGS type of file, data file is created as J4 where as
+*            the dict is created in MSSQL.
+*
+* 12/08/08 - CI_10057295
+*            File name containing '-' not converted properly during
+*            data migration to oracle area.
+*
+* 21/02/08 - CI_10060817
+*            RGS type files are created with same physical file name
+*            in OGLOBUS area.
+*
+* 13/03/09 - CI_10061044
+*            In stub file architecture, Table name is not prefixed with product if
+*            file name has less than 22 characters.
+*            REF : HD0905460
+*
+* 11/04/09 - CI_10061235
+*            Illegal or missing modulo error when trying to create
+*            ARC files.
+*
+* 27/04/09 - BG_100023406
+*            Unitialised variable error during file Creation in JBASE environment
+*            REF : TTS0907118
+*
+* 22/04/09 - CI_10062347
+*            Files to be created as BLOB type when PGM.FILE
+*            ADDITIONAL.INFO field is set as .BLB
+*            Ref:HD0902803
+*
+* 20/05/09 -  CI_10062984
+*             RGS file to be created as XMLORACLE file in oracle environment
+*             instead of J4.
+*             Ref:HD0917736
+*
+* 22/09/09 - EN_10004355
+*            Replace Globus.BP with T24.BP in T24 Server Code
+*
+* 14/09/09 - BG_100025511
+*            Changes done to work with the new framework driver
+*
+*25/11/2009 - BG_100025913
+*             Soft code the folder named T24.BP
+*
+* 02/09/10 - Task : 82573 / Defect : 80390
+*            Error thrown during file creation in Stub-less oracle area if the length of file name
+*            exceeds 25 characters. In a stubless architecture, the existence of table name should
+*            be checked in STUBVIEW.
+*            Fix in CI_10060817 revisited
+*            REF : HD1034182 / Defect : 80390
+*
+* 17/02/11 - Defect : 149471 / Task : 149483
+*            Changes done for the jRFS type file creation.
+*
+*------------------------------------------------------------------------
+*
+    EQUATE RDBMS.MAX.TABLENAME TO 29
+
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.SPF
+    $INSERT I_F.FILE.CONTROL
+    $INSERT I_F.COMPANY
+    $INSERT I_F.PGM.FILE
+    $INSERT I_F.COMPANY.CHECK
+    INCLUDE JBC.h
+*
+*------------------------------------------------------------------------
+*
+    FILE.TO.CREATE = CHANGE(TRIM(SENTENCE())," ",@AM)
+    DEL FILE.TO.CREATE<1>     ;* Delete program name
+    IF INDEX(FILE.TO.CREATE<1>,"-v",1) THEN DEL FILE.TO.CREATE<1> ; verbose = 1 ELSE verbose = 0
+    coCode = FILE.TO.CREATE<2>          ;* Pick up optional company mnemonic
+    FILE.TO.CREATE = FILE.TO.CREATE<1>  ;* Only want file name now
+    ERROR.MSG = ""
+
+    useCompanySchema = 0 ;    ;* Use the Company name for RDBMS Schema names
+    checkXSDSchema = 0 ;      ;* Check for XSD Schemas for RDBMS file creation
+
+    GOSUB INITIALISATION
+    GOSUB CHECK.FILE.CONTROL
+    GOSUB DETERMINE.PRODUCT.DIRECTORY
+
+    OPEN 'F.LOCKING' TO F.LOCKING.FILE ELSE
+        ERROR.MSG = "Unable to open 'F.LOCKING'"
+        GOTO PROGRAM.ERROR
+    END
+
+    READU dummy FROM F.LOCKING.FILE ,'CREATING.FILE' ELSE NULL        ;* Take lock while creating file
+
+    GOSUB CREATE.FILES.AND.DICTIONARY
+
+    RELEASE F.LOCKING.FILE,'CREATING.FILE'        ;* Release lock for file creation
+
+    CLOSE F.LOCKING.FILE
+
+    RETURN
+*
+*------------------------------------------------------------------------
+*
+INITIALISATION:
+
+* Miscallenous indicator to preserve stub file rather than delete
+
+    DB.SCHEMA.NAME = ""
+    DIM R.FILE.CONTROL(10)
+    SCRN.FULL.PROMPT = @(0,0) ;* Turn off screen full prompt
+    ERROR.MSG = ''  ;*   Null error msg
+    ARCHIVE = 0 ; HELPTEXT = 0
+    useCompanySchema = 0
+    JRFS = 0 ;* Falg to indicate the file type is JRFS or other files
+    fnCompanyCheck = 'F.COMPANY.CHECK'
+    fvCompanyCheck = ''
+    CompanyCheckRec = ''
+    HUSH ON
+    CALL OVERLAY.EX
+    HUSH OFF
+    CALL OPF(fnCompanyCheck,fvCompanyCheck)
+    CALL F.READ(fnCompanyCheck,'MASTER',CompanyCheckRec,fvCompanyCheck,'')
+    MasterCoCode = CompanyCheckRec<EB.COC.COMPANY.CODE>
+    fnLocking = 'F.LOCKING'
+    fvLocking = ''
+    CALL OPF(fnLocking,fvLocking)
+    CALL F.READ(fnLocking,'COMPANY.SCHEMA',recLocking,fvLocking,'')
+    IF recLocking THEN
+        LOCATE coCode IN recLocking<1> SETTING POS THEN
+            useCompanySchema = 1
+        END
+    END
+    CALL LOAD.COMPANY(coCode)
+* IF R.COMPANY(EB.COM.COMPANY.SCHEMA) EQ 'YES' THEN
+* useCompanySchema = 1
+*   END
+    fnSpf= 'F.SPF'
+    fvSpf = ''
+    CALL OPF(fnSpf,fvSpf)
+    IF GetProperty("jrfs", "IPAddress") THEN ;* For JRFS type of files to be created
+        JRFS = 1 ;* Set the flag
+        DB.TYPE = "JRFS" ;* For data file
+        DICTIONARY.DB.TYPE = "JRFS" ;* For dict
+    END ELSE
+    	STATUS rSpfStatus FROM fvSpf ELSE rSpfStatus = ''
+    	DB.TYPE = rSpfStatus<21>
+	END
+    dictFnSpf= 'DICT F.SPF'
+    dictFvSpf = ''
+    CALL OPF(dictFnSpf,dictFvSpf)       ;*open the dict file
+    IF JRFS <> 1 THEN ;* If not JRFS
+    	STATUS dictStatus FROM dictFvSpf ELSE dictStatus = ''   ;*get the DICT file status
+    	DICTIONARY.DB.TYPE = dictStatus<21>
+	END
+    preserveOption = ""
+    IF GETENV("RDBMS_PRESERVE_STUBS",preserveOption) ELSE preserveOption = ""
+    IF preserveOption NE "" THEN
+        IF verbose THEN CRT " PRESERVE_STUBS configured"
+    END
+
+* Miscallenous remote file indicators
+
+    remoteHostOption = ""
+    IF GETENV("RDBMS_REMOTE_HOSTNAME",remoteHostOption) ELSE remoteHostOption = ""
+    IF remoteHostOption NE "" THEN
+        IF verbose THEN CRT " REMOTE_HOSTNAME configured to " : remoteHostOption
+    END
+
+    remoteAccountOption = ""
+    IF GETENV("RDBMS_REMOTE_ACCOUNT",remoteAccountOption) ELSE remoteAccountOption = ""
+    IF remoteAccountOption NE "" THEN
+        IF verbose THEN CRT " REMOTE_ACCOUNT configured to " : remoteAccountOption
+    END
+
+    remoteStubsOnly = ""
+    IF GETENV("RDBMS_REMOTE_STUBSONLY",remoteStubsOnly) ELSE remoteStubsOnly = ""
+    IF remoteStubsOnly NE "" THEN
+        IF verbose THEN CRT " STUBSONLY configured"
+    END
+
+    DIM R.FILE.CONTROL(10)
+    SCRN.FULL.PROMPT = @(0,0) ;* Turn off screen full prompt
+    ERROR.MSG = ''  ;*   Null error msg
+    ARCHIVE = 0 ; HELPTEXT = 0
+
+*
+* Strip out fields 2, 3 and 4 of FILE.TO.CREATE
+* as these could be the pathname, type and modulo for an archive file
+*
+    ARC.PATHNAME = FILE.TO.CREATE<2>
+    ARC.TYPE = FILE.TO.CREATE<3>
+    ARC.MODULO = FILE.TO.CREATE<4>
+
+    FILE.TO.CREATE = FILE.TO.CREATE<1>
+*
+    OPEN 'VOC' TO F.VOC ELSE
+        ERROR.MSG = 'Unable to open VOC '
+        GOTO PROGRAM.ERROR
+    END
+
+    READ invalidTableNames FROM F.VOC,"INVALIDTABLENAMES" ELSE invalidTableNames = ""
+    invalidTableNames<-1> = "SYNONYM"   ;* Append known reserved words
+
+    READ vocRecord FROM F.VOC,'F.SPF' ELSE vocRecord = ""
+
+    IF vocRecord<1>[1,1] NE "F" THEN
+        vocTableIdentifier = vocRecord<1>         ;* Using STUB or TABLE voc identifiers not F pointers
+        createTableEntry = 1  ;* Flag to create table entries in voc from stub files
+        useRealFiles = 0      ;* Not using real files or stub files but table entries
+        vocDataField = vocRecord<4>     ;* Pick up data field from F pointer
+    END ELSE
+        vocTableIdentifier = ""         ;* Not using STUB or TABLE voc identifiers but F pointers
+        useRealFiles = 1
+        vocDataField = vocRecord<2>     ;* Pick up data field from F pointer
+        createTableEntry = 0  ;* Flag NOT to skip table entries in voc from stub files
+    END
+
+    IF INDEX(vocDataField,"F_SPF",1) THEN
+        useVocName = 1        ;* Flag to use Voc Name for Path and Table naming whereever possible
+    END ELSE
+        useVocName = 0        ;* Default to use eld naming convention
+    END
+
+*
+* Attempt to determine if using Company Schema
+* and Real or Stub files from FBNK.ACCOUNT
+*
+
+    useVocName = 1  ;* Using voc id as basis for table names
+
+* Open Schema file
+
+    OPEN 'F.SCHEMA' TO F.SCHEMA.FILE THEN
+
+        checkXSDSchema = 1    ;* Schema file exists so check for schemas
+
+    END ELSE
+
+        checkXSDSchema = 0
+
+    END
+
+* Open F.SPF and read SYSTEM record
+
+* Open F.PGM.FILE for file type check
+
+    OPEN 'F.PGM.FILE' TO F.PGM.FILE ELSE
+        ERROR.MSG = "Unable to open 'F.PGM.FILE'"
+        GOTO PROGRAM.ERROR
+    END
+
+*
+* Open dictionary path specified in F.SPF, SYSTEM to determine dictionary path
+*
+    DICTIONARY.DIRECTORY = TRIM(R.SPF.SYSTEM<SPF.DICT.ACC.NAME>)
+
+    OPEN DICTIONARY.DIRECTORY TO DICTIONARY.DIRECTORY.FILE ELSE
+        ERROR.MSG = "Unable to open dictionary directory path ":DICTIONARY.DIRECTORY
+        GOTO PROGRAM.ERROR
+    END
+
+*
+* Check whether the file is a special file.  If it is, it will be created in the top level directory (e.g. BNK).
+* For special files, allow name to be F., as this is how it is currently done in PERFORM.GLOBUS.RELEASE.
+* However, if the file is created through CREATE.FILES, it must be without the F. prefix.
+*
+    SPECIAL.FILES = 'C.PROGS':@FM:'CPL.PROGS':@FM:'F.PROGS':@FM:'F.PGM.DATA.CONTROL':@FM:'F.RELEASE.DATA':@FM
+    SPECIAL.FILES := 'F.DL.DATA':@FM:'PGM.DATA.CONTROL':@FM:'RELEASE.DATA':@FM:'DL.DATA':@FM:'DL.BP':@FM:'DL.BP.O':@FM
+    SPECIAL.FILES := T24$BP:@FM:'PATCH.BP':@FM:'PATCH.BP.O':@FM:'DIM.TEMP'
+
+    SPECIAL = 0
+    LOCATE FILE.TO.CREATE IN SPECIAL.FILES<1> SETTING SPECIAL THEN
+
+        SPECIAL.FILE.NAME = FILE.TO.CREATE
+
+        IF FILE.TO.CREATE[1,2] = 'F.' THEN
+            FILE.NAME = FILE.TO.CREATE[3,99]      ;* Remove "F." prefix for reading of file.control file
+        END ELSE
+            FILE.NAME = FILE.TO.CREATE
+        END
+
+        PRODUCT.DIRECTORY = '..'
+
+    END ELSE
+
+        FILE.NAME = FILE.TO.CREATE      ;* Copied from argument - it could be changed.
+        SPECIAL = 0
+
+    END
+*
+* Determine if the file is a helptext file, create in xxxx.help
+
+*
+    IF FILE.TO.CREATE[1,8] = 'HELPTEXT' OR FILE.TO.CREATE = 'F.HELPTEXT' THEN HELPTEXT = 1
+*
+* Determine if the file is an archive file  the archive pathname or in xxx.arc
+*
+    IF FILE.TO.CREATE[4] = '$ARC' THEN ARCHIVE = 1
+*
+    IS.RGS = 0      ;* RGS file will be created as XMLORACLE file in oracle environment
+    RETURN
+*
+*------------------------------------------------------------------------
+*
+CHECK.FILE.CONTROL:
+*
+* Input to this routine is FILE.NAME
+* Output variables for data files are CREATE.NAME and CREATE.OPTIONS
+* Output variables for dictionary file is FILE.NAME
+*
+* The file name passed should reference a record on F.FILE.CONTROL.
+* If not, the file name be the file name used to create the file
+*
+    OPEN 'F.FILE.CONTROL' TO F.FILE.CONTROL.FILE ELSE
+        ERROR.MSG = "Uable to open 'F.FILE.CONTROL' "
+        GOTO PROGRAM.ERROR
+    END
+
+    RECORD.EXISTS = 1
+    MATREAD R.FILE.CONTROL FROM F.FILE.CONTROL.FILE,FILE.NAME ELSE RECORD.EXISTS = 0 ; MAT R.FILE.CONTROL = ''
+*
+    IF RECORD.EXISTS THEN
+        FILE.DESCRIPTION = R.FILE.CONTROL(EB.FILE.CONTROL.DESC)
+        PRODUCT = OCONV(R.FILE.CONTROL(EB.FILE.CONTROL.APPLICATION),'MCL')      ;* Lower case for directory name
+        IF R.FILE.CONTROL(EB.FILE.CONTROL.APPLICATION) = "" THEN
+            PRODUCT = 'zz'
+        END ELSE
+            IF (INDEX(R.COMPANY(EB.COM.APPLICATIONS),R.FILE.CONTROL(EB.FILE.CONTROL.APPLICATION),1)) = 0 THEN
+                IF R.COMPANY(EB.COM.CONSOLIDATION.MARK) # "R" THEN
+                    ERROR.MSG = 'APPLICATION NOT ON COMPANY FOR ':FILE.NAME
+                    GOTO PROGRAM.ERROR
+                END
+            END
+        END
+        FILE.CLASSIFICATION = R.FILE.CONTROL(EB.FILE.CONTROL.CLASS)
+
+        Y.FILE.NAME = FILE.NAME
+        $INSERT I_MNEMONIC.CALCULATION
+        IF NOT(CLASS.OK) THEN
+            ERROR.MSG = "Classification error from MNEMONIC.CALCULATION ":FILE.NAME
+            GOTO PROGRAM.ERROR
+        END
+
+*
+        IF C$MULTI.BOOK THEN
+            IF MNEMONIC AND MNEMONIC <> R.COMPANY(EB.COM.FINANCIAL.MNE) AND FILE.CLASSIFICATION <> 'FRP' THEN
+                GOTO PROGRAM.ABORT
+            END
+        END ELSE
+            IF MNEMONIC AND MNEMONIC # R.COMPANY(EB.COM.MNEMONIC) THEN
+                GOTO PROGRAM.ABORT      ;* Get out of here - no error
+            END
+        END
+*
+        CREATE.NAME = "F": MNEMONIC: ".": FILE.NAME
+*
+    END ELSE
+
+        FILE.DESCRIPTION = ''
+        PRODUCT = 'zz'        ;* Default directory when not a GLOBUS file.
+        IF FILE.NAME MATCHES T24$BP:VM:'PATCH.BP':VM:'PATCH.BP.O' THEN        ;* File control record does not exist (not copied over yet)
+            R.FILE.CONTROL(EB.FILE.CONTROL.TYPE) = 19
+            R.FILE.CONTROL(EB.FILE.CONTROL.MODULO) = ''
+        END ELSE
+            R.FILE.CONTROL(EB.FILE.CONTROL.TYPE) = 2        ;* Default type
+            R.FILE.CONTROL(EB.FILE.CONTROL.MODULO) = 13     ;* & Modulo. PIF GB9100055
+        END
+        CREATE.NAME = FILE.NAME         ;* The name that was passed
+        IF FILE.NAME[1,4]= "F":R.COMPANY(EB.COM.MNEMONIC) THEN
+            FILE.NAME = FILE.NAME[6,99] ;* Remove FXXX. for dictionary creation.
+        END ELSE
+* Extra check insert onsite to check for whethe F. passed or not 11-02-92
+            IF FILE.NAME[1,2]= "F." THEN
+                FILE.NAME = FILE.NAME[3,99]       ;* Remove F. prefix for dictionary creation
+            END ELSE
+                CREATE.NAME = "F": R.COMPANY(EB.COM.MNEMONIC):".":FILE.NAME
+            END
+        END
+    END
+*
+    IF SPECIAL THEN CREATE.NAME = SPECIAL.FILE.NAME
+*
+    CREATE.OPTIONS = R.FILE.CONTROL(EB.FILE.CONTROL.TYPE):" ":R.FILE.CONTROL(EB.FILE.CONTROL.MODULO)
+
+    CLOSE F.FILE.CONTROL.FILE ;* Close Control file
+
+*
+    controlType = R.FILE.CONTROL(EB.FILE.CONTROL.TYPE)      ;* file type 1, 19, UD
+    IF controlType = '1' OR controlType = '19' OR controlType = "UD" THEN
+        controlType = "UD"    ;* if one among the above, then set it to UD
+    END
+
+*
+    RETURN
+*
+*************************************************************************
+*
+CREATE.FILES.AND.DICTIONARY:
+*
+* Check the dictionary exist .. always F.FILE.NAME - create if necessary
+*
+    IF SPECIAL THEN DICT.FILE.NAME = SPECIAL.FILE.NAME ELSE DICT.FILE.NAME = "F.": FILE.NAME        ;* Always F.aaaaaaaa
+*
+    OPEN 'DICT', DICT.FILE.NAME TO F.DICT.FILE.NAME THEN
+        UNIX.DICT.NAME = DICT.FILE.NAME:']D'      ;* Set unix name for dict
+    END  ELSE
+        GOSUB CREATE.DICTIONARY         ;* UNIX.DICT.NAME also appened with ]D on return
+    END
+*
+    READ R.DICT.VOC FROM F.VOC, DICT.FILE.NAME ELSE
+        ERROR.MSG = "Unable to read voc entry for dictionary ":FILE.NAME
+        GOTO PROGRAM.ERROR
+    END
+*
+    UNIX.DICTIONARY = R.DICT.VOC<3>     ;* Dictionary path or table definition
+*
+* Now create the file(s) live, hist & nau- Take care FT has file control
+* entries with $HIS in the ID - not in the suffix list.
+*
+    SUFFIX = ""     ;* Live file first
+    SUFFIX.LIST = TRIMF(R.FILE.CONTROL(EB.FILE.CONTROL.SUFFIXES))     ;* List of files to open
+    LIVE.NAME = CREATE.NAME   ;* Fmmm.XXXXX without $HIS/$NAU
+*
+    LOOP
+        CREATE.NAME = LIVE.NAME: SUFFIX ;* + $HIS or $NAU
+
+        OPEN '',CREATE.NAME TO F.DUM.FILE ELSE
+            DELETE F.VOC, CREATE.NAME   ;* Remove voc entry - if present
+            GOSUB CREATE.DATA.FILE
+            GOSUB UPDATE.VOC
+        END
+
+        READ R.DATA.VOC FROM F.VOC, CREATE.NAME THEN
+            IF R.DATA.VOC<3> NE R.DICT.VOC<3> THEN          ;* Ensure the dictionary pointer is correct
+                R.DATA.VOC<3> = R.DICT.VOC<3>     ;* even if we can open the file the dictionary
+                WRITE R.DATA.VOC TO F.VOC, CREATE.NAME      ;* may have had to be recreated.
+            END
+        END
+
+        SUFFIX = REMOVE(SUFFIX.LIST,D)
+
+    UNTIL SUFFIX = ""
+
+    REPEAT
+*
+    RETURN
+*
+*------------------------------------------------------------------------
+*
+UPDATE.VOC:
+*
+* Update the voc with the pointers to the data file & dict file.
+* and check that the new file & dictionary can be opened.
+* The JRFS type files also using below 3 line VOC format.
+
+    R.VOC = ''
+    R.VOC<1> = "F ":FILE.DESCRIPTION
+    R.VOC<2> = DATA.PATH
+    R.VOC<3> = UNIX.DICTIONARY
+*
+    WRITE R.VOC TO F.VOC, CREATE.NAME
+*
+* Try opening the new data file.
+*
+    ERROR.MSG = ""
+*
+    OPEN '',CREATE.NAME TO F.DATA.TEST ELSE
+        ERROR.MSG = "Unable to open the file: ":CREATE.NAME:" [":R.VOC<2>:"]   "
+        DELETE F.VOC, CREATE.NAME       ;* No point remove VOC entry for data file
+        GOTO PROGRAM.ERROR    ;* Tell them
+    END
+
+*
+* If using external database and STUBLESS Voc entries then create
+* a 'STUB/TABLE' entry in the VOC in place of the F Pointer
+*
+    IF createTableEntry THEN
+
+*
+* Check status of the dictionary for being XML type before reading stub
+*
+
+        STATUS dictStatus FROM F.DICT.FILE.NAME ELSE dictStatus = ""
+        DICT.DB.TYPE = rSpfStatus<21>
+
+        IF DICT.DB.TYPE[1,1] EQ "X" THEN
+
+            READ stubDictRecord FROM DICTIONARY.DIRECTORY.FILE,UNIX.DICT.NAME THEN
+
+                stubDictRecord = CHANGE(TRIM(stubDictRecord)," ",@AM)
+                DEL stubDictRecord<1>   ;* Lose JBC__SOB
+
+                dictFunction = stubDictRecord<1>  ;* Save driver initialisation Function
+                DEL stubDictRecord<1>   ;* Remove driver function
+
+                dictInfo = CHANGE(stubDictRecord,@AM," ")   ;* Rest of info is the required dict table arguments
+
+                IF NOT(useRealFiles) AND preserveOption EQ "" THEN
+                    DELETE DICTIONARY.DIRECTORY.FILE,UNIX.DICT.NAME   ;*Delete the dict stub file
+                END
+*
+* Rewrite dictionary voc entry as a voc TABLE entry
+*
+
+                R.DICT.VOC<1> = vocTableIdentifier          ;* Set voc table identifier as STUB or TABLE
+                R.DICT.VOC<2> = dictFunction      ;* Driver initialisation function
+                R.DICT.VOC<3> = dictInfo          ;* Dict table driver arguments
+                R.DICT.VOC<4> = ""      ;* No data for VOC dict entry
+                WRITE R.DICT.VOC TO F.VOC,DICT.FILE.NAME    ;* Update DICT VOC entry as TABLE entry
+                IF verbose THEN CRT "Voc entry for dictionary ":DICT.FILE.NAME:" converted to TABLE entry"
+
+            END ELSE
+                READ R.DICT.VOC FROM F.VOC, DICT.FILE.NAME THEN
+                    dictInfo = R.DICT.VOC<3>      ;* Pick dict info from dictionary voc entry
+                END ELSE
+                    dictInfo =  UNIX.DICTIONARY   ;* Default to unix path for dictionary
+                END
+            END
+
+        END ELSE
+            dictInfo =  UNIX.DICTIONARY ;* Default to unix path for dictionary if not a table
+        END
+
+*
+* Check status of data for being XML type before reading stub
+
+        STATUS dataStatus FROM F.DATA.TEST ELSE dataStatus = ""
+        CLOSE F.DATA.TEST     ;* Ensure data file now closed
+        DATA.DB.TYPE = dataStatus<21>
+
+        IF DATA.DB.TYPE[1,1] EQ "X" THEN
+
+            READ stubDataRecord FROM F.PRODUCT.DIRECTORY,UNIX.DATA.NAME  THEN
+
+                stubDataRecord = CHANGE(TRIM(stubDataRecord)," ",@AM)
+                DEL stubDataRecord<1>   ;* Lose JBC__SOB
+
+                dataFunction = stubDataRecord<1>  ;* Save driver initialisation Function
+                DEL stubDataRecord<1>   ;* Remove driver function
+
+                dataInfo = CHANGE(stubDataRecord,@AM," ")   ;* Rest of info is the required data table arguments
+
+                IF NOT(useRealFiles) AND preserveOption EQ "" THEN
+                    DELETE F.PRODUCT.DIRECTORY,UNIX.DATA.NAME         ;*Delete the data stub file
+                END
+
+            END ELSE
+                dataInfo = "" ;* Appears to be no data file ?
+            END
+
+            R.VOC<1> = vocTableIdentifier         ;* Set voc table identifier as STUB or TABLE
+            R.VOC<2> = dataFunction     ;* Driver initialisation function
+            R.VOC<3> = dictInfo         ;* Dict table driver arguments
+            R.VOC<4> = dataInfo         ;* Data table driver arguments
+            WRITE R.VOC TO F.VOC,CREATE.NAME      ;*Update VOC as TABLE entry
+            IF verbose THEN CRT "Voc entry for data section ":CREATE.NAME:" converted to TABLE entry"
+
+        END
+    END
+
+*
+* Recheck can open both the dict and data voc entries for the new file
+*
+    ERROR.MSG = ""
+
+    OPEN 'DICT',CREATE.NAME TO F.DICT.TEST ELSE
+        ERROR.MSG = "Unable to open the file: ":CREATE.NAME:" [":R.VOC<3>:"]   "
+        R.VOC<3> = ""         ;* Clear out voc pointer
+        WRITE R.VOC ON F.VOC, CREATE.NAME
+    END
+
+    OPEN 'DATA',CREATE.NAME TO F.DATA.TEST ELSE
+        IF R.VOC<1>[1,1] EQ "F" THEN
+            ERROR.MSG = "Unable to open the file: ":CREATE.NAME:" [":R.VOC<2>:"]   "
+        END ELSE
+            ERROR.MSG = "Unable to open the file: ":CREATE.NAME:" [":R.VOC<4>:"]   "
+        END
+        DELETE F.VOC, CREATE.NAME       ;* No point remove VOC entry for data file
+    END
+
+    IF ERROR.MSG THEN         ;* Open errors
+        GOTO PROGRAM.ERROR    ;* Tell them
+    END
+
+    RETURN
+*
+*------------------------------------------------------------------------
+*
+CREATE.DATA.FILE:
+
+* Input is CREATE.NAME and CREATE.OPTIONS
+
+    DATA.FILE.NAME = CREATE.NAME
+
+    GOSUB DETERMINE.DATA.PATH ;* Return DATA.PATH and UNIX.DATA.NAME
+
+    IF verbose THEN
+        CRT "Creating data for ": DATA.FILE.NAME
+        CRT "Using file path         ": DATA.PATH
+        CRT "Using database type     ": DB.TYPE
+        IF DB.TYPE[1,1] = "X" THEN
+            CRT "Using tablename         ": DB.TABLE.NAME
+            IF DB.SCHEMA.NAME NE "" THEN
+                CRT "Using schema            ": DB.SCHEMA.NAME
+            END
+        END
+    END
+
+    pgmId = DATA.FILE.NAME['.',2,99]    ;* Lose the FBNK
+    pgmId = pgmId['$',1,1]    ;* Lose the $NAU, $ARC, $HIS
+
+    IF pgmId[5] = ".LIST" THEN
+        pgmId = pgmId[1, LEN(pgmId)-5]  ;* Lose the .LIST
+    END
+
+    READ pgmRecord FROM F.PGM.FILE, pgmId ELSE pgmRecord = ""
+    pgmType = pgmRecord<1>
+    pgmInfo = pgmRecord<EB.PGM.ADDITIONAL.INFO>   ;*BLOB file creation
+    DB.XSDSCHEMA.NAME = pgmId:".xsd"    ;* Configure for XSD Schema look up
+
+    BEGIN CASE
+    CASE controlType = "UD"   ;* controlType is set to UD if the based on the value in FILE.CONTROL
+        CREATE.COMMAND = 'CREATE.FILE DATA ':DATA.PATH:" TYPE=UD"
+
+    CASE DB.TYPE[1,1] = "X" AND NOT(IS.RGS)       ;*dont do for RGS type file
+
+        IF INDEX('HULTWD', pgmType, 1) AND NOT(INDEX(pgmInfo,".BLB",1)) THEN    ;* file should be created as BLOB type when set as .BLB
+* Create table of XML type
+            CREATE.COMMAND = 'CREATE.FILE DATA ':DATA.PATH:" TYPE=":DB.TYPE:" TABLE=":DB.TABLE.NAME
+
+* Append Company Schema if configured
+
+            IF DB.SCHEMA.NAME NE "" THEN
+                CREATE.COMMAND := " SCHEMA=":DB.SCHEMA.NAME
+                CREATE.COMMAND := " DATATABLESPACE=":DB.SCHEMA.NAME:"DATA"
+                CREATE.COMMAND := " INDEXTABLESPACE=":DB.SCHEMA.NAME:"INDEX"
+            END
+
+* Append XSD Schema for registeration if configured
+
+            useXSDSchema = 0  ;* Assume not XSD (or at least not enabled
+            registerXSDSchema = 0       ;* Asumme not to register XSD schema
+
+            IF checkXSDSchema THEN
+
+* Check if XSD schema configured for this table type
+
+                READ schemaRecord FROM F.SCHEMA.FILE, DB.XSDSCHEMA.NAME THEN
+
+                    IF INDEX(schemaRecord,'<xsd:hasProperty name="useschema" value="yes">',1) THEN
+                        useXSDSchema = 1
+                    END
+
+                    IF INDEX(schemaRecord,'<xsd:hasProperty name="register" value="yes">',1) THEN
+                        registerXSDSchema = 1
+                    END
+
+                END
+            END
+
+            IF useXSDSchema THEN
+
+                CREATE.COMMAND := " XSDSCHEMA=":DB.XSDSCHEMA.NAME
+
+* Skip schema registeration unless configured
+
+                IF NOT(registerXSDSchema) THEN
+
+                    CREATE.COMMAND := " XSDSCHEMAREG=NO"
+                END
+            END
+
+        END ELSE
+
+* No xml type (usually BLOB)
+
+            CREATE.COMMAND = 'CREATE.FILE DATA ':DATA.PATH:" TYPE=":DB.TYPE:" TABLE=":DB.TABLE.NAME
+
+            IF INDEX(UNIX.DATA.NAME,"JOB.LIST",1) THEN
+
+* For Job Lists use VARCHAR Binary if supported
+
+                CREATE.COMMAND := " NOXMLSCHEMA=WORK"
+
+            END ELSE
+
+                CREATE.COMMAND := " NOXMLSCHEMA=YES"        ;*
+            END
+
+* Append Company Schema if configured
+
+            IF DB.SCHEMA.NAME NE "" THEN
+                CREATE.COMMAND := " SCHEMA=":DB.SCHEMA.NAME
+                CREATE.COMMAND := " DATATABLESPACE=":DB.SCHEMA.NAME:"DATA"
+                CREATE.COMMAND := " INDEXTABLESPACE=":DB.SCHEMA.NAME:"INDEX"
+            END
+
+        END
+
+	CASE DB.TYPE = "JRFS" ;* If JRFS setup database
+        JMODULO = CREATE.OPTIONS[" ",2,1]
+        CREATE.COMMAND = 'CREATE.FILE DATA ':DATA.PATH:" TYPE=":DB.TYPE:" DATAMOD=":JMODULO
+
+    CASE DB.TYPE[1,1] = "J" OR IS.RGS   ;*if J4 database or RGS file
+        JMODULO = CREATE.OPTIONS[" ",2,1]
+        CREATE.COMMAND = 'CREATE.FILE DATA ':DATA.PATH:" ":JMODULO
+
+    END CASE
+
+    IF verbose THEN CRT "Using command ":CREATE.COMMAND
+    EXECUTE CREATE.COMMAND    ;* Execute create file
+
+*
+    RETURN
+*
+*------------------------------------------------------------------------
+*
+CREATE.DICTIONARY:
+
+* Input is DICT.FILE.NAME
+
+*
+* Create dictionary locally first
+*
+    GOSUB DETERMINE.DICTIONARY.PATH     ;*  Returns DICTIONARY.PATH and UNIX.DICT.NAME
+
+    IF verbose THEN
+        CRT "Creating dictionary for ": DICT.FILE.NAME
+        CRT "Using file path         ": DICTIONARY.PATH
+        CRT "Using database type     ": DB.TYPE
+        IF DB.TYPE[1,1] = "X" THEN
+            CRT "Using tablename         ": DB.TABLE.NAME
+            IF DB.SCHEMA.NAME NE "" THEN
+                CRT "Using schema            ": DB.SCHEMA.NAME
+            END
+        END
+    END
+
+    BEGIN CASE
+    
+    CASE DB.TYPE = "JRFS" ;* If JRFS setup database
+        CREATE.COMMAND = 'CREATE.FILE DICT ':DICTIONARY.PATH:" TYPE=":DB.TYPE:" DICTMOD=1"
+    
+    CASE IS.RGS OR controlType ="UD" OR DB.TYPE[1,1] = "J"  ;* if it's a plain j4 database or filetype 1,19 or UD create it as j4 file or RGS file
+        CREATE.COMMAND = 'CREATE.FILE DICT ':DICTIONARY.PATH:' 1'
+
+    CASE DB.TYPE[1,1] = "X"
+        CREATE.COMMAND = 'CREATE.FILE DICT ':DICTIONARY.PATH:" TYPE=":DB.TYPE:" TABLE=":DB.TABLE.NAME:" NOXMLSCHEMA=YES"
+
+    CASE DB.TYPE = "UD"
+        CREATE.COMMAND = 'CREATE.FILE DICT ':DICTIONARY.PATH:" TYPE=UD"
+
+    END CASE
+
+    IF verbose THEN CRT "Using command ":CREATE.COMMAND
+    EXECUTE CREATE.COMMAND    ;* Execute create file
+
+    READ R.VOC FROM F.VOC, DICT.FILE.NAME ELSE    ;* Create a temporary 'Fpointer' voc entry for dictionary
+        R.VOC = "F"
+    END
+
+    R.VOC<2> = ""
+    R.VOC<3> = DICTIONARY.PATH:"]D"
+    WRITE R.VOC TO F.VOC, DICT.FILE.NAME
+
+* Remove auto generated Q pointer from created dictionary and add an @ID entry
+
+    OPEN 'DICT',DICT.FILE.NAME TO F.DICT.FILE.NAME THEN
+        DELETE F.DICT.FILE.NAME, FIELD(UNIX.DICT.NAME,"]",1)          ;* Remove reflexive Qptr
+        R.DICT = "D"          ;* Create @ID entry
+        R.DICT<1> = "D"
+        R.DICT<2> = 0
+        R.DICT<4> = "@ID"
+        R.DICT<5> = "10L"
+        R.DICT<6> = "S"
+        WRITE R.DICT TO F.DICT.FILE.NAME, "@ID"   ;* Write the @ID entry
+    END
+*
+    RETURN
+*
+*------------------------------------------------------------------------
+*
+DETERMINE.PRODUCT.DIRECTORY:
+*
+    PRODUCT.DIRECTORY = ""    ;* Final resting place
+
+    DOT.DIRECTORY = R.SPF.SYSTEM<SPF.DATA.ACC.NAME>
+    DOTS = COUNT(DOT.DIRECTORY,'.')
+    DOTS = INDEX(DOT.DIRECTORY,'.',DOTS)
+*
+    BEGIN CASE
+*
+    CASE SPECIAL
+*
+* Special files should be created in the top level directory, e.g. bnk
+* If a special file, reset FILE.NAME to the actual file name
+*
+        FILE.NAME = CREATE.NAME
+        PRODUCT.DIRECTORY = '..'
+*
+    CASE HELPTEXT
+
+* If file is a helptext file, create it in the helptext directory
+
+        PRODUCT.DIRECTORY = DOT.DIRECTORY[1,DOTS]:'help'
+
+    CASE ARCHIVE
+
+* If file is an archive file, create it in the specified archive
+* directory or in xx.arc if that is null
+
+        PRODUCT.DIRECTORY = ARC.PATHNAME
+        IF PRODUCT.DIRECTORY EQ "" THEN
+            PRODUCT.DIRECTORY = DOT.DIRECTORY[1,DOTS]:'arc'
+        END
+*
+* If the file is an archive file, get the type and modulo from the
+* live record (rather than from FILE.CONTROL), unless the required type
+* and modulo have been passed from the application
+*
+        IF ARC.TYPE EQ "" OR ARC.MODULO EQ "" THEN
+
+            LIVE.FILE = FILE.TO.CREATE[1,LEN(FILE.TO.CREATE)-4]
+            LIVE.FILE<2> = 'NO.FATAL.ERROR'       ;*file might not exist don't fatal
+            IF LIVE.FILE[1,2] NE 'F.' THEN        ;* add 'F.' if not present
+                LIVE.FILE = 'F.':LIVE.FILE
+            END
+            F.LIVE.FILE = ''
+            CALL OPF(LIVE.FILE,F.LIVE.FILE)       ;*open the file
+            IF ETEXT = '' THEN
+                STATUS LIVE.STATUS FROM F.LIVE.FILE THEN    ;*get the status
+                    IF ARC.TYPE EQ "" THEN
+                        ARC.TYPE = LIVE.STATUS<21>          ;*arc type
+                    END
+                    IF ARC.MODULO EQ "" THEN
+                        ARC.MODULO = LIVE.STATUS<22>        ;*arc modulo
+                    END
+
+                END
+            END ELSE
+                ETEXT = ''    ;*clear it off don't carry forward
+            END
+        END
+        CREATE.OPTIONS = ARC.TYPE:' ':ARC.MODULO
+*
+    CASE OTHERWISE
+*
+* If the pathname was passed, use this
+*
+        PRODUCT.DIRECTORY = ARC.PATHNAME
+        IF PRODUCT.DIRECTORY EQ "" THEN
+
+            PRODUCT.ACCOUNT.LIST = R.SPF.SYSTEM<SPF.PRODUCT.ACCOUNT>
+
+            LOOP
+                PATH = REMOVE(PRODUCT.ACCOUNT.LIST,D)
+            UNTIL PATH EQ"" OR PRODUCT.DIRECTORY NE "" DO
+                UFD = OCONV(PATH[3],"MLC")        ;* Last bit eg /fx (in lower case)
+                IF UFD = "/":PRODUCT OR UFD = "\":PRODUCT THEN
+                    PRODUCT.DIRECTORY = PATH
+                END
+            REPEAT
+        END
+*
+        IF PRODUCT.DIRECTORY EQ "" THEN ;* Check if we require individual
+
+            READ R.VOC FROM F.VOC, "F.SPF" ELSE R.VOC = ""
+            IF NOT(IS.RGS) AND controlType  NE "UD" AND DB.TYPE[1,1] NE "J" THEN   ;* in all these cases file will be created as J4 - identify J4/JR type area with DB.TYPE only
+                IF R.VOC<2>[9] NE "/eb/F.SPF" THEN          ;* product directories
+                    PRODUCT.DIRECTORY = R.SPF.SYSTEM<SPF.DATA.ACC.NAME>         ;* Put file in top level directory
+                END
+            END ELSE
+                useRealFiles = 1        ;*Build the table list from product directory not from stub view
+            END
+            IF PRODUCT.DIRECTORY EQ "" THEN       ;* Set up default
+                PRODUCT.DIRECTORY = R.SPF.SYSTEM<SPF.DATA.ACC.NAME>:"/":PRODUCT
+            END
+
+        END
+    END CASE
+*
+    OPEN PRODUCT.DIRECTORY TO F.PRODUCT.DIRECTORY ELSE
+
+        IF SPECIAL THEN
+            ERROR.MSG = "Unable to open product directory ":PRODUCT.DIRECTORY
+            GOTO PROGRAM.ERROR
+        END
+
+        EXECUTE "CREATE-FILE DATA ":PRODUCT.DIRECTORY:" TYPE=UD"  CAPTURING VIEW
+
+        OPEN PRODUCT.DIRECTORY TO F.PRODUCT.DIRECTORY ELSE
+            ERROR.MSG = "Unable to open product directory ":PRODUCT.DIRECTORY
+            GOTO PROGRAM.ERROR
+        END
+        CLOSE PRODUCT.DIRECTORY
+    END
+*
+    RETURN
+*
+*------------------------------------------------------------------------
+DETERMINE.DATA.PATH:
+
+    UNIX.DATA.NAME = CREATE.NAME        ;* FBNK.XXXXXX.XXXX.XXX
+    DB.SCHEMA.NAME = ""
+    DB.TABLE.NAME = ""
+    DATA.PATH = PRODUCT.DIRECTORY:"/":UNIX.DATA.NAME
+    filePrefix = "" ;* filePrefix is initialised to Null
+
+    IF DB.TYPE[1,1] = "X" THEN
+
+        filePath = CHANGE(CHANGE(PRODUCT.DIRECTORY,"/",@AM),"\",@AM)
+        filePart = DCOUNT(filePath,@AM)
+        filePrefix = DOWNCASE(filePath<filePart>) ;* Subdirectory from product directory path downcased
+        IF filePrefix[".",2,1] NE "" THEN
+            filePrefix = DOWNCASE(filePrefix[".",2,1])      ;* Use help/jnl/arc from bnk.help, bnk.jnl or bnk.arc
+        END
+
+        IF useCompanySchema THEN
+
+            IF UNIX.DATA.NAME[1,2] = "F." THEN
+                checkLen = 24
+                DB.TABLE.NAME = UNIX.DATA.NAME    ;* F.ACCOUNT
+            END ELSE
+                checkLen = RDBMS.MAX.TABLENAME
+                DB.SCHEMA.NAME = UNIX.DATA.NAME[".",1,1]    ;* Save FBNK for Schema Name
+                UNIX.DATA.NAME = UNIX.DATA.NAME[".",2,99]   ;* Remove FBNK to leave ACCOUNT
+                DB.TABLE.NAME = UNIX.DATA.NAME
+
+                FIND DB.TABLE.NAME IN invalidTableNames SETTING invalidTableName THEN
+                    DB.TABLE.NAME = filePrefix:DB.TABLE.NAME          ;* Use prefix to avoid reserved table names
+                END
+            END
+
+        END ELSE
+
+            DB.TABLE.NAME = filePrefix : UNIX.DATA.NAME     ;* acFBNK.ACCOUNT
+            checkLen = 22
+
+        END
+
+    END ELSE
+
+        checkLen = 99         ;* Allow large file name size for J types
+
+    END
+
+    IF NOT(useVocName) THEN checkLen = 12         ;* Force name abstraction limit to 12 chars
+
+    IF LEN(UNIX.DATA.NAME) GT checkLen THEN
+
+* Work out a truncated name for the dictionary if greater than allowed table name length
+
+        tableList = ""
+        IF useRealFiles THEN
+            EXECUTE "SELECT ":PRODUCT.DIRECTORY RTNLIST tableList CAPTURING viewInfo      ;* Build list of files in produce directory
+        END ELSE
+            EXECUTE "SELECT STUBVIEW " RTNLIST tableList CAPTURING viewInfo     ;* Build list of tables from view of stub table
+        END
+
+        UNIX.DATA.NAME = UNIX.DATA.NAME[1,9]:"000"          ;* Convert to F.XXXXXXX000
+        SEQ.NUM = 0
+        LOOP
+            checkName = UNIX.DATA.NAME
+            IF NOT(useRealFiles) THEN
+                IF DB.SCHEMA.NAME NE "" THEN
+                    checkName = DB.SCHEMA.NAME:".":UNIX.DATA.NAME
+                END
+                CONVERT '-<>.&$' TO '_____#' IN checkName   ;* Replace dot's,hypen etc
+            END
+            FIND checkName IN tableList SETTING itemFound ELSE itemFound = 0
+        WHILE itemFound DO
+            SEQ.NUM++         ;* Increment to next sequence
+            UNIX.DATA.NAME = UNIX.DATA.NAME[1,9]:FMT(SEQ.NUM,"3'0'R") ;*  append the seq No
+        REPEAT
+
+    END ELSE
+
+        CONVERT '-<>.&$' TO '_____#' IN UNIX.DATA.NAME      ;* Replace dot's,hypen etc to avoid meta characters in path
+    END
+
+*   In stub file architecture, always prefix product with Table name
+    IF useRealFiles THEN
+        DB.TABLE.NAME = filePrefix:UNIX.DATA.NAME ;* Prefix product in DB table name for stub architecture
+    END ELSE
+        DB.TABLE.NAME = UNIX.DATA.NAME
+    END
+
+    CONVERT '-<>.&$' TO '_____#' IN DB.TABLE.NAME ;* Replace dot's,hypen etc
+
+    DATA.PATH = PRODUCT.DIRECTORY:"/":UNIX.DATA.NAME
+
+    RETURN
+*================================================================================
+DETERMINE.DICTIONARY.PATH:
+
+    UNIX.DICT.NAME = DICT.FILE.NAME:']D'          ;* Start with the full thing F.XXXX.XXXXX.XXXX]D
+
+
+    IF NOT(useVocName) THEN checkLen = 14 ELSE checkLen = 99
+
+    IF DB.TYPE[1,1] = "X" AND checkLen GT RDBMS.MAX.TABLENAME THEN checkLen = RDBMS.MAX.TABLENAME
+
+    IF LEN(UNIX.DICT.NAME) GE checkLen THEN
+
+* Work out a truncated name for the dictionary if greater than allowed table name length
+
+        IF useRealFiles THEN
+            EXECUTE "SELECT ":DICTIONARY.DIRECTORY RTNLIST tableList CAPTURING viewInfo   ;* Build list of files in produce directory
+        END ELSE
+            EXECUTE "SELECT STUBVIEW " RTNLIST tableList CAPTURING viewInfo     ;* Build list of tables from view of stub table
+        END
+
+        UNIX.DICT.NAME = UNIX.DICT.NAME[1,9]:"000"          ;* Convert to F.XXXXXXX000
+        SEQ.NUM = 0
+        LOOP
+            checkName = UNIX.DICT.NAME
+            IF NOT(useRealFiles) THEN
+                IF DB.SCHEMA.NAME NE "" THEN
+                    checkName = "D_":UNIX.DICT.NAME         ;* Convert to D_F.XXXXXX000
+                END
+                CONVERT '-<>.&$' TO '_____#' IN checkName   ;* Replace dot's,hypen etc
+            END ELSE
+                checkName = UNIX.DICT.NAME:"]D"
+            END
+
+            FIND checkName IN tableList SETTING itemFound ELSE itemFound = 0
+
+        WHILE itemFound DO
+            SEQ.NUM++         ;* Increment to next sequence
+            UNIX.DICT.NAME = UNIX.DICT.NAME[1,9]:FMT(SEQ.NUM,"3'0'R") ;* append the seq No
+        REPEAT
+
+    END ELSE
+
+        CONVERT '-<>.&$' TO '_____#' IN UNIX.DICT.NAME      ;* Replace dot's,hypens to avoid metachars in path
+
+    END
+
+    UNIX.DICT.NAME = UNIX.DICT.NAME["]",1,1]      ;* Remove the "]D" for file/table creation and table name
+    DB.TABLE.NAME = UNIX.DICT.NAME
+    CONVERT '-<>.&$' TO '_____#' IN DB.TABLE.NAME ;* Replace dot's,hypen etc
+
+    DICTIONARY.PATH = DICTIONARY.DIRECTORY:"/":UNIX.DICT.NAME
+
+    UNIX.DICT.NAME = UNIX.DICT.NAME:"]D"          ;* Reappend ]D
+
+    RETURN
+*------------------------------------------------------------------------
+*
+CREATE.PSUEDO.STUBFILE:
+
+* Create psuedo stub file to STUBFILE for testing existing table names
+
+    IF DB.TYPE[1,1] = "X" AND NOT(useRealFiles) THEN
+
+        stubFileName = "STUBFILES"
+
+        stubRecord = "STUB"
+        stubRecord<2> = DB.TYPE:"Init"
+        stubRecord<3> = ""
+        stubRecord<4> = "STUBFILES"     ;* changed to work with the new framework driver
+
+        WRITE stubRecord ON F.VOC, stubFileName
+
+        OPEN stubFileName TO F.STUBFILES ELSE
+            ERROR.MSG = "Unable to open ":stubFileName
+            GOTO PROGRAM.ERROR
+        END
+
+        CLOSE F.STUBFILES
+    END
+
+    RETURN
+*
+*------------------------------------------------------------------------
+*
+PROGRAM.ERROR:
+*
+    GOTO PROGRAM.ABORT
+*
+*------------------------------------------------------------------------
+*
+PROGRAM.ABORT:
+*
+    RETURN TO PROGRAM.ABORT
+*
+*------------------------------------------------------------------------
+*
+PROGRAM.END:
+*
+    RETURN
+*------------------------------------------------------------------------
+
+END
+

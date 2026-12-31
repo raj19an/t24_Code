@@ -1,0 +1,987 @@
+* Version 1 13/04/00  GLOBUS Release No. G14.0.00 03/07/03
+*-----------------------------------------------------------------------------
+* <Rating>-377</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE SC.FEE.REALISE(ID)
+*-----------------------------------------------------------------------------
+* Mutli-threaded Close of Business routine
+* This routine will post the accounting entries for Safecustody/Advisory/
+* Depository charges
+*
+* ID = SEC.ACC.MASTER.ID:".":MASTER.CHARGE.TYPE:".":FEE.REALISE.DATE
+*
+*-----------------------------------------------------------------------------
+* Modification History:
+*
+* 25/01/08 - GLOBUS_BG_100016788 cgraf@temenos.com
+*            Creation
+*
+* 04/02/08 - GLOBUS_BG_100016957 cgraf@temenos.com
+*            Custody Commission bug fixes
+*            Delete SC.FEES.TO.POST after processing
+*            Don't add a day to ACCRUE.TO.DATE
+*            WRITEs introduced so STATEMENT.NOS are recorded
+*            Reverse forward accounting entry
+*            Wrong field used when creating IC Stmt.entry record for exchange rate
+*
+* 03/03/08 - GLOBUS_BG_100017423 - dgearing@temenos.com
+*            clear of extract data moved from fee posting to fee realisation
+*            for daily accruals only as this information needs to be retained
+*            in case the portfolio is closed after posting but before realisation.
+*            delete dp record from fees.to.post if SC is realised as the 2 are posted
+*            together.
+*
+* 06/03/08 - GLOBUS_BG_100017494 -dgearing@temenos.com
+*            all exchange rate fields not changed
+*            incorporate changes for CI relating to new product category specification
+*            in safecustody.values
+*
+* 17/03/08 - GLOBUS_BG_100017694 - dgearing@temenos.com
+*            when the fee realised for a charge that is not lccy then the lccy
+*            equivalent must be recalculated using todays exchange rate as this is
+*            what the accrual process will have been doing.
+*            REV.AUT the DP F entry at the same time as the SC one.
+*
+* 23/04/08 - GLOBUS_BG_100018231 - dadkinson@temenos.com
+*            Update .POSTED records once STATEMENT.NOS established
+*
+* 30/04/08 - GLOBUS_CI_10055079 - dadkinson@temenos.com
+*            Cater for change of customer account prior
+*            to fee posting
+*
+* 20/05/08 - GLOBUS_BG_100018503 - dadkinson@temenos.com
+*            Don't update FCY value on STMT.ENTRY for LCY accrual
+*
+* 05/06/08 - GLOBUS_BG_100018658 - dadkinson@temenos.com
+*            Check AM product installed (fix COB crash)
+*
+* 26/09/08 - GLOBUS_BG_100020169 - dadkinson@temenos.com
+*            TTS0803665
+*            SAFEKEEP.HOLDING/SC.ADVISORY.CHG not updated with
+*            STATEMENT.NOS is AM Product not installed.
+*
+* 03/08/09 - GLOBUS_CI_10064998 - dgearing@temenos.com
+*            On posting the local currency amounts are recalculated using the
+*            current exchange rate. These changes must be shown on the records.
+*            Update of r.new & .posted application records for local ccy and
+*            xrates.
+*
+* 10/09/09 - EN_10004316
+*            Add new argument BV.FEE.RECALC in the call the SC.CLEAR.FEE.EXTRACT.DATA
+*
+* 28/09/09 - GLOBUS_CI_10066395 - dgearing@temenos.com
+*            P&L postings are made inclusive of tax and no tax account posting
+*            occurs. The postings to P&L must be for the correct amounts and
+*            any tax must be posted to the correct internal account.
+*
+* 30/10/09 - Reverse EN_10004316 changes so that CI_10066395 can be released
+*            dadkinson@temenos.com
+*
+* 23/11/09 - Re-instate EN_10004316 changes - dadkinson@temenos.com
+*
+* 18/12/09 - HD0949896 - TDEUT - dadkinson@temenos.com
+*            Incorrect currency on VAT entry
+*
+* 23/12/09 - 10331: Position type field should not be set for LCCY entries
+*                   dadkinson@temenos.com
+*
+* 20/07/10 - 68871: Amend SC routines to use the Customer Service API's
+*
+* 04/11/11 - Defect 301834 Task 303343
+*            Check AM product installed (fix COB crash)
+*
+*-----------------------------------------------------------------------------
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.SAFECUSTODY.VALUES
+    $INSERT I_F.SAFEKEEP.HOLDING
+    $INSERT I_F.SEC.ACC.MASTER
+    $INSERT I_F.STMT.ENTRY
+    $INSERT I_F.CUSTOMER
+    $INSERT I_F.ACCOUNT
+    $INSERT I_F.USER
+    $INSERT I_F.DATES
+    $INSERT I_F.TRANSACTION
+    $INSERT I_F.SC.ADVISORY.CHG
+    $INSERT I_F.SC.FEES.TO.POST
+    $INSERT I_SC.FEE.REALISE.COMMON
+    $INSERT I_F.SAFEKEEP.HOLDING.POSTED ;* BG_100018231 S
+    $INSERT I_F.SC.ADVISORY.CHG.POSTED  ;* BG_100018231 E
+    $INSERT I_F.AM.PARAMETER  ;* BG_100018658 S/E
+    $INSERT I_CustomerService_AccountOfficer    
+*-----------------------------------------------------------------------------
+* Perform the transaction/contract processing in this routine. All files & standard
+* variables should be setup in SC.FEE.REALISE.LOAD and passed using the named common I_SC.FEE.REALISE.COMMON
+    
+    GOSUB AM.INSTALLED
+    
+    GOSUB INITIALISE
+
+    GOSUB MAIN.PROCESS
+
+    GOSUB CLEAR.EXTRACT.DATA  ;* BG_100017423
+
+* Delete the SC.FEES.TO.POST RECORD when you have finished processing the record
+    CALL F.DELETE(FN.SC.FEES.TO.POST,ID)          ;* BG_100016957
+
+    IF MASTER.CHARGE.TYPE = 'SC' THEN   ;* BG_100017423 s
+        * delete the DP as well
+        DP.ID = SAM.ID:'.DP.':FIELD(ID,'.',3)
+        CALL F.DELETE(FN.SC.FEES.TO.POST,DP.ID)
+    END   ;* BG_100017423 e
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+*** <region name= INITIALISE>
+INITIALISE:
+***
+   
+   IF CHECK.AM AND COMPANY.HAS.PRODUCT THEN
+    BACKVAL.UPD = R.AM.PARAMETER<AM.PAR.BACKVALUE.UPD>
+   END
+   
+    SC.FEES.TO.POST.ID = ID
+    R.SC.FEES.TO.POST = ''
+    YERR = ''
+    CALL F.READ(FN.SC.FEES.TO.POST,SC.FEES.TO.POST.ID,R.SC.FEES.TO.POST,F.SC.FEES.TO.POST,YERR)
+
+    SAM.ID = R.SC.FEES.TO.POST<SCFTP.SEC.ACC.NO>
+    MASTER.CHARGE.TYPE = R.SC.FEES.TO.POST<SCFTP.CHG.TYPE>
+    FEE.REALISE.DATE = R.SC.FEES.TO.POST<SCFTP.CHG.END.DATE>
+    LAST.PERIOD.START = R.SC.FEES.TO.POST<SCFTP.CHG.START.DATE>       ;* Used in APPEND.ACCRUAL.DATA
+
+    R.SAM = ''
+    YERR = ''
+    CALL F.READ(FN.SEC.ACC.MASTER,SAM.ID,R.SAM,F.SEC.ACC.MASTER,YERR)
+    IF YERR THEN
+        TEXT = 'RECORD : ':SAM.ID:' NOT FOUND IN F.SEC.ACC.MASTER'
+        GOSUB FATAL
+    END
+    
+    CUSTOMER.ID = SAM.ID["-",1,1]    
+
+    customerKey = CUSTOMER.ID
+    customerAccountOfficer = ''
+    CALL CustomerService.getAccountOfficer(customerKey,customerAccountOfficer)
+    IF ETEXT = '' THEN   
+       ACCOUNT.OFFICER = customerAccountOfficer<AccountOfficer.accountOfficer>
+    END ELSE
+       TEXT = 'CANNOT RETRIEVE ACCOUNT OFFICER FOR CUSTOMER: ':CUSTOMER.ID
+       GOSUB FATAL
+    END
+
+    ACCRUAL.ACCOUNTING.DATE = LAST.PERIOD.START   ;* BG_100016957
+
+    R.SCV = '' ; ER = ''
+    CALL EB.READ.PARAMETER('F.SAFECUSTODY.VALUES','N','',R.SCV,'','',ER)
+    LOCATE MASTER.CHARGE.TYPE IN R.SCV<SC.SCV.CHARGE.TYPE,1> SETTING POS ELSE
+        TEXT = "SAFECUSTODY VALUES NOT SET UP WITH CHARGE TYPE ":MASTER.CHARGE.TYPE
+        GOSUB FATAL
+    END
+    VAL.DATE = R.SCV<SC.SCV.VALUE.DATE,POS>
+    DEP.CATEG = R.SCV<SC.SCV.DEP.CHG.CATEG.CODE>
+    DATE.TODAY = R.DATES(EB.DAT.TODAY)
+    DEBIT.TRANS = R.SCV<SC.SCV.DEBIT.TXN.CODE,POS>
+    DEP.CR.TRANS = R.SCV<SC.SCV.DEP.CHG.CR.CODE>
+    ACCRUAL.CATEG = R.SCV<SC.SCV.ACCRUAL.CATEG,POS>
+    USER.DEPT = R.USER<EB.USE.DEPARTMENT.CODE>
+
+    R.ACCT.PASSED = ''
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+*** <region name= MAIN.PROCESS>
+MAIN.PROCESS:
+***
+
+    MAT R.NEW = '' ; ER = ''
+    BEGIN CASE
+        CASE MASTER.CHARGE.TYPE = "IC"
+            GOSUB READ.SC.ADVISORY.CHG  ;*Read SC.ADVISORY.CHG record
+            GOSUB SET.FIELD.NUMBERS.FROM.IC       ;*Set field number from SC.ADVISORY.CHG record layout
+
+        CASE MASTER.CHARGE.TYPE = "SC"
+            GOSUB READ.SAFEKEEP.HOLDING ;*Read SAFEKEEP.HOLDING record
+            GOSUB SET.FIELD.NUMBERS.FROM.SC       ;*Set field number from SAFEKEEP.HOLDING record layout
+
+    END CASE
+* Set up TAX.NARR
+    TAX.NARR = ''
+    TAX.CODE = R.NEW(TAX.CODE.FIELD)
+    CUST.ACCT.CCY = R.NEW(ACCOUNT.CCY.FIELD)
+    IF TAX.CODE AND R.NEW(CHARGES.TAX.LCY.FIELD) THEN
+        DEAL.AMOUNT = 10000
+        IF LCCY # CUST.ACCT.CCY THEN    ;* BG_100017694
+            LOCAL.CCY = CUST.ACCT.CCY
+        END ELSE
+            LOCAL.CCY = LCCY
+        END
+        T.DATA = TAX.CODE
+        TOTAL.CHARGE.LOCAL = '' ; TOTAL.CHARGE.FOREIGN = ''
+        T.DATA<2> = 'TAX'     ;*CI_10037873 S/E
+
+        K.CUST = R.NEW(CUSTOMER.FIELD)
+        CALL CALCULATE.CHARGE (K.CUST, DEAL.AMOUNT, LOCAL.CCY, CCY.MKT, "", "", "", T.DATA, "", TOTAL.CHARGE.LOCAL, TOTAL.CHARGE.FOREIGN)
+        LOCATE 'TAX' IN T.DATA<2,1> SETTING TPOS THEN
+            TAX.ACCOUNT = T.DATA<3,TPOS>
+            TAX.TRANS = T.DATA<7,TPOS>
+            TAX.NARR = T.DATA<12,TPOS>
+        END
+    END
+
+    IF R.NEW(VALUE.DATE.FIELD) = "" THEN
+        IF R.NEW(PROCESS.TYPE.FIELD) = "PERIODIC" THEN
+            VALUE.DATE = VAL.DATE
+        END ELSE
+            VALUE.DATE = TODAY
+        END
+    END ELSE
+        VALUE.DATE = R.NEW(VALUE.DATE.FIELD)
+    END
+
+    IF NOT(VALUE.DATE) THEN
+        VALUE.DATE = TODAY
+    END
+    CHG.AC.CCY = R.NEW(CHARGES.AC.CCY.FIELD)
+    CHG.LCL.CCY = R.NEW(CHARGES.LCY.FIELD)
+
+* DO NOT GENERATE ACCOUNTING ENTRIES ONCE AGAIN.
+    PERID.TO = R.NEW(PERIOD.TO.FIELD):'32'
+    CALL CDT('',PERID.TO,'-1C')
+    IF CHG.AC.CCY AND NOT(R.NEW(STATEMENT.NOS.FIELD)) THEN
+        ACCT.ERR = 0
+        GOSUB ACCT.UPDATE
+        IF ACCT.ERR THEN
+            CALL TRANSACTION.ABORT
+            IF MASTER.CHARGE.TYPE = "SC" THEN
+                R.WRK = ACC.NO
+                CALL F.WRITE(FN.SC.SAFEKEEP.ACC.REPORT.WRK,SAM.ID,R.WRK)
+                FULL.FNAME = FN.SAFEKEEP.HOLDING
+                EXCEP.VALUE = 'ACCT NO-' : ACC.NO :'- MISSING'
+                CALL EXCEPTION.LOG("S","SC","SC.SAFEKEEP.ACC","SAFEKEEPING CHARGES",'',EXCEP.VALUE,FULL.FNAME,SAM.ID,R.NEW(SC.SHD.CURR.NO),"ACCOUNT CLOSED AND TXN CANCELLED",R.NEW(SC.SHD.DEPT.CODE))
+                RETURN
+            END
+        END ELSE    ;* BG_100016957 S  Ensure STATEMENT.NOS are recorded
+            GOSUB UPDATE.POSTED.FILES   ;*Record statement nos on .POSTED files (AM product)
+        END         ;* BG_100016957 E
+    END
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+*** <region name= ACCT.UPDATE>
+ACCT.UPDATE:
+***
+
+    MEMO.ACC = R.SAM<SC.SAM.MEMO.ACCOUNT>
+    SEC.ACC.DESC = R.SAM<SC.SAM.ACCOUNT.NAME>
+    CUST.ACCT = R.NEW(ACCOUNT.NO.FIELD)
+
+    GOSUB DEBIT.CUSTOMER.ACCOUNT        ;* Debit customer's account for Safekeeping & Depository charges (combined)
+
+    IF TAX.CODE AND R.NEW(CHARGES.TAX.LCY.FIELD) THEN
+        GOSUB CREDIT.TAX.ACCOUNT ; * credit internal tax account
+    END
+
+    IF R.SCV<SC.SCV.PRODUCT.CATEGORY> NE '' THEN  ;* BG_100017494 s
+        PRD.CAT = R.SCV<SC.SCV.PRODUCT.CATEGORY>
+    END ELSE
+        PRD.CAT = '22000'
+    END   ;* BG_100017494 e
+
+    GOSUB CREDIT.PL ;* Credit PL in respect of Safekeeping\Advisory charges
+    IF MASTER.CHARGE.TYPE = "SC" THEN
+        GOSUB CREDIT.PL.DEPOSITORY      ;* Credit PL in respect of Depository charges
+    END
+
+    CHARGE.TYPE = MASTER.CHARGE.TYPE    ;* ID.NEW will contain 'SC' for combined Safekeeping/Depository posting
+
+    GOSUB WRITE.TO.EXCEPTION  ;* Update accounting and exception log
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+CREDIT.TAX.ACCOUNT:
+
+    CUSTOMER.DEBIT = @TRUE
+
+    ACC.NO = TAX.ACCOUNT
+    CATEGORY = ''
+    TXN.CODE = TAX.TRANS
+    AMT.LCY = R.NEW(CHARGES.TAX.LCY.FIELD)
+    IF CUST.ACCT.CCY NE LCCY THEN
+        AMT.FCY = R.NEW(CHARGES.TAX.AMT.FIELD)
+        XCHANGE = R.NEW(TAX.XRATE.FIELD)
+        POS.TYPE = 'TR'
+    END ELSE
+        XCHANGE = ''
+        POS.TYPE = ''
+    END
+    PRD.CAT = ACC.NO[4,5]
+    CONTRACT.BAL.ID = ''  
+    GOSUB SETUP.ACCT.REC
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+*** <region name= DEBIT.CUSTOMER.ACCOUNT>
+DEBIT.CUSTOMER.ACCOUNT:
+*** <desc>Debit customer's account</desc>
+
+    CUSTOMER.DEBIT = @TRUE
+
+    ACC.NO = CUST.ACCT
+    CONTRACT.BAL.ID = ACC.NO
+    IF NUM(ACC.NO) THEN
+        R.ACCOUNT = ''
+        YERR = ''
+        CALL F.READ(FN.ACCOUNT,ACC.NO,R.ACCOUNT,F.ACCOUNT,YERR)
+        IF YERR THEN
+            ACCT.ERR = 1
+            ETEXT = ''
+            IF MASTER.CHARGE.TYPE = "IC" THEN
+                R.WRK = ACC.NO
+                CALL F.WRITE(FN.SC.SAFE.FEES.ACC.REPORT.WRK,SAM.ID,R.WRK)
+            END
+            RETURN
+        END
+    END
+
+    CATEGORY = ''
+    AMT.FCY = CHG.AC.CCY      ;* BG_100017694 s
+    AMT.LCY = CHG.LCL.CCY
+    GOSUB CONVERT.FCY.CHARGE  ;* Compare local/account currencies and process as necessary ; BG_100017694 e
+    IF LCCY NE CUST.ACCT.CCY THEN
+        * the local currency amount would have been changed along with the exchange
+        * rate so update the record so that when it's written back and to the .posted application
+        * it shows the right figures.
+        R.NEW(CHARGES.LCY.FIELD) = AMT.LCY ; * total charge local currency
+        R.NEW(ACY.LCY.RATE.FIELD) = XCHANGE ; * update exchange rate
+        R.NEW(TAX.XRATE.FIELD) = XCHANGE ; * update the tax exchange rate
+        GOSUB UPDATE.TAX.AMOUNT ; * recalculate the lccy amount of the tax
+
+        * the new gross amt in charge currency, i.e. charges less tax
+        CUSTOMER.GROSS.AMOUNT = R.NEW(CHARGES.AC.CCY.FIELD) - R.NEW(CHARGES.TAX.AMT.FIELD)
+        * update the breakdowns
+        IF MASTER.CHARGE.TYPE = 'IC' THEN
+            GOSUB IC.CHARGE.RECORD.UPDATE ; *Update sc.advisory.chg record to reflect the current exchange rate
+        END ELSE
+            GOSUB SC.CHARGE.RECORD.UPDATE ; *Update safekeep.holding record to reflect the current exchange rate
+        END
+    END
+    TXN.CODE = DEBIT.TRANS
+    CUST.NO = FIELD(SAM.ID,'-',1)
+    IF MEMO.ACC = 'NO' THEN
+        ACCT.CAT = R.ACCOUNT<AC.CATEGORY>
+    END ELSE
+        ACCT.CAT = ACC.NO[4,5]
+    END
+    PRD.CAT = ACCT.CAT
+    IF AMT.LCY THEN
+        * debit the customer so set the amounts to negative as the values
+        * taken from the charge record are always positive
+        AMT.LCY = AMT.LCY * -1          ;* BG_100017694
+        AMT.FCY = AMT.FCY * -1          ;* BG_100017694
+        GOSUB SETUP.ACCT.REC
+    END
+    IF R.SAM<SC.SAM.SAFEKEEP.ACCR.ACCT> = "" AND ACCRUAL.CATEG THEN
+        R.SAM<SC.SAM.SAFEKEEP.ACCR.ACCT> = LCCY:ACCRUAL.CATEG:"0001"
+    END
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+*** <region name= CREDIT.PL>
+CREDIT.PL:
+*** <desc>Generate PL Credit CATEG.ENTRY for Safekeeping charges</desc>
+* Safekeeping/Advisory charge
+* Credit the local fees to P/L
+
+    ACC.NO   = ''
+    CUSTOMER.DEBIT = @FALSE   ;* EN_10003490 S/E
+    CUST.NO  = SAM.ID["-",1,1]
+    CONTRACT.BAL.ID = CUST.ACCT
+    CATEGORY = R.SCV<SC.SCV.CR.CATEG.CODE,POS>
+    TXN.CODE = R.SCV<SC.SCV.CREDIT.TXN.CODE,POS>
+
+    AMT.LCY = R.NEW(LOCAL.AMT.FIELD) - R.NEW(DISC.AMOUNT.LCY.FIELD)
+    GOSUB CALCULATE.FCY.CHARGE ;* work out the customer account currency values.
+    FCY.TOTAL = AMT.FCY ; * save this total, this is for SC charge only so that we can work out the foreign charge
+
+    CHARGE.TYPE = MASTER.CHARGE.TYPE
+    IF AMT.LCY AND CATEGORY THEN
+        GOSUB SETUP.ACCT.REC
+    END
+
+    RETURN
+
+*** </region>
+
+*-----------------------------------------------------------------------------
+*** <region name= CREDIT.PL.DEPOSITORY>
+CREDIT.PL.DEPOSITORY:
+*** <desc>Generate PL Credit CATEG.ENTRY for Depository charges</desc>
+* Depository Charge
+* only for DP charge types which come from safekeep.holding only, hence
+* references to sc.shd fields not "common" field names.
+* credit foreign fee to P/L
+
+    ACC.NO   = ''
+    CUSTOMER.DEBIT = @FALSE
+    CUST.NO  = SAM.ID["-",1,1]
+    CONTRACT.BAL.ID = CUST.ACCT
+    CATEGORY = DEP.CATEG
+    TXN.CODE = DEP.CR.TRANS
+* once we get here we know what the amounts to credit to pl are
+* we have debited the customer one amount and credited some to pl for
+* custody fees, the remainder of the customer debit is therefore the
+* depository charges. If we used exchrate to work out the lccy value
+* we'd get rounding errors, so we don't we just use what we had already.
+    AMT.LCY = R.NEW(SC.SHD.FOREIGN.CHG.LCY)
+    IF CUST.ACCT.CCY NE LCCY THEN
+        XCHANGE = R.NEW(ACY.LCY.RATE.FIELD)
+        * work this value out using subtraction as we don't want to
+        * introduce rounding errors.
+        AMT.FCY = R.NEW(CHARGES.AC.CCY.FIELD) - R.NEW(CHARGES.TAX.AMT.FIELD)
+        *       = customer charges            - tax
+        AMT.FCY -= FCY.TOTAL ; * subtract the local fcy charge
+        POS.TYPE = 'TR'
+    END ELSE
+        XCHANGE = ''
+        POS.TYPE = ''
+    END
+
+    CHARGE.TYPE = 'DP'        ;* Depository charges
+    IF AMT.LCY AND CATEGORY THEN
+        GOSUB SETUP.ACCT.REC
+    END
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+*** <region name= CONVERT.FCY.CHARGE>
+CONVERT.FCY.CHARGE:
+*** <desc>Establish local currency fee from charge currency component</desc>
+* the charge to the customer is fixed, in their account currency, but the
+* accrual process takes this amount and revalues the lccy equivalent every
+* day, so come fee realise date we must work out what the lccy amount is
+* based on the current exchange rates.
+
+    IF LCCY NE CUST.ACCT.CCY THEN       ;* BG_100017694 s
+        Y3 = '' ; Y5 = '' ; Y6 = '' ; RET.CODE = ''
+        LOCAL.AMT = ''
+        XCHANGE = ''
+        CALL EXCHRATE(CCY.MKT,LCCY,LOCAL.AMT,CUST.ACCT.CCY,AMT.FCY,Y3,XCHANGE,Y5,Y6,RET.CODE)
+        IF ETEXT THEN
+            TEXT = ETEXT ; GOSUB FATAL
+        END
+        AMT.LCY = LOCAL.AMT
+        POS.TYPE = 'TR'
+    END ELSE
+        * everything is OK, it's lccy values so use what we have
+        XCHANGE = ''
+        POS.TYPE = ''
+    END   ;* BG_100017694 e
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+CALCULATE.FCY.CHARGE:
+* work out the customer account currency values.
+* Used by p/l postings. As these postings only have knowledge of the lccy
+* amounts we must work out the customer account currency equivalent
+* using the current exchange rate
+
+    IF LCCY NE CUST.ACCT.CCY THEN
+        Y3 = '' ; Y5 = '' ; Y6 = '' ; RET.CODE = ''
+        LOCAL.AMT = AMT.LCY
+        AMT.FCY = ''
+        XCHANGE = R.NEW(ACY.LCY.RATE.FIELD)
+        CALL EXCHRATE(CCY.MKT,LCCY,LOCAL.AMT,CUST.ACCT.CCY,AMT.FCY,Y3,XCHANGE,Y5,Y6,RET.CODE)
+        IF ETEXT THEN
+            TEXT = ETEXT ; GOSUB FATAL
+        END
+        POS.TYPE = 'TR'
+    END ELSE
+        * everything is OK, it's lccy values so use what we have
+        XCHANGE = ''
+        POS.TYPE = ''
+    END
+
+    RETURN
+*-----------------------------------------------------------------------------
+*** <region name= SETUP.ACCT.REC>
+*** <desc>Setup accounting record </desc>
+SETUP.ACCT.REC:
+
+    R.ACCT = ""
+    PERIOD.FROM = R.NEW(PERIOD.FROM.FIELD)
+    PERIOD.TO = R.NEW(PERIOD.TO.FIELD)
+    IF PERIOD.FROM AND PERIOD.TO THEN
+        Y.NARR = 'Fee Posted from ':PERIOD.FROM :' to ':PERIOD.TO
+    END ELSE
+        Y.NARR = ''
+    END
+    R.ACCT<1,AC.STE.ACCOUNT.NUMBER> = ACC.NO
+    R.ACCT<1,AC.STE.COMPANY.CODE> = ID.COMPANY
+    R.ACCT<1,AC.STE.PL.CATEGORY> = CATEGORY
+    R.ACCT<1,AC.STE.PRODUCT.CATEGORY> = PRD.CAT
+    IF NUM(ACC.NO) THEN           ;* Cannot assume Cust Acct Ccy (e.g. for Tax)
+       ENTRY.CCY = CUST.ACCT.CCY
+    END ELSE
+       ENTRY.CCY = ACC.NO[1,3]
+    END
+    R.ACCT<1,AC.STE.CURRENCY> = ENTRY.CCY
+    YAMT = AMT.LCY
+    CALL SC.FORMAT.CCY.AMT(LCCY,YAMT)
+    R.ACCT<1,AC.STE.AMOUNT.LCY> = YAMT
+    IF ENTRY.CCY NE LCCY THEN
+        YAMT1 = AMT.FCY
+        CALL SC.FORMAT.CCY.AMT(ENTRY.CCY,YAMT1)
+        R.ACCT<1,AC.STE.AMOUNT.FCY> = YAMT1
+        R.ACCT<1,AC.STE.EXCHANGE.RATE> = XCHANGE
+        R.ACCT<1,AC.STE.POSITION.TYPE> = POS.TYPE
+    END ELSE
+        R.ACCT<1,AC.STE.AMOUNT.FCY> = ''
+    END
+    R.ACCT<1,AC.STE.TRANSACTION.CODE> = TXN.CODE
+    R.ACCT<1,AC.STE.NARRATIVE> = TAX.NARR
+    IF Y.NARR THEN
+        R.ACCT<1,AC.STE.NARRATIVE,-1> = Y.NARR
+    END
+    TAX.NARR = ""
+    CUST.NO = FIELD(CUST.NO,'-',1)
+    R.ACCT<1,AC.STE.CUSTOMER.ID> = CUST.NO
+    R.ACCT<1,AC.STE.ACCOUNT.OFFICER> = ACCOUNT.OFFICER
+    R.ACCT<1,AC.STE.VALUE.DATE> = VALUE.DATE
+    R.ACCT<1,AC.STE.OUR.REFERENCE>   = CUST.ACCT  ;* Accrual was recorded against the customer account
+    R.ACCT<1,AC.STE.TRANS.REFERENCE> = CUST.ACCT
+    R.ACCT<1,AC.STE.EXPOSURE.DATE> = DATE.TODAY
+    R.ACCT<1,AC.STE.CURRENCY.MARKET> = CCY.MKT
+    R.ACCT<1,AC.STE.DEPARTMENT.CODE> = USER.DEPT
+    IF MASTER.CHARGE.TYPE = "IC" THEN   ;* BG_100016957 S
+        R.ACCT<1,AC.STE.SYSTEM.ID> = 'SCAD'
+    END ELSE
+        R.ACCT<1,AC.STE.SYSTEM.ID> = 'SCSC'
+    END   ;* BG_100016957
+    R.ACCT<1,AC.STE.BOOKING.DATE> = DATE.TODAY
+    R.ACCT<1,AC.STE.SUPPRESS.POSITION> = ''
+    R.ACCT<1,AC.STE.CONTRACT.BAL.ID> = CONTRACT.BAL.ID
+
+    IF NOT(CUSTOMER.DEBIT) THEN
+        GOSUB APPEND.ACCRUAL.DATA       ;* Append daily accrual data
+    END
+
+    R.ACCT.PASSED<-1> = R.ACCT
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+*** <region name= APPEND.ACCRUAL.DATA>
+APPEND.ACCRUAL.DATA:
+*** <desc>Append daily accrual data to the entry record</desc>
+
+    R.ACCRUAL = ''
+    R.ACCRUAL<1> = ''         ;* Don't need to re-find the FT.COMMISSION.TYPE Id
+    R.ACCRUAL<2> = SAM.ID:'.':CHARGE.TYPE         ;* Charge No: SC or DP
+    R.ACCRUAL<3> = LAST.PERIOD.START
+    ACCRUE.TO.DATE = FEE.REALISE.DATE   ;* BG_100016957
+    R.ACCRUAL<4> = ACCRUE.TO.DATE
+    R.ACCRUAL<5>  = 'D'       ;* Daily
+    R.ACCRUAL<6>  = 'ACCRUE'  ;* Accrual
+    R.ACCRUAL<12> = CATEGORY
+
+    R.ACCT<1,AC.STE.ACCRUAL.DATA> = LOWER(LOWER(R.ACCRUAL))
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+*** <region name= WRITE.TO.EXCEPTION>
+WRITE.TO.EXCEPTION:
+*** <desc>Update accounting and exception log </desc>
+
+    CURR.NO = ''
+
+    IF R.ACCT.PASSED NE '' THEN
+        ID.NEW = R.NEW(ACCOUNT.NO.FIELD):'*':CHARGE.TYPE:'*':ACCRUAL.ACCOUNTING.DATE      ;* CI_10055079 S/E
+        MESS.TYPE = 'SAO'
+        CALL EB.ACCOUNTING('SC',MESS.TYPE,R.ACCT.PASSED,'')
+
+        * Now reverse the forward accounting entry
+        MESS.TYPE = "REV.AUT" ;* BG_100016957 S
+        FORWARD = 1
+        CALL EB.ACCOUNTING('SC',MESS.TYPE,'',FORWARD)       ;* BG_100016957 E
+
+        IF MASTER.CHARGE.TYPE = 'SC' THEN         ;* BG_100017694 S
+            * reverse the DP as well
+            ID.NEW = R.NEW(ACCOUNT.NO.FIELD):'*DP*':ACCRUAL.ACCOUNTING.DATE     ;* CI_10055079 S/E
+            CALL EB.ACCOUNTING('SC',MESS.TYPE,'',FORWARD)
+        END         ;* BG_100017694 E
+
+        ID.NEW = SAM.ID
+
+        IF R.NEW(OVERRIDE.FIELD) THEN
+            IF MASTER.CHARGE.TYPE = "SC" THEN
+                FULL.FNAME = FN.SAFEKEEP.HOLDING
+            END ELSE
+                FULL.FNAME = FN.SC.ADVISORY.CHG
+            END
+            OVER.CT = DCOUNT(R.NEW(OVERRIDE.FIELD),VM)
+            FOR OVCT = 1 TO OVER.CT
+                IF MASTER.CHARGE.TYPE = "SC" THEN ;* BG_100016957
+                    CALL EXCEPTION.LOG("U","SC","SC.SAFE.FEES.POST","SC.SAFE.FEES.POST","110","OVERRIDE CONDITION",FULL.FNAME,ID.NEW,R.NEW(CURR.NO.FIELD),R.NEW(OVERRIDE.FIELD)<1,OVCT>,R.NEW(DEPT.CODE.FIELD))
+                END ELSE
+                    CALL EXCEPTION.LOG("U","SC","SC.ADV.FEES.POST","SC.ADV.FEES.POST","110","OVERRIDE CONDITION",FULL.FNAME,ID.NEW,R.NEW(CURR.NO.FIELD),R.NEW(OVERRIDE.FIELD)<1,OVCT>,R.NEW(DEPT.CODE.FIELD))     ;* BG_100016957
+                END
+            NEXT OVCT
+        END
+    END
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+*** <region name= FATAL>
+*** <desc>Fatal error </desc>
+FATAL:
+
+    CALL FATAL.ERROR('SC.FEE.REALISE')
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+*** <region name= CLEAR.EXTRACT.DATA>
+*** <desc>clear either sc.asset.bal or safecustody.extract </desc>
+CLEAR.EXTRACT.DATA:
+
+    IF MASTER.CHARGE.TYPE = 'SC' THEN
+        SINGLE.CHARGE.METHOD = SC.SINGLE.CHARGE.METHOD
+    END ELSE
+        SINGLE.CHARGE.METHOD = IC.SINGLE.CHARGE.METHOD
+    END
+
+    CALL SC.CLEAR.FEE.EXTRACT.DATA(SAM.ID,MASTER.CHARGE.TYPE,FN.SC.FEE.GROUP,F.SC.FEE.GROUP,SINGLE.CHARGE.METHOD,PERIOD.TO,BV.FEE.RECALC,UPD.FLAG)
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+*** <region name= READ.SC.ADVISORY.CHG>
+READ.SC.ADVISORY.CHG:
+*** <desc>Read SC.ADVISORY.CHG record </desc>
+
+    V = SC.ADC.AUDIT.DATE.TIME          ;* BG_100017494
+    CALL F.MATREAD(FN.SC.ADVISORY.CHG,SAM.ID,MAT R.NEW,V,F.SC.ADVISORY.CHG,ER)
+    IF ER THEN
+        TEXT ='RECORD ':SAM.ID:' NOT FOUND IN F.SC.ADVISORY.CHG'
+        GOSUB FATAL
+    END
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+*** <region name= READ.SAFEKEEP.HOLDING>
+READ.SAFEKEEP.HOLDING:
+*** <desc>Read SAFEKEEP.HOLDING record </desc>
+
+    V = SC.SHD.AUDIT.DATE.TIME
+    CALL F.MATREAD(FN.SAFEKEEP.HOLDING,SAM.ID,MAT R.NEW,V,F.SAFEKEEP.HOLDING,ER)
+    IF ER THEN
+        TEXT ='RECORD ':SAM.ID:' NOT FOUND IN F.SAFEKEEP.HOLDING'
+        GOSUB FATAL
+    END
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+*** <region name= SET.FIELD.NUMBERS.FROM.IC>
+SET.FIELD.NUMBERS.FROM.IC:
+*** <desc>Set field number from SC.ADVISORY.CHG record layout </desc>
+
+    CUSTOMER.FIELD = SC.ADC.CUSTOMER
+    VALUE.DATE.FIELD = SC.ADC.VALUE.DATE
+    PROCESS.TYPE.FIELD = SC.ADC.PROCESS.TYPE
+    CHARGES.AC.CCY.FIELD = SC.ADC.CHARGES.AC.CCY
+    CHARGES.LCY.FIELD = SC.ADC.CHARGES.LCY
+    PERIOD.TO.FIELD = SC.ADC.PERIOD.TO
+    PERIOD.FROM.FIELD = SC.ADC.PERIOD.FROM
+    STATEMENT.NOS.FIELD = SC.ADC.STATEMENT.NOS
+    ACCOUNT.CCY.FIELD = SC.ADC.ACCOUNT.CCY
+    ACCOUNT.NO.FIELD = SC.ADC.ACCOUNT.NO
+    DISC.AMOUNT.LCY.FIELD = SC.ADC.DISC.AMOUNT.LCY
+    ACY.LCY.RATE.FIELD = SC.ADC.ACY.LCY.RATE
+    OVERRIDE.FIELD = SC.ADC.OVERRIDE
+    CURR.NO.FIELD = SC.ADC.CURR.NO
+    DEPT.CODE.FIELD = SC.ADC.DEPT.CODE
+    LOCAL.AMT.FIELD = SC.ADC.LOCAL.FEES.LCY
+    TAX.CODE.FIELD = SC.ADC.TAX.CODE
+    CHARGES.TAX.LCY.FIELD = SC.ADC.CHARGES.TAX.LCY
+    CHARGES.TAX.AMT.FIELD = SC.ADC.CHARGES.TAX.AMT
+    TAX.XRATE.FIELD = SC.ADC.TAX.XRATE
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+*** <region name= SET.FIELD.NUMBERS.FROM.SC>
+SET.FIELD.NUMBERS.FROM.SC:
+*** <desc>Set field number from SAFEKEEP.HOLDING record layout </desc>
+
+    CUSTOMER.FIELD = SC.SHD.CUSTOMER
+    VALUE.DATE.FIELD = SC.SHD.VALUE.DATE
+    PROCESS.TYPE.FIELD = SC.SHD.PROCESS.TYPE
+    CHARGES.AC.CCY.FIELD = SC.SHD.CHARGES.AC.CCY
+    CHARGES.LCY.FIELD = SC.SHD.CHARGES.LCY
+    PERIOD.TO.FIELD = SC.SHD.PERIOD.TO
+    PERIOD.FROM.FIELD = SC.SHD.PERIOD.FROM
+    STATEMENT.NOS.FIELD = SC.SHD.STATEMENT.NOS
+    ACCOUNT.CCY.FIELD = SC.SHD.ACCOUNT.CCY
+    ACCOUNT.NO.FIELD = SC.SHD.ACCOUNT.NO
+    DISC.AMOUNT.LCY.FIELD = SC.SHD.DISC.AMOUNT.LCY
+    ACY.LCY.RATE.FIELD = SC.SHD.ACY.LCY.RATE
+    OVERRIDE.FIELD = SC.SHD.OVERRIDE
+    CURR.NO.FIELD = SC.SHD.CURR.NO
+    DEPT.CODE.FIELD = SC.SHD.DEPT.CODE
+    LOCAL.AMT.FIELD = SC.SHD.LOCAL.CHG.LCY
+    TAX.CODE.FIELD = SC.SHD.TAX.CODE
+    CHARGES.TAX.LCY.FIELD = SC.SHD.CHARGES.TAX.LCY
+    CHARGES.TAX.AMT.FIELD = SC.SHD.CHARGES.TAX.AMT
+    TAX.XRATE.FIELD = SC.SHD.TAX.XRATE
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+*** <region name= UPDATE.POSTED.FILES>
+UPDATE.POSTED.FILES:
+*** <desc>Record statement nos on .POSTED files (AM product) </desc>
+
+    K.POSTED = ID.NEW : '.' : R.NEW(PERIOD.TO.FIELD)        ;* BG_100018231 S/E
+    IF MASTER.CHARGE.TYPE = 'SC' THEN
+        V = SC.SHD.AUDIT.DATE.TIME
+        CALL F.MATWRITE(FN.SAFEKEEP.HOLDING,SAM.ID, MAT R.NEW,V)
+        IF CHECK.AM AND COMPANY.HAS.PRODUCT THEN
+        IF BACKVAL.UPD NE 'NO' THEN    ;* BG_100020169 S
+            GOSUB UPDATE.SAFEKEEP.POSTED ; *Update safekeep.holding.posted record
+        END         ;* BG_100020169 E
+        END
+    END ELSE
+        V = SC.ADC.AUDIT.DATE.TIME
+        CALL F.MATWRITE(FN.SC.ADVISORY.CHG,SAM.ID, MAT R.NEW,V)
+        IF CHECK.AM AND COMPANY.HAS.PRODUCT THEN
+        IF BACKVAL.UPD NE 'NO' THEN    ;* BG_100020169 S
+            GOSUB UPDATE.ADVISORY.POSTED ; *Update sc.advisory.chg.posted record
+        END         ;* BG_100020169 E
+        END
+    END
+
+    RETURN
+
+*** </region>
+
+*-----------------------------------------------------------------------------
+UPDATE.TAX.AMOUNT:
+* recalculate the lccy tax amount
+
+    Y3 = '' ; Y5 = '' ; Y6 = '' ; RET.CODE = ''
+    FCY.AMT = R.NEW(CHARGES.TAX.AMT.FIELD)
+    LOCAL.AMT = ''
+    XCHANGE = R.NEW(TAX.XRATE.FIELD)
+    CALL EXCHRATE(CCY.MKT,LCCY,LOCAL.AMT,CUST.ACCT.CCY,FCY.AMT,Y3,XCHANGE,Y5,Y6,RET.CODE)
+    IF ETEXT THEN
+        TEXT = ETEXT ; GOSUB FATAL
+    END
+    R.NEW(CHARGES.TAX.LCY.FIELD) = LOCAL.AMT
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+*** <region name= IC.CHARGE.RECORD.UPDATE>
+IC.CHARGE.RECORD.UPDATE:
+*** <desc>Update sc.advisory.chg record to reflect the current exchange rate </desc>
+* lccy charge = (local fee - discount) + tax, so change these as well.
+* tax change in separate routine as we have the customer account currency value
+
+    AMT1 = R.NEW(SC.ADC.LOCAL.FEES.LCY)
+    AMT2 = R.NEW(SC.ADC.DISC.AMOUNT.LCY)
+    AMT.TOTAL = AMT1 - AMT2
+
+* Work out all the amounts in proportion, these are customer account currency
+    NEW.AMT1 = CUSTOMER.GROSS.AMOUNT * (AMT1 / AMT.TOTAL) ; * new local fee
+    CALL EB.ROUND.AMOUNT(CUST.ACCT.CCY,NEW.AMT1,2,'')
+
+    NEW.AMT2 = CUSTOMER.GROSS.AMOUNT * (AMT2 / AMT.TOTAL) ; * new discount amount
+    CALL EB.ROUND.AMOUNT(CUST.ACCT.CCY,NEW.AMT2,2,'')
+
+* remove any potential rounding error by checking the sums
+* the sum of these should equal the customer amount (less tax)
+    NEW.CUSTOMER.GROSS.AMOUNT = NEW.AMT1 - NEW.AMT2
+    DIFFERENCE = CUSTOMER.GROSS.AMOUNT - NEW.CUSTOMER.GROSS.AMOUNT
+    NEW.AMT1 += DIFFERENCE ; * add the rounding back in to local fee
+
+* now take the customer account currency values and work back the local currency
+    FCY.AMT = NEW.AMT1
+    GOSUB CALCULATE.LCY.AMT
+    R.NEW(SC.ADC.LOCAL.FEES.LCY) = LOCAL.AMT
+
+    IF NEW.AMT2 THEN
+        FCY.AMT = NEW.AMT2
+        GOSUB CALCULATE.LCY.AMT
+        R.NEW(SC.ADC.DISC.AMOUNT.LCY) = LOCAL.AMT
+    END
+
+    RETURN
+*** </region>
+
+*----------------------------------------------------------------------------
+CALCULATE.LCY.AMT:
+
+    IF CUST.ACCT.CCY NE LCCY THEN
+        Y3 = '' ; Y5 = '' ; Y6 = '' ; RET.CODE = ''
+        LOCAL.AMT = ''
+        XCHANGE = R.NEW(ACY.LCY.RATE.FIELD)
+        CALL EXCHRATE(CCY.MKT,LCCY,LOCAL.AMT,CUST.ACCT.CCY,FCY.AMT,Y3,XCHANGE,Y5,Y6,RET.CODE)
+        IF ETEXT THEN
+            TEXT = ETEXT ; GOSUB FATAL
+        END
+    END ELSE
+        LOCAL.AMT = FCY.AMT
+    END
+
+    RETURN
+
+
+*-----------------------------------------------------------------------------
+*** <region name= SC.CHARGE.RECORD.UPDATE>
+SC.CHARGE.RECORD.UPDATE:
+*** <desc>Update safekeep.holding record to reflect the current exchange rate </desc>
+* lccy charge = (local fee + foreign fee - discount) + tax, so change these as well
+* tax change in separate routine as we have the customer account currency value
+
+    AMT1 = R.NEW(SC.SHD.LOCAL.CHG.LCY)
+    AMT2 = R.NEW(SC.SHD.FOREIGN.CHG.LCY)
+    AMT3 = R.NEW(SC.SHD.DISC.AMOUNT.LCY)
+    AMT.TOTAL = AMT1 + AMT2 - AMT3
+
+* Work out all the amounts in proportion, these are customer account currency
+    NEW.AMT1 = CUSTOMER.GROSS.AMOUNT * (AMT1 / AMT.TOTAL) ; * new local fee
+    CALL EB.ROUND.AMOUNT(CUST.ACCT.CCY,NEW.AMT1,2,'')
+
+    NEW.AMT2 = CUSTOMER.GROSS.AMOUNT * (AMT2 / AMT.TOTAL) ; * new foreign/depository fee
+    CALL EB.ROUND.AMOUNT(CUST.ACCT.CCY,NEW.AMT2,2,'')
+
+    NEW.AMT3 = CUSTOMER.GROSS.AMOUNT * (AMT3 / AMT.TOTAL) ; * new discount amount
+    CALL EB.ROUND.AMOUNT(CUST.ACCT.CCY,NEW.AMT3,2,'')
+
+* remove any potential rounding error by checking the sums
+* the sum of these should equal the customer amount (less tax)
+    NEW.CUSTOMER.GROSS.AMOUNT = NEW.AMT1 + NEW.AMT2 - NEW.AMT3
+    DIFFERENCE = CUSTOMER.GROSS.AMOUNT - NEW.CUSTOMER.GROSS.AMOUNT
+    IF AMT1 THEN
+        NEW.AMT1 += DIFFERENCE ; * add difference back in to local chg
+    END ELSE
+        NEW.AMT2 += DIFFERENCE ; * add difference back to foreign/depository chg
+    END
+
+* now take the customer account currency values and work back the local currency
+    IF NEW.AMT1 THEN
+        FCY.AMT = NEW.AMT1
+        GOSUB CALCULATE.LCY.AMT
+        R.NEW(SC.SHD.LOCAL.CHG.LCY) = LOCAL.AMT
+    END
+
+    IF NEW.AMT2 THEN
+        FCY.AMT = NEW.AMT2
+        GOSUB CALCULATE.LCY.AMT
+        R.NEW(SC.SHD.FOREIGN.CHG.LCY) = LOCAL.AMT
+    END
+
+    IF NEW.AMT3 THEN
+        FCY.AMT = NEW.AMT3
+        GOSUB CALCULATE.LCY.AMT
+        R.NEW(SC.ADC.DISC.AMOUNT.LCY) = LOCAL.AMT
+    END
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+*** <region name= UPDATE.SAFEKEEP.POSTED>
+UPDATE.SAFEKEEP.POSTED:
+*** <desc>Update safekeep.holding.posted record </desc>
+
+    R.SAFEKEEP.HOLDING.POSTED = ''        ;* BG_100018231 S
+    YERR = ''
+    CALL F.READ('F.SAFEKEEP.HOLDING.POSTED',K.POSTED,R.SAFEKEEP.HOLDING.POSTED,F.SAFEKEEP.HOLDING.POSTED,POST.ERR)
+    IF POST.ERR = '' THEN
+        R.SAFEKEEP.HOLDING.POSTED<SHD.POS.CHARGES.LCY> = R.NEW(CHARGES.LCY.FIELD) ; * update lccy amount
+        R.SAFEKEEP.HOLDING.POSTED<SHD.POS.ACY.LCY.RATE> = R.NEW(ACY.LCY.RATE.FIELD) ;* update exchange rate
+        R.SAFEKEEP.HOLDING.POSTED<SHD.POS.LOCAL.CHG.LCY> = R.NEW(SC.SHD.LOCAL.CHG.LCY) ; * update local fee
+        R.SAFEKEEP.HOLDING.POSTED<SHD.POS.FOREIGN.CHG.LCY> = R.NEW(SC.SHD.FOREIGN.CHG.LCY) ;* update foreign/depository fee
+        R.SAFEKEEP.HOLDING.POSTED<SHD.POS.DISC.AMOUNT.LCY> = R.NEW(SC.SHD.DISC.AMOUNT.LCY) ; * update discount amount
+        R.SAFEKEEP.HOLDING.POSTED<SHD.POS.CHARGES.TAX.LCY> = R.NEW(SC.SHD.CHARGES.TAX.LCY) ; * update tax local ccy amount
+        R.SAFEKEEP.HOLDING.POSTED<SHD.POS.TAX.XRATE> = R.NEW(SC.SHD.TAX.XRATE) ; * update tax exchange rate
+        R.SAFEKEEP.HOLDING.POSTED<SHD.POS.STATEMENT.NOS> = R.NEW(STATEMENT.NOS.FIELD) ; * update statement nos
+        CALL F.WRITE(FN.SAFEKEEP.HOLDING.POSTED,K.POSTED,R.SAFEKEEP.HOLDING.POSTED)
+    END     ;* BG_100018231 E
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+*** <region name= UPDATE.ADVISORY.POSTED>
+UPDATE.ADVISORY.POSTED:
+*** <desc>Update sc.advisory.chg.posted record </desc>
+
+    R.SC.ADVISORY.CHG.POSTED = ''         ;* BG_100018231 S
+    YERR = ''
+    CALL F.READ('F.SC.ADVISORY.CHG.POSTED',K.POSTED,R.SC.ADVISORY.CHG.POSTED,F.SC.ADVISORY.CHG.POSTED,POST.ERR)
+    IF POST.ERR = '' THEN
+        R.SC.ADVISORY.CHG.POSTED<SCAD.POS.CHARGES.LCY> = R.NEW(CHARGES.LCY.FIELD) ; * update lccy amount
+        R.SC.ADVISORY.CHG.POSTED<SCAD.POS.ACY.LCY.RATE> = R.NEW(ACY.LCY.RATE.FIELD) ; * update exchange rate
+        R.SC.ADVISORY.CHG.POSTED<SCAD.POS.LOCAL.FEES.LCY> = R.NEW(SC.ADC.LOCAL.FEES.LCY) ; * update local fee
+        R.SC.ADVISORY.CHG.POSTED<SCAD.POS.DISC.AMOUNT.LCY> = R.NEW(SC.ADC.DISC.AMOUNT.LCY) ; * update discount amount
+        R.SC.ADVISORY.CHG.POSTED<SCAD.POS.CHARGES.TAX.LCY> = R.NEW(SC.ADC.CHARGES.TAX.LCY) ; * update tax local ccy amount
+        R.SC.ADVISORY.CHG.POSTED<SCAD.POS.TAX.XRATE> = R.NEW(SC.ADC.TAX.XRATE) ; * update tax exchange rate
+        R.SC.ADVISORY.CHG.POSTED<SCAD.POS.STATEMENT.NOS> = R.NEW(STATEMENT.NOS.FIELD) ; * update statement nos
+        CALL F.WRITE(FN.SC.ADVISORY.CHG.POSTED,K.POSTED,R.SC.ADVISORY.CHG.POSTED)
+    END     ;* BG_100018231 E
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+*** <region name= AM.INSTALLED>
+AM.INSTALLED:
+*** <desc>Check if AM product is installed </desc>
+
+    PRODUCT.CODE      = 'AM'
+    VALID.PRODUCT     = ''
+    PRODUCT.INSTALLED = ''
+    ERROR.TEXT        = ''
+    CHECK.AM          = @FALSE
+
+    CALL EB.VAL.PRODUCT(PRODUCT.CODE, VALID.PRODUCT, PRODUCT.INSTALLED, COMPANY.HAS.PRODUCT, ERROR.TEXT)
+
+    IF PRODUCT.INSTALLED THEN
+        CHECK.AM = @TRUE
+    END
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+    END
+

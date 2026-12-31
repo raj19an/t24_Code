@@ -1,0 +1,420 @@
+* Version 1 13/04/00  GLOBUS Release No. 200508 30/06/05
+*-----------------------------------------------------------------------------
+* <Rating>-224</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE CO.ALLOCATION.UPDATE.ECB(RECORD.ID)
+*-----------------------------------------------------------------------------
+* Mutli-threaded Close of Business routine
+* This multi-threaded job will update the collateral amount and its repective currency in
+* EB.CONTRACT.BALANCES record.
+*-----------------------------------------------------------------------------
+* Prodata allocation process is done as shown below:
+* --------------------------------------------------
+* Below example is of allocation for Limit and the underlying contracts,
+* Lets say below are the liabilities
+* Loan-1		4M
+* Loan-2		3M
+* Loan-3		5M
+* Loan-4		6M
+* And Total Collateral allocated for the Limit is 10M. Collateral Cover will be
+* (Individual Loan Liability / Total Liability covered by the Limit ) * Total Assets Allocated
+* Loan	Liability	Cover	Calculation
+* L1	400000	22222.22	(4/18)*10
+* L2	300000	16666.67	(3/18)*10
+* L3	500000	27777.78	(5/18)*10
+* L4	600000	33333.33	(6/18)*10
+*
+* Below example is of allocation for contracts attached directly to collateral.right,
+* Loan-1        10M
+* Loan-2         5M
+* Collateral Amount = 10M
+* If percentage not specified in collateral.right record then,
+* Collateral Amount / No.of.Contracts
+* Loan          Cover      Calculation
+* L1			50000       (10/2)
+* L2            50000       (10/2)
+*
+* If percentage is specified in collateral.right as shown below then,
+* Loan-1        10M			25%
+* Loan-2         5M         75%
+* Collateral Amount * (Percentage/100)
+* Loan          Cover      Calculation
+* L1			25000       (10*25/100)
+* L2            75000       (10*75/100)
+*-----------------------------------------------------------------------------
+* Modification History:
+* ---------------------
+*
+* 03/01/11 - Enhancement 28566 / Task 28569
+*            Multi-threaded job to update collateral allocated amount for a
+*            contract in prodata basis.
+*-----------------------------------------------------------------------------
+
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.LIMIT
+    $INSERT I_F.COLLATERAL.RIGHT
+    $INSERT I_F.COLLATERAL
+    $INSERT I_F.EB.CONTRACT.BALANCES
+    $INSERT I_F.LIMIT.COL.ALLOC.WORK
+    $INSERT I_CO.ALLOCATION.UPDATE.ECB.COMMON
+
+    GOSUB INITIALISE
+
+    BEGIN CASE
+        CASE ALLOCATE.LIMIT
+            GOSUB ALLOCATION.FOR.LIMIT.CONTRACTS ;* Allocation from limit side contracts
+        CASE ALLOCATE.COLLRHT
+            GOSUB ALLOCATION.FOR.CONTRACTS       ;* Allocation from collateral.right attached contracts
+    END CASE
+
+    RETURN
+*
+*------------------------------------------------------------------------------------------------------
+*
+INITIALISE:
+*----------
+* To initialise all the variables
+
+    ALLOCATE.LIMIT = ''
+    ALLOCATE.COLLRHT = ''
+
+    IF COUNT(RECORD.ID, '*') THEN ;* Check limit or collateral.right (Limit id is passed as ALLOC.WORK.ID*LIMIT.ID
+        ALLOCATE.LIMIT = 1
+    END ELSE
+        ALLOCATE.COLLRHT = 1
+    END
+
+    LI.CNT = ''
+    LIMIT.CNT = ''
+    LIMIT.ID = ''
+
+    ALLOC.ID = ''
+    COL.CCY = ''
+    ALLOC.AMT = ''
+    UNALLOC.AMT = ''
+    TOTAL.COLL.AMT = ''
+    TOTAL.LIAB.AMT = ''
+    COLLATERAL.AMT = ''
+
+    LI.ALLOC.WRK.ID = ''
+
+    LIMIT.TXN.ID = ''
+    CONTRACT.ID.LIST = ''
+    CONTRACT.CCY.LIST = ''
+    CONTRACT.AMT.LIST = ''
+    CONTRA.CNT = ''
+    CONTRACT.CCY = ''
+
+    PERCENTAGE.LIST = ''
+    COLLATERAL.INFO.LIST = ''
+    COL.ID.LIST = ''
+    COL.CCY.LIST = ''
+    COL.AMT.LIST = ''
+
+    RETURN
+*
+*------------------------------------------------------------------------------------------------------
+*
+ALLOCATION.FOR.LIMIT.CONTRACTS:
+*------------------------------
+* Process all the contracts under the limit.
+
+    ALLOC.ID = FIELD(RECORD.ID,'*',1)
+    LIMIT.ID = FIELD(RECORD.ID,'*',2)
+
+* If liability is not there then append it while reading LIMIT.TXNS
+    IF DCOUNT(LIMIT.ID,'.') EQ '3' THEN
+        LIMIT.TXN.ID = LIMIT.ID:".":FIELD(LIMIT.ID,'.',1)
+    END ELSE
+        LIMIT.TXN.ID = LIMIT.ID
+    END
+
+    GOSUB READ.LIMIT.TXNS     ;* Read limit.txns to get transaction details
+
+    GOSUB GET.CONTRACT.LIST
+
+    GOSUB READ.LIMIT.COL.ALLOC.WORK     ;* Read alloc file to get collateral details
+
+    ALLOC.AMT   = SUM(SUM(R.LIMIT.COL.ALLOC.WORK<LI.ALOC.ALOCATED.AMT>))        ;* Total allocated amount
+    UNALLOC.AMT = SUM(SUM(R.LIMIT.COL.ALLOC.WORK<LI.ALOC.UNUTIL.COL.AMT>))      ;* Total of unallocated amount
+    TOTAL.COLL.AMT = ALLOC.AMT + UNALLOC.AMT      ;* Total collateral amount
+
+    IF NOT(TOTAL.COLL.AMT) THEN         ;* No need to process if collateral amount is not there
+        GOSUB DEL.LI.ALLOCATION.WORK
+        RETURN
+    END
+
+    GOSUB GET.COLLATERAL.DETAILS  ;* To get details of collaterals
+
+    IF CONTRA.CNT THEN
+        TOTAL.LIAB.AMT = SUM(CONTRACT.AMT.LIST)   ;* Total liability amount
+        GOSUB UPDATE.ECB
+    END
+
+    GOSUB DEL.LI.ALLOCATION.WORK ;* Delete work file id once processed
+
+    RETURN
+*
+*------------------------------------------------------------------------------------------------------
+*
+GET.CONTRACT.LIST:
+*-----------------
+* Build individual contract list from limit.txns record.
+
+    CONTRACT.INFO.LIST = ''
+    IF NOT(LIM.TXN.ER) THEN
+        CONTRACT.INFO.LIST = R.LIMIT.TXNS
+        LOOP
+            REMOVE CONTRACT.INFO FROM CONTRACT.INFO.LIST SETTING CONTRA.POS
+        WHILE CONTRACT.INFO:CONTRA.POS DO
+            CONTRACT.ID  = FIELD(CONTRACT.INFO,'\',1,1)
+            CONTRACT.CCY = FIELD(CONTRACT.INFO,'\',2,1)
+            CONTRACT.ID.LIST<-1> = CONTRACT.ID
+            IF FIELD(CONTRACT.INFO,'\',6,1) < 0 THEN
+                CONTRACT.AMT.LIST<-1> = FIELD(CONTRACT.INFO,'\',6,1) * -1       ;* Change to positive amount
+            END ELSE
+                CONTRACT.AMT.LIST<-1> = FIELD(CONTRACT.INFO,'\',6,1)
+            END
+            CONTRA.CNT + = 1
+        REPEAT
+    END
+
+    RETURN
+*
+*------------------------------------------------------------------------------------------------------
+*
+GET.COLLATERAL.DETAILS:
+*----------------------
+* The following code is to get the total amount of collaterals and for individual
+* liabilities as per collateral.right.
+
+    LOCATE LIMIT.ID IN R.LIMIT.COL.ALLOC.WORK<LI.ALOC.LIMIT.ID,1> SETTING LIM.POS THEN
+        COLRHT.ID.LIST = R.LIMIT.COL.ALLOC.WORK<LI.ALOC.COLL.RIGHT,LIM.POS>
+    END
+
+    COLRHT.ID.LIST = RAISE(RAISE(COLRHT.ID.LIST))
+    COLR.TOTAL = DCOUNT(COLRHT.ID.LIST, FM)
+
+    FOR COLR.CNT = 1 TO COLR.TOTAL ;* Get collateral details for each collateral.right Id
+        CALL CO.GET.COLLATERAL.VALUE(COLRHT.ID.LIST<COLR.CNT>, COL.ID.LIST, COL.CCY.LIST, COL.AMT.LIST)
+        COLLATERAL.INFO.LIST<1,COLR.CNT> = LOWER(LOWER(COL.ID.LIST))
+        COLLATERAL.INFO.LIST<2,COLR.CNT> = LOWER(LOWER(COL.CCY.LIST))
+        COLLATERAL.INFO.LIST<3,COLR.CNT> = LOWER(LOWER(COL.AMT.LIST))
+    NEXT COLR.CNT
+
+    RETURN
+*
+*------------------------------------------------------------------------------------------------------
+*
+UPDATE.ECB:
+*----------
+* This is called commonly while updating from limit side contracts
+* and from collateral.right side contracts.
+
+    FOR ID.POS = 1 TO CONTRA.CNT
+        CONTRACT.ID = CONTRACT.ID.LIST<ID.POS>
+        GOSUB DETERMINE.ECB.ID
+        GOSUB READU.ECB
+        BEGIN CASE
+        CASE ALLOCATE.LIMIT
+            GOSUB PRODATA.ALLOCATION.LIMIT
+        CASE ALLOCATE.COLLRHT
+            GOSUB PRODATA.ALLOCATION.CONTRACT
+        END CASE
+        GOSUB WRITE.ECB
+    NEXT ID.POS
+
+    RETURN
+*
+*------------------------------------------------------------------------------------------------------
+*
+UPDATE.ALLOCATED.AMT:
+*--------------------
+* Update allocated amount and respective currency in ECB record.
+
+    IF ECB.ER THEN
+        RETURN
+    END
+
+* To round off the amount
+    CALL EB.ROUND.AMOUNT(COL.CCY, ALLOCATED.AMT, '1', '')
+
+    LOCATE COL.RHT.ID IN R.ECB<ECB.RISK.COLL.RGT.ID,1> SETTING COLR.POS THEN
+        LOCATE COL.ID IN R.ECB<ECB.RISK.COLL.ID,COLR.POS,1> SETTING COL.POS THEN
+            R.ECB<ECB.COLL.CCY,COLR.POS,COL.POS>  = COL.CCY
+            R.ECB<ECB.ALLOC.AMT,COLR.POS,COL.POS> = ALLOCATED.AMT
+        END
+    END
+
+    RETURN
+*
+*------------------------------------------------------------------------------------------------------
+*
+ALLOCATION.FOR.CONTRACTS:
+*-----------------------
+* This Para is called for contracts under COLLATERAL.RIGHT record.
+
+    COL.RHT.ID = RECORD.ID
+
+    GOSUB READ.COLLATERAL.RIGHT
+
+    CONTRACT.ID.LIST   = RAISE(R.COLLATERAL.RIGHT<COLL.RIGHT.LIMIT.REFERENCE>)
+    PERCENTAGE.LIST    = RAISE(R.COLLATERAL.RIGHT<COLL.RIGHT.PERCENT.ALLOC>)
+
+    CONTRA.CNT = DCOUNT(CONTRACT.ID.LIST, FM)
+
+* Following routine returns the list of collateral amount and it's respective ccy.
+    CALL CO.GET.COLLATERAL.VALUE(COL.RHT.ID, COL.ID.LIST, COL.CCY.LIST, COL.AMT.LIST)
+
+    COL.ID.TOTAL = DCOUNT(COL.ID.LIST, FM)        ;* Total number of collaterals to update in ECB
+
+    GOSUB UPDATE.ECB
+
+    GOSUB DEL.LI.ALLOCATION.WORK ;* Delete work file id once processed
+
+    RETURN
+*
+*------------------------------------------------------------------------------------------------------
+*
+PRODATA.ALLOCATION.LIMIT:
+*------------------------
+* This process is for contracts under the limits
+
+    FOR COLR.CNT = 1 TO COLR.TOTAL
+        COL.RHT.ID = COLRHT.ID.LIST<COLR.CNT>
+        COL.ID.TOTAL = DCOUNT(COLLATERAL.INFO.LIST<1,COLR.CNT>, SM)
+        FOR COL.CNT = 1 TO COL.ID.TOTAL
+            COL.ID   = COLLATERAL.INFO.LIST<1,COLR.CNT,COL.CNT> ;* collateral.id
+            COL.CCY  = COLLATERAL.INFO.LIST<2,COLR.CNT,COL.CNT> ;* collateral currency
+            COL.AMT  = COLLATERAL.INFO.LIST<3,COLR.CNT,COL.CNT> ;* collateral amount
+            CONTRACT.AMT  = CONTRACT.AMT.LIST<ID.POS>
+            ALLOCATED.AMT = (CONTRACT.AMT / TOTAL.LIAB.AMT) * COL.AMT  ;* Amount allocated from an individual collateral to a contract
+            GOSUB UPDATE.ALLOCATED.AMT
+        NEXT COL.CNT
+    NEXT COLR.CNT
+
+    RETURN
+*
+*------------------------------------------------------------------------------------------------------
+*
+PRODATA.ALLOCATION.CONTRACT:
+*---------------------------
+* This process is for contracts under the collateral.right
+
+    FOR COL.CNT = 1 TO COL.ID.TOTAL     ;* This process is for contracts under the collateral.right
+        COL.ID  = COL.ID.LIST<COL.CNT>
+        COL.CCY = COL.CCY.LIST<COL.CNT>
+        COL.AMT = COL.AMT.LIST<COL.CNT>
+        IF SUM(PERCENTAGE.LIST) THEN    ;* If percentage then based on it
+            PERCENT.ALLOC = PERCENTAGE.LIST<ID.POS>
+            ALLOCATED.AMT = COL.AMT * (PERCENT.ALLOC / 100)
+        END ELSE
+            ALLOCATED.AMT = COL.AMT / CONTRA.CNT  ;* Else divide the amount equally
+        END
+        GOSUB UPDATE.ALLOCATED.AMT
+    NEXT COL.CNT
+
+    RETURN
+*
+*------------------------------------------------------------------------------------------------------
+*
+DETERMINE.ECB.ID:
+*----------------
+* Form EB.CONTRACT.BALANCES record Id.
+
+    ECB.ID = ''
+
+    BEGIN CASE
+        CASE CONTRACT.ID[1,2] EQ 'FX'
+            ECB.ID = CONTRACT.ID:".B"
+        CASE CONTRACT.ID[1,2] EQ 'DX'
+            ECB.ID = CONTRACT.ID:".":CONTRACT.CCY
+        CASE CONTRACT.ID[1,2] EQ 'SW'
+            ECB.ID = CONTRACT.ID:".A"
+        CASE CONTRACT.ID[1,2] EQ 'AC'
+            ECB.ID = CONTRACT.ID[3,999]
+        CASE CONTRACT.ID[1,2] EQ 'TF'
+            ECB.ID = CONTRACT.ID[1,12]
+        CASE OTHERWISE
+            ECB.ID = CONTRACT.ID
+    END CASE
+
+    RETURN
+*
+*------------------------------------------------------------------------------------------------------
+*
+READ.LIMIT.COL.ALLOC.WORK:
+*-------------------------
+* Read Limit.col.alloc.work record
+
+    ALLOC.ER = ''
+    R.LIMIT.COL.ALLOC.WORK = ''
+    CALL F.READ(FN.LIMIT.COL.ALLOC.WORK, ALLOC.ID, R.LIMIT.COL.ALLOC.WORK, F.LIMIT.COL.ALLOC.WORK, ALLOC.ER)
+
+    RETURN
+*
+*------------------------------------------------------------------------------------------------------
+*
+READ.LIMIT.TXNS:
+*---------------
+* Read limit.txns record
+
+    LIM.TXN.ER = ''
+    R.LIMIT.TXNS = ''
+    CALL F.READ(FN.LIMIT.TXNS, LIMIT.TXN.ID, R.LIMIT.TXNS, F.LIMIT.TXNS, LIM.TXN.ER)
+
+    RETURN
+*
+*------------------------------------------------------------------------------------------------------
+*
+READU.ECB:
+*---------
+* Lock ECB record if there is any update
+
+    ECB.ER = ''
+    R.ECB = ''
+    CALL F.READU(FN.EB.CONTRACT.BALANCES, ECB.ID, R.ECB, F.EB.CONTRACT.BALANCES, ECB.ER, '')
+
+    RETURN
+*
+*------------------------------------------------------------------------------------------------------
+*
+WRITE.ECB:
+*---------
+* Write ECB record or else release.
+
+    IF NOT(ECB.ER) THEN
+        CALL F.WRITE(FN.EB.CONTRACT.BALANCES, ECB.ID, R.ECB)
+    END ELSE
+        CALL F.RELEASE(FN.EB.CONTRACT.BALANCES, ECB.ID, F.EB.CONTRACT.BALANCES)
+    END
+
+    RETURN
+*
+*------------------------------------------------------------------------------------------------------
+*
+READ.COLLATERAL.RIGHT:
+*---------------------
+* Read collateral.right record
+
+    COLR.ER = ''
+    R.COLLATERAL.RIGHT = ''
+    CALL F.READ(FN.COLLATERAL.RIGHT, COL.RHT.ID, R.COLLATERAL.RIGHT, F.COLLATERAL.RIGHT, COLR.ER)
+
+    RETURN
+*
+*------------------------------------------------------------------------------------------------------
+*
+DEL.LI.ALLOCATION.WORK:
+*----------------------
+* Once processed delete the work file Id.
+
+    CALL F.DELETE(FN.LI.ALLOCATION.WORK, RECORD.ID)
+
+    RETURN
+*
+*------------------------------------------------------------------------------------------------------
+*
+    END
+

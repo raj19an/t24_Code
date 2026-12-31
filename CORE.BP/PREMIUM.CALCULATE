@@ -1,0 +1,940 @@
+*-----------------------------------------------------------------------------
+* <Rating>1080</Rating>
+*-----------------------------------------------------------------------------
+* Version 7 29/09/00  GLOBUS Release No. 200508 30/06/05
+*
+*************************************************************************
+*
+    SUBROUTINE PREMIUM.CALCULATE(START.DATE, END.DATE, LAST.PREMIUM.DATE, ACCOUNT.ID, CAP.DATE, R.ACCOUNT, R.SAVINGS.PREMIUM, TOTAL.PREMIUM.AMT, LIST.OF.PREMIUMS, ERR.CODE)
+
+*
+*************************************************************************
+*
+*
+* Arguments
+* ---------
+*
+* Inputs
+* ------
+*
+* START.DATE - This date is used to define the start of the qualifying
+*              period
+*
+* END.DATE   - This date is used to define the end of the qualifying
+*              period
+*
+* LAST.PREMIUM.DATE - This indicates the last premium capitalisation
+*                     date.
+*
+* ACCOUNT.ID - Account Number for which the premium is being calculated
+*
+* CAP.DATE - The capitalisation date for which the calculations must be
+*            performed.
+*
+* R.ACCOUNT - The account record
+*
+* R.SAVINGS.PREMIUM - The SAVINGS.PREMIUM record must be read in the
+*                     calling program and passed down.
+*
+*
+* Outputs
+* -------
+*
+* TOTAL.PREMIUM.AMT - The total premium calculated
+*
+* LIST.OF.PREMIUMS - The dynamic array that contains the individual
+*                    details that contributed to the TOTAL.PREMIUM.AMT
+*                    This list has been structured as under :
+*
+*                    ~Value Date}Movement}Number Of Days}Premium Start~Premium End}Premium Rounded}Premium Unrounded~
+*
+* ERR.CODE - Error code will be set to 1 if any errors occured in this
+*            process.
+*
+*
+* 28/10/96 - GB9601260
+*
+*            A new sub-routine to calculate the total premium amount
+*            due to savings accounts and a list of the details that
+*            form the premium.
+*
+* 05/12/96 - GB9601698
+*
+*            Interest basis being defaulted from the currency file should
+*            only assign the first character to the local subroutine's
+*            variable.
+*
+*            For 'Calendar' Type of Qualification Period Type the premium
+*            type was being calculated incorrectly.
+*
+*            The routine REDUCE.NO.OF.DAYS was modified to ensure that
+*            no debit amounts remain in the list. This is explained in
+*            the example discussed in the local sub-routine's section.
+*
+* 16/12/96 - GB9601745
+*
+*            The method for reducing the credit amounts by the debit
+*            amounts must iterate forwards looking for withdrawals
+*            and backwards looking for deposits.
+*
+* 17/12/96 - GB9601759
+*
+*            The method for reducing the number of days when a debit
+*            entry remains must be to look forwards for a debit amount
+*            and backwards for a credit amount.
+*
+*            The list of premiums array must be sorted ascending by the
+*            value date.
+* 23/08/00 - GB0002132
+*            jBASE changes.
+*            I_F.SAVINGS.COND is obselete so delete it from this program.
+* 03/08/05 - CI_10033071
+*            Split the number and alpha parts of the period fields correctly
+*
+* 17/09/08 - EN_10003825
+*            Removal of ACCT.ACCT.ACTIVITY.
+*
+* 28/07/09 - EN_10004211
+*            ACCT.BALANCE.ACTIVITY.
+*
+* 20/08/2011 ENHANCEMENT 211022 / TASK 211273
+*            Acct Activity Merger for High Volume Account
+*
+*************************************************************************
+*
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.ACCOUNT
+    $INSERT I_F.CURRENCY
+    $INSERT I_F.SAVINGS.PREMIUM
+    $INSERT I_F.PREMIUM.DETAILS
+    $INSERT I_F.ACCT.ACTIVITY
+    $INSERT I_LIST.OF.PREMIUMS
+*
+*************************************************************************
+*
+*
+    GOSUB INITIALISATION
+
+    GOSUB CONSTRUCT.PRIOR.MOVEMENT.LIST
+
+    GOSUB CONSTRUCT.CURRENT.MOVEMENT.LIST
+
+    GOSUB INITIALISE.ADDED.LATER
+
+    GOSUB REMOVE.DEBITS.FIRST.HALF
+
+    GOSUB REMOVE.DB.ENTRIES
+
+    IF R.SAVINGS.PREMIUM<SA.PRM.CALCULATION.TYPE> = "PERIOD" THEN
+        GOSUB REMOVE.DEBITS.AFTER.PERIOD.END
+    END ELSE
+        GOSUB REDUCE.NO.OF.DAYS
+    END
+
+    GOSUB CALCULATE.PREMIUMS
+
+    GOTO PROGRAM.END
+*
+*------------------------------------------------------------------------
+*
+INITIALISATION:
+*-------------
+*
+** Open Files Here
+*
+    F.PRIOR.ACCT.ACCT.ACTIVITY = ""
+    CALL OPF("F.PRIOR.ACCT.ACCT.ACTIVITY",F.PRIOR.ACCT.ACCT.ACTIVITY)
+
+    F.PRIOR.ACCT.ACTIVITY = ""
+    CALL OPF("F.PRIOR.ACCT.ACTIVITY",F.PRIOR.ACCT.ACTIVITY)
+
+    F.CURRENCY = ""
+    CALL OPF("F.CURRENCY",F.CURRENCY)
+
+*
+*
+** Initialise all the variables here
+*
+*
+    FATAL.INFO = ""
+    ERR.CODE = ""
+    LIST.OF.PREMIUMS = ""
+    SORTED.VALUE.DATES = ""
+    LIST.ADDED.LATER = ""
+    TOTAL.PREMIUM.AMT = 0
+    LIST.CNT = ""
+    END.OF.LIST = 1
+    ROUND.AMOUNT.TYPE = 1
+    BALANCE.AMT = ""
+
+
+    IF R.SAVINGS.PREMIUM<SA.PRM.INCLUDE.OPEN.BAL> = "YES" AND R.SAVINGS.PREMIUM<SA.PRM.CALCULATION.TYPE> = "PERIOD" THEN
+        PERIOD.TO.ADD = ""
+    END ELSE
+        MINIMUM.PERIOD = R.SAVINGS.PREMIUM<SA.PRM.MINIMUM.PERIOD>
+        MIN.TYPE = MINIMUM.PERIOD[1]
+        MIN.PERIOD = MINIMUM.PERIOD[1,LEN(MINIMUM.PERIOD)-1]
+
+        QUALIFYING.PERIOD = R.SAVINGS.PREMIUM<SA.PRM.QUALIFYING.PERIOD>
+        QUAL.TYPE = QUALIFYING.PERIOD[1]
+        QUAL.PERIOD = QUALIFYING.PERIOD[1, LEN(QUALIFYING.PERIOD)-1]
+
+        IF QUAL.TYPE = MIN.TYPE THEN ; * Don't try to subtract days from months
+            PERIOD.TO.ADD = QUAL.PERIOD - MIN.PERIOD
+            PERIOD.TO.ADD := QUAL.TYPE
+        END ELSE
+            PERIOD.TO.ADD = ""
+        END
+    END
+
+    BOUNDARY = ""
+
+*
+* Determine the interest basis from the currency only if required
+*
+    IF R.SAVINGS.PREMIUM<SA.PRM.INTEREST.BASIS> = "" THEN
+
+        READ.ERR = ""
+        CALL F.READ("F.CURRENCY", R.ACCOUNT<AC.CURRENCY>, R.CURRENCY, F.CURRENCY, READ.ERR)
+        *
+        IF READ.ERR THEN
+            GOTO FATAL.END
+        END
+
+        INTEREST.BASIS = R.CURRENCY<EB.CUR.INTEREST.DAY.BASIS>[1,1]
+
+    END ELSE
+
+        INTEREST.BASIS = R.SAVINGS.PREMIUM<SA.PRM.INTEREST.BASIS>
+
+    END
+
+*
+** For the actual method the value date must be used for calculating the
+** number of days for which premium is paid.
+*
+    VALUE.DATE = CAP.DATE
+    CALL CDT("",VALUE.DATE,"+1C")
+
+    RETURN
+*
+*-----------------------------------------------------------------------
+*
+CONSTRUCT.PRIOR.MOVEMENT.LIST:
+*----------------------------
+
+***********************************************************************
+* The purpose of this routine is to read the PRIOR.ACCT.ACCT.ACTIVITY record
+* and determine all the months in which the movement occurred for the
+* account in view. Using these months the routine will read the
+* PRIOR.ACCT.ACTIVITY records and determine the movement that occured on
+* a daily basis. These daily movement results will then be stored
+* into a dynamic array to be used later. The structure of the dynamic
+* array is shown as under :
+*
+*
+*   ~Value Date}Movement}Number Of Days}Premium Start~Premium End}Premium Rounded}Premium Unrounded~
+* This routine will attempt to populate only the first 2 values.
+* These being the Value Date and the Movement.
+*
+* Note :- If the Premium Type in view here is of a type
+*         in which the initial balance needs to be taken
+*         into consideration then the first field in the
+*         dynamic array must be populated so as to take
+*         the balance on the ACCT.ACTIVITY record also
+*         into consideration. This will typically happen
+*         in the case of Fidelity Type of Premium.
+***********************************************************************
+*
+** Firstly read the PRIOR.ACCT.ACCT.ACTIVITY record
+*
+    READ.ERR = ""
+    CALL F.READ("F.PRIOR.ACCT.ACCT.ACTIVITY", ACCOUNT.ID, R.PRIOR.ACCT.ACCT.ACTIVITY, F.PRIOR.ACCT.ACCT.ACTIVITY, READ.ERR)
+
+    IF READ.ERR THEN
+        GOTO CONSTRUCT.PRIOR.RET
+    END
+*
+** Now create a loop that will access all the fields containing the months
+*
+
+    CNT = 1         ;** Outer Loop Counter
+    LOOP
+    WHILE R.PRIOR.ACCT.ACCT.ACTIVITY<CNT>
+
+        *
+        ** When the movement date has gone past the capitalisation date
+        ** terminate the loop.
+        *
+        IF R.PRIOR.ACCT.ACCT.ACTIVITY<CNT> > CAP.DATE[1,6] THEN
+            EXIT
+        END
+        *
+        ** Monthly movement within the start & end date range therefore
+        ** look for a PRIOR.ACCT.ACTIVITY record to get the daily
+        ** movements
+        *
+        PRIOR.ACCT.ACTIVITY.ID = ACCOUNT.ID:"-"
+        PRIOR.ACCT.ACTIVITY.ID := R.PRIOR.ACCT.ACCT.ACTIVITY<CNT>
+        *
+        READ.ERR = ""
+        CALL F.READ("F.PRIOR.ACCT.ACTIVITY", PRIOR.ACCT.ACTIVITY.ID, R.PRIOR.ACCT.ACTIVITY, F.PRIOR.ACCT.ACTIVITY, READ.ERR)
+        *
+        IF READ.ERR THEN
+            FATAL.INFO<3> = ACCOUNT.ID
+            FATAL.INFO<4> = "CANNOT READ PRIOR.ACCT.ACTIVITY RECORD "
+            GOSUB FATAL.END
+            GOTO CONSTRUCT.PRIOR.RET
+        END
+
+        *
+        ** Strip out all the daily movements from the record read
+        *
+        CNT1 = 1    ;** Inner Loop Counter
+        LOOP
+        WHILE R.PRIOR.ACCT.ACTIVITY<IC.ACT.DAY.NO,CNT1>
+            *
+            ** When the movement date has gone past the capitalisation date
+            ** terminate the loop.
+            *
+            IF R.PRIOR.ACCT.ACCT.ACTIVITY<CNT>:R.PRIOR.ACCT.ACTIVITY<IC.ACT.DAY.NO,CNT1> > CAP.DATE THEN
+                EXIT
+            END
+
+            GOSUB PROCESS.PRIOR.ACCT.ACTIVITY
+
+        REPEAT
+
+        CNT +=1
+
+    REPEAT
+
+CONSTRUCT.PRIOR.RET:
+*------------------
+
+    RETURN
+*
+*-----------------------------------------------------------------------
+*
+PROCESS.PRIOR.ACCT.ACTIVITY:
+*---------------------------
+
+    IF START.DATE > R.PRIOR.ACCT.ACCT.ACTIVITY<CNT>:R.PRIOR.ACCT.ACTIVITY<IC.ACT.DAY.NO,CNT1> THEN
+        *
+        ** This record is outside the start & end date range, but I need to
+        ** decide if the balance is to be taken into consideration for the
+        ** calculations.
+        *
+        IF R.SAVINGS.PREMIUM<SA.PRM.INCLUDE.OPEN.BAL> = "YES" AND START.DATE > R.PRIOR.ACCT.ACCT.ACTIVITY<CNT>:R.PRIOR.ACCT.ACTIVITY<IC.ACT.DAY.NO,CNT1> THEN
+            *
+            ** This condition makes sure that I get the latest balance information
+            ** prior to the start date specified.
+            *
+            BALANCE.AMT = R.PRIOR.ACCT.ACTIVITY<IC.ACT.BALANCE,CNT1>
+        END
+        GOTO SKIP.PRIOR.ACCT
+    END
+
+*
+** If the balance was populated and also if this is the first element of
+** the list populate the first element with the balance details
+*
+
+    IF BALANCE.AMT # "" THEN
+        SORT.VALUE.DATE = START.DATE
+        GOSUB LOCATE.VALUE.DATE
+        LIST.OF.PREMIUMS<LIST.CNT,CALC.BAL.AMT> += BALANCE.AMT
+        LIST.OF.PREMIUMS<LIST.CNT,CALC.BAL.DATE> = START.DATE
+        IF PERIOD.TO.ADD THEN
+            IF PERIOD.TO.ADD # "0M" THEN
+                DATE.OFFSET = PERIOD.TO.ADD
+                CALL CALENDAR.DAY(LIST.OF.PREMIUMS<LIST.CNT,CALC.BAL.DATE>,"+",DATE.OFFSET)
+                LIST.OF.PREMIUMS<LIST.CNT,PREMIUM.START> = DATE.OFFSET
+            END ELSE
+                LIST.OF.PREMIUMS<LIST.CNT,PREMIUM.START> = LIST.OF.PREMIUMS<LIST.CNT,CALC.BAL.DATE>
+            END
+        END ELSE
+            LIST.OF.PREMIUMS<LIST.CNT,PREMIUM.START> = LAST.PREMIUM.DATE
+        END
+
+        IF R.SAVINGS.PREMIUM<SA.PRM.CALCULATION.TYPE> = "PERIOD" THEN   ;* If Calculation period specified use it
+            DATE.OFFSET = R.SAVINGS.PREMIUM<SA.PRM.MINIMUM.PERIOD>
+            CALL CALENDAR.DAY(LIST.OF.PREMIUMS<LIST.CNT,PREMIUM.START>,"+",DATE.OFFSET)
+            LIST.OF.PREMIUMS<LIST.CNT,PREMIUM.END> = DATE.OFFSET
+        END ELSE      ;* Otherwise the actual method is used
+            LIST.OF.PREMIUMS<LIST.CNT,PREMIUM.END> = VALUE.DATE
+        END
+
+        BALANCE.AMT = ""
+    END
+
+    MOVEMENT.AMT = R.PRIOR.ACCT.ACTIVITY<IC.ACT.TURNOVER.CREDIT,CNT1> + R.PRIOR.ACCT.ACTIVITY<IC.ACT.TURNOVER.DEBIT,CNT1>
+    SORT.VALUE.DATE = R.PRIOR.ACCT.ACCT.ACTIVITY<CNT>:R.PRIOR.ACCT.ACTIVITY<IC.ACT.DAY.NO,CNT1>
+    GOSUB LOCATE.VALUE.DATE
+    LIST.OF.PREMIUMS<LIST.CNT,CALC.BAL.AMT> += MOVEMENT.AMT
+
+    LIST.OF.PREMIUMS<LIST.CNT,CALC.BAL.DATE> = R.PRIOR.ACCT.ACCT.ACTIVITY<CNT>:R.PRIOR.ACCT.ACTIVITY<IC.ACT.DAY.NO,CNT1>
+
+    IF PERIOD.TO.ADD THEN
+        IF PERIOD.TO.ADD # "0M" THEN
+            DATE.OFFSET = PERIOD.TO.ADD
+            CALL CALENDAR.DAY(LIST.OF.PREMIUMS<LIST.CNT,CALC.BAL.DATE>,"+",DATE.OFFSET)
+            LIST.OF.PREMIUMS<LIST.CNT,PREMIUM.START> = DATE.OFFSET
+        END ELSE
+            LIST.OF.PREMIUMS<LIST.CNT,PREMIUM.START> = LIST.OF.PREMIUMS<LIST.CNT,CALC.BAL.DATE>
+        END
+    END ELSE
+        LIST.OF.PREMIUMS<LIST.CNT,PREMIUM.START> = LAST.PREMIUM.DATE
+    END
+
+    IF R.SAVINGS.PREMIUM<SA.PRM.CALCULATION.TYPE> = "PERIOD" THEN       ;* If Calculation period specified use it
+        DATE.OFFSET = R.SAVINGS.PREMIUM<SA.PRM.MINIMUM.PERIOD>
+        CALL CALENDAR.DAY(LIST.OF.PREMIUMS<LIST.CNT,PREMIUM.START>,"+",DATE.OFFSET)
+        LIST.OF.PREMIUMS<LIST.CNT,PREMIUM.END> = DATE.OFFSET
+    END ELSE          ;* Otherwise the actual method is used
+        LIST.OF.PREMIUMS<LIST.CNT,PREMIUM.END> = VALUE.DATE
+    END
+
+
+SKIP.PRIOR.ACCT:
+*--------------
+
+    CNT1 +=1
+
+    RETURN
+
+*
+*-----------------------------------------------------------------------
+*
+CONSTRUCT.CURRENT.MOVEMENT.LIST:
+*------------------------------
+
+***********************************************************************
+* The purpose of this routine is to read the ACCT.ACCT.ACTIVITY record
+* and determine all the months in which the movement occurred for the
+* account in view. Using these months the routine will read the
+* ACCT.ACTIVITY records and determine the movement that occured on
+* a daily basis. These daily movement results will then be stored
+* into a dynamic array to be used later. The structure of the dynamic
+* array is shown as under :
+*
+*   ~Value Date}Movement}Number Of Days}Premium Start~Premium End}Premium Rounded}Premium Unrounded~
+*
+* This routine will attempt to populate only the first 2 values.
+* These being the Value Date and the Movement.
+*
+* Note :- If the Premium Type in view here is of a type
+*         in which the initial balance needs to be taken
+*         into consideration then the first field in the
+*         dynamic array must be populated so as to take
+*         the balance on the ACCT.ACTIVITY record also
+*         into consideration. This will typically happen
+*         in the case of Fidelity Type of Premium.
+***********************************************************************
+*
+** Firstly read the ACCT.ACCT.ACTIVITY record
+*
+    GOSUB GET.ACCT.ACTIVITY.DATES
+    IF NOT(R.ACCT.ACCT.ACTIVITY) THEN
+        GOTO CONSTRUCT.CURRENT.RET
+    END
+*
+** Now create a loop that will access all the fields containing the months
+*
+
+    CNT = 1         ;** Outer Loop Counter
+    LOOP
+
+    WHILE R.ACCT.ACCT.ACTIVITY<CNT>
+        *
+        ** When the movement date has gone past the capitalisation date
+        ** terminate the loop.
+        *
+        IF R.ACCT.ACCT.ACTIVITY<CNT> > CAP.DATE[1,6] THEN
+            EXIT
+        END
+        *
+        ** Monthly movement within the start & end dates therefore
+        ** look for an ACCT.ACTIVITY record giving the daily movement
+        *
+        ACCT.ACTIVITY.ID = ACCOUNT.ID:"-"
+        ACCT.ACTIVITY.ID := R.ACCT.ACCT.ACTIVITY<CNT>
+        *
+        READ.ERR = ""
+        IF REC.ACCOUNT<AC.HVT.FLAG> EQ 'YES' THEN
+            LOCATE ACCT.ACTIVITY.ID IN ACTIVITY.IDS BY 'AL' SETTING READ.POS THEN
+                R.ACCT.ACTIVITY = RAISE(ACTIVITY.RECS<READ.POS>)
+            END ELSE
+                CALL EB.READ.ACCT.ACTIVITY.RECORD(ACCT.ACTIVITY.ID,R.ACCT.ACTIVITY,"",READ.ERR)
+            END
+        END ELSE
+            CALL EB.READ.ACCT.ACTIVITY.RECORD(ACCT.ACTIVITY.ID, R.ACCT.ACTIVITY, "", READ.ERR)
+        END
+        *
+        IF READ.ERR THEN
+            FATAL.INFO<3> = ACCT.ACTIVITY.ID
+            FATAL.INFO<4> = "CANNOT READ ACCT.ACTIVITY RECORD "
+            GOSUB FATAL.END
+            GOTO CONSTRUCT.CURRENT.RET
+        END
+
+        *
+        ** Strip out all the daily movements for the record read
+        *
+        CNT1 = 1    ;** Inner Loop Counter
+
+        LOOP
+
+        WHILE R.ACCT.ACTIVITY<IC.ACT.DAY.NO,CNT1>
+            *
+            ** When the movement date has gone past the capitalisation date
+            ** terminate the loop.
+            *
+            IF R.ACCT.ACCT.ACTIVITY<CNT>:R.ACCT.ACTIVITY<IC.ACT.DAY.NO,CNT1> > CAP.DATE THEN
+                EXIT
+            END
+            GOSUB PROCESS.ACCT.ACTIVITY
+        REPEAT
+
+        CNT +=1
+
+    REPEAT
+
+CONSTRUCT.CURRENT.RET:
+*--------------------
+
+    RETURN
+*
+*-----------------------------------------------------------------------
+GET.ACCT.ACTIVITY.DATES:
+*----------------------
+
+    ACTIVITY.IDS = ''
+    ACTIVITY.RECS = ''
+    R.ACCT.ACCT.ACTIVITY = ''
+    REC.ACCOUNT = ''
+    CALL F.READ(FN.ACCOUNT,ACCOUNT.ID,REC.ACCOUNT,F.ACCOUNT,YERR)
+    IF REC.ACCOUNT<AC.HVT.FLAG> EQ 'YES' THEN
+        ACTIVITY.DETAILS = ACCOUNT.ID:@FM:"ENQUIRY-ACCT.ACTIVITY"
+        CALL AC.HVT.MERGE(ACTIVITY.DETAILS)
+        ACTIVITY.IDS = RAISE(ACTIVITY.DETAILS<1>)
+        ACTIVITY.RECS = RAISE(ACTIVITY.DETAILS<2>)
+        R.ACCT.ACCT.ACTIVITY = RAISE(ACTIVITY.DETAILS<3>)
+    END ELSE
+        CALL GET.ACTIVITY.DATES(ACCOUNT.ID, R.ACCT.ACCT.ACTIVITY)
+    END
+
+    RETURN
+*-----------------------------------------------------------------------
+*
+PROCESS.ACCT.ACTIVITY:
+*---------------------
+
+
+    IF START.DATE > R.ACCT.ACCT.ACTIVITY<CNT>:R.ACCT.ACTIVITY<IC.ACT.DAY.NO,CNT1> THEN
+        *
+        ** This record is outside the start & end date range, but I need to
+        ** decide if the balance is to be taken into consideration for the
+        ** calculations.
+        *
+        IF R.SAVINGS.PREMIUM<SA.PRM.INCLUDE.OPEN.BAL> = "YES" AND START.DATE > R.ACCT.ACCT.ACTIVITY<CNT>:R.ACCT.ACTIVITY<IC.ACT.DAY.NO,CNT1> THEN
+
+            *
+            ** This condition makes sure that I get the latest balance information
+            ** prior to the start date specified.
+            *
+            BALANCE.AMT = R.ACCT.ACTIVITY<IC.ACT.BALANCE,CNT1>
+        END
+        GOTO SKIP.ACCT
+    END
+
+    IF BALANCE.AMT # "" THEN
+        SORT.VALUE.DATE = START.DATE
+        GOSUB LOCATE.VALUE.DATE
+        LIST.OF.PREMIUMS<LIST.CNT,CALC.BAL.AMT> += BALANCE.AMT
+        LIST.OF.PREMIUMS<LIST.CNT,CALC.BAL.DATE> = START.DATE
+
+        IF PERIOD.TO.ADD THEN
+            IF PERIOD.TO.ADD # "0M" THEN
+                DATE.OFFSET = PERIOD.TO.ADD
+                CALL CALENDAR.DAY(LIST.OF.PREMIUMS<LIST.CNT,CALC.BAL.DATE>,"+",DATE.OFFSET)
+                LIST.OF.PREMIUMS<LIST.CNT,PREMIUM.START> = DATE.OFFSET
+            END ELSE
+                LIST.OF.PREMIUMS<LIST.CNT,PREMIUM.START> = LIST.OF.PREMIUMS<LIST.CNT,CALC.BAL.DATE>
+            END
+        END ELSE
+            LIST.OF.PREMIUMS<LIST.CNT,PREMIUM.START> = LAST.PREMIUM.DATE
+        END
+
+        IF R.SAVINGS.PREMIUM<SA.PRM.CALCULATION.TYPE> = "PERIOD" THEN
+            DATE.OFFSET = R.SAVINGS.PREMIUM<SA.PRM.MINIMUM.PERIOD>
+            CALL CALENDAR.DAY(LIST.OF.PREMIUMS<LIST.CNT,PREMIUM.START>,"+",DATE.OFFSET)
+            LIST.OF.PREMIUMS<LIST.CNT,PREMIUM.END> = DATE.OFFSET
+        END ELSE
+            LIST.OF.PREMIUMS<LIST.CNT,PREMIUM.END> = VALUE.DATE
+        END
+
+        BALANCE.AMT = ""
+
+    END
+
+    MOVEMENT.AMT = R.ACCT.ACTIVITY<IC.ACT.TURNOVER.CREDIT,CNT1> + R.ACCT.ACTIVITY<IC.ACT.TURNOVER.DEBIT,CNT1>
+    SORT.VALUE.DATE = R.ACCT.ACCT.ACTIVITY<CNT>:R.ACCT.ACTIVITY<IC.ACT.DAY.NO,CNT1>
+    GOSUB LOCATE.VALUE.DATE
+    LIST.OF.PREMIUMS<LIST.CNT,CALC.BAL.AMT> += MOVEMENT.AMT
+
+    LIST.OF.PREMIUMS<LIST.CNT,CALC.BAL.DATE> = R.ACCT.ACCT.ACTIVITY<CNT>:R.ACCT.ACTIVITY<IC.ACT.DAY.NO,CNT1>
+
+    IF PERIOD.TO.ADD THEN
+        IF PERIOD.TO.ADD # "0M" THEN
+            DATE.OFFSET = PERIOD.TO.ADD
+            CALL CALENDAR.DAY(LIST.OF.PREMIUMS<LIST.CNT,CALC.BAL.DATE>,"+",DATE.OFFSET)
+            LIST.OF.PREMIUMS<LIST.CNT,PREMIUM.START> = DATE.OFFSET
+        END ELSE
+            LIST.OF.PREMIUMS<LIST.CNT,PREMIUM.START> = LIST.OF.PREMIUMS<LIST.CNT,CALC.BAL.DATE>
+        END
+    END ELSE
+        LIST.OF.PREMIUMS<LIST.CNT,PREMIUM.START> = LAST.PREMIUM.DATE
+    END
+
+    IF R.SAVINGS.PREMIUM<SA.PRM.CALCULATION.TYPE> = "PERIOD" THEN       ;* If Calculation period specified use it
+        DATE.OFFSET = R.SAVINGS.PREMIUM<SA.PRM.MINIMUM.PERIOD>
+        CALL CALENDAR.DAY(LIST.OF.PREMIUMS<LIST.CNT,PREMIUM.START>,"+",DATE.OFFSET)
+        LIST.OF.PREMIUMS<LIST.CNT,PREMIUM.END> = DATE.OFFSET
+    END ELSE          ;* Otherwise the actual method is used
+        LIST.OF.PREMIUMS<LIST.CNT,PREMIUM.END> = VALUE.DATE
+    END
+
+SKIP.ACCT:
+*--------
+
+    CNT1 +=1
+
+    RETURN
+
+*
+*-----------------------------------------------------------------------
+*
+REMOVE.DB.ENTRIES:
+*----------------
+*
+*************************************************************************
+** The purpose of this routine is to revamp the list. This will be done
+** according to the rules stated below :
+**
+** 1. Firstly place the list pointer to the first element in the list
+** 2. Going forwards look for a debit movement in the list
+** 3. If a debit movement is found an inner loop is created to look
+**    for the closest credit movement within the qualifying period.
+**    This is done going backwards from the current debit entry.
+** 4. When the credit movement is found the following rules apply
+**    to changing the movement figures :
+**    a. If the debit movement is larger than the credit movement and
+**       the debit movement is within the qualifying period of the credit
+**       then make the credit movement zero and reduce the debit movement
+**       by the credit movement. Also stay in the inner loop looking
+**       for another credit movement.
+**    b. If the debit movement is smaller than or equal to the credit
+**       movement and the credit movement is within the qualifying period
+**       of the debit movement then reduce the debit movement to zero
+**       and reduce the credit movement by the debit movement. Also break
+**       out of the inner loop.
+** 5. In the above manner exhaust the entire list in the outer loop.
+************************************************************************
+*
+    DB.CNT = 1
+
+    LOOP
+
+    WHILE DB.CNT < END.OF.LIST          ;* While the list is not exausted
+        IF LIST.OF.PREMIUMS<DB.CNT,CALC.BAL.AMT> < 0 THEN   ;* debit found
+            CR.CNT = DB.CNT - 1         ;* Set the Credit pointer start position
+            LOOP
+
+            WHILE CR.CNT > 0  ;* While the list is not exausted
+                IF LIST.OF.PREMIUMS<CR.CNT,CALC.BAL.AMT> > 0 THEN     ;* credit found
+
+                    IF R.SAVINGS.PREMIUM<SA.PRM.INCLUDE.OPEN.BAL> = "NO" THEN
+                        DATE.OFFSET = R.SAVINGS.PREMIUM<SA.PRM.MINIMUM.PERIOD>
+                        CALL CALENDAR.DAY(LIST.OF.PREMIUMS<CR.CNT,CALC.BAL.DATE>,"+",DATE.OFFSET)
+                        BOUNDARY = DATE.OFFSET
+
+                    END ELSE
+
+                        IF R.SAVINGS.PREMIUM<SA.PRM.QUAL.PERIOD.TYPE> = "VARIABLE" THEN
+                            DATE.OFFSET = R.SAVINGS.PREMIUM<SA.PRM.QUALIFYING.PERIOD>
+                            CALL CALENDAR.DAY(LIST.OF.PREMIUMS<CR.CNT,CALC.BAL.DATE>,"+",DATE.OFFSET)
+                            BOUNDARY = DATE.OFFSET
+                        END
+
+
+                        IF R.SAVINGS.PREMIUM<SA.PRM.QUAL.PERIOD.TYPE> = "CALENDAR" THEN
+                            BOUNDARY = CAP.DATE
+                            BOUNDARY := "0101"
+                        END
+                    END
+
+                    IF BOUNDARY >= LIST.OF.PREMIUMS<DB.CNT,CALC.BAL.DATE> THEN  ;* Check within qualifying period
+                        IF LIST.OF.PREMIUMS<CR.CNT,CALC.BAL.AMT> >= ABS(LIST.OF.PREMIUMS<DB.CNT,CALC.BAL.AMT>) THEN
+                            LIST.OF.PREMIUMS<CR.CNT,CALC.BAL.AMT> = LIST.OF.PREMIUMS<CR.CNT,CALC.BAL.AMT> + LIST.OF.PREMIUMS<DB.CNT,CALC.BAL.AMT>
+                            LIST.OF.PREMIUMS<DB.CNT,CALC.BAL.AMT> = 0
+                            EXIT
+                        END ELSE
+                            LIST.OF.PREMIUMS<DB.CNT,CALC.BAL.AMT> = LIST.OF.PREMIUMS<DB.CNT,CALC.BAL.AMT> + LIST.OF.PREMIUMS<CR.CNT,CALC.BAL.AMT>
+                            LIST.OF.PREMIUMS<CR.CNT,CALC.BAL.AMT> = 0
+                        END
+
+                    END
+
+                END
+
+                CR.CNT -=1
+
+            REPEAT
+
+        END
+
+        DB.CNT +=1
+
+    REPEAT
+
+
+    RETURN
+*
+*------------------------------------------------------------------------
+*
+REMOVE.DEBITS.FIRST.HALF:
+*-----------------------
+*
+** This routine will remove any leading db entries in the list that exist
+** betw the start date and the last premium date. This is done so that
+** debit movements do not create a debit premium as they were already
+** considered in the previous years premium calculations
+*
+    CNT = 1
+
+    LOOP
+    UNTIL LIST.OF.PREMIUMS<CNT,CALC.BAL.DATE> > LAST.PREMIUM.DATE OR CNT = END.OF.LIST OR LIST.OF.PREMIUMS<CNT,CALC.BAL.AMT> > 0
+        IF LIST.OF.PREMIUMS<CNT,CALC.BAL.AMT> < 0 THEN
+            LIST.OF.PREMIUMS<CNT,CALC.BAL.AMT> = 0
+        END
+        CNT +=1
+    REPEAT
+
+    RETURN
+*
+*-----------------------------------------------------------------------
+*
+REMOVE.DEBITS.AFTER.PERIOD.END:
+*-----------------------------
+*
+** This routine is called for the PERIOD methos of calculation so as to
+** remove all the debit entries after the end date.
+*
+    CNT = 1
+
+    LOOP
+    WHILE LIST.OF.PREMIUMS<CNT,CALC.BAL.DATE>
+
+        IF LIST.OF.PREMIUMS<CNT,CALC.BAL.DATE> > END.DATE THEN
+            IF LIST.OF.PREMIUMS<CNT,CALC.BAL.AMT> < 0 THEN
+                LIST.OF.PREMIUMS<CNT,CALC.BAL.AMT> = 0
+            END
+        END
+
+        CNT +=1
+
+    REPEAT
+
+    RETURN
+*
+*------------------------------------------------------------------------
+*
+REDUCE.NO.OF.DAYS:
+*----------------
+*
+** This routine is used to modilfy the list in two ways :
+** 1. To change the premium end date on a credit movement if there
+**    was an existing debit movement after it in the list.
+** 2. To modify the movement balance of the debit movement by adding
+**    the credit movement into it.
+**
+** This has been illustrated in the example below :
+**
+**  Value    Original    Changed    Original    Changed
+**  Date     Movement    Movement   Premium End Premium End
+**  -----    --------    --------   ----------- -----------
+**  01JAN96  +3,000.00   N/A        31DEC96     01OCT96
+**  01MAR96  +2,000.00   N/A        31DEC96     01OCT96
+**  01MAY96  +4,000.00   N/A        31DEC96     01OCT96
+**  01OCT96  -8,000.00   +1,000.00  31DEC96     N/A
+**
+** This routine will therefore look for a debit entry in the list
+** starting forwards and then look for any credit entry. When a credit
+** entry is found the premium end date of the credit entry will be
+** assigned the value date of the debit entry and to the debit amount
+** will be added the credit amount. If the debit amount is still -ve
+** the loop will be continued in same manner, until the debit amount
+** becomes +ve or there are no more credit entries left within the
+** premium types qualification period (Defined by the Start & End
+** dates). Note: Only those credit entries lying within the period
+** defined by the Start & End Dates will be considered.
+** This routine will only be performed for a premium type set up
+** with a calculation type as "ACTUAL".
+*
+
+    DB.CNT = 1
+
+    LOOP
+
+    WHILE DB.CNT < END.OF.LIST
+
+        IF LIST.OF.PREMIUMS<DB.CNT,CALC.BAL.AMT> < 0 THEN   ;* Found a debit amt
+
+            CR.CNT = DB.CNT - 1         ;* Set the inner loop pointer to the preceding element
+
+            LOOP
+            WHILE CR.CNT > 0
+
+                IF LIST.OF.PREMIUMS<CR.CNT,CALC.BAL.AMT> > 0 AND LIST.OF.PREMIUMS<DB.CNT,CALC.BAL.AMT> < 0 THEN
+                    IF (LIST.OF.PREMIUMS<CR.CNT,CALC.BAL.DATE> GE START.DATE AND LIST.OF.PREMIUMS<CR.CNT,CALC.BAL.DATE> LE END.DATE) OR LIST.ADDED.LATER<CR.CNT> = "Y" THEN
+                        LIST.OF.PREMIUMS<CR.CNT,PREMIUM.END> = LIST.OF.PREMIUMS<DB.CNT,CALC.BAL.DATE>
+                        LIST.OF.PREMIUMS<DB.CNT,CALC.BAL.AMT> = LIST.OF.PREMIUMS<DB.CNT,CALC.BAL.AMT> + LIST.OF.PREMIUMS<CR.CNT,CALC.BAL.AMT>
+                    END ELSE
+                        EXIT
+                    END
+                END
+                CR.CNT -=1
+            REPEAT
+
+
+            *
+            ** If the debit amount is still less than zero then make
+            ** it equal to zero. Otherwise if it has now become greater than
+            ** zero then move 'Y' to the corresponding element in the array
+            ** LIST.ADDED.LATER to indicate to the subsequent processing
+            ** that this credit amount was a result of this processing
+            ** and will need to be taken into consideration for the premium
+            ** calculations
+            *
+
+            IF LIST.OF.PREMIUMS<DB.CNT,CALC.BAL.AMT> < 0 THEN
+                LIST.OF.PREMIUMS<DB.CNT,CALC.BAL.AMT> = 0
+            END ELSE
+                IF LIST.OF.PREMIUMS<DB.CNT,CALC.BAL.AMT> > 0 THEN
+
+                    LIST.ADDED.LATER<DB.CNT> = "Y"
+
+                END
+            END
+        END
+        DB.CNT +=1
+    REPEAT
+
+    RETURN
+*
+*------------------------------------------------------------------------
+*
+CALCULATE.PREMIUMS:
+*-----------------
+
+*
+**************************************************************************
+** The purpose of this routine is to go through the revamped list and to
+** populate the values Number Of Days and Premium Amount in the list
+** created. The routine will go through the revamped list and calculate
+** these values for all the positive movements within the period defined
+** by the START.DATE & END.DATE.
+**************************************************************************
+*
+    CNT = 1
+    LOOP
+    WHILE LIST.OF.PREMIUMS<CNT,CALC.BAL.DATE>     ;* If non zero consider
+        IF LIST.OF.PREMIUMS<CNT,CALC.BAL.AMT> > 0 THEN
+            IF LIST.OF.PREMIUMS<CNT,CALC.BAL.DATE> <= END.DATE OR LIST.ADDED.LATER<CNT> = "Y" THEN
+
+                * Call EB.INTEREST.CALC to calculate the interest amount
+
+                ACCR.DAYS = ""
+                INTEREST.AMOUNT = ""
+                ROUND.AMOUNT = ""
+
+                CALL EB.INTEREST.CALC(LIST.OF.PREMIUMS<CNT,PREMIUM.START>, LIST.OF.PREMIUMS<CNT,PREMIUM.END>, R.SAVINGS.PREMIUM<SA.PRM.PREMIUM.RATE>, LIST.OF.PREMIUMS<CNT,CALC.BAL.AMT>, INTEREST.AMOUNT, ACCR.DAYS, INTEREST.BASIS, R.ACCOUNT<AC.CURRENCY>, ROUND.AMOUNT, ROUND.AMOUNT.TYPE, R.ACCOUNT<AC.CUSTOMER>)
+
+                LIST.OF.PREMIUMS<CNT,NUMBER.OF.DAYS> = ACCR.DAYS
+                LIST.OF.PREMIUMS<CNT,CALC.PREM.ACT> = INTEREST.AMOUNT
+                LIST.OF.PREMIUMS<CNT,CALC.PREM> = ROUND.AMOUNT
+                TOTAL.PREMIUM.AMT +=INTEREST.AMOUNT
+
+            END
+
+        END
+
+        CNT +=1
+
+    REPEAT
+
+    RETURN
+*
+*------------------------------------------------------------------------
+*
+INITIALISE.ADDED.LATER:
+*---------------------
+*
+** This routine will initialise all the elements of the list LIST.ADDED.LATER
+** to 'N'
+*
+    CNT = 1
+
+    LOOP
+
+    UNTIL CNT = END.OF.LIST
+
+        LIST.ADDED.LATER<CNT> = "N"
+
+        CNT +=1
+
+    REPEAT
+
+    RETURN
+*
+*-----------------------------------------------------------------------
+*
+LOCATE.VALUE.DATE:
+*----------------
+*
+    LOCATE SORT.VALUE.DATE IN SORTED.VALUE.DATES<1> BY "AR" SETTING LIST.CNT
+        ELSE
+        SORTED.VALUE.DATES = INSERT(SORTED.VALUE.DATES,LIST.CNT,0,0,SORT.VALUE.DATE)
+        LIST.OF.PREMIUMS = INSERT(LIST.OF.PREMIUMS,LIST.CNT,0,0,"")
+        END.OF.LIST +=1
+    END
+
+    RETURN
+*
+*------------------------------------------------------------------------
+*
+FATAL.END:
+*--------
+*
+    FATAL.INFO<1> = 'PREMIUM.CALCULATE'
+    FATAL.INFO<2> = 'IC'
+    FATAL.INFO<5> = 'NO'
+    FATAL.INFO<6> = '401'
+
+    CALL FATAL.ERROR(FATAL.INFO)
+
+    ERR.CODE = 1
+
+    RETURN
+*
+*------------------------------------------------------------------------
+*
+PROGRAM.END:
+*----------
+*
+    RETURN
+
+    END
+

@@ -1,0 +1,633 @@
+* Version 9 22/06/01  GLOBUS Release No. G12.1.00 30/10/01
+*-----------------------------------------------------------------------------
+* <Rating>-162</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE MG.OVERDUE.REP2.RUN
+*
+*-------------------------------------------------------------------------
+*
+* 03/03/92 - HY9200669
+*            Replace READLIST with call to EB.READLIST
+*
+* 02/04/92 - HY9200778
+*            Test narrative of transaction code to determine which penalty
+*            category the amount should be 'posted' ie OVERDUE.INTEREST
+*            OVERDUE.PRINCIPAL etc
+*
+* 19/01/02 - EN_10000390
+*            Call MG.SET.UP.COMMON to load the TRANSACTION CODES.
+*            Soft Coding Of Transaction Codes For MG.
+*
+* 11/06/02 - CI_10002230
+*            Removal of code CALL REM, as it shows blank message box
+*            while verifying the record in desktop.
+*
+* 20/02/03 - GLOBUS_BG_100003483
+*            Conversion of '$' to '_' in routine name.
+*
+* 04/06/03 - GLOBUS_BG_100004358
+*            Conversion of "$" & "_"  to "."  in routine name.
+*            (overwrite/ignore the previous conversion of  "$" to "_").
+*            This is to ensure that routines will compile and work in
+*            jBASE 4.1 and on non ASCII platforms.
+*
+* 16/03/04 - BG_100006191
+*            Changes for transaction management and performance issues
+*            Execute statements are removed
+*
+* 15/05/06 - EN_10002924
+*            Use core routine and set the flag ENT.TODAY.UPDATE in
+*            in ACCOUNT.PARAMETER to get OPEN.ACTUAL.BAL and OPEN.CLEARED.BAL
+*            to avoid the usage of OPEN balances fields in ACCOUNT application
+*            and hence allow removal of ACCT.ENT.TODAY .
+*
+* 17/08/10 - Task 76263
+*            Change the reads to Customer to use the Customer
+*            Service api calls
+*
+*------------------------------------------------------------------------
+*
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.MG.MORTGAGE
+    $INSERT I_F.MG.PARAMETER
+    $INSERT I_F.MG.BALANCES
+    $INSERT I_F.MG.PAYMENT
+    $INSERT I_F.MG.ADVICES
+    $INSERT I_F.MG.SCHEDULES
+    $INSERT I_F.MG.PAYMENT.CONTROL
+    $INSERT I_MG.COMMON
+    $INSERT I_F.MG.OVERDUE.REPORT
+    $INSERT I_F.ACCOUNT
+    $INSERT I_F.SECTOR
+    $INSERT I_F.INDUSTRY
+    $INSERT I_F.ACCOUNT.OVERDRAWN
+    $INSERT I_MG.TRANSACTION.CODES
+    $INSERT I_SCREEN.VARIABLES
+    $INSERT I_F.TRANSACTION
+    $INSERT I_F.DATES
+    $INSERT I_CustomerService_Profile    
+
+    CALL MG.SET.UP.COMMON("":FM:"INITTXN")
+    CACHE.OFF = 1
+
+    GOSUB OPEN.FILES
+    REPORT.ID = "MG.OVERDUE.REPORT"
+
+    TOT.OD.INT = 0 ; DAO.OD.INT = 0
+    TOT.OD.PRIN = 0 ; DAO.OD.PRIN = 0
+    TOT.ACTUAL.BAL = 0 ; DAO.ACTUAL.BAL = 0
+    NO.PROCESSED = 0
+    CURR.IND = "DUMMY"
+    CURR.SECTOR = "DUMMY"
+
+    END.TEXT = "*** END OF REPORT"
+    ACCT.ID.LIST = ""
+    GOSUB SELECT.ACCOUNTS.REQD
+    IF ACCT.ID.LIST THEN
+        GOSUB SET.UP.COLUMN.FORMATS
+        GOSUB BUILD.COL.HEADINGS
+        GOSUB INIT.PRINTER
+        LOOP
+            REMOVE ACCT.ID FROM ACCT.ID.LIST SETTING ID.DELIM
+            GOSUB READ.ACCOUNT.OVERDRAWN.REC
+            IF R.ACCOUNT.OVERDRAWN THEN
+                GOSUB READ.ACCOUNT.REC
+                GOSUB CHECK.FOR.STANDING.ORDER
+                IF CHANGE.OF.SECTOR THEN
+                    GOSUB CHANGE.DAO.PROCESS
+                    GOSUB CHANGE.SECTOR.PROCESS
+                END
+                IF CHANGE.OF.DAO THEN
+                    GOSUB CHANGE.DAO.PROCESS
+                END
+                GOSUB GET.AMOUNTS.TO.PRINT
+                GOSUB FORMAT.PRINT.LINE
+                NO.PROCESSED += 1
+            END
+        UNTIL ID.DELIM = 0
+        REPEAT
+        IF NO.PROCESSED GT 0 THEN
+            GOSUB CHANGE.SECTOR.PROCESS
+            GOSUB CHANGE.DAO.PROCESS
+        END
+        GOSUB CLOSE.PRINTER
+    END
+
+    IF RUNNING.UNDER.BATCH THEN
+        PRINT NO.PROCESSED:" OVERDRAFTS REPORTED"
+    END ELSE
+        PRINT @(20,15):NO.PROCESSED:" OVERDRAFTS REPORTED"
+    END
+    PRINT
+
+* Reset CAHCE.OFF before returning.
+
+    CACHE.OFF = ""
+
+
+    RETURN
+
+
+*************************************************************************
+*                        INTERNAL ROUTINES
+*************************************************************************
+
+SET.UP.COLUMN.FORMATS:
+*=====================
+
+    COLW1 = "13" ; COLJ1 = "L"          ;* Account number
+    COLW2 = "10" ; COLJ2 = "L"          ;* Date first overdrawn
+    COLW3 = "15" ; COLJ3 = "R"          ;* Account balance
+    COLW4 = "15" ; COLJ4 = "R"          ;* Interest debited
+    COLW5 = "15" ; COLJ5 = "R"          ;* Principal debited
+    COLW6 = "15" ; COLJ6 = "R"          ;* Other debits
+    COLW7 = "15" ; COLJ7 = "R"          ;* Credits
+    COLW8 = "15" ; COLJ8 = "R"          ;* Overdue interest
+    COLW9 = "15" ; COLJ9 = "R"          ;* Overdue principal
+    COLW10 = "3" ; COLJ10 = "R"         ;* Standing order flag
+
+    V$COL1 = COLW1:COLJ1
+    V$COL2 = COLW2:COLJ2
+    COL3 = COLW3:COLJ3
+    COL4 = COLW4:COLJ4
+    COL5 = COLW5:COLJ5
+    COL6 = COLW6:COLJ6
+    COL7 = COLW7:COLJ7
+    COL8 = COLW8:COLJ8
+    COL9 = COLW9:COLJ9
+    COL10 = COLW10:COLJ10
+
+    RETURN
+
+
+BUILD.COL.HEADINGS:
+*==================
+
+    DIM TEMP.ARRAY(30)
+    MAT TEMP.ARRAY = ""
+    CALL APP.STATIC.TEXT( MAT TEMP.ARRAY, REPORT.ID )
+    IF TEMP.ARRAY(1) = "" THEN
+        GOSUB UPDATE.STATIC.TEXT
+    END
+
+    COL.HEAD1 = STR("-", 132)
+
+    COL.HEAD2 = FMT(TEMP.ARRAY(1), (COLW1 + COLW2 +COLW3):"L")
+    COL.HEAD2 := FMT(TEMP.ARRAY(2), (COLW4 + COLW5 +COLW6):"L")
+    COL.HEAD2 := FMT(TEMP.ARRAY(3), (COLW7 + COLW8 +COLW9):"L")
+
+    COL.HEAD3 = FMT(TEMP.ARRAY(4), (COLW1 + COLW2 +COLW3):"L")
+    COL.HEAD3 := FMT(TEMP.ARRAY(5), (COLW4 + COLW5 +COLW6):"L")
+    COL.HEAD3 := FMT(TEMP.ARRAY(6), (COLW7 + COLW8 +COLW9):"L")
+
+    COL.HEAD4 = COL.HEAD1
+
+    RETURN
+
+
+READ.ACCOUNT.OVERDRAWN.REC:
+*==========================
+
+    R.ACCOUNT.OVERDRAWN = ""
+    CALL F.READ(ACCOUNT.OVERDRAWN.FILE, ACCT.ID, R.ACCOUNT.OVERDRAWN, F.ACCOUNT.OVERDRAWN, "")
+
+    RETURN
+
+
+READ.ACCOUNT.REC:
+*================
+
+    R.ACCOUNT = ""
+    CALL F.READ(ACCOUNT.FILE, ACCT.ID, R.ACCOUNT, F.ACCOUNT, ETEXT)
+    customerKey = R.ACCOUNT<AC.CUSTOMER>
+    customerProfile = ''
+    CALL CustomerService.getProfile(customerKey,customerProfile)
+
+    IF ETEXT THEN
+        ACCT.ID = "MISSING"
+        ETEXT = ""
+    END ELSE
+        IF customerProfile<Profile.sector> NE CURR.SECTOR THEN
+            CHANGE.OF.SECTOR = 1
+        END
+        IF customerProfile<Profile.industry> NE CURR.IND THEN
+            CHANGE.OF.DAO = 1
+        END
+    END
+
+    RETURN
+
+
+CHECK.FOR.STANDING.ORDER:
+*=======================
+
+    R.MORTGAGE.ACCOUNT = ""
+    CALL F.READ(MORTGAGE.ACCOUNT.FILE, ACCT.ID, R.MORTGAGE.ACCOUNT, F.MG.MORTGAGE.ACCOUNT, ETEXT)
+    XX = 1
+    STO.FLAG = ""
+    LOOP
+        CONTRACT.ID = R.MORTGAGE.ACCOUNT<XX>
+        IF CONTRACT.ID THEN
+            R.MORTGAGE = ""
+            CALL F.READ(MORTGAGE.FILE, CONTRACT.ID, R.MORTGAGE, F.MG.MORTGAGE, ETEXT)
+            IF NOT(ETEXT) THEN
+                STO.NO = R.MORTGAGE<MG.LOCAL.REF,1>
+                R.STO = ""
+                CALL F.READ(STANDING.ORDER.FILE, STO.NO, R.STO, F.STANDING.ORDER, ETEXT)
+                IF NOT(ETEXT) THEN
+                    STO.FLAG = "*"
+                END
+            END
+        END
+    UNTIL STO.FLAG OR CONTRACT.ID = ""
+        XX += 1
+    REPEAT
+
+    RETURN
+
+
+GET.AMOUNTS.TO.PRINT:
+*====================
+
+    OD.DATE = R.ACCOUNT.OVERDRAWN<AC.OD.DATE.FIRST.OD>
+    TXN.CODE.LIST = ""
+    TXN.AMT.LIST = ""
+    CALL MG.STMT.BOOK(ACCT.ID, OD.DATE, "", TXN.CODE.LIST, TXN.AMT.LIST)
+
+    PRIN.DR.AMT = 0
+    INT.DR.AMT = 0
+    OTHER.DR.AMT = 0
+    CREDIT.AMT = 0
+    OD.PRIN = 0
+    OD.INT = 0
+    IF TXN.AMT.LIST THEN
+        LOOP
+            REMOVE TXN.CODE FROM TXN.CODE.LIST SETTING TXN.DELIM
+
+            R.TRANSACTION = ""
+            CALL F.READ("F.TRANSACTION",TXN.CODE,R.TRANSACTION,F.TRANSACTION,"")
+            NARRATIVE = R.TRANSACTION<AC.TRA.NARRATIVE,1>[" ",1,2]    ;* English only & the first two words.
+
+            REMOVE TXN.AMT FROM TXN.AMT.LIST SETTING NAF
+            BEGIN CASE
+            CASE TXN.CODE = TC.PRIN.AUTO.REPAY OR NARRATIVE = "OVERDUE PRINCIPAL"
+                PRIN.DR.AMT += TXN.AMT
+            CASE TXN.CODE = TC.PRIN.REDEMPTION OR NARRATIVE = "OVERDUE PRINCIPAL"
+                PRIN.DR.AMT += TXN.AMT
+            CASE TXN.CODE = TC.REV.PRIN.REDEMPTION OR NARRATIVE = "OVERDUE PRINCIPAL"
+                PRIN.DR.AMT += TXN.AMT
+            CASE TXN.CODE = TC.PRIN.ADJUST OR NARRATIVE = "OVERDUE PRINCIPAL"
+                PRIN.DR.AMT += TXN.AMT
+            CASE TXN.CODE = TC.INT.AUTO.REPAY OR NARRATIVE = "OVERDUE INTEREST"
+                INT.DR.AMT += TXN.AMT
+            CASE TXN.CODE = TC.INT.ADJUST OR NARRATIVE = "OVERDUE INTEREST"
+                INT.DR.AMT += TXN.AMT
+            CASE TXN.CODE = TC.PENALTY.INT OR NARRATIVE = "OVERDUE PENALTY"
+                INT.DR.AMT += TXN.AMT
+            CASE 1
+                IF TXN.AMT GT 0 THEN
+                    CREDIT.AMT += TXN.AMT
+                END ELSE
+                    OTHER.DR.AMT += TXN.AMT
+                END
+            END CASE
+        UNTIL TXN.DELIM = 0
+        REPEAT
+    END
+
+    INT.DR.AMT = ABS(INT.DR.AMT)
+    CALL EB.ROUND.AMOUNT(LCCY, INT.DR.AMT, "", "")
+    PRIN.DR.AMT = ABS(PRIN.DR.AMT)
+    CALL EB.ROUND.AMOUNT(LCCY, PRIN.DR.AMT, "", "")
+    OTHER.DR.AMT = ABS(OTHER.DR.AMT)
+    CALL EB.ROUND.AMOUNT(LCCY, OTHER.DR.AMT, "", "")
+    CREDIT.AMT = ABS(CREDIT.AMT)
+    CALL EB.ROUND.AMOUNT(LCCY, CREDIT.AMT, "", "")
+
+    OD.INT = INT.DR.AMT
+    OD.PRIN = PRIN.DR.AMT
+    AVAIL.AMT = CREDIT.AMT
+    IF AVAIL.AMT GE INT.DR.AMT THEN
+        OD.INT = 0
+        AVAIL.AMT -= INT.DR.AMT
+        IF AVAIL.AMT GT PRIN.DR.AMT THEN
+            OD.PRIN = 0
+        END ELSE
+            OD.PRIN = PRIN.DR.AMT - AVAIL.AMT
+        END
+    END ELSE
+        OD.INT = INT.DR.AMT - AVAIL.AMT
+    END
+
+    CALL EB.ROUND.AMOUNT(LCCY, OD.INT, "", "")
+    CALL EB.ROUND.AMOUNT(LCCY, OD.PRIN, "", "")
+* Get balances
+    GOSUB GET.ACCOUNT.BALANCES
+*
+    ACTUAL.BAL = YOPEN.ACTUAL.BAL
+    CALL EB.ROUND.AMOUNT(LCCY, ACTUAL.BAL, "", "")
+
+    TOT.OD.INT += OD.INT
+    TOT.OD.PRIN += OD.PRIN
+    TOT.ACTUAL.BAL += ACTUAL.BAL
+
+    DAO.OD.INT += OD.INT
+    DAO.OD.PRIN += OD.PRIN
+    DAO.ACTUAL.BAL += ACTUAL.BAL
+
+    RETURN
+******************************************************************************************************************
+GET.ACCOUNT.BALANCES:
+********************
+* Get OPEN.ACTUAL.BAL using the core routine
+    BALANCE.DATE = R.DATES(EB.DAT.LAST.WORKING.DAY)
+    YOPEN.ACTUAL.BAL = ""
+    CR.MVMT = ""
+    DR.MVMT = ""
+    ERR = ""
+    CALL EB.GET.ACCT.BALANCE(ACCT.ID,R.ACCOUNT,"BOOKING",BALANCE.DATE,"",YOPEN.ACTUAL.BAL,CR.MVMT,DR.MVMT,ERR)
+    RETURN
+*******************************************************************************************************************
+FORMAT.PRINT.LINE:
+*=================
+
+    PRINT.LINE = FMT(ACCT.ID, V$COL1):FMT(OD.DATE, V$COL2)
+    PRINT.LINE := FMT(ACTUAL.BAL, COL3):FMT(INT.DR.AMT, COL4)
+    PRINT.LINE := FMT(PRIN.DR.AMT, COL5):FMT(OTHER.DR.AMT, COL6)
+    PRINT.LINE := FMT(CREDIT.AMT, COL7):FMT(OD.INT, COL8)
+    PRINT.LINE := FMT(OD.PRIN, COL9):FMT(STO.FLAG, COL10)
+
+    PRINT PRINT.LINE
+
+    RETURN
+
+
+CHANGE.SECTOR.PROCESS:
+*====================
+
+    IF NO.PROCESSED GT 0 THEN
+
+        CALL EB.ROUND.AMOUNT(LCCY, TOT.OD.INT, "", "")
+        CALL EB.ROUND.AMOUNT(LCCY, TOT.OD.PRIN, "", "")
+        CALL EB.ROUND.AMOUNT(LCCY, TOT.ACTUAL.BAL, "", "")
+
+        PRINT
+        PRINT SPACE(COLW1 + COLW2):SPACE(1):STR("-", COLW3-1):
+        PRINT SPACE(COLW4 + COLW5 + COLW6 + COLW7):
+        PRINT SPACE(1):STR("-", COLW8-1):SPACE(1):STR("-", COLW9-1)
+
+        PRINT FMT(CURR.SECTOR.DESC, (COLW1 + COLW2):"L"):
+        PRINT FMT(TOT.ACTUAL.BAL, COL3):
+        PRINT SPACE(COLW4 + COLW5 + COLW6 + COLW7):
+        PRINT FMT(TOT.OD.INT, COL8):FMT(TOT.OD.PRIN, COL9)
+        PRINT
+
+        TOT.OD.INT = 0
+        TOT.OD.PRIN = 0
+        TOT.ACTUAL.BAL = 0
+    END
+
+    CURR.SECTOR = customerProfile<Profile.sector>
+    CALL F.READ(SECTOR.FILE, CURR.SECTOR, R.SECTOR, F.SECTOR, ETEXT)
+    IF ETEXT THEN
+        CURR.SECTOR.DESC = "MISSING SECTOR"
+    END ELSE
+        CURR.SECTOR.DESC = R.SECTOR<EB.SEC.DESCRIPTION, LNGG>
+    END
+
+    GOSUB NEW.HEADING
+    CHANGE.OF.SECTOR = ""
+
+    RETURN
+
+
+CHANGE.DAO.PROCESS:
+*==================
+
+    IF NO.PROCESSED GT 0 THEN
+
+        CALL EB.ROUND.AMOUNT(LCCY, DAO.OD.INT, "", "")
+        CALL EB.ROUND.AMOUNT(LCCY, DAO.OD.PRIN, "", "")
+        CALL EB.ROUND.AMOUNT(LCCY, DAO.ACTUAL.BAL, "", "")
+
+        PRINT ; PRINT
+        PRINT SPACE(COLW1 + COLW2):SPACE(1):STR("=", COLW3-1):
+        PRINT SPACE(COLW4 + COLW5 + COLW6 + COLW7):
+        PRINT SPACE(1):STR("=", COLW8-1):SPACE(1):STR("=", COLW9-1)
+
+        PRINT FMT(CURR.IND.DESC, (COLW1 + COLW2):"L"):
+        PRINT FMT(DAO.ACTUAL.BAL, COL3):
+        PRINT SPACE(COLW4 + COLW5 + COLW6 + COLW7):
+        PRINT FMT(DAO.OD.INT, COL8):FMT(DAO.OD.PRIN, COL9)
+
+        DAO.OD.INT = 0
+        DAO.OD.PRIN = 0
+        DAO.ACTUAL.BAL = 0
+
+    END
+    CURR.IND = customerProfile<Profile.industry>
+    CALL F.READ(INDUSTRY.FILE, CURR.IND, R.INDUSTRY, F.INDUSTRY, ETEXT)
+    IF ETEXT THEN
+        CURR.IND.DESC = "MISSING INDUSTRY"
+    END ELSE
+        CURR.IND.DESC = R.INDUSTRY<EB.IND.DESCRIPTION, LNGG>[1,22]
+    END
+
+
+    CHANGE.OF.DAO = ""
+
+    RETURN
+
+
+
+SELECT.ACCOUNTS.REQD:
+*====================
+
+    IF NOT(RUNNING.UNDER.BATCH) THEN
+        PRINT @(10,12):"SELECTING RECORDS TO PROCESS ...":
+    END
+    TEMP.LIST = ID.COMPANY:".MG.OVERDUE.REPORT"
+*      EXECUTE "DELETE.LIST ":TEMP.LIST
+*      EXECUTE "SELECT ":MORTGAGE.ACCOUNT.FILE
+    SEL.COM = "SELECT ":MORTGAGE.ACCOUNT.FILE:" BY SECTOR BY INDUSTRY"
+
+    IF R.NEW(MG.OR.DEPT.ACCT.OFF) THEN
+        DEPT.ACCT.LIST = ""
+        NO.DEPT.ACCT.OFF = COUNT(R.NEW(MG.OR.DEPT.ACCT.OFF), VM) + 1
+        FOR XX = 1 TO NO.DEPT.ACCT.OFF
+            DEPT.ACCT.LIST := "'":R.NEW(MG.OR.DEPT.ACCT.OFF)<1,XX>:"'"
+        NEXT XX
+        SEL.COM := " WITH ACCOUNT.OFFICER = ":DEPT.ACCT.LIST
+    END
+
+    IF R.NEW(MG.OR.ACCOUNT.CATEG) THEN
+        ACCT.CATEG.LIST = ""
+        NO.ACCOUNT.CATEG = COUNT(R.NEW(MG.OR.ACCOUNT.CATEG), VM) + 1
+        FOR XX = 1 TO NO.ACCOUNT.CATEG
+            ACCT.CATEG.LIST := "'":R.NEW(MG.OR.ACCOUNT.CATEG)<1,XX>:"'"
+        NEXT XX
+        IF R.NEW(MG.OR.DEPT.ACCT.OFF) THEN
+            SEL.COM := " AND"
+        END
+        SEL.COM := " WITH CATEGORY = ":ACCT.CATEG.LIST
+    END
+
+    IF R.NEW(MG.OR.SECTOR) THEN
+        SECTOR.LIST = ""
+        NO.SECTOR = COUNT(R.NEW(MG.OR.SECTOR), VM) + 1
+        FOR XX = 1 TO NO.SECTOR
+            SECTOR.LIST := "'":R.NEW(MG.OR.SECTOR)<1,XX>:"'"
+        NEXT XX
+        SEL.COM := " WITH ACCOUNT.OFFICER = ":SECTOR.LIST
+    END
+    IF R.NEW(MG.OR.INDUSTRY) THEN
+        INDUSTRY.LIST = ""
+        NO.INDUSTRY = COUNT(R.NEW(MG.OR.INDUSTRY), VM) + 1
+        FOR XX = 1 TO NO.INDUSTRY
+            INDUSTRY.LIST := "'":R.NEW(MG.OR.INDUSTRY)<1,XX>:"'"
+        NEXT XX
+        SEL.COM := " WITH ACCOUNT.OFFICER = ":INDUSTRY.LIST
+    END
+
+    ACCT.ID.LIST = ""
+    NO.SELECTED = 0
+    CALL EB.READLIST(SEL.COM, ACCT.ID.LIST, "MG.OVERDUE", NO.SELECTED, "")
+
+    RETURN
+
+
+INIT.PRINTER:
+*============
+
+
+    PAGE.HEAD = "HEADER":FM:REPORT.ID
+    CALL PST(PAGE.HEAD)
+
+    PRT.UNIT = 0
+    CALL PRINTER.ON(REPORT.ID, PRT.UNIT)
+
+
+    RETURN
+
+
+NEW.HEADING:
+*===========
+
+
+    FULL.HEAD = PAGE.HEAD<1>:PAGE.HEAD<2>:PAGE.HEAD<3>:"'L'"
+    FULL.HEAD := CURR.SECTOR:"   ":CURR.SECTOR.DESC:"'CL'"
+    FULL.HEAD := COL.HEAD1:"'L'":COL.HEAD2:"'L'"
+    FULL.HEAD := COL.HEAD3:"'L'":COL.HEAD4:"'L'"
+    HEADING FULL.HEAD
+
+    RETURN
+
+
+CLOSE.PRINTER:
+*=============
+
+    PRINT ; PRINT
+    PRINT END.TEXT
+    CALL PRINTER.OFF
+    CALL PRINTER.CLOSE(REPORT.ID, PRT.UNIT, "")
+
+    RETURN
+
+OPEN.FILES:
+*==========
+
+
+    F.MG.MORTGAGE.ACCOUNT = ""
+    MORTGAGE.ACCOUNT.FILE = "F.MG.MORTGAGE.ACCOUNT"
+    CALL OPF(MORTGAGE.ACCOUNT.FILE, F.MG.MORTGAGE.ACCOUNT)
+
+    F.MG.MORTGAGE = ""
+    MORTGAGE.FILE = "F.MG.MORTGAGE"
+    CALL OPF(MORTGAGE.FILE, F.MG.MORTGAGE)
+
+    F.ACCOUNT = ""
+    ACCOUNT.FILE = "F.ACCOUNT"
+    CALL OPF(ACCOUNT.FILE, F.ACCOUNT)
+
+    F.ACCOUNT.OVERDRAWN = ""
+    ACCOUNT.OVERDRAWN.FILE = "F.ACCOUNT.OVERDRAWN"
+    CALL OPF(ACCOUNT.OVERDRAWN.FILE, F.ACCOUNT.OVERDRAWN)
+
+    F.SECTOR = ""
+    SECTOR.FILE = "F.SECTOR"
+    CALL OPF(SECTOR.FILE, F.SECTOR)
+
+    F.INDUSTRY = ""
+    INDUSTRY.FILE = "F.INDUSTRY"
+    CALL OPF(INDUSTRY.FILE, F.INDUSTRY)
+
+    F.STANDING.ORDER = ""
+    STANDING.ORDER.FILE = "F.STANDING.ORDER"
+    CALL OPF(STANDING.ORDER.FILE, F.STANDING.ORDER)
+
+    F.TRANSACTION = ""
+    CALL OPF("F.TRANSACTION",F.TRANSACTION)
+
+    RETURN
+
+
+UPDATE.STATIC.TEXT:
+*==================
+
+    F.STATIC.TEXT = ""
+    STATIC.TEXT.FILE = "F.STATIC.TEXT"
+    CALL OPF(STATIC.TEXT.FILE, F.STATIC.TEXT)
+
+* First line of column headings
+
+    TEMP.ARRAY(1) = FMT("ACCOUNT", V$COL1)
+    TEMP.ARRAY(1) := FMT("DATE FIRST", V$COL2)
+    TEMP.ARRAY(1) := FMT("ACTUAL", COL3)
+    TEMP.ARRAY(2) = FMT("INTEREST", COL4)
+    TEMP.ARRAY(2) := FMT("PRINCIPAL", COL5)
+    TEMP.ARRAY(2) := FMT("OTHER", COL6)
+    TEMP.ARRAY(3) = FMT("TOTAL", COL7)
+    TEMP.ARRAY(3) := FMT("OVERDUE", COL8)
+    TEMP.ARRAY(3) := FMT("OVERDUE", COL9)
+
+* Second line of column headings
+
+    TEMP.ARRAY(4) = FMT("NUMBER.", V$COL1)
+    TEMP.ARRAY(4) := FMT("OVERDRAWN", V$COL2)
+    TEMP.ARRAY(4) := FMT("BALANCE", COL3)
+    TEMP.ARRAY(5) = FMT("REPAYMENT", COL4)
+    TEMP.ARRAY(5) := FMT("REPAYMENT", COL5)
+    TEMP.ARRAY(5) := FMT("DEBITS", COL6)
+    TEMP.ARRAY(6) = FMT("CREDITS", COL7)
+    TEMP.ARRAY(6) := FMT("INTEREST", COL8)
+    TEMP.ARRAY(6) := FMT("PRINCIPAL", COL9)
+
+* Set up descriptions for totals
+
+    TEMP.ARRAY(7) = "TOTAL OVERDUE INTEREST"
+    TEMP.ARRAY(8) = "TOTAL OVERDUE PRINCIPAL"
+    TEMP.ARRAY(9) = "TOTAL ACCOUNT BALANCES"
+
+    STATIC.TEXT.REC = ""
+    XX = 1
+    LOOP
+    WHILE TEMP.ARRAY(XX)
+        STATIC.TEXT.REC<1,-1> = TEMP.ARRAY(XX)
+        XX += 1
+    REPEAT
+
+    TIME.STAMP = TIMEDATE()
+    X = OCONV(DATE(),"D-")
+    X = X[9,2]:X[1,2]:X[4,2]:TIME.STAMP[1,2]:TIME.STAMP[4,2]
+    STATIC.TEXT.REC<14> = 1
+    STATIC.TEXT.REC<15> = TNO:"_":REPORT.ID
+    STATIC.TEXT.REC<16> = X
+    STATIC.TEXT.REC<17> = TNO:"_":REPORT.ID
+    STATIC.TEXT.REC<18> = ID.COMPANY
+
+    CALL F.WRITE(STATIC.TEXT.FILE, REPORT.ID, STATIC.TEXT.REC)
+
+    RETURN
+
+END

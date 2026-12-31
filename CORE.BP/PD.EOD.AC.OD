@@ -1,0 +1,963 @@
+*-----------------------------------------------------------------------------
+* <Rating>-192</Rating>
+*-----------------------------------------------------------------------------
+* Version 5 25/05/01  GLOBUS Release No. G15.0.00 29/07/04
+************************************************************************
+*
+    SUBROUTINE PD.EOD.AC.OD(LIST.REC.ID)
+*
+************************************************************************
+*
+** This program is part the PD.EOD.AC.OD suite for multi threaded
+** batch applications.
+*
+************************************************************************
+*
+** This is the main routine that does the work.
+*
+************************************************************************
+* 20/10/00 - GB0002662
+*            Prevent the Pds getting settled off when no of days the pd
+*            has been live exceeds the no of days defined in ac.od.days
+*            field in ac parameter record.
+* 28/03/01 - GB0100884
+*            no pds are created when a category is given
+*            in ac.cb.categ.fr and ac.cb.categ.to is left null
+*            in AC parameter record.
+*
+* 15/12/01 - CI_10000664
+*            To check if the Limit is an Account Type, LIMIT.GET.PRODUCT
+*            can be called instead of locating the limit reference in
+*            the LIMIT.PARAMETER record. By this Global Limit can also
+*            be checked, which was not done earlier.
+* 14/02/03 - CI_10006825
+*            Instead of raising fatal error write exception log file
+*
+* 03/12/04 - CI_10025231
+*            The Overdraft Amount should be raised as PD and not the
+*            Online Actual Balance if a Limit is attached to that Account.
+*
+* 05/01/05 - CI_10026073
+*            When an a/c's balance moves from negative to positive,
+*            the PD created for the a/c is not retried.
+*
+* 21/01/05 - CI_10026605
+*            PD is created for the overdrawn account on the same day
+*            although AC.OD.DAYS is set in PD.PARAMETER.
+*
+* 23/06/06 - CI_10042099
+*            PD gets created even when the liquidation mode of the Account
+*            is automatic or null.
+*
+* 01/02/07 - BG_100012841
+*            Wrong value assigned to ID.NEW
+*
+* 04/05/07 - BG_100013737
+*            PGM.ID has been changed to PDAC instead of AC
+*            Ref :TTS0706058
+*
+* 05/02/08 - CI_10053586
+*            After fixing the issue HD0721587 - EB.READ.PARAMETER to
+*            read appropriate PD.PARAMETER record based on the company,
+*            the original bug arised, which is creation of PD.PAYMENT.DUE
+*            record in the lead company for an account belongs to the
+*            book company and is overdrawn. LOAD.COMPANY is done to fix the
+*            problem.
+*
+* 12/05/08 - CI_10055329
+*            Limit not attached to a/cs not to be processed, as PD is created
+*            for top level limits as well.
+*
+* 28/05/08 - BG_100018584
+*            reduce compiler ratings
+*
+* 26/09/08 - HD0825330
+*            The A/cs balance is fetched from ACCOUNT's online actual balance
+*            for a/cs with limit and SINGLE.LIMIT set to 'N'. This amount and the
+*            current O/S pd amount is checked to arrive at the difference and decide
+*            whether to raise/adjust the PD. A/c's balance is to be assigned to
+*            variable CHECK.AMT only when its in debit to arrive the difference
+*            OD amount, otherwise the full PD is to be settled and moved to CUR
+*            status.
+*            HD0824953
+*            PDAC created for overdrawn a/cs. When these a/cs are settled online
+*            their respective PDs are also moved to CUR in online, the a/cs are
+*            still credited further by the ONLINE.ACTUAL.BALANCE during COB.
+*            The job must skip those PDs for processing to avoid such credits.
+*
+* 16/03/09 - CI_10061316
+*            PD record created for AC even od amount is below the limit
+*
+* 26/03/09 - CI_10061628
+*            PD records has to be updated if they are in CUR status and
+*            ACCOUNT moved to DEBIT balance
+*
+* 14/04/09 - CI_10062156
+*            U.CREATE.PD flag should not be set if the account overdrawn
+*            record is in "out of overdraft"
+*
+* 25/05/11 - Enhancement - 182581 / Task- 191536
+*            Moving Balances to ECB from Account Balance Fields.
+*
+* 06/09/11 - Task 272341
+*            Ref : Defect 271445
+*            Correction to Task 191536. Pass the correct Account Id to get balance amount
+*************************************************************************
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+************************************************************************
+    $INSERT I_PD.EOD.AC.OD.COMMON
+    $INSERT I_F.PD.PARAMETER
+************************************************************************
+    $INSERT I_F.ACCOUNT.OVERDRAWN
+    $INSERT I_F.ACCOUNT
+    $INSERT I_F.PD.PAYMENT.DUE
+    $INSERT I_PD.COMMON
+    $INSERT I_F.LIMIT
+    $INSERT I_F.DATES
+    $INSERT I_F.STMT.ENTRY
+    $INSERT I_F.USER
+    $INSERT I_F.OD.ACCT.ACTIVITY        ;* CI_10025231
+    $INSERT I_AccountService_OnlineActualBalance
+************************************************************************
+    GOSUB INITIALISE
+
+    GOSUB PROCESS.KEY
+
+
+    RETURN
+*
+************************************************************************
+**                          INTERNAL ROUTINES
+************************************************************************
+
+
+INITIALISE:
+*----------
+    CRT "Processing list number ":LIST.REC.ID
+
+    U.VALIDATION.FAILED = 0   ;* Validation Error Flag.
+    U.NO.MOVEMENT = 0         ;* Movement Flag.
+    U.ZERO.BALANCE = 0        ;* Zero Balance Flag.
+    U.PD.REPAY = 0  ;* Repayment Flag.
+    U.CREATE.PD = 0 ;* new flag variable to create PD
+    U.ACCT.LIST = ''          ;* Account list.
+    U.ACCT.CATEG.LIST = ''    ;* Category list.
+    U.ACCT.ACT.BAL.LIST = ''  ;* Online Actual Balance list.
+    U.ACCT.OD.AMT.LIST = ''   ;* Account Overdraft Amount CI_10025231
+    U.ACCT.CUST.LIST = ''     ;* Customer list.
+    U.ACCT.CUR.LIST = ''      ;* Currency list.
+    U.CUR.MKT.LIST = ''       ;* Currency Market list.
+    U.ACCT.AC.OFF.LIST = ''   ;* Account Officer List.
+    U.ACCT.POS.TYP.LIST = ''  ;* Position Type.
+    U.ACCT.CO.LIST = ''       ;* Company list of accounts in a limit
+    UR.AC.REC = ''  ;* Account record.
+    U.DUM.PD.REC = ''         ;* Dummy PD record.
+    U.ERR = ''
+
+    U.DEL.LIST = '' ;* Delete list.
+
+    U.STMT.ENTRIES = ""
+    V = AC.AUDIT.DATE.TIME    ;* Set for EB.ACCOUNTING.
+*
+    CHECK.LIMIT = ''          ;* CI_10000664   ; * Set if processing Limit key
+    ACCOUNT.ID = ''
+
+
+    RETURN
+*
+************************************************************************
+
+
+PROCESS.KEY:
+*-----------
+    CALL F.READ(FN.ACCOUNT.OVERDRAWN, LIST.REC.ID, ACC.OD.REC, F.ACCOUNT.OVERDRAWN, U.ERR)
+
+    GOSUB CHECK.AO.KEY
+*
+** Now push the ACCOUNTs to PD.
+*
+    IF NOT(U.VALIDATION.FAILED) THEN
+        GOSUB CREATE.PD
+    END
+
+EXIT.PROCESSING:
+
+
+    RETURN
+*
+************************************************************************
+
+
+CHECK.AC.OD.DAYS:
+*----------------
+    IF UR.PD.AC.REC<PD.PAR.AC.OD.DAYS> = '' OR UR.PD.AC.REC<PD.PAR.AC.OD.DAYS> = '0' THEN
+        *
+        ** Push the ACCOUNT overdraft to PD immediately.
+        *
+    END ELSE
+        IF (ACC.OD.REC<AC.OD.DATE.FIRST.OD> <> '') AND (DCOUNT(ACC.OD.REC<AC.OD.DATE.FIRST.OD>, @VM) = 1) THEN
+            U.REGION = ''
+            U.DAYS = '+':UR.PD.AC.REC<PD.PAR.AC.OD.DAYS>:'C'
+            U.DATE = ACC.OD.REC<AC.OD.DATE.FIRST.OD>
+
+            CALL CDT(U.REGION, U.DATE, U.DAYS)
+
+            IF (U.DATE <= TODAY OR U.DATE < R.DATES(EB.DAT.NEXT.WORKING.DAY)) THEN        ;* CI_10026605
+                *
+                ** Push the ACCOUNT overdraft to PD immediately.
+                *
+            END ELSE
+                *
+                ** Not to push to PD now, wait for some more days.
+                *
+                U.VALIDATION.FAILED = 1
+            END
+        END ELSE
+            *
+            ** Not an ACCOUNT overdraft.
+            *
+            U.VALIDATION.FAILED = 1
+        END
+    END
+
+
+    RETURN
+*
+************************************************************************
+
+
+CHECK.AO.KEY:
+*------------
+    CALL F.READ(FN.ACCOUNT, LIST.REC.ID, UR.AC.REC, F.ACCOUNT, U.ERR)
+
+    IF UR.AC.REC = '' THEN
+        *
+        ** LIMIT key, hence perform further checks before pushing to PD.
+        *
+        CHECK.LIMIT = 1       ;* CI_10000664 S        ; * Process Limit Key
+        IF U.VALIDATION.FAILED THEN
+            RETURN
+        END
+
+        GOSUB GET.LIMIT.ACCOUNTS
+        IF U.VALIDATION.FAILED THEN
+            EL.FILENAME = "F.ACCOUNT"   ;* CI_10006825 s/e
+            GOSUB FATAL.ERROR ;* BG_100018584 S
+            RETURN  ;* BG_100018584 E
+        END
+
+        GOSUB GET.ACCOUNT.DETAILS
+
+        IF NOT(U.VALIDATION.FAILED) THEN
+            GOSUB CHECK.LIMIT.ACCOUNT.CATEGORY
+            GOSUB CHECK.LIMIT.ACCOUNT.BALANCE
+        END
+    END ELSE
+        *
+        ** ACCOUNT key, hence do push to PD.
+        *
+        U.ACCT.LIST<-1> = LIST.REC.ID
+
+        GOSUB GET.ACCOUNT.DETAILS
+
+        GOSUB CHECK.ACCOUNT.CATEGORY
+
+        GOSUB CHECK.ACCOUNT.BALANCE
+    END
+
+
+    RETURN
+*
+************************************************************************
+
+
+CHECK.IF.ACCOUNT.LIMIT:
+*----------------------
+
+* Check if the key is an Account Limit
+*
+* check the account's limit record matches the incoming key.. then process the key.
+* account record UR.AC.REC<AC.LIMIT.REF> = 105.01
+* list.rec.id - 1035.0000100.01
+    LIST.KEY.PRODUCT = TRIM(FIELD(LIST.REC.ID,'.',2,2), '0', 'L')     ;* eg. 100.01, 105.01
+    IF CHECK.LIMIT AND LIST.KEY.PRODUCT  NE  UR.AC.REC<AC.LIMIT.REF>  THEN
+        U.VALIDATION.FAILED = 1
+    END
+
+    RETURN
+*
+************************************************************************
+
+
+GET.LIMIT.ACCOUNTS:
+*------------------
+*
+** Get the ACCOUNTS that are attached to this LIMIT.
+*
+    CALL F.READ(FN.LIMIT, LIST.REC.ID, UR.LIM.REC, F.LIMIT, U.ERR)
+
+    IF UR.LIM.REC <> '' THEN
+        U.ACCT.LIST = RAISE(UR.LIM.REC<LI.ACCOUNT>)
+    END ELSE
+        *
+        ** Unable to read the LIMIT record.
+        *
+        U.ERR.ID = LIST.REC.ID
+        U.ERR = 'UNABLE TO READ THE LIMIT RECORD.'
+        U.VALIDATION.FAILED = 1
+    END
+
+
+    RETURN
+*
+************************************************************************
+
+
+CHECK.LIMIT.ACCOUNT.CATEGORY:
+*----------------------------
+*
+** Check the category of the ACCOUNT.
+*
+    GOSUB CHECK.ACCOUNT.CATEGORY
+
+
+    RETURN
+*
+************************************************************************
+
+
+CHECK.LIMIT.ACCOUNT.BALANCE:
+*---------------------------
+*
+** Check the Balance of the ACCOUNT.
+*
+    GOSUB CHECK.ACCOUNT.BALANCE
+
+
+    RETURN
+*
+************************************************************************
+
+
+GET.ACCOUNT.DETAILS:
+*-------------------
+    IF U.ACCT.LIST = '' THEN
+        RETURN
+    END
+*
+** Read the ACCOUNT record and populate the list.
+*
+    U.AC.CTR = DCOUNT(U.ACCT.LIST, @FM)
+
+    U.I = 1         ;* CI_10000664 S
+* For Loop is modified to LOOP...REPEAT,
+* TO check if the limit key is valid for
+* account, if processing Limit key, as
+* this GOSUB is called for both processing
+* Limit key and also for Account key in
+* ACCOUNT.OVERDRAWN.
+* If Processing Limit Key, the Account record
+* is needed for the program LIMIT.GET.PRODUCT,
+* for validations, so the check has been done
+* after the limit record details are read.
+    LOOP  ;* CI_10000664 E
+        AC.ID = U.ACCT.LIST<U.I>        ;* CI_10025231
+        CALL F.READ(FN.ACCOUNT, U.ACCT.LIST<U.I>, UR.AC.REC, F.ACCOUNT, U.ERR)
+        GOSUB CHK.UR.AC.REC   ;* BG_100018584 S/E
+    UNTIL U.VALIDATION.FAILED OR U.I EQ U.AC.CTR
+        U.I += 1
+    REPEAT          ;* CI_10000664 E
+
+    IF U.DEL.LIST THEN        ;* CI_10042099 S
+        GOSUB DELETE.VALUES.FROM.LIST
+    END   ;* CI_10042099 E
+
+    RETURN
+*
+************************************************************************
+CHK.UR.AC.REC:
+
+    IF UR.AC.REC <> '' THEN
+        * if the limit key processed is not the account limit then ignore this key
+        GOSUB CHECK.IF.ACCOUNT.LIMIT
+        IF NOT(U.VALIDATION.FAILED) THEN
+            U.ACCT.CUST.LIST<U.I> = UR.AC.REC<AC.CUSTOMER>
+            U.ACCT.CATEG.LIST<U.I> = UR.AC.REC<AC.CATEGORY>
+            U.ACCT.CUR.LIST<U.I> = UR.AC.REC<AC.CURRENCY>
+            U.CUR.MKT.LIST<U.I> = UR.AC.REC<AC.CURRENCY.MARKET>
+            GOSUB GET.ONLINE.ACTUAL.BAL
+            U.ACCT.ACT.BAL.LIST<U.I> = onlineActualBal<Balance.onlineActualBal>
+            * Get the Overdraft Amount
+            GOSUB GET.OD.AMOUNT         ;* CI_10025231
+            U.ACCT.AC.OFF.LIST<U.I> = UR.AC.REC<AC.ACCOUNT.OFFICER>
+            U.ACCT.POS.TYP.LIST<U.I> = UR.AC.REC<AC.POSITION.TYPE>
+            U.ACCT.CO.LIST<U.I> = UR.AC.REC<AC.CO.CODE>     ;* to load the a/c respective co before calling EB.ACCOUNTING
+            ACCT.LIQ.MODE =  UR.AC.REC<AC.LIQUIDATION.MODE> ;* CI_10042099 S
+            IF ACCT.LIQ.MODE EQ 'AUTOMATIC' OR ACCT.LIQ.MODE EQ '' THEN         ;* Need not create PD.
+                U.DEL.LIST<-1> = U.I
+            END     ;* CI_10042099 E
+        END
+    END ELSE
+        *
+        ** Could not read the ACCOUNT record.
+        *
+        U.ERR.ID = U.ACCT.LIST<U.I>
+        U.ERR = 'COULD NOT READ THE ACCOUNT.'
+        EL.FILENAME = "F.ACCOUNT"       ;* CI_10006825 s/e
+        GOSUB FATAL.ERROR     ;* BG_100018584 S
+        RETURN      ;* BG_100018584 E
+    END
+
+    RETURN
+************************************************************************
+GET.ONLINE.ACTUAL.BAL:
+*====================
+*get Online actual balance using service routine.
+    accountKey = AC.ID
+    response.Details = ''
+    onlineActualBal = ''
+    CALL AccountService.getOnlineActualBalance(accountKey,onlineActualBal, response.Details)
+
+    RETURN
+*----------------------------------------------------------------------
+CHECK.ACCOUNT.CATEGORY:
+*----------------------
+    IF U.ACCT.LIST = '' THEN
+        RETURN
+    END
+
+    U.CB.CTR = DCOUNT(UR.PD.AC.REC<PD.PAR.AC.CB.CATEG.FR>, @VM)
+    U.AC.CTR = DCOUNT(U.ACCT.LIST, @FM)
+
+    FOR U.I = 1 TO U.AC.CTR
+        U.AC.CATEG = U.ACCT.CATEG.LIST<U.I>
+        U.REMOVE.ACCT = 0
+
+        FOR U.J = 1 TO U.CB.CTR
+            *
+            * GB0100884 S - create PDs for ac.cb.categ.fr and ac.cb.categ.to and also
+            * the ones in the range.
+
+            GOSUB CHK.U.AC.CATEG        ;* BG_100018584 S/E
+            *
+            * GB0100884 E
+        NEXT U.J
+
+        IF U.REMOVE.ACCT THEN
+            *
+            ** Delete the values from the lists as the CATEGORY of the
+            ** ACCOUNT is not in the range defined in PD.PARAMETER.
+            ** These ACCOUNTs need not be pushed in to PD.
+            *
+            U.DEL.LIST<-1> = U.I
+        END
+    NEXT U.I
+
+    GOSUB DELETE.VALUES.FROM.LIST
+
+
+    RETURN
+*
+************************************************************************
+CHK.U.AC.CATEG:
+
+    IF (U.AC.CATEG GE UR.PD.AC.REC<PD.PAR.AC.CB.CATEG.FR, U.J>) THEN
+        IF UR.PD.AC.REC<PD.PAR.AC.CB.CATEG.TO, U.J> THEN
+            IF (U.AC.CATEG LE UR.PD.AC.REC<PD.PAR.AC.CB.CATEG.TO, U.J>) THEN
+                U.REMOVE.FLAG = 0
+            END ELSE
+                U.REMOVE.FLAG = 1
+            END
+        END ELSE
+            U.REMOVE.FLAG = 0
+        END
+    END ELSE
+        U.REMOVE.FLAG = 1
+    END
+    IF NOT(U.REMOVE.FLAG) THEN
+        U.REMOVE.ACCT = 0
+        U.J = U.CB.CTR + 1    ;* Get out of the for...loop.
+    END ELSE
+        U.REMOVE.ACCT = 1
+    END
+    RETURN
+************************************************************************
+CHECK.ACCOUNT.BALANCE:
+*---------------------
+    IF U.ACCT.LIST = '' THEN
+        RETURN
+    END
+
+    U.AC.CTR = DCOUNT(U.ACCT.LIST, @FM)
+
+    FOR U.I = 1 TO U.AC.CTR
+
+        * Check if PD exists for the given a/c & then decide whether
+        * we need to remove the a/c from the list or not.
+
+        GOSUB CHECK.PD.EXISTS ;* CI_10026073 S
+
+        IF U.ERR THEN         ;* CI_10026073 E
+            IF (U.ACCT.ACT.BAL.LIST<U.I> GE 0) OR (U.ACCT.ACT.BAL.LIST<U.I> EQ '') THEN   ;*GB0002573
+                *
+                ** Delete the values from the lists as the Balance is not in Debit,
+                ** hence do not push these ACCOUNTs in to PD.
+                *
+                U.DEL.LIST<-1> = U.I
+            END
+        END         ;* CI_10026073 S/E
+        *
+    NEXT U.I
+
+    GOSUB DELETE.VALUES.FROM.LIST
+
+
+    RETURN
+*
+************************************************************************
+
+
+DELETE.VALUES.FROM.LIST:
+*-----------------------
+    IF U.DEL.LIST = '' THEN
+        RETURN
+    END
+
+    U.DEL.CTR = DCOUNT(U.DEL.LIST, @FM)
+
+    FOR U.I = U.DEL.CTR TO 1 STEP -1
+        U.IDX = U.DEL.LIST<U.I>
+
+        DEL U.ACCT.LIST<U.IDX>
+        DEL U.ACCT.CATEG.LIST<U.IDX>
+        DEL U.ACCT.ACT.BAL.LIST<U.IDX>
+        DEL U.ACCT.OD.AMT.LIST<U.IDX>   ;* CI_10025231
+        DEL U.ACCT.CUST.LIST<U.IDX>
+        DEL U.ACCT.CUR.LIST<U.IDX>
+        DEL U.CUR.MKT.LIST<U.IDX>
+        DEL U.ACCT.AC.OFF.LIST<U.IDX>
+        DEL U.ACCT.POS.TYP.LIST<U.IDX>
+    NEXT U.I
+
+    U.DEL.LIST = ''
+
+
+    RETURN
+*
+************************************************************************
+** CI_10026073 S
+*
+CHECK.PD.EXISTS:
+    ACC.ID = U.ACCT.LIST<U.I>
+    U.PD.REC = '' ; U.ERR = ''
+*
+** Build the PD Key. Format -> ACacct.no
+*
+    U.PD.KEY = 'AC':ACC.ID
+    U.PD.ID  = 'PD':U.PD.KEY
+*
+    CALL F.READ(FN.PD.PAYMENT.DUE, U.PD.ID, U.PD.REC, F.PD.PAYMENT.DUE, U.ERR)
+
+    RETURN
+*
+** CI_10026073 E
+************************************************************************
+
+
+CREATE.PD:
+*---------
+    U.NO.ACCTS = DCOUNT(U.ACCT.LIST, @FM)
+    IF U.NO.ACCTS GT 0 THEN
+        ** Build the base STMT.ENTRY record.
+        *
+        GOSUB BUILD.BASE.ENTRY
+        *
+        FOR U.I = 1 TO U.NO.ACCTS
+            ACC.ID = U.ACCT.LIST<U.I>
+
+            *
+            ** Build the PD Key. Format -> ACacct.no
+            *
+            U.PD.KEY = 'AC':ACC.ID
+            U.PD.ID = 'PD':U.PD.KEY
+            *
+            * GB0002662 S
+            *
+            * First check if the PD needs to be created today depending on the
+            * ac.od.days field in ac parameter record.
+            *
+            U.PD.REC = ''
+            U.ERR = ''
+            CALL F.READ(FN.PD.PAYMENT.DUE, U.PD.ID, U.PD.REC, F.PD.PAYMENT.DUE, U.ERR)
+            GOSUB NOT.U.PD.RECOED       ;* BG_100018584 S/E
+
+            * GB0002662 E
+            *
+            ** Check the ACCOUNT.OVERDRAWN to see if there is any movement.
+            *
+            U.NO.MOVEMENT = 0
+
+            GOSUB CHECK.IF.MOVED
+
+            IF U.NO.MOVEMENT THEN
+                GOTO WRITE.TODAY
+            END
+            *
+            ** Check PD if there is an existing record then check its CB balance.
+            *
+            U.ZERO.BALANCE = 0
+            U.PD.REPAY = 0
+            U.CREATE.PD = 0   ;* new flag - to stop processing PDs settled and changed to CUR online
+            GOSUB CHECK.PD
+
+            IF U.ZERO.BALANCE OR U.PD.REPAY OR NOT(U.CREATE.PD) THEN
+                * U.CREATE.PD - flag to stop processing PDs settled and changed to CUR online
+                GOTO WRITE.TODAY
+            END
+            *
+            ** Build the STMT.ENTRY record.
+            *
+            * load and restore the company for which the PD is to be created - MB scenario only
+            SAVE.ID.COMPANY = ''
+            GOSUB LOAD.AC.CO  ;* SAVE.ID.COMPANY is assigned if current company and AC company differs
+
+            GOSUB BUILD.ENTRY
+            *
+            ** Call EB.ACCOUNTING to create the PDs.
+            *
+            ID.NEW = "PD":U.PD.KEY      ;* BG_100012841
+            CALL EB.ACCOUNTING('PDAC', 'SAO', U.STMT.ENTRIES, '')
+            GOSUB RESTORE.ORIG.CO       ;*  restore if there we have loaded the AC company earlier.
+            *
+            ** Write the PD Key to PD.EOD.AC.OD.TODAY.
+            *
+WRITE.TODAY:
+            CALL F.WRITE(FN.PD.EOD.AC.OD.TODAY, U.PD.KEY, U.DUM.PD.REC)
+            *
+            ** Delete the PD Key from PD.EOD.AC.OD.PREVIOUS.
+            *
+            CALL F.DELETE(FN.PD.EOD.AC.OD.PREVIOUS, U.PD.KEY)
+        NEXT U.I
+
+    END
+
+
+    RETURN
+*
+************************************************************************
+NOT.U.PD.RECOED:
+*===============
+    IF NOT(U.PD.REC) THEN
+        GOSUB CHECK.AC.OD.DAYS
+        IF U.VALIDATION.FAILED THEN
+            GOTO EXIT.PROCESSING
+        END
+    END
+    RETURN
+************************************************************************
+CHECK.IF.MOVED:
+*--------------
+*
+* First check if the PD record has been created.If yes, then check
+* for the movement and write it accordingly. Else proceed in
+* creating a PD.
+*
+    IF U.PD.REC THEN
+        *        IF (ACC.OD.REC<AC.OD.MOVED.NARR> EQ 'NOT MOVED') OR (ACC.OD.REC<AC.OD.MOVED.NARR> EQ 'CLEARED') OR (ACC.OD.REC<AC.OD.MOVED.NARR> EQ 'NO CHANGE') THEN   ;* GB0002573 ; * CI_10025231 +
+        * When the Account is cleard, then if there is any PD, it should be repaid, hence the CLEARED condition
+        * is removed.
+        IF (ACC.OD.REC<AC.OD.MOVED.NARR> EQ 'NOT MOVED') OR (ACC.OD.REC<AC.OD.MOVED.NARR> EQ 'NO CHANGE') THEN          ;* GB0002573 ; * CI_10025231 -
+            *
+            ** If there is no movement then no need to update the PD record.
+            *
+            U.NO.MOVEMENT = 1
+        END
+    END ELSE
+        * PD record should not be created if the account overdrawn record is out of overdraft
+        IF  ACC.OD.REC<AC.OD.OD.EXCESS.NARR> EQ 'OUT OF OVERDRAFT' AND ACC.OD.REC<AC.OD.MOVED.NARR> EQ 'CLEARED' THEN
+            U.NO.MOVEMENT = 1
+        END
+    END
+    RETURN
+*
+************************************************************************
+
+
+CHECK.PD:
+*--------
+    U.PD.ID = 'PD':U.PD.KEY
+
+    U.PD.REC = ''
+    U.ERR = ''
+    CALL F.READ(FN.PD.PAYMENT.DUE, U.PD.ID, U.PD.REC, F.PD.PAYMENT.DUE, U.ERR)
+
+    IF U.PD.REC EQ '' THEN
+        U.CREATE.PD = 1       ;* set flag to create new PD.
+        *
+        ** A new PD to be created as there is no PD record existing.
+        *
+    END ELSE
+        *
+        ** Check the balances of the PD and the ACCOUNT.
+        *
+        * PD must be updated  if the PD record is  in CUR OR WOF and the account is mmoved to debit balance
+        IF  (U.PD.REC<PD.STATUS> EQ 'CUR' OR U.PD.REC<PD.STATUS> EQ 'WOF') AND NOT(ACC.OD.REC<AC.OD.OD.EXCESS.NARR> EQ 'OUT OF OVERDRAFT') THEN
+
+            U.CREATE.PD=1
+        END ELSE
+            GOSUB CHECK.PD.BALANCE
+        END
+    END
+
+    RETURN
+*
+************************************************************************
+
+
+CHECK.PD.BALANCE:
+*----------------
+*
+** Check for 'CB' amount type and find the difference in
+** amounts between ACCOUNT and PD.
+*
+    LOCATE 'CB' IN U.PD.REC<PD.TOT.OVRDUE.TYPE, 1> SETTING U.POS THEN
+        * CHECK.AMOUNT is to be assigned for debit balances of a/c
+        * once a/c is moved to credit balance, knock off the entire PD amount and move
+        * the PD to CUR status.
+        CHECK.AMOUNT = 0
+        IF U.ACCT.ACT.BAL.LIST<U.I> LT 0 AND U.ACCT.ACT.BAL.LIST<U.I> NE '' THEN
+            CHECK.AMOUNT = ABS(U.ACCT.ACT.BAL.LIST<U.I>)    ;* CI_10025231 +
+        END
+        IF R.OD.ACCT.ACTIVITY THEN
+            CHECK.AMOUNT = ABS(U.ACCT.OD.AMT.LIST<U.I>)
+        END         ;* CI_10025231 -
+        U.DIFF.AMT = U.PD.REC<PD.TOT.OD.TYPE.AMT, U.POS> - CHECK.AMOUNT         ;* CI_10025231 +-
+
+        U.DIFF.AMT = ABS(U.DIFF.AMT)
+
+        IF U.DIFF.AMT EQ 0 THEN         ;* ACCOUNT and PD amts are same.
+            U.ZERO.BALANCE = 1
+        END ELSE
+
+            GOSUB TOT.OD.AMT.GT.CHK.AMT ;* BG_100018584 S/E
+        END
+    END
+    RETURN
+*
+************************************************************************
+TOT.OD.AMT.GT.CHK.AMT:
+*===================
+    IF U.PD.REC<PD.TOT.OD.TYPE.AMT, U.POS> GT CHECK.AMOUNT THEN       ;* CI_10025231 +-
+        *
+        ** There has been a Credit Movement hence Liqudate (Repay) the PD
+        ** to the extent of the difference amount.
+        *
+        U.PD.REPAY = 1
+        GOSUB REPAY.PD
+    END ELSE
+        *
+        ** There has been a Debit Movement hence add the difference amount
+        ** to the existing PD.
+        *
+        U.CREATE.PD = 1       ;* flag variable
+        U.DIFF.AMT = U.DIFF.AMT * (-1)  ;* -ve Amount
+        U.ACCT.ACT.BAL.LIST<U.I> = U.DIFF.AMT
+        IF R.OD.ACCT.ACTIVITY THEN      ;* CI_10025231 +
+            U.ACCT.OD.AMT.LIST<U.I> = U.DIFF.AMT
+        END         ;* CI_10025231 -
+    END
+
+    RETURN
+************************************************************************
+REPAY.PD:
+*--------
+*
+** Build the STMT.ENTRY and pass it to PD.PROCESS.REPAY
+** to update the PD record.
+*
+    C$PD.ID = U.PD.ID
+    U.ACCT.ACT.BAL.LIST<U.I> = U.DIFF.AMT         ;* +ve Amount
+    IF R.OD.ACCT.ACTIVITY THEN          ;* CI_10025231 +
+        U.ACCT.OD.AMT.LIST<U.I> = U.DIFF.AMT
+    END   ;* CI_10025231 -
+
+
+    GOSUB BUILD.ENTRY
+
+    U.ACCT.ENTRY = ACCT.ENTRY
+    U.ACCT.ENTRY<AC.STE.REPAYMENT.DATE> = TODAY
+
+    U.ACCT.ENTRY = LOWER(U.ACCT.ENTRY)
+    CALL PD.PROCESS.REPAY(U.ACCT.ENTRY)
+
+
+    RETURN
+*
+************************************************************************
+
+
+BUILD.BASE.ENTRY:
+*----------------
+*
+** The important fields in STMT.ENTRY for pushing the
+** ACCOUNT into PD are,
+** 1. AC.STE.LIQUIDATION.MODE
+** 2. AC.STE.REPAYMENT.DATE
+** 3. AC.STE.REPAYMENT.TYPE
+** 4. AC.STE.REPAYMENT.AMT
+** 5. AC.STE.OUTSTANDING.BAL
+** 6. AC.STE.CONTRACT.INT.RATE
+** 7. AC.STE.CONTRACT.INT.KEY
+** 8. AC.STE.CYCLE.FORWARD
+*
+    ACCT.ENTRY = ''
+* COMPANY.CODE is to be assigned from each and every ACCOUNT record of the limit.
+* This is done in BUILD.ENTRY para where the dynamic details of SE are built, whereas
+* LOADing and restoring the company is done in CREATE.PD para before and after calling
+* EB.ACCOUNTING - MB Changes
+
+*    ACCT.ENTRY<AC.STE.COMPANY.CODE> = ID.COMPANY
+
+    ACCT.ENTRY<AC.STE.VALUE.DATE> = TODAY
+    ACCT.ENTRY<AC.STE.SYSTEM.ID> = 'AC'
+    ACCT.ENTRY<AC.STE.BOOKING.DATE> = TODAY
+    ACCT.ENTRY<AC.STE.LIQUIDATION.MODE> = 'MANUAL'
+    ACCT.ENTRY<AC.STE.REPAYMENT.DATE> = ACC.OD.REC<AC.OD.DATE.FIRST.OD>
+    ACCT.ENTRY<AC.STE.REPAYMENT.TYPE> = 'CB'      ;* Contingent Balance type.
+    ACCT.ENTRY<AC.STE.CONTRACT.INT.RATE> = '0.00'
+    ACCT.ENTRY<AC.STE.CONTRACT.INT.KEY> = ''
+    ACCT.ENTRY<AC.STE.OUTSTANDING.BAL> = '0.00'
+    ACCT.ENTRY<AC.STE.DEPARTMENT.CODE> = R.USER<EB.USE.DEPARTMENT.CODE>
+    ACCT.ENTRY<AC.STE.SUPPRESS.POSITION> = "Y"
+*
+** As no accounting happens so the txn code is insignificant,
+** so use any Debit Txn code from PD.PARAMETER.
+*
+    ACCT.ENTRY<AC.STE.TRANSACTION.CODE> = UR.PD.AC.REC<PD.PAR.TXN.CDE.TAKEOVR.DR>
+
+
+    RETURN
+*
+************************************************************************
+
+
+BUILD.ENTRY:
+*-----------
+* CO.CODE to be assigned for SE of each company  - for accounts of BOOKS of an installation.
+    ACCT.ENTRY<AC.STE.COMPANY.CODE> = ID.COMPANY  ;* assigned for each SE record individually - MB changes
+    ACCT.ENTRY<AC.STE.CUSTOMER.ID> = U.ACCT.CUST.LIST<U.I>
+    ACCT.ENTRY<AC.STE.CURRENCY> = U.ACCT.CUR.LIST<U.I>
+    ACCT.ENTRY<AC.STE.CURRENCY.MARKET> = U.CUR.MKT.LIST<U.I>
+    ACCT.ENTRY<AC.STE.THEIR.REFERENCE> = U.PD.KEY
+    ACCT.ENTRY<AC.STE.OUR.REFERENCE> = U.PD.KEY
+    ACCT.ENTRY<AC.STE.TRANS.REFERENCE> = U.PD.KEY
+    ACCT.ENTRY<AC.STE.ACCOUNT.NUMBER> = U.ACCT.LIST<U.I>
+    ACCT.ENTRY<AC.STE.ACCOUNT.OFFICER> = U.ACCT.AC.OFF.LIST<U.I>
+    ACCT.ENTRY<AC.STE.PRODUCT.CATEGORY> = U.ACCT.CATEG.LIST<U.I>
+    ACCT.ENTRY<AC.STE.POSITION.TYPE> = U.ACCT.POS.TYP.LIST<U.I>
+    REPAY.AMT = U.ACCT.ACT.BAL.LIST<U.I>          ;* CI_10025231 +
+* The Overdraft Amount if present is used to create or Repay the PD
+    IF U.ACCT.OD.AMT.LIST<U.I>  THEN
+        REPAY.AMT = U.ACCT.OD.AMT.LIST<U.I>
+    END   ;* CI_10025231 -
+    ACCT.ENTRY<AC.STE.REPAYMENT.AMT> = REPAY.AMT  ;* CI_10025231
+
+    IF U.ACCT.CUR.LIST<U.I> = LCCY THEN
+        ACCT.ENTRY<AC.STE.AMOUNT.LCY> = REPAY.AMT ;* CI_10025231
+        ACCT.ENTRY<AC.STE.AMOUNT.FCY> = ''
+        ACCT.ENTRY<AC.STE.EXCHANGE.RATE> = ''
+    END ELSE
+        ACCT.ENTRY<AC.STE.AMOUNT.FCY> = REPAY.AMT ;* CI_10025231
+
+        FOR.AMT = REPAY.AMT   ;* CI_10025231
+        FCCY = U.ACCT.CUR.LIST<U.I>
+        MKT = U.CUR.MKT.LIST<U.I>
+        GOSUB CALC.LOCAL.EQUIV
+
+        ACCT.ENTRY<AC.STE.AMOUNT.LCY> = LOC.AMT
+        ACCT.ENTRY<AC.STE.EXCHANGE.RATE> = EXCH.RATE
+    END
+
+    IF NOT(U.PD.REPAY) THEN
+        U.STMT.ENTRIES = LOWER(ACCT.ENTRY)
+    END
+
+
+    RETURN
+*
+************************************************************************
+
+
+CALC.LOCAL.EQUIV:
+*----------------
+
+    EXCH.RATE = ''
+    LOC.AMT = ''
+    CALL MIDDLE.RATE.CONV.CHECK(FOR.AMT, FCCY, EXCH.RATE, MKT, LOC.AMT, '', '')
+    CALL EB.ROUND.AMOUNT(LCCY, LOC.AMT, '1', '')
+
+
+    RETURN
+*
+************************************************************************
+*
+* Obtain the Overdraft Amount from the OD.ACCT.ACTIVITY file.
+GET.OD.AMOUNT:      * CI_10025231 +
+*------------
+    R.OD.ACCT.ACTIVITY = ''
+    OD.ACCT.ACTIVITY.ID = AC.ID:'-':TODAY[1,6]
+    CALL F.READ(FN.OD.ACCT.ACTIVITY,OD.ACCT.ACTIVITY.ID,R.OD.ACCT.ACTIVITY,F.OD.ACCT.ACTIVITY,OD.ACCT.ACTIV.ERR)
+
+    LOCATE TODAY[7,2] IN R.OD.ACCT.ACTIVITY<IC.ACT.OD.DAY.NO,1> SETTING OD.POS THEN
+        U.ACCT.OD.AMT.LIST<U.I> = R.OD.ACCT.ACTIVITY<IC.ACT.OD.OD.IN.AC.CCY,OD.POS>
+    END
+
+    RETURN          ;* CI_10025231 -
+
+************************************************************************
+
+FATAL.ERROR:
+*-------------
+* CI_10006825 s
+* Instead of raising fatal error write exception log file.
+*
+    EL.TYPE = "S"
+    EL.APP = "PD"
+    EL.ROUTINE ="PD.PROCESS.AC.PD"
+    EL.MODULE = "PD"
+    EL.CODE = ""
+    EL.VALUE = ""
+    EL.FILENAME = "F.PD.PARAMETER"
+    EL.CURR.NO = 1
+    EL.DEPT = R.USER<EB.USE.DEPARTMENT.CODE>
+    EL.KEY = U.ERR.ID
+    EL.MESSAGE = U.ERR
+    CALL EXCEPTION.LOG(EL.TYPE,EL.APP,EL.ROUTINE,EL.MODULE,EL.CODE,EL.VALUE,EL.FILENAME,EL.KEY,EL.CURR.NO,EL.MESSAGE,EL.DEPT)
+    EL.MESSAGE = ''
+
+    RETURN
+*
+************************************************************************
+LOAD.AC.CO:
+*----------
+* LOAD the respective company of the a/c - book company - MB changes
+    UNDERLYING.CONT.COMPANY = U.ACCT.CO.LIST<U.I>
+    IF C$MULTI.BOOK AND ID.COMPANY NE UNDERLYING.CONT.COMPANY THEN
+        SAVE.ID.COMPANY = ID.COMPANY
+        CALL LOAD.COMPANY(UNDERLYING.CONT.COMPANY)
+    END
+    RETURN
+************************************************************************
+RESTORE.ORIG.CO:
+*---------------
+* restore the saved company after calling EB.ACCOUNTING
+    IF SAVE.ID.COMPANY THEN
+        CALL LOAD.COMPANY(SAVE.ID.COMPANY)
+    END
+    RETURN
+
+************************************************************************
+
+    END
+

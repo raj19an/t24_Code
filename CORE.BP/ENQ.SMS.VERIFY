@@ -1,0 +1,505 @@
+*-----------------------------------------------------------------------------
+* <Rating>842</Rating>
+*-----------------------------------------------------------------------------
+* Version 15 02/06/00  GLOBUS Release No. 200508 30/06/05
+*
+    SUBROUTINE ENQ.SMS.VERIFY (SMS.INDEX, Y.RECORD, REC.ID, R.STANDARD.SELECTION, SECURITY.VIOLATION)
+*
+*-------------------------------------------------------------------
+*
+* Routine to verify if the current user is allowed access to a specific
+* data record. Compares field/key values with the user profile and
+* returns a security violation if there's a problem.
+*
+* Incoming:
+*   SMS.PROFILE     - array (common) set up by ENQ.PRE.PROCESS
+*                     containing sms details per file. Format:
+*                     <1,x>    file
+*                     <2,x,x>  field number (0 for ID)
+*                     <3,x,x>  operand index for on-gosub
+*                     <4,x,x>  data to compare list space separated
+*                     <5,x>    FIELD/ID flag - tested prior to call
+*
+*   SMS.INDEX       - pointer to file for verification
+*   Y.RECORD        - current record ( not needed if ID only)
+*   REC.ID          - current ID
+*
+* Outgoing:
+*   SECURITY.VIOLATION - set if data not allowed
+*
+*-----------------------------------------------------------------
+*** <region name= MODIFICATION.HISTORY>
+*** <desc>Modifications</desc>
+*
+* 18/06/87 - Remove hardcoded MATCH.FIELD routine & replace with
+*            insert I_ENQ.MATCH.FIELD. (EBS87250)
+*
+* 26/10/87 - CI8701334
+*            Changed security checking so that all restriction values
+*            specified in the user profile for a particular file
+*            (SMS.PROFILE variable) are processed before setting the
+*            SECURITY.VIOLATION flag. Previously the flag was being set
+*            and the loop exiting when the first data match failure
+*            occured therefore missing out the remaining restriction
+*            values.
+*
+* 21/12/92 - GB9201117
+*            Allow specification of field names in the format
+*            FILE>FIELD instead of a field number.
+*
+* 11/03/93 - GB9300369 & HD9300032
+*            Change to the check on FIELD.NAME. The boolean check has been
+*            changed since it does not cater for Field 0.
+* 06/09/01 - GLOBUS_CI_10000161
+*            Group conditions should be done with the 'AND' operand. Except
+*            between the same fields, then a 'OR' operand should be used
+*
+* 24/11/03 - CI_10015059
+*            SMS is not recognising Null/Empty value field in enquiries.
+*            Apply SMS check for null/empty value fields also.
+* 26/05/04 - EN_100002184
+*            Modify to allow multi company sms check.
+*            Do sms check according to the company.id
+*
+* 17/05/06 - CI_10049129
+*            set up the company code for enquiry selection in MB / MC enquiries
+*
+* 27/02/08 - CI_10053922
+*            Enquiry displays the restricted account when  sms record contains more than two multivalue sets
+*            for the same application and when the fields "FIELD, DATA.COMPARISON and DATA"
+*            are left blank in first multivalue set
+*
+* 06/04/09 - CI_10061619
+*            Improper SMS validations for fields with null value
+*            If DATA.FROM is given as '' (or) "", it has to be recognized as Null
+*            REF : HD0909999
+*
+* 29/03/10 - Task:34783, Defect:31675
+*            SMS Validation for the same field with different value when doesnt
+*            display the required records.
+*
+* 26/04/10 - Task:44304(Defect Ref:35494)
+*            Need to extract the field number for local reference fields from SS record to avoid the
+*            blank display of pages while running the ENQUIRY second time from the same session via
+*            SMS restricted user in DESKTOP interface.
+*
+* 16/06/10 - Task:57447 , Defect:31675
+*            additional fix for the above fix:CI_10069625
+*            SMS Validation for the same field with different values working
+*            correctly for the last two SMS rules only.
+*
+* 30/09/10 - Task 92954 (Defect 86502) 
+*            Invalid Response Time - When an enquiry is launched, if the DATA.FROM field contains multiple values
+*            delimited by SM, the SMS.PROFILE is built for each value with the field and the operand remaining the same.
+*            So, if there are huge no of values retrieved for !INT.SMS.XXX ,
+*            the loop is run for those many times and it consumes time.
+*
+* 06/10/10 - Task:42147
+*            Amend Infrastructure routines to use the Customer Service API's
+*            R.STANDARD.SELECTION subroutine argument added
+*
+* 12/10/2010 - Defect : 31675 / Task : 97042
+*            The records placed in IHLD during half-way through inputting leads to
+*            violate the SMS conditions based on field value which is not completed.
+*            And access is denied when trying to access those records.
+*
+*            If SMS condition failed and record is in IHLD status, the access has to be
+*            allowed for the user(retriever) who is same as the inputter of the record.
+*
+* 10/11/10 - Story 33723 / Task 95863
+*            SOA Framework for drop downs and enquiries.
+*            Service was used to retrive the data from the table.
+*
+* 31/1/2011 - Defect :31675 / Task :136558
+*           System is allowing the user to commit the Contract even if he doesn't have SMS rights while the contract
+*           is opened from HOLD.
+*
+*
+* 23/12/2011 - Defect 323692 / Task : 323969
+*           In Multi Book set up access to records of other companies was allowed to User, 
+*           even though restriction set in USER.SMS.GROUP, due to assignment of invalid data value to COMPANY.CODE.
+*           Which is (Similar to HD0938133 (CI_10066986).
+*
+*********************************************************************
+*
+*** </region>
+
+*-----------------------------------------------------------------
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_ENQUIRY.COMMON
+    $INSERT I_F.ENQUIRY       ;* EN_100002184
+    $INSERT I_F.STANDARD.SELECTION
+    $INSERT I_CustomerService_DataField
+    $INSERT I_SOAEnquiryCommon
+*
+*-----------------------------------------------------------------
+
+    SFX = 0         ;* COUNTER FOR MULTIPLE SMS CHECKS
+    SECURITY.VIOLATION = 0    ;* ASSUME NO VIOLATION
+    FILE.NAME = ""
+    IF SMS.INDEX<3> = 1 THEN
+       servicePropertiesOperation = 1
+    END ELSE
+       servicePropertiesOperation = ''
+    END
+    IF C$MULTI.BOOK OR ENQ.COMP.MNE THEN          ;* EN_100002184
+        IF SMS.INDEX<1> = "X" THEN
+            FILE.NAME = SMS.INDEX<2>
+            SMS.INDEX = ""
+        END
+    END
+    SMS.INDEX = SMS.INDEX<1>
+    IF FILE.NAME = "" THEN
+        IF SMS.INDEX THEN
+            FILE.NAME = SMS.PROFILE<1,SMS.INDEX>  ;* For data extraction
+            FN = FIELD(FILE.NAME,"*",2)
+            IF FN THEN
+                FILE.NAME = FN
+            END
+
+        END ELSE
+            FILE.NAME = DATA.FILE.NAME["$",1,1]
+        END
+    END
+    FIELD.SPEC = "1X0X>1X0X"  ;* CUSTOMER>SECTOR
+    GOSUB CONV.FIELD.NAMES    ;* GLOBUS_CI_10000161
+    IF SMS.INDEX = "" THEN
+        RETURN
+    END
+*
+* loop through SMS checks. If one is not ok then exit
+*
+
+    SMS.PROFILE1 = SMS.PROFILE          ;*save the SMS profile
+
+    LOOP
+        SFX = SFX + 1
+    FIELD.NAME = SMS.PROFILE1<2,SMS.INDEX,SFX> WHILE FIELD.NAME NE '' AND NOT(SECURITY.VIOLATION)
+        * Stop the loop when count (no of fields in sms profile)reaches the maximum or when
+        * security violation is set
+
+        IF FIELD.NAME EQ "" THEN        ;* When field is null
+            CONTINUE          ;* Continue the loop for other sms checks
+        END
+        IF MATCHFIELD(FIELD.NAME,FIELD.SPEC,1) THEN
+            GOSUB EXTRACT.DATA          ;* From this or related file
+        END ELSE
+            GOSUB TRANSLATE.FIELD.NUMBER          ;* F.M.S spec
+        END
+        DATA.FIELD = R.DATA   ;* Data to compare
+        *
+        OPER = SMS.PROFILE1<3,SMS.INDEX,SFX>      ;* Operand to use
+        *
+        V$COMPARE = SMS.PROFILE1<4,SMS.INDEX,SFX> ;* Compare against
+        *
+        IF OPER = 2 OR OPER = 10 THEN   ;* RG or NR
+            FIELD.NAME = V$COMPARE[" ",1,1]       ;* First part of range
+            GOSUB EXTRACT.DATA
+            COMPARE1 = R.DATA
+            FIELD.NAME = V$COMPARE[" ",2,1]       ;* Second part of range
+            GOSUB EXTRACT.DATA
+            COMPARE2 = R.DATA
+        END ELSE
+* The DATA.FROM field would contian values delimited by SM when the values are populated via Current vairables.
+* Convert the values in DATA.FROM delimited by SM's to space so that the looping for each value is avoided while
+* building the SMS profile and ENQ.SMS.VERIFY would do a locate to verify the data.
+*
+            IF OPER EQ 1 OR OPER EQ 5 ELSE        ;* For EQ and NE dont do the conversion for locate
+                CONVERT " " TO VM IN V$COMPARE    ;* Convert for other operators ,For multiple compares
+            END
+            FIELD.NAME = V$COMPARE
+            GOSUB EXTRACT.DATA
+            COMPARE1 = R.DATA
+            COMPARE2 = ""
+        END
+        *
+        * For each value
+        *
+        CONVERT "''" TO "" IN COMPARE1 ;* Convert '' to blank in DATA.FROM field
+        CONVERT '""' TO "" IN COMPARE1 ;* Convert "" to blank in DATA.FROM field
+        YRESTRICT = 1         ;* GLOBUS_CI_10000161
+        NULL.DATA.FIELD = 1   ;* Set the flag to enter into the loop atleast once for Null/Empty field SMS check
+        LOOP REMOVE FIELD1 FROM DATA.FIELD SETTING D WHILE (FIELD1:D AND YRESTRICT) OR NULL.DATA.FIELD        ;* Apply SMS check for Null/Empty field also - CI_10015059
+            COMPARE1 = COMPARE1         ;* For remove
+            LOOP REMOVE FIELD2 FROM COMPARE1 SETTING D WHILE (FIELD2:D AND YRESTRICT) OR NULL.DATA.FIELD ;* Apply SMS check for Null/Empty field
+                NULL.DATA.FIELD = 0 ;* Reset the flag here as this loop has to be executed once for Null/Empty field SMS check
+                IF COMPARE2 THEN        ;* Range check
+                    FIELD2<1,2> = COMPARE2        ;* Not remove - it's too complicated
+                END
+                IF OPER EQ 1 OR OPER EQ 5 THEN    ;*  convert the spaces into the VM for EQ and NE operator for locate
+                    CONVERT " " TO VM IN FIELD2   ;* convert spaces into VM so as to avoid the looping
+                END                
+                GOSUB MATCH.FIELD
+                IF IMATCH THEN
+                    YRESTRICT = 0
+                END
+            REPEAT
+        REPEAT
+        
+        fieldNumber = V-8
+        GOSUB GET.DATA
+        IF YRESTRICT AND fieldData[2,3] EQ "HLD" THEN   ;* If condition failed and IHLD record
+            fieldNumber = V-6
+            GOSUB GET.DATA
+            REC.INPUTTER = FIELD(fieldData,'_',2,1)     ;* get inputter of the record
+            USER = ''
+            CALL GET.USER(USER)         ;*get the user
+            IF USER EQ REC.INPUTTER THEN          ;* If INPUTTER of the record is same as the retriever of the record
+                YRESTRICT = 0 ;* Allow access
+            END
+        END
+        
+        IF YRESTRICT THEN     ;* GLOBUS_CI_10000161/S
+            * Ignore restirction if field is the same as the next field
+            SECURITY.VIOLATION = 1      ;*set the security violation
+            SFX1 = SFX        ;*save the value
+            LOOP
+                SFX1 += 1     ;*increament the value
+            WHILE SMS.PROFILE1<2,SMS.INDEX,SFX1> NE '' AND SECURITY.VIOLATION   ;*check the until the no.of sms profile
+                IF SMS.PROFILE1<2,SMS.INDEX,SFX> EQ SMS.PROFILE1<2,SMS.INDEX,SFX1> THEN   ;*check if it is equal
+                    SECURITY.VIOLATION = 0
+                END
+            REPEAT
+        END ELSE
+            SMS.NEXT = SFX    ;*save the value
+            LOOP
+                SMS.NEXT = SMS.NEXT + 1 ;*increament the value
+            WHILE SMS.PROFILE1<2,SMS.INDEX,SMS.NEXT> NE ""  ;*until no of SMS profile
+                IF SMS.PROFILE1<2,SMS.INDEX,SFX> = SMS.PROFILE1<2,SMS.INDEX,SMS.NEXT> THEN          ;*check the sms profile with same field value
+                    DEL SMS.PROFILE1<2,SMS.INDEX,SMS.NEXT>  ;*delete the field no
+                    DEL SMS.PROFILE1<3,SMS.INDEX,SMS.NEXT>  ;*delete the operand value
+                    DEL SMS.PROFILE1<4,SMS.INDEX,SMS.NEXT>  ;*delete the data value for compare
+                    SMS.NEXT -= 1       ;*Decrement the value
+                END
+            REPEAT
+        END
+    REPEAT          ;* Next sms check
+*
+    GOTO PROGRAM.END
+*
+*--------------------- SUBROUTINES -------------------------------
+*
+* Insert routine to perform matching (EQ, GE etc) to sus out
+* what the user is allowed to see.
+*
+    $INSERT I_ENQ.MATCH.FIELD
+*
+*-----------------------------------------------------------------
+*
+EXTRACT.DATA:
+*
+* Extract data from current record or related file.
+*
+    IF MATCHFIELD(FIELD.NAME,FIELD.SPEC,1) THEN   ;* CUSTOMER>SECTOR
+        CALL FIELD.JOIN(FILE.NAME,REC.ID,Y.RECORD,FIELD.NAME,R.DATA)
+    END ELSE
+        R.DATA = FIELD.NAME   ;* Return constant
+    END
+*
+    RETURN
+*
+*------------------------------------------------------------------------
+*
+TRANSLATE.FIELD.NUMBER:
+*
+* Get data from Y.RECORD using F.V.S eg 7.1.3
+*
+
+    IF FIELD.NAME THEN
+        IF Y.RECORD # '' THEN
+            FNO = FIELD.NAME[".",1,1]
+            VNO = FIELD.NAME[".",2,1]
+            SNO = FIELD.NAME[".",3,1]
+            fieldNumber = FNO
+            GOSUB GET.DATA
+            R.DATA = fieldData<1,VNO,SNO>
+        END ELSE
+            GOSUB GET.PROPERTY
+        END
+    END ELSE
+        R.DATA = REC.ID
+    END
+*
+    RETURN
+*
+*------------------------------------------------------------------------
+*
+CONV.FIELD.NAMES:   * GLOBUS_CI_10000161/S
+*
+* Convert field names to field numbers, if the file is the sames as defined
+* in the field number/name field.
+*
+    ERR.MSG = ''
+    R.STANDARD.SELECTION = ''
+    CALL GET.STANDARD.SELECTION.DETS(FILE.NAME,R.STANDARD.SELECTION)
+    IF R.STANDARD.SELECTION = '' THEN
+        RETURN
+    END
+    IF R.ENQ<ENQ.COMP.FOR.ENQ> THEN
+        COMPANY.CODE = ID.COMPANY
+        GOSUB GET.INDEX
+    END
+    IF C$MULTI.BOOK THEN
+        GOSUB CHECK.SMS.COMPANY
+    END
+    NO.FLDS = DCOUNT(SMS.PROFILE<2,SMS.INDEX>,@SM)
+    FOR I = 1 TO NO.FLDS
+        FIELD.NAME = SMS.PROFILE<2,SMS.INDEX,I>
+        IF FIELD(FIELD.NAME,'>',1) = FILE.NAME THEN
+            FIELD.NME = FIELD(FIELD.NAME,'>',2)
+            FIELD.NO = ''
+            DATA.TYPE = ''
+            ERR.MSG = ''
+            YYAF = '' ; YYAV = '' ; YYAS = ''
+            CALL FIELD.NAMES.TO.NUMBERS(FIELD.NME,R.STANDARD.SELECTION,FIELD.NO,YYAF,YYAV,YYAS,DATA.TYPE,ERR.MSG)
+            IF NOT(ERR.MSG) THEN
+                SMS.PROFILE<2,SMS.INDEX,I> = FIELD.NO
+            END
+
+            IF FIELD.NO EQ '' THEN       ;*For Local reference fields, FIELD.NAMES.TO.NUMBERS will not return the field no, hence go and get from SS record
+                LOCATE FIELD.NME IN R.STANDARD.SELECTION<SSL.SYS.FIELD.NAME,1> SETTING POS THEN     ;*Get the field position
+                    FIELD.NAME.POS =   R.STANDARD.SELECTION<SSL.SYS.FIELD.NO,POS>         ;*User field name.
+                    IF FIELD.NAME.POS[1,9] = "LOCAL.REF" THEN         ;*Check whether this field is really a Local reference
+                        LOCATE "LOCAL.REF" IN R.STANDARD.SELECTION<SSL.SYS.FIELD.NAME,1> SETTING POS1 THEN    ;*Find the Local reference position of the Application
+                            LOCAL.REF.POS = R.STANDARD.SELECTION<SSL.SYS.FIELD.NO,POS1>   ;*Local reference position
+                            FLD.NAME.POS = FIELD(FIELD(FIELD.NAME.POS,',',2),'>',1)       ;*Sub value position of the field
+                            FIELD.NO = LOCAL.REF.POS:'.':FLD.NAME.POS ;*Exact position of this field "FIELD.NME"
+                            SMS.PROFILE<2,SMS.INDEX,I> = FIELD.NO     ;*Assign this field number to SMS.PROFILE
+                        END
+                    END
+                END
+            END
+
+        END
+    NEXT I
+
+    RETURN          ;* GLOBUS_CI_10000161/E
+*-----------------------------------------------------------------
+CHECK.SMS.COMPANY:
+******************
+
+    COMPANY.CODE = ID.COMPANY
+
+    IF Y.RECORD THEN
+        FIELD.NME = "CO.CODE"
+        FIELD.NO = ''
+        DATA.TYPE = ''
+        ERR.MSG = ''
+        YYAF = '' ; YYAV = '' ; YYAS = ''
+        CALL FIELD.NAMES.TO.NUMBERS(FIELD.NME,R.STANDARD.SELECTION,FIELD.NO,YYAF,YYAV,YYAS,DATA.TYPE,ERR.MSG)
+        IF NOT(ERR.MSG) THEN
+            FIELD.NAME = FIELD.NO
+            IF MATCHFIELD(FIELD.NAME,FIELD.SPEC,1) THEN
+                GOSUB EXTRACT.DATA      ;* From this or related file
+            END ELSE
+                GOSUB TRANSLATE.FIELD.NUMBER      ;* F.M.S spec
+            END
+            * COMPANY.CODE = R.DATA       ;*  Users are able to access records of other companies which has multi book even though USER.SMS.GROUP has restriction to access those records
+        END
+    END
+
+
+    GOSUB GET.INDEX
+
+    RETURN
+
+************************************************************************************
+GET.INDEX:
+**********
+* now we have the company code related to the record being checked we can
+* find the correct sms index to use
+*
+
+    CO.FILE = COMPANY.CODE:"*":FILE.NAME
+    LOCATE CO.FILE IN SMS.PROFILE<1,1> SETTING SMS.INDEX ELSE
+        SMS.INDEX = ''
+    END
+    IF SMS.INDEX = "" THEN
+        CO.FILE = "ALL*":FILE.NAME
+        LOCATE CO.FILE IN SMS.PROFILE<1,1> SETTING SMS.INDEX ELSE
+            SMS.INDEX = ''
+        END
+    END
+
+    RETURN
+  
+*-----------------------------------------------------------------
+*** <region name= GET.PROPERTY>
+*** <desc>Get property via service API</desc> 
+GET.PROPERTY:
+
+    serviceOperation = ''
+    fileName = FILE.NAME
+    operationName = 'getProperty'
+    CALL CheckServiceExists(fileName,operationName,serviceOperation)
+
+    IF NOT(serviceOperation) THEN
+       R.DATA = ''
+    END ELSE
+
+       serviceKey = REC.ID
+       IF INDEX(FIELD.NAME,'>',1) THEN
+          fieldToRetrieve = FIELD.NAME['>',2,1]
+       END ELSE
+          fieldToRetrieve = FIELD.NAME
+       END
+       fieldName = ''
+       * Lookup fieldName - a field number on its own has no meaning to an external service
+       CALL LookupFieldName(fieldToRetrieve,fileName,R.STANDARD.SELECTION,fieldName,errorMessage)
+       IF (fieldToRetrieve MATCHES '0N') THEN
+          * For a simple field number (i.e. no multi/sub-values) we can pass the service adaptor
+          * a field number as well as a field name to save it doing a lookup where we're T24 calling
+          * back on T24.
+          fieldNumber = fieldToRetrieve
+       END ELSE
+          * Service adaptor doesn't handle multi/sub-values, so pass only the field name otherwise
+          * we might get a full multivalued list of local reference fields back instead of an
+          * individual value.
+          fieldNumber = ''
+       END
+
+       fieldOption = ''
+       dataField = ''
+       CALL @serviceOperation(serviceKey,fieldName,fieldNumber,fieldOption,dataField)
+       IF ETEXT = '' THEN
+          R.DATA = dataField<DataField.enrichment>
+       END ELSE
+          R.DATA = ''
+          ETEXT = ''
+       END
+        
+    END
+
+    RETURN
+    
+*** </region>   
+*** <region name= GET.DATA>
+GET.DATA:
+*** <desc>Extract the data field from R.RECORD </desc>
+
+    fieldData = ''
+    BEGIN CASE
+        CASE servicePropertiesOperation # ''
+            * Locate the field number in the enquiry field array to give the position
+            * in R.RECORD
+            LOCATE fieldNumber IN SOAEnq$fieldNumbers<1> SETTING FPOS THEN
+                fieldData = Y.RECORD<FPOS>
+            END ELSE
+                fieldData = ''
+            END
+        CASE 1
+            fieldData = Y.RECORD<fieldNumber>
+    END CASE
+
+    RETURN
+*** </region>
+*-----------------------------------------------------------------
+*
+PROGRAM.END:
+*
+    RETURN
+*
+*-----------------------------------------------------------------
+    END
+

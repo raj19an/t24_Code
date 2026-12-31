@@ -1,0 +1,551 @@
+*-----------------------------------------------------------------------------
+* <Rating>-264</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE DD.INTERNAL.REQ.ACCOUNTING(CLAIM.ID, R.DD.ITEM)
+*-----------------------------------------------------------------------------
+* This routine will process all the INTERNAL collections. It will reverse the
+* f-entry which was raised during the creation of mandate. INWARD mandate and
+* item will be created if the field UPDATE.INT.MNDATE in parameter file is set
+* to 'YES'. Based on the values in OCM.RESPONSE and accounting mode specified
+* in parameter file, accounting process will be done.
+*
+****************
+* ORIGINAL.ENTRY:
+****************
+* It also supports the accounting mode as SAO.
+* Debit - account for internal request.
+* Credit - outward mandate account.
+*
+**************************
+* IN CASE OF LACK OF FUNDS:
+**************************
+*
+* ACCOUNTING.MODE - SSS
+*     Debit - internal account.
+*     Credit - outward mandate account.
+*     FT in HOLD status - Dr account for internal request and Cr internal account.
+*     The status of DD.ITEM will be CLAIMED.ITEM
+*
+* ACCOUNTING.MODE - SNP with SSS
+*     Debit - internal account.
+*     Credit - outward mandate account.
+*     FT in HOLD status - Dr outward mandate account and Cr internal account.
+*     The status of DD.ITEM will be HOLD.ITEM
+*
+* ACCOUNTING.MODE - SNP without SSS
+*     Explicitly making a call to accounting with the mode as SAO and txn. code as RETURNED.ITEM
+*     Debit - account for internal request.
+*     Credit - outward mandate account.
+*     FT in HOLD status - Dr outward mandate account and Cr account for internal request.
+*     The status of DD.ITEM will be HOLD.ITEM
+*
+*-----------------------------------------------------------------------------
+*                               M O D I F I C I A T I O N S
+*-----------------------------------------------------------------------------
+*
+* 25/03/09 - EN_10004012
+*            SAR-2008-10-31-0002
+*            New version
+*
+* 27/05/09 - BG_100023748
+*            During COB, FT is raised for the amount zero and put on hold.
+*            Also two credit entries are raised for DD.DDI in COB. Code changes
+*            done to support if any override is in credit entry.
+*
+* 03/06/09 - BG_100023914
+*            The array DD.DDI.INFO<8> is set to 'INTERNAL' and passed to the routine
+*            DD.UPDATE.MANDATE.API inorder to identify that it is an INTERNAL request.
+*            Also the variable V is assigned to the last filed of the file DD.ITEM.
+*            As an additional fix, history of status is maintained for all mandates.
+*
+* 23/10/09 - EN_10004390
+*            Ref: SAR-2009-07-03-0010
+*            Bulk Debit processing.
+*
+* 23/11/09 - BG_100025754
+*            When account mode in DD.PARAMETER is set to SNP, the suspense FT raised have incorrect
+*            Debit account for FT.BULK.MASTER of SINGLE type.
+*
+* 01/12/09 - BG_100025990
+*            1. DD is not capable of handling ERROR raised during Accounting process.
+*            2. Updating the STATUS of the FT.BULK.ITEM parallely when the DD.ITEM status is updated.
+*
+* 25/01/10 - Task: 18196
+*            FT Bulk Upload Changes.
+*            Since no cashflow entries will be raised during the authorization of FT.BULK.ITEM
+*            of INTERNAL type, remove the code to reverse cas flow entry from here.
+*
+***************************************************************************************
+*
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.DD.DDI
+    $INSERT I_F.DD.ITEM
+    $INSERT I_F.DD.PARAMETER
+    $INSERT I_ACCT.COMMON     ;* To use common variable OCM.RESPONSE
+    $INSERT I_F.STMT.ENTRY
+    $INSERT I_F.FUNDS.TRANSFER
+    $INSERT I_DD.PROCESS.CLAIM.SOD.COMMON
+    $INSERT I_F.FT.BULK.UPDATE.TYPE
+    $INSERT I_F.FT.BULK.MASTER
+    $INSERT I_F.FT.BULK.ITEM
+
+    GOSUB INITIALISE
+    MANDATE.ID = R.DD.ITEM<DD.ITEM.MANDATE.REF>
+    GOSUB IDENTIFY.ITEM.AS.BULK
+    IF NOT(BULK.PROCESS) THEN
+        GOSUB REV.FENTRY.STANDALONE
+    END
+    GOSUB BUILD.ENTRY.ARRAY
+    GOSUB GET.PARAM.DETAILS
+    RETURN
+
+**********
+INITIALISE:
+**********
+    FAILED.TXN = 0
+    DD.DDI.INFO = ''
+    FT.SUSP.REC = ''
+    ENTRY.REC = ''
+    STAND.ALONE = ''
+    NEXT.ENTRY = ''
+    INWD.MANDATE.ID = ''
+    UPD.ITEM.STATUS = ''
+    UPD.MAND.STATUS = ''
+    R.INWD.MANDATE = ''
+    ITEM.ID = ''
+    INWARD.MANDATE.EXIST = 0
+    RAISE.SUSP.FLAG = 0
+    RAISE.FAIL.FLAG = 0
+    BULK.PROCESS = 0
+    FT.ID = ''
+    OVE.REASON = ''
+    CURR.DATE = TODAY
+
+    RETURN
+
+IDENTIFY.ITEM.AS.BULK:
+*********************
+* Set the flag BULK.PROCESS when the request type in the DD.ITEM is "BULK-INTERNAL".
+*
+    IF R.DD.ITEM<DD.ITEM.REQUEST.TYPE> EQ "BULK-INTERNAL" THEN
+        BULK.PROCESS = 1
+    END
+    RETURN
+
+REV.FENTRY.STANDALONE:
+*********************
+* Get the mandate details.
+    MANDATE.ERR = ''
+    CALL F.READ(PRC$FN.DD.DDI, MANDATE.ID, R.MANDATE, PRC$FV.DD.DDI, MANDATE.ERR)
+* If there is no error and for standalone mandate reverse the existing f-entry.
+    STAND.ALONE = R.MANDATE<DD.DDI.STAND.ALONE.DDI>
+    CURR.STATUS = R.MANDATE<DD.DDI.STATUS>
+    IF STAND.ALONE EQ 'Y' THEN
+        ID.NEW = R.DD.ITEM<DD.ITEM.CONTRACT.REF>
+        UPD.MODE = 'REV.AUT'
+        ACCT.ENTRIES = ''
+        CALL EB.ACCOUNTING('DD', UPD.MODE, ACCT.ENTRIES, '1')
+    END
+    RETURN
+
+*****************
+BUILD.ENTRY.ARRAY:
+*****************
+    APPL.FILE = 'DD.ITEM'
+    DD.ACCT.DETAILS = ''      ;* DD.ACCT.DETAILS - will contain the details of DDI and ACCT.CLASS info.
+    CALL DD.GET.ACCOUNTING.DETAILS(APPL.FILE, CLAIM.ID, DD.ACCT.DETAILS)
+*
+* Here ITEM.STATUS is used as flag to indentify it is an INTERNAL DD
+* while calling the routine DD.BUILD.ENTRIES.
+*
+    ITEM.STATUS = 'NEW.ITEM-INTERNAL'
+    STAGE = 'BATCH'
+    ACCT.ENTRIES = ''         ;* ACCT.ENTRIES - will contain statement entries.
+    CALL DD.BUILD.ENTRIES(ITEM.STATUS, STAGE, DD.ACCT.DETAILS, ACCT.ENTRIES)
+    RETURN
+
+*****************
+GET.PARAM.DETAILS:
+*****************
+* Get the DD.PARAMETER details and based on the values in it do the accounting process.
+    IF BULK.PROCESS THEN
+        GOSUB GET.PARAM.FOR.BULK
+    END ELSE
+        PARAM.ID = R.DD.ITEM<DD.ITEM.PARAM.ID>
+    END
+    CALL F.READ(PRC$FN.DD.PARAMETER, PARAM.ID, R.PARAM, PRC$FV.DD.PARAMETER, PARAM.ERR)
+    IF NOT(PARAM.ERR) THEN
+        UPD.INT.MAND = R.PARAM<DD.PAR.UPDATE.INT.MANDATE>
+        * Added an OR condition so that for BULK.PROCESS always INWARD mandate and ITEM will not be created.
+        IF UPD.INT.MAND EQ 'NO' OR BULK.PROCESS THEN
+            GOSUB CALL.ACCOUNTING
+        END ELSE
+            GOSUB CREATE.MANDATE.AND.ITEM
+            GOSUB CALL.ACCOUNTING
+        END
+    END ELSE
+        ERROR.FILE = PRC$FN.DD.PARAMETER
+        ERROR.KEY = PARAM.ID
+        ERROR.MESSAGE = 'Fatal - PARAMETER record not in file'
+        GOSUB UPD.EXCEPTION
+    END
+    RETURN
+
+***********************
+CREATE.MANDATE.AND.ITEM:
+***********************
+* Form the array DD.DDI.INFO as an incoming parameter for the routine DD.UPDATE.MANDATE.API
+    DD.DDI.INFO<1> = R.MANDATE<DD.DDI.ACCT.FOR.INT.REQ>
+    GOSUB CHK.DD.INWARD.EXIST
+    IF NOT(INWARD.MANDATE.EXIST) THEN
+        DD.DDI.INFO<2> = R.MANDATE<DD.DDI.PARAM.ID>
+        DD.DDI.INFO<3> = R.MANDATE<DD.DDI.BC.SORT.CODE>
+        DD.DDI.INFO<4> = 'INWARD mandate for ':MANDATE.ID
+        DD.DDI.INFO<5> = R.MANDATE<DD.DDI.CUSTOMER.NO>
+        DD.DDI.INFO<6> = R.MANDATE<DD.DDI.CLEAR.SYS.REF>
+        DD.DDI.INFO<7> = R.MANDATE<DD.DDI.STATUS>
+        DD.DDI.INFO<8> = 'INTERNAL'
+        ERR.MSG = ''
+        CALL DD.UPDATE.MANDATE.API(DD.DDI.INFO, INWD.MANDATE.ID, ERR.MSG)       ;* Creation of DD.DDI for INWARD.
+        IF ERR.MSG = "NEW" THEN
+            * This routine will write new 'INWARD' DD.DDI record into the disk.
+            CALL DD.WRITE.MANDATE(DD.DDI.INFO,INWD.MANDATE.ID)
+        END
+    END
+    IF ERR.MSG EQ "NEW" OR INWARD.MANDATE.EXIST THEN
+        GOSUB CREATE.DD.INWD.ITEM
+    END ELSE
+        ERROR.FILE = PRC$FN.DD.DDI
+        ERROR.KEY = INWD.MANDATE.ID
+        ERROR.MESSAGE = 'Fatal - Unable to create DD.DDI for INWARD'
+        GOSUB UPD.EXCEPTION
+    END
+    RETURN
+
+********************
+CHK.DD.INWARD.EXIST:
+********************
+* Direction of INWARD mandate should be created for only once.
+* Hence need to set flag in order to check the existance.
+    IF R.MANDATE<DD.DDI.INWARD.CREATED> EQ "YES" THEN
+        INWARD.MANDATE.EXIST = 1
+    END
+    RETURN
+
+********************
+CREATE.DD.INWD.ITEM:
+********************
+* Creation of DD.ITEM for inward direction.
+    ENTRY.ID = 'INTERNAL'
+    R.DD.INW.ITEM = R.DD.ITEM ;* pass the outward DD.ITEM record.
+    R.DD.INW.ITEM<DD.ITEM.MANDATE.REF> = INWD.MANDATE.ID
+    R.DD.INW.ITEM<DD.ITEM.ACCOUNT.NO> = R.MANDATE<DD.DDI.ACCT.FOR.INT.REQ>
+    CONT.ID = R.DD.ITEM<DD.ITEM.CONTRACT.REF>
+    ITEM.ID = 'NEW.ITEM'
+    CALL DD.CREATE.NEW.ITEM(ENTRY.ID,R.DD.INW.ITEM,CONT.ID,ITEM.ID)
+    RETURN
+
+***************
+CALL.ACCOUNTING:
+***************
+    ACCOUNT.MODE = R.PARAM<DD.PAR.ACCOUNTING.MODE>
+    V = DD.ITEM.OVERRIDE
+*
+* Common variable 'V' is explicitly initialised since there is no audit fields in the
+* file DD.ITEM. If this is not initialised then array subscript error will occur from
+* the routine EOD.ACCOUNTING and leads to COB crash.
+*
+* OCM.RESPONSE Values will not be returned for SAO mode.
+    OCM.RESPONSE = 'OFS.CLEARING'       ;* To get back the OCM.RESPONSE values from EOD.ACCOUNTING
+    CALL EB.ACCOUNTING('DD',ACCOUNT.MODE,ACCT.ENTRIES,'0')
+*
+    OFS.ENTRY.RECS = RAISE(OCM.RESPONSE<1>)
+    OFS.SUSP.RECS = RAISE(OCM.RESPONSE<2>)
+    CONVERT CHARX(169) TO SM IN OFS.ENTRY.RECS
+    CONVERT CHARX(169) TO SM IN OFS.SUSP.RECS
+    OFS.OVER.RECS = RAISE(OCM.RESPONSE<3>)
+    OFS.ERR.RECS = RAISE(OCM.RESPONSE<4>)
+*
+    CNT.OFS.RECS = DCOUNT(OFS.ENTRY.RECS,FM)
+    OFS.REC.POS = 1
+    LOOP  ;* Loop through each original entries.
+    UNTIL OFS.REC.POS GT CNT.OFS.RECS   ;* Until it equals the total entries count.
+        *
+        IF RAISE.FAIL.FLAG OR RAISE.SUSP.FLAG THEN          ;* Filter if any one of the flag is set to 1.
+            NEXT.ENTRY = RAISE(OFS.ENTRY.RECS<OFS.REC.POS>)
+            OFS.REC.POS += 1
+            CONTINUE
+        END
+        ORIG.ENTRY = RAISE(OFS.ENTRY.RECS<OFS.REC.POS>)
+        SUSP.ENTRY = RAISE(OFS.SUSP.RECS<OFS.REC.POS>)
+        ENT.OVER = OFS.OVER.RECS<OFS.REC.POS>
+        ENT.ERR = OFS.ERR.RECS<OFS.REC.POS>
+        OVE.REASON<-1> = LOWER(ENT.OVER)
+        OVE.REASON<-1> = LOWER(ENT.ERR)
+        *
+        BEGIN CASE
+            CASE NOT(SUSP.ENTRY OR ENT.ERR OR ENT.OVER)         ;* Processed entry.
+                NEXT.ENTRY = ORIG.ENTRY
+            CASE ENT.OVER OR ENT.ERR
+                IF SUSP.ENTRY THEN          ;* Suspense entry.
+                    RAISE.SUSP.FLAG = 1
+                END ELSE          ;* Error entry.
+                    RAISE.FAIL.FLAG = 1
+                END
+        END CASE
+        OFS.REC.POS += 1
+    REPEAT
+*
+    BEGIN CASE
+        CASE NOT(RAISE.FAIL.FLAG OR RAISE.SUSP.FLAG)  ;* Processed entry.
+            GOSUB PROCESSED.ENTRIES
+        CASE RAISE.SUSP.FLAG      ;* Suspense entry.
+            GOSUB HANDLE.SUSPENSE.ENTRIES
+        CASE RAISE.FAIL.FLAG      ;* Error entry.
+            GOSUB HANDLE.FAILED.ENTRIES
+    END CASE
+*
+    RETURN
+
+*****************
+PROCESSED.ENTRIES:
+*****************
+* If there is no any overrides or errors.
+* It also includes the accounting mode 'SAO'
+    UPD.ITEM.STATUS = 'CLAIMED.ITEM'
+    GOSUB UPDATE.MANDATE.AND.ITEM
+    RETURN
+
+***********************
+HANDLE.SUSPENSE.ENTRIES:
+***********************
+    ENTRY.REC = SUSP.ENTRY
+    GOSUB CREATE.FT.HLD       ;* To generate Suspense FT and put on HLD status.
+    GOSUB UPDATE.MANDATE.AND.ITEM
+    RETURN
+
+*********************
+HANDLE.FAILED.ENTRIES:
+*********************
+    IF ACCOUNT.MODE EQ "SAO" THEN
+        ERROR.FILE = PRC$FN.DD.ITEM
+        ERROR.KEY = CLAIM.ID
+        ERROR.MESSAGE = OVE.REASON
+        GOSUB UPD.EXCEPTION
+    END ELSE
+
+        * Get the RETURNED.ITEM transaction code when posting for reversal SAO.
+        *
+        * First populate transaction code for suspended enrty.
+        *
+        ACCT.ENTRIES = ''
+        ENTRY.REC = ORIG.ENTRY
+        ACCT.STATUS = 'RETURNED.ITEM'
+        AMOUNT = ENTRY.REC<AC.STE.AMOUNT.LCY>
+        CALL DD.GET.TXN.CODE(ACCT.STATUS,AMOUNT,TXN.CODE)
+        ENTRY.REC<AC.STE.TRANSACTION.CODE> = TXN.CODE
+        ACCT.ENTRIES<-1> = LOWER(ENTRY.REC)
+        *
+        * Populate transaction code for the contra enrty.
+        *
+        ACCT.STATUS = 'RETURNED.ITEM'
+        AMOUNT = NEXT.ENTRY<AC.STE.AMOUNT.LCY>
+        CALL DD.GET.TXN.CODE(ACCT.STATUS,AMOUNT,TXN.CODE)
+        NEXT.ENTRY<AC.STE.TRANSACTION.CODE> = TXN.CODE
+        ACCT.ENTRIES<-1> = LOWER(NEXT.ENTRY)
+        *
+        OCM.RESPONSE = "OFS.CLEARING"
+        * Now pass the updated ACCT ENTRIES with the TRANSACTION code supplied.
+        CALL EB.ACCOUNTING('DD', 'SAO', ACCT.ENTRIES, '')
+        *
+        IF OCM.RESPONSE<4> NE "" THEN
+            ERROR.FILE = PRC$FN.DD.ITEM
+            ERROR.KEY = CLAIM.ID
+            ERROR.MESSAGE = OVE.REASON
+            GOSUB UPD.EXCEPTION
+        END ELSE
+            FAILED.TXN = 1
+            GOSUB CREATE.FT.HLD         ;* To generate Suspense FT.
+            GOSUB UPDATE.MANDATE.AND.ITEM
+        END
+        *
+    END
+    RETURN
+
+*************
+CREATE.FT.HLD:
+*************
+* Building array with necessary information in order to raise FT
+    FT.SUSP.REC<FT.TRANSACTION.TYPE> = 'AC'
+    FT.SUSP.REC<FT.IN.REASON.OVE> = OVE.REASON
+    FT.SUSP.REC<FT.DEBIT.CURRENCY> = ENTRY.REC<AC.STE.CURRENCY>
+    FT.SUSP.REC<FT.CREDIT.CURRENCY> = ENTRY.REC<AC.STE.CURRENCY>
+    FT.SUSP.REC<FT.CREDIT.VALUE.DATE> = ENTRY.REC<AC.STE.VALUE.DATE>
+    FT.SUSP.REC<FT.DEBIT.VALUE.DATE> = ENTRY.REC<AC.STE.VALUE.DATE>
+    GOSUB POPULATE.DR.CR.ACC.NO.AND.AMT
+
+    IF FT.SUSP.REC THEN       ;* If there is a FT suspense defined, create the FT
+        CALL EB.FUNDS.TRANSFER(FT.SUSP.REC, FT.ID,"")
+    END
+    RETURN
+
+*****************************
+POPULATE.DR.CR.ACC.NO.AND.AMT:
+*****************************
+
+* The array ENTRY.REC holds the value of suspense account entries.
+    BEGIN CASE
+            *
+        CASE ACCOUNT.MODE EQ 'SSS'          ;* Suspense mode.
+            GOSUB GENERATE.DR.CR.ACCT
+            UPD.ITEM.STATUS = 'CLAIMED.ITEM'
+            *
+        CASE ACCOUNT.MODE EQ 'SNP' AND NOT(FAILED.TXN)          ;* SNP with SSS set
+            GOSUB GENERATE.DR.CR.ACCT
+            UPD.ITEM.STATUS = 'HOLD.ITEM'
+            UPD.MAND.STATUS = 'HOLD'
+            *
+        CASE 1          ;* SNP without SSS set
+            IF BULK.PROCESS THEN
+                IF R.BLK.MAS<FT.BLK.MAS.WASH.ACCOUNT> THEN
+                    DR.ACCT.FOR.SNP = R.BLK.MAS<FT.BLK.MAS.WASH.ACCOUNT>
+                END ELSE
+                    DR.ACCT.FOR.SNP = R.BLK.MAS<FT.BLK.MAS.ACTIVE.ACCOUNT>
+                END
+                CR.ACCT.FOR.SNP = R.BLK.ITEM<FT.BLK.IT.ACCOUNT.NO>
+            END ELSE
+                DR.ACCT.FOR.SNP = FIELD(MANDATE.ID, '.', 1)
+                CR.ACCT.FOR.SNP = R.MANDATE<DD.DDI.ACCT.FOR.INT.REQ>
+            END
+            FT.SUSP.REC<FT.DEBIT.ACCT.NO> = DR.ACCT.FOR.SNP     ;* Acct that generated Mandate
+            FT.SUSP.REC<FT.CREDIT.ACCT.NO> = CR.ACCT.FOR.SNP    ;* Acct for internal.request
+            UPD.ITEM.STATUS = 'HOLD.ITEM'
+            UPD.MAND.STATUS = 'HOLD'
+    END CASE
+*
+    FT.SUSP.REC<FT.DEBIT.THEIR.REF> = ENTRY.REC<AC.STE.THEIR.REFERENCE>
+* Decide the currency(LCCY or FCCY)
+    IF ENTRY.REC<AC.STE.CURRENCY> NE LCCY THEN
+        FT.SUSP.REC<FT.DEBIT.AMOUNT> = ABS(ENTRY.REC<AC.STE.AMOUNT.FCY>)
+    END ELSE
+        FT.SUSP.REC<FT.DEBIT.AMOUNT> = ABS(ENTRY.REC<AC.STE.AMOUNT.LCY>)
+    END
+    RETURN
+
+********************
+GENERATE.DR.CR.ACCT:
+********************
+    IF ENTRY.REC<AC.STE.AMOUNT.LCY> GT 0 THEN
+        FT.SUSP.REC<FT.DEBIT.ACCT.NO> =  ENTRY.REC<AC.STE.ACCOUNT.NUMBER>
+        FT.SUSP.REC<FT.CREDIT.ACCT.NO> = ORIG.ENTRY<AC.STE.ACCOUNT.NUMBER>
+    END ELSE
+        FT.SUSP.REC<FT.DEBIT.ACCT.NO> =  ORIG.ENTRY<AC.STE.ACCOUNT.NUMBER>
+        FT.SUSP.REC<FT.CREDIT.ACCT.NO> = ENTRY.REC<AC.STE.ACCOUNT.NUMBER>
+    END
+    RETURN
+
+***********************
+UPDATE.MANDATE.AND.ITEM:
+***********************
+*
+* Updating the STATUS and OVERRIDES in the OUTWARD DD.ITEM and DD.DDI.
+*
+* Update of OUTWARD DD.DDI must be skipped when DD.ITEM for a BULK is processed.
+*
+    IF UPD.MAND.STATUS EQ 'HOLD' AND NOT(BULK.PROCESS) THEN
+        R.MANDATE<DD.DDI.STATUS> = UPD.MAND.STATUS
+        IF CURR.STATUS THEN
+            INS CURR.STATUS BEFORE R.MANDATE<DD.DDI.STATUS.HIST, 1, 0>
+            INS CURR.DATE BEFORE R.MANDATE<DD.DDI.STATUS.DATE, 1, 0>
+        END
+        R.MANDATE<DD.DDI.OVERRIDE> = OVE.REASON
+        CALL F.WRITE(PRC$FN.DD.DDI, MANDATE.ID, R.MANDATE)
+    END
+*
+    R.DD.ITEM<DD.ITEM.STATUS> = UPD.ITEM.STATUS
+    R.DD.ITEM<DD.ITEM.OVERRIDE> = OVE.REASON
+    R.DD.ITEM<DD.ITEM.SUSP.FT.ID> = FT.ID
+    CALL F.WRITE(PRC$FN.DD.ITEM, CLAIM.ID, R.DD.ITEM)
+*
+* Updating the FT.BULK.ITEM status.
+*
+    IF BULK.PROCESS THEN
+        GOSUB UPD.BULK.FILES
+    END
+*
+* Updating the STATUS and OVERRIDES in the INWARD DD.ITEM and DD.DDI
+*
+    IF INWD.MANDATE.ID THEN
+        * Updating INWARD.CREATED field in DD.DDI OUTWARD for the first time only.
+        R.MANDATE<DD.DDI.INWARD.CREATED> = 'YES'
+        CALL F.WRITE(PRC$FN.DD.DDI, MANDATE.ID, R.MANDATE)
+        IF UPD.MAND.STATUS EQ 'HOLD' THEN         ;* VG
+            CALL F.READ(PRC$FN.DD.DDI, INWD.MANDATE.ID,R.INWD.MANDATE,PRC$FV.DD.DDI,"")
+            R.INWD.MANDATE<DD.DDI.STATUS> = UPD.MAND.STATUS
+            R.INWD.MANDATE<DD.DDI.OVERRIDE> = OVE.REASON
+            CALL F.WRITE(PRC$FN.DD.DDI, INWD.MANDATE.ID, R.INWD.MANDATE)
+        END
+    END
+
+    IF ITEM.ID THEN
+        CALL F.READ(PRC$FN.DD.ITEM, ITEM.ID,R.DD.INW.ITEM,PRC$FV.DD.ITEM,"")
+        R.DD.INW.ITEM<DD.ITEM.STATUS> = UPD.ITEM.STATUS     ;* Updating inward DD.ITEM
+        R.DD.INW.ITEM<DD.ITEM.OVERRIDE> = OVE.REASON
+        R.DD.INW.ITEM<DD.ITEM.SUSP.FT.ID>= FT.ID
+        CALL F.WRITE(PRC$FN.DD.ITEM, ITEM.ID,R.DD.INW.ITEM)
+    END
+    RETURN
+
+**************
+UPD.BULK.FILES:
+**************
+    BEGIN CASE
+        CASE UPD.ITEM.STATUS EQ "CLAIMED.ITEM"
+            R.BLK.ITEM<FT.BLK.IT.STATUS> = "PROCESSED"
+        CASE UPD.ITEM.STATUS EQ "HOLD.ITEM"
+            R.BLK.ITEM<FT.BLK.IT.ERROR.DETAILS> = OVE.REASON
+            R.BLK.ITEM<FT.BLK.IT.STATUS> = "ERROR"
+    END CASE
+    CALL F.WRITE(PRC$FN.FT.BULK.ITEM,BLK.ITEM.REF,R.BLK.ITEM)
+    RETURN
+
+******************
+GET.PARAM.FOR.BULK:
+******************
+    BLK.ITEM.REF = R.DD.ITEM<DD.ITEM.CONTRACT.REF>
+    CALL F.READ(PRC$FN.FT.BULK.ITEM,BLK.ITEM.REF, R.BLK.ITEM, PRC$FV.FT.BULK.ITEM,"")
+*
+    CALL F.READ(PRC$FN.FT.BULK.MASTER, MANDATE.ID, R.BLK.MAS, PRC$FV.FT.BULK.MASTER,"")
+* For BULK retrieve the DD.PARAM id from the BULK.TYPE attached in the FT.BULK.MASTER.
+    BULK.TYPE = R.BLK.MAS<FT.BLK.MAS.BULK.TYPE>
+    CALL CACHE.READ("F.FT.BULK.UPDATE.TYPE", BULK.TYPE, R.BLK.UPD,"")
+    PARAM.ID =R.BLK.UPD<FT.BLK.TYP.DD.PARAM.ID>
+    RETURN
+
+**************
+UPD.EXCEPTION:
+**************
+    ERROR.TYPE = 'U'
+    ERROR.CODE = '920'
+    ERROR.OFFICER.DEPT = ''
+    ERROR.CURR.NO = ''
+    GOSUB FATAL.ERROR.UPDATE
+    RETURN
+
+******************
+FATAL.ERROR.UPDATE:
+******************
+    CALL EXCEPTION.LOG(ERROR.TYPE, ERROR.APPLICATION, ERROR.ROUTINE, ERROR.MODULE, ERROR.CODE,
+    ERROR.VALUE, ERROR.FILE, ERROR.KEY, ERROR.CURR.NO, ERROR.MESSAGE, ERROR.OFFICER.DEPT)
+    ERROR.VALUE = ''
+    GOSUB PGM.END
+    RETURN
+
+*******
+PGM.END:
+*******
+    RETURN TO PGM.END
+    RETURN
+*---------------------------------------------------------------------------------------------*
+    END

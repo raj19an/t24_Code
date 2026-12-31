@@ -1,0 +1,190 @@
+*-----------------------------------------------------------------------------
+* <Rating>-63</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE ACCOUNT.GROUP.CHANGES(ACCT.ID)
+*===========================================================================================
+* ACCOUNT.GROUP.CHANGES - This routine runs in the Batch Process SYSTEM.END.OF.DAY1. This
+*                         routine checks for any change in ACCT.GEN.CONDITION.  If changed
+*                         then checks whether the Account belongs to new group or exists in
+*                         YVALID.GROUPS. If the changed account group exists in YVALID.GROUPS,
+*                         then updates the Account record with new group.
+*
+*                         If the new group does not exists in YVALID.GROUPS, then it writes
+*                         into file NEW.COND.REFER with ACCOUNT.NUMBER, OLD.GROUP.NUMBER,
+*                         NEW.GROUP.NUMBER and CURRENCY.CODE.
+*
+*                         If ACCT.GEN.CONDITION is not changed, then it will process the
+*                         NEW GROUP for those accounts affected in CUSTOMER.ACT and
+*                         ACCOUNT.ACT file.
+*
+*===========================================================================================
+* 18/08/2004 - EN_10002319
+*              New Subroutine
+*
+* 12/10/2004 - BG_100007449
+*              The Variable YFILE.REC Was Not Intialised.
+*
+* 03/11/2004 - CI_10024407
+*              The COMMON variable V is initialised.
+*
+* 14/03/2005 - EN_10002540
+*              maintain group.account
+*
+* 27/07/05   - EN_10002604
+*              re write to simplify processing and cut down on i/o
+*
+* 08/05/06   - EN_10002914
+*              Don't process AA accounts
+*
+* 25/02/07 - BG_100013093
+*            Renamed AA.PRODUCT.ID to ARRANGEMENT.ID
+*
+* 17/02/11 - Task 210820
+*			 Redundant code to check for internal account is removed.
+*
+*===========================================================================================
+*                             Insert Files                                                 *
+*===========================================================================================
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_BATCH.FILES
+    $INSERT I_ACCOUNT.GROUP.CHANGES.COMMON
+    $INSERT I_F.ACCOUNT
+    $INSERT I_F.COMPANY
+*===========================================================================================
+****           Read 'ACCOUNT' record and calculate group, if changed then               ****
+****           check validity of calculated group and update necessary files.           ****
+
+*===========================================================================================
+*
+    R.CUSTOMER = ""
+
+    BEGIN CASE
+
+    CASE CONTROL.LIST<1,1> = "REFER"
+        ACCT.ID.LIST = ACCT.ID
+
+    CASE CONTROL.LIST<1,1> = "GEN"
+        ACCT.ID.LIST = ACCT.ID
+
+    CASE CONTROL.LIST<1,1> = "CUST"
+        CUST.ID = FIELD(ACCT.ID,";",1)
+        CALL F.READ(FN.CUSTOMER,CUST.ID,R.CUSTOMER,F.CUSTOMER,ER)
+        IF NOT (ER) THEN
+            R.CUSTOMER = LOWER(R.CUSTOMER)
+        END
+        CALL F.READ(FN.CUSTOMER.ACCOUNT,CUST.ID,ACCT.ID.LIST,F.CUSTOMER.ACCOUNT,ER)
+
+    CASE OTHERWISE
+        RETURN
+
+    END CASE
+
+    LOOP
+        REMOVE ID.ACCT FROM ACCT.ID.LIST SETTING POS
+    WHILE ID.ACCT:POS
+        GOSUB INITIALISE
+        IF NOT(ER) THEN
+            GOSUB MAIN.PROCESS
+        END
+    REPEAT
+*
+    RETURN
+*
+*===========================================================================================
+INITIALISE:
+*==========
+*
+    MAT R.NEW = ""
+    V = AC.AUDIT.DATE.TIME
+    ID.NEW = ID.ACCT
+    CALL F.MATREAD(FN.ACCOUNT,ID.ACCT,MAT R.NEW, AC.AUDIT.DATE.TIME,F.ACCOUNT,ER)
+    IF ER THEN
+        CODE = "" ; VALUE = ""
+        IF CONTROL.LIST<1,1> = "CUST" THEN
+            CODE = "FN.CUSTOMER.ACCOUNT"
+            VALUE = ACCT.ID
+        END
+        CALL EXCEPTION.LOG("MISSING RECORD",APPLICATION,"ACCOUNT.GROUP.CHANGES",CONTROL.LIST<1,1>,CODE,VALUE,FN.ACCOUNT,ID.ACCT,"","","")
+    END ELSE
+        IF R.NEW(AC.ARRANGEMENT.ID) THEN
+            ER = 1  ;* don't process
+        END ELSE
+            MATBUILD R.ACCOUNT FROM R.NEW
+            YCAT = R.NEW(AC.CATEGORY) ; YGROUP = "" ; YCUST.NO = R.NEW(AC.CUSTOMER)
+        END
+    END
+    RETURN
+*===========================================================================================
+MAIN.PROCESS:
+*============
+
+    GOSUB GET.GROUP ;* calculate new group
+
+    IF YGROUP <> "" AND YGROUP <> R.NEW(AC.CONDITION.GROUP) THEN      ;* group calculated and it has changed
+        YNEW.GROUP = YGROUP:R.NEW(AC.CURRENCY)    ;* Append New group with Account currency
+
+        LOCATE YNEW.GROUP IN YVALID.GROUPS<1> SETTING YLOC ELSE
+            YLOC = 0          ;* Check if New Group already exists in YVALID groups
+        END
+
+        IF YLOC = 0 THEN      ;* If GCI, GDI and GCAP not set update NEW.COND.REFER
+
+            YR.NC.REF = R.NEW(AC.CONDITION.GROUP)
+            YR.NC.REF<2> = YGROUP
+            YR.NC.REF<3> = R.NEW(AC.CURRENCY)
+            CALL F.WRITE(FN.NEW.COND.REFER,ID.NEW,YR.NC.REF)
+
+        END ELSE    ;* Update account, group.account and delete new.cond.refer
+
+            IF R.ACCOUNT<AC.CONDITION.GROUP> THEN
+                CALL UPDATE.GROUP.ACCOUNT(ID.NEW,R.ACCOUNT,"DEL")     ;* remove old if there was one
+            END
+
+            R.ACCOUNT<AC.CONDITION.GROUP> = YGROUP
+            CALL UPDATE.GROUP.ACCOUNT(ID.NEW,R.ACCOUNT,"ADD")         ;* add new
+
+            R.NEW(AC.CONDITION.GROUP) = YGROUP
+            R.NEW(AC.AUTHORISER) = "SY_CUSTOMER"
+            FULL.FNAME = "F.ACCOUNT" ; F.FILE = F.ACCOUNT
+            ID.CONCATFILE = "AR"
+            APPLICATION = "ACCOUNT"
+            CALL AUTH.AND.HIST.WRITE
+
+            CALL F.DELETE(FN.NEW.COND.REFER,ID.NEW)
+        END
+
+    END
+
+    RETURN
+*===========================================================================================
+****                               Calculate New Group                                  ****
+*===========================================================================================
+GET.GROUP:
+*========
+
+    DIM YR.ACCT(AC.AUDIT.DATE.TIME) ; MAT YR.ACCT = ""
+    YGROUP = ""
+    Y.FILE.NAMES = "CUSTOMER":FM:"ACCOUNT"
+    Y.FILE.IDS = YCUST.NO:FM:ID.NEW
+    Y.FILE.REC = ""
+    Y.FILE.REC<1> = R.CUSTOMER          ;* set if processing customer.act
+    Y.FILE.REC<2> = LOWER(R.ACCOUNT)
+    YCONDID = 'ACCOUNT'
+    YFNAME = 'F.ACCT.GEN.COND.PRTY'
+    CMP.FROM = R.COMPANY(EB.COM.FINANCIAL.COM)    ;* shouldn't need to switch companies
+
+    CALL EB.GROUP(YCONDID,YFNAME,Y.FILE.NAMES,Y.FILE.IDS,Y.FILE.REC,CMP.FROM,YGROUP)
+
+    RETURN
+*===========================================================================================
+****                         Fatal error handling routine                               ****
+*===========================================================================================
+FATAL.ERROR:
+*==========
+    TEXT = E
+    CALL FATAL.ERROR("ACCOUNT.GROUP.CHANGES")
+* Program ends here
+END
+*===========================================================================================
+

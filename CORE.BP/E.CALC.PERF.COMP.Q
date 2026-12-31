@@ -1,0 +1,427 @@
+*-----------------------------------------------------------------------------
+* <Rating>328</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE E.CALC.PERF.COMP.Q(SORT.ARRAY)
+!----------------------------------------------------------------------!
+! DATE created : 27-05-02                                           !
+! Author       : Asset Management Team Chennai                                                   !
+
+!
+* 06/12/05 - CI_10037083
+*          - Decimals wrong in the Enquir  AM.PERF.COMP.Q!
+!----------------------------------------------------------------------!
+*
+* 09/11/2004 - EN_10002364
+*              T24 browser compatibility
+*
+* 22/03/06 - BG_100010644
+*            Multi-Book issues: AM.PERF.PARAMETER
+*            Replace DBRs of AM.PERF.PARAMETER with call to
+*            EB.READ.PARAMETER to comply with multi-book processing
+*            rules.
+*
+* 31/03/06 - CI_10040211
+*            Cumulative performance is displayed wrongly.
+*
+*07/12/06 - CI_10045960
+*           Divide by zero error if TOT.MAN.ASS is zero
+************************************************************************
+
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.SC.PERF.DETAIL
+    $INSERT I_F.SEC.ACC.MASTER
+    $INSERT I_ENQUIRY.COMMON
+    $INSERT I_F.AM.PERF.PARAMETER
+    $INSERT I_F.AM.BENCHMARK.PERF
+    $INSERT I_F.AM.COMPOSITE
+    $INSERT I_F.AM.COMPOSITE.HIST
+
+
+    T.END.DATE=''
+    T.Y.MKT.VAL=''
+    T.Y.NET.FLOW=''
+    T.PERF.MONTH=''
+    T.Y.CUM.RETURN=''
+    CTR = ''
+    COMP.START.DATE = ''
+    ANNEE.TRAITEE = ''
+    SEL.START.DATE = ''
+    OUT.ARRAY=''
+    SEL.END.DATE = ''
+    BEGIN.VAL = ''
+    END.VAL = ''
+    START.MONTH = ''
+    CLOSED.MONTH = ''
+    R.END.DATE = ''
+    ALREADY.THAN = 'N'
+    DATE.CUMUL.BEGIN = 0
+    CALC.DECIMAL = ''
+    DECIMAL.FORMAT = ''
+    BENCH.RET = 0
+    BENCH.CUM = 0
+    CUM.GOF = 0
+    FIRST.TIME = 'Y'
+    G.OR.N = 'G'
+    G.OR.N.TEXT = 'GROSS OF FEES'
+    PCENT.TOT.MAN.ASS = ''
+    YY.DD=''
+    MY.STATUS=''
+    GOSUB INITIALISE
+
+
+    IF NOT(ENQ.ERROR) THEN ; * EN_10002364 S/E
+;* boucle pour traiter toutes les annees du portfeuille
+        Y.C.YEAR = ANNEE.TRAITEE
+        T.Y.MKT.VAL = 0
+        T.Y.NET.FLOW = 0
+        T.PERF.MONTH = 0
+        GOSUB PROCESS.RECORDS
+        ANNEE.TRAITEE = ANNEE.TRAITEE - 1
+
+        GOSUB SORT.OUT.ARRAY
+    END
+
+    IF E THEN               ;* EN_10002364 S
+        ENQ.TEXT = E
+        CALL TXT(ENQ.TEXT)
+        ENQ.ERROR = E
+    END                     ;* EN_10002364 E
+
+    RETURN
+
+*----------
+INITIALISE:
+*----------
+    LOCATE 'START.DATE' IN D.FIELDS<1> SETTING POS THEN
+        SEL.START.DATE = D.RANGE.AND.VALUE<POS>   ;* YEAR FROM SELECTION
+        Y.C.YEAR = D.RANGE.AND.VALUE<POS>[1,4]    ;* YEAR FOR CALCUL ROUTINE
+        DATE.CUMUL.BEGIN = D.RANGE.AND.VALUE<POS> ;*DATE BEGIN SELECTION FOR TRAITEMENT CUMULATIVE
+    END
+    LOCATE 'END.DATE' IN D.FIELDS<1> SETTING POS THEN
+        SEL.END.DATE = D.RANGE.AND.VALUE<POS>     ;* YEAR FROM SELECTION
+        ANNEE.TRAITEE = D.RANGE.AND.VALUE<POS>[1,4]
+    END ELSE
+        END.DATE = TODAY
+        SEL.END.DATE = TODAY
+        ANNEE.TRAITEE = TODAY[1,4]
+    END
+    TODAY.DATE = TODAY
+    IF SEL.END.DATE > TODAY.DATE THEN
+        SEL.END.DATE = TODAY
+    END
+
+    Y.C.YEAR = TODAY[1,4]
+
+    LOCATE 'COMP.NO' IN D.FIELDS<1> SETTING POS THEN
+        Y.COMP.NO = D.RANGE.AND.VALUE<POS>
+    END
+
+    FN.AM.PERF.PARAMETER = 'F.AM.PERF.PARAMETER' ; * BG_100010644 S
+    F.AM.PERF.PARAMETER  = ''
+    CALL OPF(FN.AM.PERF.PARAMETER,F.AM.PERF.PARAMETER)
+
+    YERR = ''
+    CALL EB.READ.PARAMETER(FN.AM.PERF.PARAMETER,'N','',R.AM.PERF.PARAMETER,'',F.AM.PERF.PARAMETER,YERR)
+    CALC.METHOD = R.AM.PERF.PARAMETER<AM.SSP.PERF.METHOD> ; * BG_100010644 E
+
+    LOCATE 'CALC.METHOD' IN D.FIELDS<1> SETTING POS THEN
+        CALC.METHOD = UPCASE(D.RANGE.AND.VALUE<POS>)     ; * EN_10002364 S
+        BEGIN CASE
+        CASE CALC.METHOD[1,1] EQ 'D'
+            CALC.METHOD = 'DAILY'
+            C.M = 'D'         ;* FOR DRILL DOWN
+        CASE CALC.METHOD[1,1] EQ 'M'
+            CALC.METHOD = 'MODIFIED DIETZ'
+            C.M = 'M'         ;* FOR DRILL DOWN
+        CASE 1
+            ENQ.ERROR = 'Invalid calculation method ':CALC.METHOD
+            RETURN                                       ;* EN_10002364 E
+        END CASE
+    END
+
+    CALC.METHOD = R.AM.PERF.PARAMETER<AM.SSP.PERF.DECIMAL> ; * BG_100010644 S/E
+    IF CALC.DECIMAL EQ '' THEN
+       CALC.DECIMAL = 6
+    END
+    DECIMAL.FORMAT = '14R':CALC.DECIMAL
+
+    LOCATE 'DECIMAL.RANGE' IN D.FIELDS<1> SETTING POS THEN
+        CALC.DECIMAL = D.RANGE.AND.VALUE<POS>
+        IF CALC.DECIMAL LT 0 OR CALC.DECIMAL GT 6 THEN
+            CALC.DECIMAL = 6
+        END
+        DECIMAL.FORMAT = '14R':CALC.DECIMAL
+    END
+    D.R = CALC.DECIMAL        ;* FOR DRILL DOWN
+
+***
+
+    BENCHID = ''
+
+    LOCATE 'GROSS.OR.NET' IN D.FIELDS<1> SETTING POS THEN
+        GROSS.NET = UPCASE(D.RANGE.AND.VALUE<POS>)    ;* EN_10002364 S
+        BEGIN CASE
+        CASE GROSS.NET[1,1] EQ 'G'
+            G.OR.N = 'G'      ;* FOR DRILL DOWN
+            G.OR.N.TEXT = 'GROSS OF FEES'
+        CASE GROSS.NET[1,1] EQ 'N'
+            G.OR.N = 'N'      ;* FOR DRILL DOWN
+            G.OR.N.TEXT = 'NET OF FEES'
+        CASE 1
+            ENQ.ERROR = 'Invalid entry in GROSS.NET ':DQUOTE(GROSS.NET)
+            RETURN                                    ;* EN_10002364 E
+        END CASE
+    END
+
+    F.AM.COMPOSITE = ''
+    FN.AM.COMPOSITE = 'F.AM.COMPOSITE'
+    CALL OPF(FN.AM.COMPOSITE,F.AM.COMPOSITE)
+    F.AM.COMPOSITE.HIST = ''
+    R.AM.COMPOSITE.HIST = ''
+    ER = ''
+    FN.AM.COMPOSITE.HIST = 'F.AM.COMPOSITE.HIST'
+    CALL OPF(FN.AM.COMPOSITE.HIST,F.AM.COMPOSITE.HIST)
+    R.SEC.ACC.MASTER = ''
+
+
+    COMPID = Y.COMP.NO
+    ER = ''
+    CALL F.READ(FN.AM.COMPOSITE,COMPID,R.AM.COMPOSITE,F.AM.COMPOSITE,ER)
+    BENCHID = ''
+    LOCATE 'BENCHMARK' IN D.FIELDS<1> SETTING POS THEN
+        BENCHID = D.RANGE.AND.VALUE<POS>
+    END ELSE
+        BENCHID=R.AM.COMPOSITE<AM.COMP.BENCHMARK>
+    END
+    IF R.AM.COMPOSITE<AM.COMP.START.DATE> NE '' THEN
+        COMP.START.DATE = R.AM.COMPOSITE<AM.COMP.START.DATE>
+        IF DATE.CUMUL.BEGIN EQ 0 THEN
+            DATE.CUMUL.BEGIN = R.AM.COMPOSITE<AM.COMP.START.DATE>
+        END
+        IF DATE.CUMUL.BEGIN LT R.AM.COMPOSITE<AM.COMP.START.DATE> THEN
+            DATE.CUMUL.BEGIN = R.AM.COMPOSITE<AM.COMP.START.DATE>
+        END
+    END ELSE
+        COMP.START.DATE = R.AM.COMPOSITE<AM.COMP.START.DATE>
+        IF DATE.CUMUL.BEGIN EQ 0 THEN
+            DATE.CUMUL.BEGIN = R.AM.COMPOSITE<AM.COMP.START.DATE>
+        END
+        IF DATE.CUMUL.BEGIN LT R.AM.COMPOSITE<AM.COMP.START.DATE> THEN
+            DATE.CUMUL.BEGIN = R.AM.COMPOSITE<AM.COMP.START.DATE>
+        END
+    END
+
+***
+
+    IF DATE.CUMUL.BEGIN[5,2] GE 1 THEN
+        IF DATE.CUMUL.BEGIN[5,2] LE 3 THEN
+            DATE.CUMUL.BEGIN = DATE.CUMUL.BEGIN[1,4]:'0101'
+        END
+    END
+    IF DATE.CUMUL.BEGIN[5,2] GE 4 THEN
+        IF DATE.CUMUL.BEGIN[5,2] LE 6 THEN
+            DATE.CUMUL.BEGIN = DATE.CUMUL.BEGIN[1,4]:'0401'
+        END
+    END
+    IF DATE.CUMUL.BEGIN[5,2] GE 7 THEN
+        IF DATE.CUMUL.BEGIN[5,2] LE 9 THEN
+            DATE.CUMUL.BEGIN = DATE.CUMUL.BEGIN[1,4]:'0701'
+        END
+    END
+    IF DATE.CUMUL.BEGIN[5,2] GE 10 THEN
+        DATE.CUMUL.BEGIN = DATE.CUMUL.BEGIN[1,4]:'1001'
+    END
+
+***
+
+    START.MONTH = R.AM.COMPOSITE<AM.COMP.START.DATE>[5,2]   ;* MONTH OF OPENED PORTFOLIO
+    CLOSED.MONTH = R.AM.COMPOSITE<AM.COMP.CLOSE.DATE>[5,2]  ;* MONTH OF CLOSED PORTFOLIO
+
+    IF SEL.START.DATE LE COMP.START.DATE THEN
+        SEL.START.DATE = COMP.START.DATE
+    END
+
+    RETURN
+
+*---------------
+PROCESS.RECORDS:
+*---------------
+    Y.CUM.RETURN = 0
+
+
+    END.MKT.VAL = 0
+    YYYY= SEL.START.DATE[1,4]
+    MM=SEL.START.DATE[5,2]
+    Y.M = MM/3
+    GOSUB CEIL
+    END.YYYY.MM=Y.M
+    Y.M=Y.M*3
+    IF Y.M <10 THEN
+        YY.MM=YYYY:'0':Y.M
+    END ELSE
+        YY.MM = YYYY:Y.M
+    END
+    CALL GET.LAST.DOM(YY.MM,END.DATE,'','')
+    START.DATE = SEL.START.DATE
+    CYC.START.DATE = START.DATE
+    LOOP
+* CI_10040211 - S
+    WHILE CYC.START.DATE < SEL.END.DATE
+        WEIGHTED = 0
+        EQUAL.WT = 0
+        FOR INT_CNT = (YY.MM[5,6]-2) TO YY.MM[5,6]
+            IF INT_CNT <10 THEN
+                DETAILID = Y.COMP.NO:'.':YY.MM[1,4]:'0':INT_CNT
+            END ELSE
+                DETAILID = Y.COMP.NO:'.':YY.MM[1,4]:INT_CNT
+            END
+            IF FIELD(DETAILID,'.',2)<SEL.START.DATE[1,6] THEN
+                DETAILID = ''
+            END
+            CALL F.READ(FN.AM.COMPOSITE.HIST,DETAILID,R.AM.COMPOSITE.HIST,F.AM.COMPOSITE.HIST,ERR)
+            IF G.OR.N = 'N' THEN
+                IF CALC.METHOD EQ 'MODIFIED DIETZ' THEN
+                    WEIGHTED += R.AM.COMPOSITE.HIST<AM.COMP.HIST.CP.RET.W.MD>
+                    EQUAL.WT += R.AM.COMPOSITE.HIST<AM.COMP.HIST.CP.RET.EQW.MD>
+                END ELSE
+                    CALC.METHOD = 'DAILY'
+                    WEIGHTED += R.AM.COMPOSITE.HIST<AM.COMP.HIST.CP.RET.W.D>
+                    EQUAL.WT += R.AM.COMPOSITE.HIST<AM.COMP.HIST.CP.RET.EQW.D>
+                END
+            END ELSE
+                IF CALC.METHOD EQ 'MODIFIED DIETZ' THEN
+                    WEIGHTED += R.AM.COMPOSITE.HIST<AM.COMP.HIST.P.CP.RET.W.MD>
+                    EQUAL.WT += R.AM.COMPOSITE.HIST<AM.COMP.HIST.P.CP.RET.EQW.MD>
+                END ELSE
+                    CALC.METHOD = 'DAILY'
+                    WEIGHTED += R.AM.COMPOSITE.HIST<AM.COMP.HIST.P.CP.RET.W.D>
+                    EQUAL.WT += R.AM.COMPOSITE.HIST<AM.COMP.HIST.P.CP.RET.EQW.D>
+                END
+            END
+        NEXT INT_CNT
+        NBR.PORT = R.AM.COMPOSITE.HIST<AM.COMP.HIST.NB.PORTFOLIOS>
+        END.MKT.VAL = R.AM.COMPOSITE.HIST<AM.COMP.HIST.TOT.END.M.VALUE>/1000
+        TOT.MAN.ASS = R.AM.COMPOSITE.HIST<AM.COMP.HIST.TOT.D.PTF.V.END.M >/1000
+*CI_10045960-S
+        IF TOT.MAN.ASS THEN
+           PCENT.TOT.MAN.ASS = END.MKT.VAL / TOT.MAN.ASS * 100
+        END
+*CI_10045960 -E
+* CI_10040211 - E
+        GOSUB DISP.AREA
+        CYC.START.DATE=END.DATE
+        CALL CDT(REGION,CYC.START.DATE,"+1C")
+        CALL CDT(REGION,END.DATE,"+95C")
+        END.DATE=END.DATE[1,6]:"01"
+        CALL CDT(REGION,END.DATE,"-1C")
+        IF END.DATE > SEL.END.DATE THEN
+            END.DATE = SEL.END.DATE
+        END
+        YY.MM = END.DATE[1,6]
+
+    REPEAT
+
+
+    RETURN
+
+DISP.AREA:
+**********
+
+    YY.DD =SEL.START.DATE[1,4]
+
+    GOSUB CTRL.DATAS
+    ER = ''
+
+    IF CLOSED.MONTH NE '' THEN          ;*    DECEMBER OR CLOSED MONTH
+        DETAILID = Y.COMP.NO:'.':ANNEE.TRAITEE:CLOSED.MONTH
+    END ELSE
+        DETAILID=Y.COMP.NO:'.':YY.MM
+    END
+
+* CI_10040211 - S
+    BENCH.RET = 0
+    BENCH.PERF = 0
+    IF BENCHID NE '' THEN
+        CALL CALC.BENCHMARK.PERF(BENCHID,CYC.START.DATE,END.DATE,BENCH.PERF)
+    END
+    BENCH.RET = BENCH.PERF
+
+    IF BENCHID NE '' THEN
+        CALL CALC.BENCHMARK.PERF(BENCHID,SEL.START.DATE,END.DATE,BENCH.PERF)
+    END
+    BENCH.CUM = BENCH.PERF
+
+    REF.CURR = R.AM.COMPOSITE<AM.COMP.CURRENCY.REF>
+
+    CUM.WT = WEIGHTED
+    CUM.EQ.WT = EQUAL.WT
+    IF OUT.ARRAY THEN
+        CTR = DCOUNT(OUT.ARRAY,FM)
+        CUM.WT = WEIGHTED + FIELD(OUT.ARRAY<CTR>,'*',4)
+        CUM.EQ.WT = EQUAL.WT + FIELD(OUT.ARRAY<CTR>,'*',5)
+    END
+
+    WEIGHTED = FMT(WEIGHTED,DECIMAL.FORMAT)
+    EQUAL.WT = FMT(EQUAL.WT,DECIMAL.FORMAT)
+    CUM.WT = FMT(CUM.WT,DECIMAL.FORMAT)
+    CUM.EQ.WT = FMT(CUM.EQ.WT,DECIMAL.FORMAT)
+    BENCH.RET = FMT(BENCH.RET,DECIMAL.FORMAT)
+    BENCH.CUM = FMT(BENCH.CUM,DECIMAL.FORMAT)
+    END.MKT.VAL = FMT(END.MKT.VAL,DECIMAL.FORMAT)
+    TOT.MAN.ASS = FMT(TOT.MAN.ASS,DECIMAL.FORMAT)
+    PCENT.TOT.MAN.ASS = FMT(PCENT.TOT.MAN.ASS,DECIMAL.FORMAT)
+* CI_10040211 - E
+    OUT.ARRAY<-1> = END.DATE:"*":WEIGHTED:"*":EQUAL.WT:"*":CUM.WT:"*":CUM.EQ.WT:"*":NBR.PORT:'*':CALC.METHOD:'*':BENCH.RET:'*':BENCH.CUM:'*':END.MKT.VAL:'*':TOT.MAN.ASS:'*':PCENT.TOT.MAN.ASS:'*':MY.STATUS:'*':BENCHID:'*':REF.CURR:'*':G.OR.N.TEXT:'*':YY.DD
+
+    RETURN
+*----------
+CTRL.DATAS:
+*----------
+
+    Y.M = 0
+    NO.DATAS = 'N'
+
+    FOR Y.M = 1 TO 12
+        IF Y.M < 10 THEN
+            DETAILID = Y.COMP.NO:'.':ANNEE.TRAITEE:'0':Y.M
+        END ELSE
+            DETAILID = Y.COMP.NO:'.':ANNEE.TRAITEE:Y.M
+        END
+        GOSUB READ.AM.COMP.HIST
+        IF ER = '' THEN
+            NO.DATAS = 'Y'
+        END
+    NEXT Y.M
+
+    RETURN
+
+*------------------
+READ.AM.COMP.HIST:
+*------------------
+    F.AM.COMPOSITE.HIST = ''
+    R.AM.COMPOSITE.HIST = ''
+    ER = ''
+    FN.AM.COMPOSITE.HIST = 'F.AM.COMPOSITE.HIST'
+    CALL OPF(FN.AM.COMPOSITE.HIST,F.AM.COMPOSITE.HIST)
+    CALL F.READ(FN.AM.COMPOSITE.HIST,DETAILID,R.AM.COMPOSITE.HIST,F.AM.COMPOSITE.HIST,ER)
+    RETURN
+*----------------
+CEIL:
+*----------------
+    P.VAL = Y.M
+    N.VAL = INT(P.VAL)
+    IF P.VAL NE N.VAL THEN
+        N.VAL = N.VAL + 1
+    END
+    Y.M = N.VAL
+    RETURN
+SORT.OUT.ARRAY:
+    SORT.ARRAY=''
+    TOT.FM = DCOUNT(OUT.ARRAY,FM)
+    FOR CNT = TOT.FM TO 1 STEP -1
+        SORT.ARRAY<-1> = OUT.ARRAY<CNT>
+    NEXT CNT
+    RETURN
+
+END

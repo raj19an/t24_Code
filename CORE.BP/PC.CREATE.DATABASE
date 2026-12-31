@@ -1,0 +1,323 @@
+*-----------------------------------------------------------------------------
+* <Rating>-78</Rating>
+*-----------------------------------------------------------------------------
+* Version 5 07/06/01  GLOBUS Release No. G12.0.00 29/06/01
+*
+    SUBROUTINE PC.CREATE.DATABASE(FILE.CONT.ID)
+*
+* Routine that will create the relevant database for Post Closing
+
+*  Will execute if we find a matching PERIOD.END date
+* from the DATES application in the PC.PERIOD application(ID list) .
+* The period must be open for the database to be created
+
+* If the above condition is met , we will create a new set of PC files
+* in the relevant directory , and copy data from the live files into
+* the newly created PC files . New pc files will be created in the path
+* stored in the application PC.PERIODS<DBASE.PATHNAME>
+* PC file name structure : <original name>.PCYYYYMMDD where YYMMDD is
+* an open period in PC.PERIOD
+
+* All newly created PC files will bear the characteristics of
+* the original file ie. Similar File Control record , type, sep , mod
+*
+************************************************************************
+*
+* GB0001181 - Need to detect if type 1 or 19 file created. Try to call
+*             SYSTEM.CALL with 'COPY' on either file type and it falls
+*             over trying to copy a directory. COPY_R will force it to
+*             use "cp -r" at shell level, which is fine.
+*
+* GB0003208 - 18/12/00
+*             Don't use the company mnemonic for the Currency file.
+*             Use the proper MNEMONIC.CALCULATION instead.
+*
+* BG_100001226 - 03/06/00
+*            1. PC files were getting created as TYPE 2 - as write to FILE.CONTROL
+*            were happening with a F.WRITE and EBS.CREATE.FILE was using a MATREAD
+*            Changing the F.WRITE to a Write
+*            2. Dictionaries for the PC files did not have all the fields as in the
+*            original file
+*
+* 27/06/2002 - GLOBUS_EF_52
+*            Changed EB.FILE.ARCHIVE.TYPE to EB.FILE.SUB.PRODUCT as per
+*            Insert file (I_F.FILE.CONTROL)
+*
+* 01/08/2002 - GLOBUS_EN_10000882
+*            FILE.CONT.ID - is the FILE.CONTROL id for which the DICT
+*            and data files are to be created with PC.PERIOD as suffix
+*            Changes made:
+*            1. PC.CREATE.DATABASE record in BATCH.NEW.COMPANY is
+*               changed to INT from FIN.
+*            2. Converted to Multi-threading job
+*
+* 09/04/03 - BG_100004009
+*            Bug Fix - Do not select companies that are used for
+*            consolidation or reporting purposes.
+
+* 13/06/03 - CI_10009924
+*            Filename was not set correctly & passed to BUILD.
+*            DICTIONARY & hence it was throwing the error message
+*            "Unable to open file Name" as the command ICOMP in BUILD
+*            .DICTIONARY fails due to the file name without
+*            company mnemonic.
+*
+* 16/06/03 - CI_10009969
+*            Since the file variable is not getting updated for each file
+*            control.id,  open statment should get executed for
+*            each and every file.control.id
+*
+* 07/06/04 - CI_10020410
+*            Error on running of PC.CREATE.DATABASE.ONLINE after closing PC.PERIOD,
+*            is because,copying of the Directory type file without specifying the
+*            option 'R'.So adding the check for 'UD' file type in PC.CREATE.DATABASE
+*            to solve the problem.
+*
+* 29/06/05 - CI_10031676
+*            Changes done to use COPY command instead of SYSTEM.CALL
+*            as it fails in oracle environment.
+*
+* 06/06/05 - CI_10032050
+*
+*            1. In MB env PC.CREATE.DATABASE does not create PC Database files
+*               for Files with Classification "FIN". Fix done to solve this.
+*            2. For performance improvement, moved the select on F.COMPANY to
+*               the .LOAD routine.
+*            Ref:TTS0580319
+*
+* 26/10/07 - CI_10052170
+*            Fatal out problem in setting up PC.CREATE.DATABASE.
+*
+* 09/04/08 - CI_10054641(CSS REF:HD0804361)
+*            Changes done to get the correct data path from VOC file for
+*            oracle database(STUB/STUBLESS architecture)
+*
+* 27/03/09 - BG_100022978 ( TTS0906709 )
+*            Code amended to populate CO.CODE field in FILE.CONTROL for
+*            PC related files such that conversion happens correctly
+*
+* 10/02/10 - RTC WORK ITEM 17998
+*            Changes done to populate the correct DATES record for PC database
+*
+* 17/03/10 - RTC WORK ITEM 31910
+*            Used RETURN statement instead of CONTINUE
+*
+* 11/03/11 - Defect - 178485 / Task - 187345
+*           Performance changes for PC.CREATE.DATABASE job.
+*
+* 16/09/11 - Defect 274539 / Task 276512
+*            Copy command takes more time to execute for Multi Compnanies.
+*            Hence PC.CREATE.DATABASE service changed to run at FIN level
+*            and Copy cmd is changed to Read & Write process.
+*
+*-----------------------------------------------------------
+
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_PC.CREATE.DATABASE.COMMON
+    $INSERT I_F.FILE.CONTROL
+    $INSERT I_F.COMPANY
+    $INSERT I_F.PC.PERIOD
+    $INSERT I_F.STANDARD.SELECTION
+    $INSERT I_BATCH.FILES
+*-----------------------------------------------------------
+*
+* Initialise
+*
+    DIM SS.REC(SSL.AUDIT.DATE.TIME)
+    MAT SS.REC = ''
+    NEW.CONTROL.REC = ''
+    CHECK.PROCESS = CONTROL.LIST<1,1>
+*-------
+*
+* Determine the process.
+
+    BEGIN CASE
+    CASE CHECK.PROCESS EQ 'CREATE.FILES'
+        CON.FILE.ID = FILE.CONT.ID
+        MAIN.FILE = CON.FILE.ID
+        NEW.CONTROL.ID = CON.FILE.ID
+        GOSUB CREATE.PROCESS
+
+    CASE CHECK.PROCESS EQ 'CORRECT.DATES'
+        GOSUB CORRECT.DATES.RECORD
+
+    CASE OTHERWISE
+        CON.FILE.ID = CONTROL.LIST<1,1>
+        GOSUB COPY.PROCESS
+    END CASE
+*-------
+
+    RETURN
+*------------------------------------------------------------------------------------------
+*** <region name= CREATE.PC.FILES>
+CREATE.PROCESS:
+*=============
+* This process mainly aims at creating new files for the PC database
+*
+    CALL F.READ(FN.FILE.CONTROL,CON.FILE.ID,CONTROL.REC,F.FL.CONTROL,ETEXT)
+    IF ETEXT THEN
+        RETURN
+    END
+*
+    APPL = CONTROL.REC<EB.FILE.CONTROL.APPLICATION>
+    LOCATE APPL IN R.COMPANY(EB.COM.APPLICATIONS)<1,1> SETTING YUP ELSE         ;* product is not installed
+        RETURN
+    END
+
+    STAT.ARRAY = '' ; MODD = '' ; TYP = '' ; ERTXT = ''
+    FILE.2.CREATE = ''
+
+    CON.STAT.FILE.ID = 'F.':CON.FILE.ID
+    CHECK.FILE.ID = CON.STAT.FILE.ID
+    CALL OPF(CHECK.FILE.ID,CON.STAT.FILE.ID)
+
+    STATUS STAT.ARRAY FROM CON.STAT.FILE.ID THEN
+
+        TYP = STAT.ARRAY<21>  ;* file type
+        MODD = STAT.ARRAY<22> ;* file modulo
+
+        GOSUB POPULATE.FILE.CONTROL
+
+* Setup the array to pass to EBS.CREATE.FILE. Passing type and modulo
+* seems to work only with arc files so I have written values to FILE
+* CONTROL instead
+
+        FILE.2.CREATE<-1> = NEW.CONTROL.ID        ;* filename
+        FILE.2.CREATE<-1> = PC.FILE.LOC ;* where
+
+        CALL EBS.CREATE.FILE(FILE.2.CREATE,'',ERTXT)
+
+        IF ERTXT THEN
+            TEXT = 'Failed creating :':NEW.CONTROL.ID
+            CALL FATAL.ERROR('PC.CREATE.DATABASE')
+        END ELSE
+            DICT.NEW.FILE = CHECK.FILE.ID:'.':PC.SUFFIX
+            DICT.PRESENT = 1
+
+            OPEN "DICT",DICT.NEW.FILE TO F.DICT.NEW.FILE ELSE
+                DICT.PRESENT = 0
+            END
+
+            CALL F.MATREAD(FN.STANDARD.SELECTION,MAIN.FILE,MAT SS.REC,SSL.AUDIT.DATE.TIME,F.STANDARD.SELECTION, ER)
+            IF NOT(ER) AND DICT.PRESENT THEN
+                CALL BUILD.DICTIONARY(MAT SS.REC, DICT.NEW.FILE,F.DICT.NEW.FILE,ETEXT)
+            END
+
+        END
+    END
+*
+    RETURN
+
+*-----------------------------------------------------------------------------
+*** <region name= POPULATE.FILE.CONTROL>
+POPULATE.FILE.CONTROL:
+*======================
+*** <desc>Setup a file control record for new PC file </desc>
+
+    NEW.CONTROL.REC<EB.FILE.CONTROL.APPLICATION> = 'PC'
+    NEW.CONTROL.REC<EB.FILE.CONTROL.TYPE> = TYP
+    NEW.CONTROL.REC<EB.FILE.CONTROL.MODULO> = MODD
+    NEW.CONTROL.REC<EB.FILE.CONTROL.CLASS> = CONTROL.REC<EB.FILE.CONTROL.CLASS>
+    NEW.CONTROL.REC<EB.FILE.SUB.PRODUCT> = CONTROL.REC<EB.FILE.SUB.PRODUCT>
+    NEW.CONTROL.REC<EB.FILE.CUS.CLEAR.FILES> = CONTROL.REC<EB.FILE.CUS.CLEAR.FILES>
+    NEW.CONTROL.REC<EB.FILE.INPUTTER> = 'BATCH_MONITOR'
+    NEW.CONTROL.REC<EB.FILE.AUTHORISER> = 'AUTO.POST_CLOSING'
+    NEW.CONTROL.REC<EB.FILE.CO.CODE> = ID.COMPANY ;* Populates the CO.CODE field
+
+    NEW.CONTROL.ID = NEW.CONTROL.ID:'.':PC.SUFFIX
+    NEW.CONTROL.REC<EB.FILE.CONTROL.DESC> = 'Post closing file - ':NEW.CONTROL.ID
+
+    WRITE NEW.CONTROL.REC TO F.FILE.CONTROL,NEW.CONTROL.ID
+*
+    RETURN
+*** </region>
+*-----------------------------------------------------------------------------
+COPY.PROCESS:
+*=============
+**
+    Y.REC = ''
+    GOSUB GET.UNIX.PATHS.ETC
+
+    READ Y.REC FROM F.FROM.FILE,FILE.CONT.ID THEN
+        WRITE Y.REC TO F.TO.FILE,FILE.CONT.ID
+    END ELSE
+        TEXT = 'Failed copying data to PC DBase file ':TO.PATH
+        CALL FATAL.ERROR('PC.CREATE.DATABASE')
+    END
+*
+    RETURN
+
+*-------------------------------------------------------------------------------------------
+*** <region name= GET.UNIX.PATHS.ETC>
+*** <desc> </desc>
+GET.UNIX.PATHS.ETC:
+*===================
+*
+    R.VOC = ''
+    FROM.PATH = ''
+    TO.PATH = ''
+
+    FN.FROM.FILE = "F.":CON.FILE.ID
+    F.FROM.FILE = ''
+    CALL OPF(FN.FROM.FILE,F.FROM.FILE)
+
+    VOC.ID = FN.FROM.FILE
+    GOSUB READ.THE.VOC
+    IF R.VOC<1>[1,1] NE "F" THEN
+        FROM.PATH = VOC.ID
+    END ELSE
+        FROM.PATH = TRIM(R.VOC<2>)      ;* if jbase check voc for 2nd field
+    END
+
+    NEW.CONTROL.ID = CON.FILE.ID:'.':PC.SUFFIX
+    FN.TO.FILE ="F.":NEW.CONTROL.ID
+    F.TO.FILE = ''
+    CALL OPF(FN.TO.FILE,F.TO.FILE)
+
+    VOC.ID = FN.TO.FILE
+    GOSUB READ.THE.VOC
+    IF R.VOC<1>[1,1] NE "F" THEN
+        TO.PATH = VOC.ID
+    END ELSE
+        TO.PATH = TRIM(R.VOC<2>)        ;* if jbase check voc for 2nd field
+    END
+*
+    RETURN
+*** </region>
+*-------------------------------------------------------------------------------------------
+*** <region name= READ.THE.VOC>
+*** <desc> </desc>
+READ.THE.VOC:
+*============
+    READ R.VOC FROM VOC.FILE,VOC.ID ELSE
+        TEXT = 'RECORD MISSING IN VOC FILE = ':VOC.ID
+        CALL FATAL.ERROR('PC.CREATE.DATABASE')
+    END
+
+    RETURN
+*-------------------------------------------------------------------------------------------
+*** </region>
+CORRECT.DATES.RECORD:
+*=====================
+*
+    PC.PERIOD = PC.SUFFIX[3,8]
+    COMP.NAME = FILE.CONT.ID
+    CALL PC.SETUP.COMMON(PC.PERIOD)
+*
+    FN.DATES = 'F.DATES'
+    F.DATES = ''
+    CALL OPF(FN.DATES,F.DATES)
+
+    R.DATES.COB= ''
+    CALL F.READ(FN.DATES,COMP.NAME:"-COB",R.DATES.COB,F.DATES,READ.ERR)
+    IF NOT(READ.ERR) THEN
+        CALL F.WRITE(FN.DATES,COMP.NAME,R.DATES.COB)
+    END
+*
+    CALL PC.SETUP.COMMON("")
+*
+    RETURN
+*----------------------------------------------------------------------------------------------------
+END
+

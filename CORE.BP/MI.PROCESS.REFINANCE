@@ -1,0 +1,940 @@
+*-----------------------------------------------------------------------------
+* <Rating>209</Rating>
+*-----------------------------------------------------------------------------
+* Version 17 07/06/01  GLOBUS Release No. G13.0.00 05/07/02
+*------------------------------------------------------------------------
+***
+*** MI.PROCESS.REFINANCE
+***
+*** This routine processes any records based on the selection  file which
+*** and will update the BALANCE.MOVEMENT records.
+***
+*** Modified to use the MI.SELECTION table rather than selectiong
+*** by product category ranges.
+***
+*------------------------------------------------------------------------
+    SUBROUTINE MI.PROCESS.REFINANCE(CONTRACT.ID)
+*------------------------------------------------------------------------
+*
+* Processing added to set the FUNDING.DEPT on the BALANCE.MOVEMENT as defined
+* on MI.PARAMETER
+*
+* 16/04/97 - GB9700435
+*            Modified to use a cache of the BASIC.INTEREST records and to
+*            ensure the correct record is found.
+*
+* 17/03/99 - GB9900346
+*            MI has functionality within the LD.LOANS.AND.DEPOSITS,
+*            MM.MONEY.MARKET and MG.MORTGAGE modules that
+*            should support matched funding at the contract level .
+*            Whilst there is a field and associated documentation
+*            for this functionality in the MG.MORTGAGE application
+*            (field 68), there is no code that supports it.  It may
+*            be beneficial to apply the same functionality to
+*            field 67 of LD and MM in MG.
+*
+* 09/07/99 - GB9900930
+*            The CATEGORY checking for the Mortgage has been
+*            removed , as it involves only Loans.
+*
+* 18/01/02 - GLOBUS_EN_10000392
+*            Match Funding incorported for Account also.
+*
+* 18/03/02 - GLOBUS_BG_100000705
+*            For Pool funding, Multi values in Add.Cof.Type were not populated
+*            properly in BM, is now fixed.
+*
+* 01/10/02 - EN_10001355
+*            Multithreading this pgm
+*
+* 05/11/02 - BG_100002622
+*            Corrections for multithreading are done
+*
+* 10/09/03 - GLOBUS_EN_10001974
+*            Performance Enhancement Changes . Deleting each record of the
+*            .LIST file after processing during ONLINE processing
+*
+* 29/06/04 - GLOBUS_CI_10020917
+*            Interest rate for BASIC.INTEREST can be 0, in that case
+*            "BASIC.INTEREST records missing" exception log should not
+*            be raised.
+*
+* 10/08/04 - GLOBUS_BG_100006998
+*            Changes were done in the PROCESS.MOVEMENT para so that it
+*            should be processed only when BALANCE.MOVEMENT record exists
+*            and NOT.FOUND.LIST variable is reinitialised to null.
+*
+* 23/04/07 - GLOBUS_CI_10048597
+*            Changes done to populate refinace related details like refin
+*            rate etc, for those accounts which are closed.
+*
+* 11/03/08 - BG_100017573
+*            Changes done to populate the refianace rate correctly in case
+*            mis interest key is specified in the loan contract.
+*            And some tidy up changes done.
+*
+* 24/12/08 - BG_100021429
+*            List MI.PROCESS.REFINANCE.LIST is made OB from R8 onwards.
+*            In the routine MI.PROCESS.REFINANCE, there is code to
+*            delete from this list. This delete is done only when BALANCE.MOVEMENT
+*            is built using REBUILD.BAL.MVMT. So while building database,
+*            error occurs.
+*
+* 18/12/08 - EN_10003943
+*            Feed transfer pricing using from market value rather than book cost in securities.
+*            Populate Refinance information from contract into the BALANCE.MOVEMENT record.
+*
+*
+* 03/03/09 - BG_100022342
+*            Changes done to populate REFIN.RATE in BALANCE.MOVEMENT based on the LOAN variable
+*            set which in turn is based on the CURR.MARKET.VALUE for SC.
+*
+* 29/01/09 - EN_10003995
+*            Allow TP to be calculate from contract accruals rather than from balances.Based on
+*            call type from POPULATE.BAL.MVMT , this new routine updates refinance rates  in
+*            BALANCE.MOVEMENT.
+*
+* 22/04/09 - BG_100023230
+*            Read and Write changed to F.READ and F.WRITE as MI.PROCESS.REFINANCE, MI.POPULATE.BAL.MVMT
+*            and CALC.AVG.BAL.MVMT are all executed within one transaction boundary.Also INTEREST.KEY field
+*            is populated seperatly for credit and debit.
+*
+* 30/04/09 - EN_10004035
+*            Modifications are done to update AA principal balances types
+*            in the BALANCE.MOVEMENT
+*
+* 15/06/09 - EN_10004166
+*            In pool funding Possible key is formed using V$DATE.
+*
+*
+* 10/12/09 - defect 12028 / task 23945
+*            When Interest key is given, REFIN.RATE.DR and REFIN.RATE.CR in
+*            BM for a back dated contract are updated wrongly
+* 29/10/10 - RTC - 103188
+*           MIS.RATE is wrongly calculated for the Contract with ZERO MIS RATE
+*------------------------------------------------------------------------
+
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.DATES
+    $INSERT I_MI.COMMON
+    $INSERT I_F.COMPANY
+    $INSERT I_F.BALANCE.MOVEMENT
+    $INSERT I_F.MI.PARAMETER
+    $INSERT I_F.BASIC.INTEREST
+    $INSERT I_F.SPF
+    $INSERT I_F.MM.MONEY.MARKET
+    $INSERT I_F.LD.LOANS.AND.DEPOSITS
+    $INSERT I_F.MG.MORTGAGE
+    $INSERT I_F.ACCOUNT
+    $INSERT I_F.MI.COF.ACCOUNT
+    $INSERT I_F.MI.COF.TYPE
+    $INSERT I_MI.EOD.COMMON
+    $INSERT I_F.SEC.ACC.MASTER
+    $INSERT I_POPULATE.BAL.MVMT.COMMON
+*------------------------------------------------------------------------
+
+    GOSUB INITIALISE
+    GOSUB PROCESS.BM.RECORD
+
+    FOR I = 1 TO DCOUNT(NOT.FOUND.LIST,FM)
+        *--      Call the exception log with each bit of the list NOT.FOUND.LIST<I>
+        CALL EXCEPTION.LOG(TYPE, APP, ROUTINE, MODULE, CODE, VALUE, FILE.NAME, NOT.FOUND.LIST<I>, CURR.NO, MESS, DEPT)
+    NEXT I
+
+*--   Give a message if the exception loag has been updated.
+    IF ON.LINE THEN
+        IF NOT.FOUND.LIST THEN
+            TEXT = 'BASIC.INTEREST records missing. Review EXCEPTION.LOG.FILE.'
+            CALL REM
+        END
+    END
+
+    RETURN
+
+*-------------------------------------------------------------------------------------
+*                                 SUBROUTINES
+*-------------------------------------------------------------------------------------
+*** <region name= INITIALISE>
+INITIALISE:
+***
+    MVMT.ID = CONTRACT.ID
+    DONE.SELECTS = ''
+    FIELD.JOIN.CACHE = ''
+    NOT.FOUND.LIST = ''
+    SYS.ID = ''
+    INTEREST.KEY.C = ''
+    INTEREST.KEY.D = ''
+
+*--   Determine whether the mvmt has a currency in the key
+    MULTI.CCY = ''
+    CONTRACT.CCY = ''
+    TRAN.REF = ''
+    TRAN.REF = FIELD(MVMT.ID, '*', 1)
+    CONTRACT.CCY = FIELD(MVMT.ID, '*', 2)
+    IF NOT(CONTRACT.CCY) THEN
+        TRAN.REF = MVMT.ID
+    END ELSE
+        MULTI.CCY = 'Y'
+    END
+
+    IF CONTRACT.ID MATCHES '1-10N"-"1-3N"."1-10N"-"1-3N' THEN
+        SYS.ID = 'SC'
+    END
+    START.DATE = V$DATE
+    LAST.WORKING.DATE = R.DATES(EB.DAT.LAST.WORKING.DAY)
+    PROCESSED = 0
+    PROCESSED.COF = 0
+
+*** Set up the static arguemenst to the exception log call
+    TYPE = 'S'
+    APP = 'MI'
+    ROUTINE = 'MI.PROCESS.REFINANCE'
+    MODULE = 'REBUILD.BAL.MVMT'
+    CODE = 100
+    VALUE = 100
+    FILE.NAME = 'BASIC.INTEREST'
+    CURR.NO = 1
+    MESS = 'RECORD MISSING'
+    DEPT = ''
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+*** <region name= PROCESS.BM.RECORD>
+PROCESS.BM.RECORD:
+***
+*--   if it is a LD or MM contract then check the contracts for funding rates
+    BEGIN CASE
+
+        CASE TRAN.REF[1,2] = 'LD'
+            GOSUB PROCESS.LD.RECORD
+
+        CASE TRAN.REF[1,2] = 'MM'
+            GOSUB PROCESS.MM.RECORD
+
+        CASE TRAN.REF[1,2] = 'MG'
+            GOSUB PROCESS.MG.RECORD
+
+        CASE SYS.ID = 'SC'
+            GOSUB PROCESS.SC.RECORD
+
+            *--      Process Account Record also for Match Fnding similar to LD,MM,MG
+        CASE NUM(TRAN.REF['.',1,1]) OR TRAN.REF MATCHES '3A0N'
+            GOSUB PROCESS.ACCOUNT.RECORD
+
+    END CASE
+
+    IF NOT(PROCESSED) THEN
+        GOSUB PROCESS.MOVEMENT
+    END
+
+*--   The record has now been processed so set the rate date to null and
+*--   write out the record.
+    RETURN
+*** </region>
+
+*-------------------------------------------------------------------------------------
+GET.INT.KEY:
+*----------
+
+    IF LOAN THEN
+        INTEREST.KEY.D = MIS.KEY
+    END ELSE
+        INTEREST.KEY.C = MIS.KEY
+    END
+
+    RETURN
+*---------------------------------------------------------------------------------------
+PROCESS.LD.RECORD:
+*-----------------
+*** Special processing for the LD application as it is possibe to
+*** specify a cost of funds at deal level.
+
+    PROCESS.YM = START.DATE[1,6]
+    READ LD.REC FROM F.LOANS, TRAN.REF ELSE
+        READ.ERR = 'Y'
+    END
+
+*--   If the record is not on the live file then read it from $HIS
+    IF LD.REC = '' THEN
+        HIST.ID = TRAN.REF
+        CALL EB.READ.HISTORY.REC(F.LOANS$HIS,HIST.ID,LD.REC, YERROR)
+    END
+
+*--   Determine whether it is a loan or not here
+    IF LD.REC<LD.CATEGORY> >= 21050 THEN
+        LOAN = 1
+    END ELSE
+        LOAN = 0
+    END
+
+*--   Initialize variables
+    GOSUB INITIALISE.ADD.COF
+
+*--   Check the to see if there is an MIS.RATE
+    MIS.RATE = LD.REC<LD.MIS.INTEREST.RATE>
+    MIS.KEY = LD.REC<LD.MIS.INTEREST.KEY>
+    MI.FUNDING.DEPT = LD.REC<LD.MIS.FUNDING.DEPT>
+    ADD.COF.TYPE = LD.REC<LD.MIS.COF.TYPE>
+    IF LOAN THEN
+        ADD.COF.RATE.DR = LD.REC<LD.MIS.COF.RATE>
+    END ELSE
+        ADD.COF.RATE.CR = LD.REC<LD.MIS.COF.RATE>
+    END
+    ADD.COF.DEPT = LD.REC<LD.MIS.COF.DEPT>
+
+    IF MIS.KEY THEN
+        GOSUB GET.INT.KEY
+        MIS.KEY := LD.REC<LD.CURRENCY>
+    END
+
+    GOSUB POPULATE.REFIN.DETAILS
+
+
+    RETURN
+*------------------------------------------------------------------------
+PROCESS.MM.RECORD:
+*-----------------
+*** Special processing for the MM application as it is possibe to
+*** specify a cost of funds at deal level.
+
+    PROCESS.YM = START.DATE[1,6]
+    READ MM.REC FROM F.MM.MONEY.MARKET, TRAN.REF ELSE
+        MM.REC = ''
+        READ.ERR = ''
+    END
+
+*--   If the record is not on the live file then read it from $HIS
+    IF MM.REC = '' THEN
+        HIST.ID = TRAN.REF
+        CALL EB.READ.HISTORY.REC(F.MM.MONEY.MARKET$HIS,HIST.ID, MM.REC, YERROR)
+    END
+
+*--   Determine whether it is a loan or not
+    IF MM.REC<MM.CATEGORY> >= 21050 THEN
+        LOAN = 1
+    END ELSE
+        LOAN = 0
+    END
+
+*--   Initialise Add.Cof.Variables
+    GOSUB INITIALISE.ADD.COF
+
+*--   Check the to see if there is an MIS.RATE
+    MIS.RATE = MM.REC<MM.MIS.INTEREST.RATE>
+    MIS.KEY = MM.REC<MM.MIS.INTEREST.KEY>
+    MI.FUNDING.DEPT = MM.REC<MM.MI.FUNDING.DEPT>
+    ADD.COF.TYPE = MM.REC<MM.MIS.COF.TYPE>
+    IF LOAN THEN
+        ADD.COF.RATE.DR = MM.REC<MM.MIS.COF.RATE>
+    END ELSE
+        ADD.COF.RATE.CR = MM.REC<MM.MIS.COF.RATE>
+    END
+    ADD.COF.DEPT = MM.REC<MM.MIS.COF.DEPT>
+    IF MIS.KEY THEN
+        GOSUB GET.INT.KEY
+        MIS.KEY := MM.REC<MM.CURRENCY>
+    END
+
+    GOSUB POPULATE.REFIN.DETAILS
+
+    RETURN
+*------------------------------------------------------------------------
+PROCESS.MG.RECORD:
+*-----------------
+*** Special processing for the MG application as it is possibe to
+*** specify a cost of funds at deal level.
+
+    PROCESS.YM = START.DATE[1,6]
+
+*--   Read the MG record here
+    READ MG.REC FROM F.MG.MORTGAGE, TRAN.REF ELSE
+        READ.ERR = ''
+    END
+
+*--   If the record is not on the live file then read it from $HIS
+    IF MG.REC = '' THEN
+        HIST.ID = TRAN.REF
+        CALL EB.READ.HISTORY.REC(F.MG.MORTGAGE$HIS,HIST.ID,MG.REC, YERROR)
+    END
+
+*--   Mortgage involves only loans , so LOAN is default to "1"
+    LOAN = 1
+
+*--   Initialise Add.Cof.Variables
+    GOSUB INITIALISE.ADD.COF
+
+*--   Check the to see if there is an MIS.RATE
+    MIS.RATE = MG.REC<MG.MIS.INTEREST.RATE>
+    MIS.KEY = MG.REC<MG.MIS.INTEREST.KEY>
+    MI.FUNDING.DEPT = MG.REC<MG.MI.FUNDING.DEPT>
+    ADD.COF.TYPE = MG.REC<MG.MIS.COF.TYPE>
+    IF LOAN THEN
+        ADD.COF.RATE.DR = MG.REC<MG.MIS.COF.RATE>
+    END ELSE
+        ADD.COF.RATE.CR = MG.REC<MG.MIS.COF.RATE>
+    END
+    ADD.COF.DEPT = MG.REC<MG.MIS.COF.DEPT>
+
+    IF MIS.KEY THEN
+        GOSUB GET.INT.KEY
+        MIS.KEY := MG.REC<MG.CURRENCY>
+    END
+
+    GOSUB POPULATE.REFIN.DETAILS
+
+    RETURN
+*-------------------------------------------------------------------------------------
+PROCESS.SC.RECORD:
+*----------------
+
+    PROCESS.YM = START.DATE[1,6]
+
+    BAL.MVMT.ID = TRAN.REF:'*':PROCESS.YM
+
+    GOSUB READ.BM.RECORD
+
+    PORTFOLIO.ID = FIELD(CONTRACT.ID,'.',1)
+
+    READ SAM.REC FROM F.SEC.ACC.MASTER , PORTFOLIO.ID ELSE
+        SAM.REC = ''
+    END
+    IF SAM.REC<SC.SAM.DEALER.BOOK> ELSE
+        RETURN
+    END
+
+*--   Initialise Add.Cof.Variables
+    GOSUB INITIALISE.ADD.COF
+
+    IF BAL.MVMT.REC<BL.MV.CURR.MARKET.VALUE> AND BAL.MVMT.REC<BL.MV.CURR.MARKET.VALUE> GT 0 THEN
+        LOAN = 0
+    END ELSE
+        LOAN = 1
+    END
+
+*--   Check the to see if there is an MIS.RATE
+    MIS.RATE = SAM.REC<SC.SAM.MIS.INTEREST.RATE>
+    MIS.KEY = SAM.REC<SC.SAM.MIS.INTEREST.KEY>
+    MI.FUNDING.DEPT = SAM.REC<SC.SAM.MIS.FUNDING.DEPT>
+    ADD.COF.TYPE = SAM.REC<SC.SAM.MIS.COF.TYPE>
+    IF LOAN THEN
+        ADD.COF.RATE.DR = SAM.REC<SC.SAM.MIS.COF.RATE>
+    END ELSE
+        ADD.COF.RATE.CR = SAM.REC<SC.SAM.MIS.COF.RATE>
+    END
+    ADD.COF.DEPT = SAM.REC<SC.SAM.MIS.COF.DEPT>
+
+    IF MIS.KEY THEN
+        GOSUB GET.INT.KEY
+        MIS.KEY := SAM.REC<SC.SAM.REFERENCE.CURRENCY>
+    END
+
+    GOSUB POPULATE.REFIN.DETAILS
+
+    RETURN
+
+*-------------------------------------------------------------------------------------
+READ.BM.RECORD:
+**************
+
+    BAL.MVMT.REC = ''
+    READ.ERR = ''
+    CALL F.READ(FN.BALANCE.MOVEMENT,BAL.MVMT.ID,BAL.MVMT.REC,F.BALANCE.MOVEMENT,READ.ERR)
+
+    RETURN
+*-------------------------------------------------------------------------------------
+PROCESS.ACCOUNT.RECORD:
+
+    PROCESS.YM = START.DATE[1,6]
+    ACC.ID=TRAN.REF['.',1,1]
+
+    READ AC.REC FROM F.MI.COF.ACCOUNT, ACC.ID ELSE
+        READ.ERR = ''
+    END
+
+*--   Read from Account Record to pick up.Cuurency
+    READ ACCOUNT.REC FROM F.ACCOUNT, ACC.ID ELSE
+        READ.ERR1= 'Y'
+    END
+
+*--   If the record is not on the live file then read it from $HIS
+    IF AC.REC = '' THEN
+        HIST.ID = ACC.ID
+        CALL EB.READ.HISTORY.REC(F.MI.COF.ACCOUNT$HIS, HIST.ID, AC.REC, YERROR)
+    END
+
+    IF ACCOUNT.REC = '' THEN
+        HIST.ID = ACC.ID
+        CALL EB.READ.HISTORY.REC(F.ACCOUNT$HIS, HIST.ID, ACCOUNT.REC, YERROR1)
+    END
+
+*--   Initialise Add.Cof.Variables
+    GOSUB INITIALISE.ADD.COF
+
+*--   Check the to see if there is an MIS.RATE
+    MIS.INT.RATE.CR = AC.REC<MI.COF.ACC.MIS.INT.RATE.CR>
+    MIS.INT.KEY.CR = AC.REC<MI.COF.ACC.MIS.INT.KEY.CR>
+    IF MIS.INT.KEY.CR THEN
+        MIS.INT.KEY.CR:= ACCOUNT.REC<AC.CURRENCY>
+    END
+    MIS.INT.RATE.DR = AC.REC<MI.COF.ACC.MIS.INT.RATE.DR>
+    MIS.INT.KEY.DR = AC.REC<MI.COF.ACC.MIS.INT.KEY.DR>
+
+    IF MIS.INT.KEY.DR THEN
+        MIS.INT.KEY.DR:= ACCOUNT.REC<AC.CURRENCY>
+    END
+
+    FUNDING.DEPT = AC.REC<MI.COF.ACC.MIS.FUNDING.DEPT>
+    ADD.COF.TYPE = AC.REC<MI.COF.ACC.MIS.COF.TYPE>
+    ADD.COF.RATE.CR = AC.REC<MI.COF.ACC.MIS.COF.RATE.CR>
+    ADD.COF.RATE.DR = AC.REC<MI.COF.ACC.MIS.COF.RATE.DR>
+    ADD.COF.DEPT = AC.REC<MI.COF.ACC.MIS.COF.DEPT>
+
+    LOOP
+
+        *--      Set the BALANCE.MOVEMENT ID HERE
+        BAL.MVMT.ID = TRAN.REF : '*' : PROCESS.YM
+
+        GOSUB READ.BM.RECORD
+        PREV.BAL.MVMT.REC = BAL.MVMT.REC
+    WHILE PROCESS.YM <= TODAY[1,6] AND BAL.MVMT.REC <> ''
+
+        GOSUB MIS.INT.KEY.FOR.ACCT
+
+        *--      If the refinancing specifies a rate then set this here
+        IF MIS.INT.RATE.CR NE '' OR MIS.INT.RATE.DR NE '' THEN
+            BAL.MVMT.REC<BL.MV.REFIN.RATE.DR> = MIS.INT.RATE.DR
+            BAL.MVMT.REC<BL.MV.REFIN.RATE.CR> = MIS.INT.RATE.CR
+            BAL.MVMT.REC<BL.MV.FUNDING.DEPT> = FUNDING.DEPT
+            BAL.MVMT.REC<BL.MV.ADD.COF.TYPE> = ADD.COF.TYPE
+            IF MIS.INT.KEY.CR THEN
+                BAL.MVMT.REC<BL.MV.INTEREST.KEY,1> = AC.REC<MI.COF.ACC.MIS.INT.KEY.CR>
+            END ELSE
+                BAL.MVMT.REC<BL.MV.INTEREST.KEY,2> = AC.REC<MI.COF.ACC.MIS.INT.KEY.DR>
+            END
+            BAL.MVMT.REC<BL.MV.ADD.COF.RATE.DR> = ADD.COF.RATE.DR
+            BAL.MVMT.REC<BL.MV.ADD.COF.RATE.CR> = ADD.COF.RATE.CR
+            BAL.MVMT.REC<BL.MV.ADD.COF.DEPT> = ADD.COF.DEPT
+            GOSUB WRITE.BM.REC
+            PROCESSED = 1
+            PROCESSED.COF = 1
+        END
+
+        *--      Do this only when Refin.Rate is applied as Pool Rate but Additional
+        *--      Cost is to be applied as Match Funding rate
+        IF NOT(PROCESSED) AND ADD.COF.TYPE THEN
+            BAL.MVMT.REC<BL.MV.ADD.COF.TYPE> = ADD.COF.TYPE
+            BAL.MVMT.REC<BL.MV.ADD.COF.RATE.DR> = ADD.COF.RATE.DR
+            BAL.MVMT.REC<BL.MV.ADD.COF.RATE.CR> = ADD.COF.RATE.CR
+            BAL.MVMT.REC<BL.MV.ADD.COF.DEPT> = ADD.COF.DEPT
+            GOSUB WRITE.BM.REC
+            PROCESSED.COF = 1
+        END
+
+        GOSUB INCREASE.PROCESS.YM
+    REPEAT
+
+    RETURN
+*------------------------------------------------------------------------
+MIS.INT.KEY.FOR.ACCT:
+*-------------------
+
+    IF MIS.INT.KEY.CR THEN
+        IF PROCESS.YM EQ LAST.WORKING.DATE[1,6] THEN
+            POSSIBLE.KEY = MIS.INT.KEY.CR : PROCESS.YM : LAST.WORKING.DATE[7,2]
+        END ELSE
+            POSSIBLE.KEY = MIS.INT.KEY.CR : PROCESS.YM : '31'
+        END
+        GOSUB SET.RATE
+        MIS.INT.RATE.CR = ACTUAL.RATE
+    END
+
+    IF MIS.INT.KEY.DR THEN
+        IF PROCESS.YM EQ LAST.WORKING.DATE[1,6] THEN
+            POSSIBLE.KEY = MIS.INT.KEY.DR : PROCESS.YM : LAST.WORKING.DATE[7,2]
+        END ELSE
+            POSSIBLE.KEY = MIS.INT.KEY.DR : PROCESS.YM : '31'
+        END
+        GOSUB SET.RATE
+        MIS.INT.RATE.DR = ACTUAL.RATE
+    END
+    RETURN
+*------------------------------------------------------------------------
+WRITE.BM.REC:
+*-----------
+
+    IF PREV.BAL.MVMT.REC NE BAL.MVMT.REC THEN
+        CALL F.WRITE(FN.BALANCE.MOVEMENT, BAL.MVMT.ID,BAL.MVMT.REC)
+    END
+
+    RETURN
+*-------------------------------------------------------------------------
+PROCESS.MOVEMENT:
+*----------------
+
+*** Changes done to process only when BALANCE.MOVEMENT record exists
+*** For each account or contract process each year and month .
+
+    PROCESS.YM = START.DATE[1,6]
+    BASE.ENTRY.FLAG = 1
+    LOOP
+
+        *--      Find the currency of the account or contract from the BALANCE
+        *--      MOVEMENT recoord if it is not a multi ccy contract.
+        IF NOT(MULTI.CCY) THEN
+            BAL.MVMT.ID = TRAN.REF : '*' : PROCESS.YM
+        END ELSE
+            BAL.MVMT.ID = TRAN.REF : '*' : PROCESS.YM : '*' : CONTRACT.CCY
+        END
+
+        GOSUB READ.BM.RECORD
+        PREV.BAL.MVMT.REC = BAL.MVMT.REC
+
+        IF BASE.ENTRY.FLAG EQ 1 THEN
+            BASE.ENTRY = BAL.MVMT.ID
+            R.RECORD = BAL.MVMT.REC
+            *
+            CONTRACT.CCY = BAL.MVMT.REC<BL.MV.CURRENCY>
+            SYSTEM.ID = BAL.MVMT.REC<BL.MV.SYSTEM.ID>
+        END
+        *--         Try and find a match in the MI.PARAMETER record for the PRODCAT
+        *--         If a match is found then find the interest key
+
+        *--         Initialise Add.Cof.Variables
+        GOSUB INITIALISE.ADD.COF
+        FOUND = ''
+        CR.RATE = ''
+        DR.RATE = ''
+        FUNDING.DEPT = ''
+
+    WHILE PROCESS.YM <= TODAY[1,6]
+
+        IF BAL.MVMT.REC <> '' THEN
+            GOSUB GET.RATE.KEY
+
+            *--         If FOUND has been set then a category match has been found.
+            IF FOUND THEN
+                GOSUB MIS.INT.KEY.IN.POOLFUNDING
+            END
+
+            BAL.MVMT.REC<BL.MV.REFIN.RATE.CR> = CR.RATE
+            BAL.MVMT.REC<BL.MV.REFIN.RATE.DR> = DR.RATE
+            GOSUB EVAL.FUNDING.DEPT
+            BAL.MVMT.REC<BL.MV.FUNDING.DEPT> = FUNDING.DEPT
+            IF NOT(PROCESSED.COF) THEN
+                BAL.MVMT.REC<BL.MV.ADD.COF.TYPE> = RAISE(ADD.COF.TYPE)
+                BAL.MVMT.REC<BL.MV.ADD.COF.RATE.DR> = RAISE(ADD.COF.RATE.DR)
+                BAL.MVMT.REC<BL.MV.ADD.COF.RATE.CR> = RAISE(ADD.COF.RATE.CR)
+                FUNDING.DEPTS = RAISE(ADD.COF.DEPT)
+                NO.FUND.DEPTS = DCOUNT(FUNDING.DEPTS,VM)
+                FOR FUND.DEPT = 1 TO NO.FUND.DEPTS
+                    FUNDING.DEPT = FUNDING.DEPTS<1,FUND.DEPT>
+                    GOSUB EVAL.FUNDING.DEPT
+                    FUNDING.DEPTS<1,FUND.DEPT> = FUNDING.DEPT
+                NEXT FUND.DEPT
+
+                BAL.MVMT.REC<BL.MV.ADD.COF.DEPT> = FUNDING.DEPTS
+            END
+            GOSUB WRITE.BM.REC
+            BASE.ENTRY.FLAG +=1
+        END
+
+        GOSUB INCREASE.PROCESS.YM
+    REPEAT
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+MIS.INT.KEY.IN.POOLFUNDING:
+*--------------------------
+    IF CR.RATE.KEY THEN
+        BAL.MVMT.REC<BL.MV.INTEREST.KEY,1> = CR.RATE.KEY
+        GOSUB GET.RATE.DATE
+        IF PROCESS.YM EQ LAST.WORKING.DATE[1,6] THEN
+            POSSIBLE.KEY = CR.RATE.KEY : CONTRACT.CCY : PROCESS.YM : LAST.WORKING.DATE[7,2]
+        END ELSE
+            POSSIBLE.KEY = CR.RATE.KEY : CONTRACT.CCY : PROCESS.YM : END.DAY
+        END
+        GOSUB SET.RATE
+        CR.RATE = ACTUAL.RATE
+    END
+*
+    IF DR.RATE.KEY THEN
+        BAL.MVMT.REC<BL.MV.INTEREST.KEY,2> = DR.RATE.KEY
+        GOSUB GET.RATE.DATE
+        IF PROCESS.YM EQ LAST.WORKING.DATE[1,6] THEN
+            POSSIBLE.KEY = DR.RATE.KEY : CONTRACT.CCY : PROCESS.YM : LAST.WORKING.DATE[7,2]
+        END ELSE
+            POSSIBLE.KEY = DR.RATE.KEY : CONTRACT.CCY : PROCESS.YM : END.DAY
+        END
+        GOSUB SET.RATE
+        DR.RATE = ACTUAL.RATE
+    END
+
+
+*--            Apply margin conditions here
+    IF CR.MARGIN THEN
+        IF CR.MARGIN[1,1] = '-' THEN
+            CR.RATE = CR.RATE - CR.MARGIN[2,LEN(CR.MARGIN)]
+        END ELSE
+            CR.RATE = CR.RATE + CR.MARGIN
+        END
+        BAL.MVMT.REC<BL.MV.INTEREST.KEY,1> = BAL.MVMT.REC<BL.MV.INTEREST.KEY,1>:'*':CR.MARGIN
+    END
+
+    IF DR.MARGIN THEN
+        IF DR.MARGIN[1,1] = '-' THEN
+            DR.RATE = DR.RATE - DR.MARGIN[2,LEN(DR.MARGIN)]
+        END ELSE
+            DR.RATE = DR.RATE + DR.MARGIN
+        END
+        BAL.MVMT.REC<BL.MV.INTEREST.KEY,2> = BAL.MVMT.REC<BL.MV.INTEREST.KEY,2>:'*':DR.MARGIN
+    END
+    RETURN
+*-----------------------------------------------------------------------------
+*** <region name= POPULATE.REFIN.DETAILS>
+POPULATE.REFIN.DETAILS:
+*----------------------
+
+
+    LOOP
+        BAL.MVMT.ID = TRAN.REF : '*' : PROCESS.YM
+
+        GOSUB READ.BM.RECORD
+        PREV.BAL.MVMT.REC = BAL.MVMT.REC
+
+    WHILE PROCESS.YM <= TODAY[1,6] AND BAL.MVMT.REC <> ''
+
+        *--      If the refinancing specifies a rate then set this here
+        IF MIS.RATE NE ''  THEN
+            IF LOAN THEN
+                BAL.MVMT.REC<BL.MV.REFIN.RATE.DR> = MIS.RATE
+            END ELSE
+                BAL.MVMT.REC<BL.MV.REFIN.RATE.CR> = MIS.RATE
+            END
+            BAL.MVMT.REC<BL.MV.FUNDING.DEPT> = MI.FUNDING.DEPT
+
+            BAL.MVMT.REC<BL.MV.ADD.COF.TYPE> = ADD.COF.TYPE
+            BAL.MVMT.REC<BL.MV.ADD.COF.RATE.DR> = ADD.COF.RATE.DR
+            BAL.MVMT.REC<BL.MV.ADD.COF.RATE.CR> = ADD.COF.RATE.CR
+            BAL.MVMT.REC<BL.MV.ADD.COF.DEPT> = ADD.COF.DEPT
+            GOSUB WRITE.BM.REC
+            PROCESSED = 1
+            PROCESSED.COF = 1
+        END
+
+        *--      Otherwise if the key is set process that......
+        IF MIS.KEY THEN
+            IF INTEREST.KEY.C THEN
+                BAL.MVMT.REC<BL.MV.INTEREST.KEY,1> = INTEREST.KEY.C   ;* Credit interest key
+            END ELSE
+                BAL.MVMT.REC<BL.MV.INTEREST.KEY,2> = INTEREST.KEY.D   ;* Debit interest key
+            END
+
+            IF PROCESS.YM EQ LAST.WORKING.DATE[1,6] THEN
+                POSSIBLE.KEY = MIS.KEY : PROCESS.YM : LAST.WORKING.DATE[7,2]
+            END ELSE
+                POSSIBLE.KEY = MIS.KEY : PROCESS.YM : '31'
+            END
+            GOSUB SET.RATE
+            IF LOAN THEN
+                BAL.MVMT.REC<BL.MV.REFIN.RATE.DR> = ACTUAL.RATE
+            END ELSE
+                BAL.MVMT.REC<BL.MV.REFIN.RATE.CR> = ACTUAL.RATE
+            END
+            BAL.MVMT.REC<BL.MV.FUNDING.DEPT> = MI.FUNDING.DEPT
+            BAL.MVMT.REC<BL.MV.ADD.COF.TYPE> = ADD.COF.TYPE
+            BAL.MVMT.REC<BL.MV.ADD.COF.RATE.DR> = ADD.COF.RATE.DR
+            BAL.MVMT.REC<BL.MV.ADD.COF.RATE.CR> = ADD.COF.RATE.CR
+            BAL.MVMT.REC<BL.MV.ADD.COF.DEPT> = ADD.COF.DEPT
+            GOSUB WRITE.BM.REC
+            PROCESSED = 1
+            PROCESSED.COF = 1
+        END
+
+        *--      Do this only when Refin.Rate is applied as Pool Rate but Additional
+        *--      Cost is to be applied as Match Funding rate
+        IF NOT(PROCESSED) AND ADD.COF.TYPE THEN
+            BAL.MVMT.REC<BL.MV.ADD.COF.TYPE> = ADD.COF.TYPE
+            BAL.MVMT.REC<BL.MV.ADD.COF.RATE.DR> = ADD.COF.RATE.DR
+            BAL.MVMT.REC<BL.MV.ADD.COF.RATE.CR> = ADD.COF.RATE.CR
+            BAL.MVMT.REC<BL.MV.ADD.COF.DEPT> = ADD.COF.DEPT
+            PROCESSED.COF = 1
+            GOSUB WRITE.BM.REC
+        END
+
+        GOSUB INCREASE.PROCESS.YM
+    REPEAT
+
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+*** <region name= INCREASE.PROCESS.YM>
+INCREASE.PROCESS.YM:
+*-------------------
+
+*--   Increment the Year / month we are processing here.
+    IF PROCESS.YM[5,2] = '12' THEN
+        PROCESS.Y = PROCESS.YM[1,4]
+        PROCESS.Y += 1
+        PROCESS.YM = PROCESS.Y : '01'
+    END ELSE
+        PROCESS.YM += 1
+    END
+    RETURN
+*** </region>
+
+*------------------------------------------------------------------------
+EVAL.FUNDING.DEPT:
+*-----------------
+
+    BEGIN CASE
+        CASE FUNDING.DEPT = ''
+
+        CASE FUNDING.DEPT[1,1] = '"' OR FUNDING.DEPT[1,1] = "'"
+            FUNDING.DEPT = FUNDING.DEPT[2,LEN(FUNDING.DEPT) - 2]
+
+        CASE OTHERWISE
+            FIELD.TO.FIND = FUNDING.DEPT
+            GOSUB IDENTIFY.FIELD
+            FUNDING.DEPT = RETURN.DATA
+
+    END CASE
+
+    RETURN
+
+*------------------------------------------------------------------------
+IDENTIFY.FIELD:
+*--------------
+
+    RETURN.DATA = ''
+    CALL MI.FIELD.JOIN("BALANCE.MOVEMENT", BAL.MVMT.ID, BAL.MVMT.REC, FIELD.TO.FIND, RETURN.DATA)
+
+    RETURN
+
+*------------------------------------------------------------------------
+SET.RATE:
+*--------
+
+    ACTUAL.RATE = ''
+    KEY.TO.FIND = FMT(POSSIBLE.KEY,'15"0"R')
+
+    LOCATE KEY.TO.FIND IN BI.KEYS<1> BY 'AL' SETTING BI.POS THEN
+        ACTUAL.RATE = BI.RATES<BI.POS>
+    END ELSE
+        *--      BASIC.INTEREST record's id format is that first four characters are
+        *--      basic rate code(Ex. 0002, 0235) and next 3 chars are for Currency (ex. USD, CHF)
+        *--      and the remaining for date. So below below line is changed as [1,7] instead of [1,5]
+        *--      to get correct basic interest rate for the respective currency.
+        IF BI.KEYS<BI.POS-1>[1,7] = KEY.TO.FIND[1,7] THEN
+            ACTUAL.RATE = BI.RATES<BI.POS-1>
+        END
+    END
+
+*--   Interest rate can be 0, in that case, system shold not throw exception log error.
+    IF ACTUAL.RATE EQ '' THEN
+        LOCATE POSSIBLE.KEY IN NOT.FOUND.LIST<1> SETTING NOT.POS ELSE
+            NOT.FOUND.LIST<NOT.POS> = POSSIBLE.KEY
+        END
+    END
+
+    RETURN
+*------------------------------------------------------------------------
+GET.RATE.DATE:
+
+*** This routine takes a year and month and returns the last day in that
+*** month.
+
+    IF PROCESS.YM[5,2] = '02' THEN
+        TEST.DATE = PROCESS.YM : '28'
+        CALL CDT('',TEST.DATE,'+1C')
+
+        *--      If TEST.DATE is still in february then it is a leap year. Return 29
+        IF TEST.DATE[5,2] = '02' THEN
+            END.DAY = '29'
+        END ELSE
+            *--         other wise set it to 28
+            END.DAY = '28'
+        END
+
+    END ELSE
+
+        *--      If not in February then process here. Not very elegant but there you
+        *--      have it.
+        IF PROCESS.YM[5,2] = '04' OR PROCESS.YM[5,2] = '06' OR PROCESS.YM[5,2] = '09' OR PROCESS.YM[5,2] = '11' THEN
+            END.DAY = '30'
+        END ELSE
+            END.DAY = '31'
+        END
+    END
+
+    RETURN
+*------------------------------------------------------------------------
+GET.RATE.KEY:
+*------------
+
+*** Look for a match in the selections on the MI.PARAMETER record
+*** Start at the top of the record. The first match is the one we will
+*** take - no special processing to see if a record falls into more than
+*** one selection.
+
+    CR.RATE.KEY = ''
+    CR.MARGIN = ''
+    DR.RATE.KEY = ''
+    FUNDING.DEPT = ''
+    DR.MARGIN = ''
+    I = 1
+    LOOP
+
+        MI.SELECTION.IDS = R.MI.PARAM<MI.PARAM.SELECTION,I>
+        MI.SELECT.OPER = R.MI.PARAM<MI.PARAM.OPERAND, I>
+        GOSUB MATCH.ITEM
+
+        IF MATCHED THEN
+            FOUND = I
+        END
+
+        I += 1
+    WHILE NOT(FOUND) AND I <= NUM.OF.SELS
+    REPEAT
+
+    IF FOUND THEN
+        CR.RATE.KEY = R.MI.PARAM<MI.PARAM.MI.CR.INT.KEY,FOUND>
+        CR.MARGIN = R.MI.PARAM<MI.PARAM.MI.CR.INT.MGN, FOUND>
+        DR.RATE.KEY = R.MI.PARAM<MI.PARAM.MI.DR.INT.KEY,FOUND>
+        DR.MARGIN = R.MI.PARAM<MI.PARAM.MI.DR.INT.MGN, FOUND>
+        FUNDING.DEPT = R.MI.PARAM<MI.PARAM.FUNDING.DEPT, FOUND>
+        ADD.COF.TYPE = R.MI.PARAM<MI.PARAM.ADD.COF.TYPE,FOUND>
+        ADD.COF.RATE.CR = R.MI.PARAM<MI.PARAM.COF.RATE.CR,FOUND>
+        ADD.COF.RATE.DR = R.MI.PARAM<MI.PARAM.COF.RATE.DR,FOUND>
+        ADD.COF.DEPT = R.MI.PARAM<MI.PARAM.ADD.COF.DEPT,FOUND>
+    END
+
+    RETURN
+
+*-------------------------------------------------------------------------------------
+MATCH.ITEM:
+*---------
+
+    IF MI.SELECTION.IDS <> "" THEN
+        MATCHED = 0
+        CALL MI.DETERMINE.MATCH(MI.SELECTION.IDS, MI.SELECT.OPER, BASE.ENTRY, 'BALANCE.MOVEMENT', R.RECORD, MATCHED)
+    END ELSE
+        MATCHED = 1
+    END
+
+    RETURN
+*------------------------------------------------------------------------
+INITIALISE.ADD.COF:
+*------------------
+    ADD.COF.RATE.CR = ''
+    ADD.COF.RATE.DR = ''
+    ADD.COF.TYPE = ''
+    ADD.COF.DEPT = ''
+
+    RETURN
+
+    END

@@ -1,0 +1,334 @@
+*-----------------------------------------------------------------------------
+* <Rating>-99</Rating>
+*-----------------------------------------------------------------------------
+    SUBROUTINE SC.STAMP.CALC.CORPORATE.ACTIONS
+
+*******************************************************
+*This subroutine is designed to build the array to be
+*passed to the Stamp tax calculation routine and populate
+*the stamp tax informations to the ENTITLEMENT records.
+*
+*-----------------------------------------------------
+*Changes:
+*
+*30/09/02 - EN_10001262
+*           Creation
+*
+* 05/03/03 - CI_10007199
+*            Fields STAMP.SEC.CCY and STAMP.ACC.CCY in Entitlement
+*            are incorrectly calculated.
+*
+* 30/08/04 - CI_10022714
+*            TAX.CODE is updated.
+* 10/09/04 - CI_10023288
+*            No need to read the new SECURITY.
+*
+* 06/04/05 - CI_10028983
+*            STAMP.LOC.CCY is wrongly calculated.
+*
+* 30/09/05 - CI_10035223
+*            Stamp tax calculated for zero amt
+*
+* 05/05/06 - EN_10002900
+*            SC Parameter records to be read using EB.READ.PARAMETER
+*
+* 24/12/08 - GLOBUS_CI_10059662 - dgearing@temenos.com
+*            Stamp tax base amount given a negative value when the
+*            CA involves a cost to the client (like exercising warrants)
+*            which in turn causes browser to throw an error from the IN2
+*            routine as the T array does not allow negative values. As 
+*            tax is always positive then by extension so is the base amount
+*            so abs() the value.
+*            Use cache.read, remove opens for eb.read.parameter calls and
+*            cache.read's.
+*            Re-organise the code so that as little is done as possible until
+*            we know we have tax to calculate.
+*
+* 03/07/09 - GLOBUS_CI_10064221
+*            Do not FATAL if parameter record for SC.STD.NEW.ISSUE is not present
+*******************************************************
+    $INSERT I_COMMON
+    $INSERT I_EQUATE
+    $INSERT I_F.ENTITLEMENT
+    $INSERT I_F.SC.PARAMETER
+    $INSERT I_F.DIARY
+    $INSERT I_SC.ENT.COMMON
+    $INSERT I_F.SC.STD.SEC.TRADE
+    $INSERT I_F.SC.STD.NEW.ISSUE
+    $INSERT I_F.SECURITY.MASTER
+    $INSERT I_F.STOCK.EXCHANGE
+    $INSERT I_F.DIARY.TYPE
+    $INSERT I_F.SC.TRANS.TYPE
+
+*populate R.DIARY with common variable
+    ID.DIARY = SCENT$ID.DIARY
+    R.DIARY = SCENT$R.DIARY
+
+    IF R.DIARY<SC.DIA.STAMP.TAX.CALC> <> "YES" THEN
+        RETURN      ;* no process if flag not set to "Y"
+    END
+
+* read sc.parameter to see if the tax routine is set,
+    GOSUB READ.SC.PARAMETER
+    IF TAX.ROUTINE = "" THEN
+        RETURN      ;* no process if no tax routine
+    END
+
+    GOSUB INITIALISE
+
+    GOSUB MAIN
+
+    RETURN
+*******************************************************************
+MAIN:
+*----
+
+*build matrix to be passed
+
+*calculate base amount using the routine stored in DIARY.TYPE
+    BASE.AMT.ROUTINE = R.DIARY.TYPE<SC.DRY.STAMP.CALC.RTN>
+    IF BASE.AMT.ROUTINE <> "" THEN
+        CALL @BASE.AMT.ROUTINE
+    END ELSE
+    * Assign base amount from entitlement amount,
+    * this will be positive as the tax must be as well
+        STAMP.BASE.AMT = SUM(R.NEW(SC.ENT.ENTITLEMENT.AMT))
+        STAMP.BASE.AMT = ABS(STAMP.BASE.AMT)
+        R.NEW(SC.ENT.STAMP.BASE.AMT) = STAMP.BASE.AMT
+    END
+
+    GROSS.AMT.SEC.CCY = R.NEW(SC.ENT.STAMP.BASE.AMT)
+    GROSS.AMT.TRADE.CCY = R.NEW(SC.ENT.STAMP.BASE.AMT)
+    NOMINAL.NO = ""
+    VALUE.DATE = R.NEW(SC.ENT.VALUE.DATE)
+    TRADE.DATE = R.DIARY<SC.DIA.EX.DATE>
+    MATURITY.DATE = R.DIARY<SC.DIA.PAY.DATE>
+    SECURITY.NO = R.NEW(SC.ENT.SECURITY.NO)
+    CCY.OF.SECURITY = R.NEW(SC.ENT.CURRENCY)
+    DEAL.CURRENCY = R.NEW(SC.ENT.CURRENCY)
+    CUSTOMER.FLAG = "C"
+
+    SECURITY.TYPE = R.SECURITY.MASTER<SC.SCM.BOND.OR.SHARE>
+    IF SECURITY.TYPE = "S" THEN
+        TXN.TYPE = R.DIARY.TYPE<SC.DRY.TRANSACTION.SHARE>
+    END ELSE
+        TXN.TYPE = R.DIARY.TYPE<SC.DRY.TRANSACTION.BOND>
+    END
+
+    CALL CACHE.READ('F.SC.TRANS.TYPE',TXN.TYPE,R.SC.TRANS.TYPE,ER)
+    IF ER THEN
+        TEXT = "SC.TRANS.TYPE : ":ER
+        GOSUB FATAL.ERR
+    END
+    TXN.REF.DR = R.SC.TRANS.TYPE<SC.TRN.SECURITY.DR.CODE>
+    TXN.REF.CR = R.SC.TRANS.TYPE<SC.TRN.SECURITY.CR.CODE>
+    NEW.ISS.DR = R.SC.STD.NEW.ISSUE<SC.SNI.SEC.DR.TRANS.CODE>
+    NEW.ISS.CR = R.SC.STD.NEW.ISSUE<SC.SNI.SEC.CR.TRANS.CODE>
+
+    IF TXN.REF.DR = NEW.ISS.DR OR TXN.REF.CR = NEW.ISS.CR THEN
+        NEW.ISSUE.IND = 1
+    END ELSE
+        NEW.ISSUE.IND = 0
+    END
+
+    INTEREST.AMT = 0
+    NET.AMT.TRADE.CCY = ""
+    TRADE.PRICE = ""
+    NET.TRADE = ""
+    TRANSACTION.TYPE = ""
+    EXCHANGE.RATE = R.NEW(SC.ENT.ACC.EXCH.RATE)
+    PRICE.CODE = ""
+    CUSTOMER.NO = FIELD(R.NEW(SC.ENT.PORTFOLIO.NO),"-",1)
+    STOCK.EXCH = R.SECURITY.MASTER<SC.SCM.STOCK.EXCHANGE>
+    CALL CACHE.READ('F.STOCK.EXCHANGE',STOCK.EXCH,R.STOCK.EXCHANGE,YERR)
+    STK.EXC.COUNTRY = R.STOCK.EXCHANGE<SC.STE.DOMICILE>
+    PORTFOLIO = R.NEW(SC.ENT.PORTFOLIO.NO)
+    MISC.FEES.CAT = R.SC.STD.SEC.TRADE<SC.SST.CL.MISC.FEES.CAT>
+    MISC.FEES.DB.CODE = R.SC.STD.SEC.TRADE<SC.SST.CL.MIS.DB.TRANS.CD>
+    MISC.FEES.CR.CODE = R.SC.STD.SEC.TRADE<SC.SST.CL.MIS.CR.TRANS.CD>
+
+    GOSUB DO.STAMP.TAX.CALC ; *Do the stamp tax calculation 
+*
+
+    R.NEW(SC.ENT.STAMP.SEC.CCY) = ABS(SWISS.STAMP.TAX)
+    IF R.NEW(SC.ENT.CURRENCY) = LCCY THEN         ;* CI_10028983
+        SELL.AMT = SWISS.STAMP.TAX      ;* CI_10028983
+    END ELSE        ;* CI_10028983
+        GOSUB CALCULATE.LCCY.AMT
+    END   ;* CI_10028983
+    R.NEW(SC.ENT.STAMP.LOC.CCY) = ABS(SELL.AMT)
+    GOSUB CALCULATE.ACC.CCY.AMT
+    R.NEW(SC.ENT.STAMP.ACC.CCY) = ABS(SELL.AMT)
+
+    IF SELL.AMT <= R.DIARY.TYPE<SC.DRY.STAMP.MIN.AMT> THEN
+        R.NEW(SC.ENT.STAMP.SEC.CCY) = 0
+        R.NEW(SC.ENT.STAMP.LOC.CCY) = 0
+        R.NEW(SC.ENT.STAMP.ACC.CCY) = 0
+        R.NEW(SC.ENT.STAMP.BK.LCY) = ABS(SELL.AMT)
+    END
+    R.NEW(SC.ENT.STAMP.TAX.CODE) = TAX.CODE       ;* CI_10022714 S/E
+
+    RETURN
+
+************************************************************
+CALCULATE.LCCY.AMT:
+*------------------
+
+    CCY.MKT = 1
+* CI_10007199 S
+* CI_10028983 S
+    BUY.CCY = R.NEW(SC.ENT.CURRENCY)
+    BUY.AMT = SWISS.STAMP.TAX
+    SELL.CCY = LCCY
+    SELL.AMT = ''
+* CI_10028983 E
+* CI_10007199 E
+    BASE.CCY = ""
+    EXCHANGE.RATE = R.NEW(SC.ENT.LCCY.EXCH.RATE)
+    DIFFERENCE = ""
+    LCCY.AMT = ""
+    RETURN.CODE = ""
+
+    CALL EXCHRATE(CCY.MKT,BUY.CCY,BUY.AMT,SELL.CCY, SELL.AMT,BASE.CCY,EXCHANGE.RATE, DIFFERENCE,LCCY.AMT,RETURN.CODE)
+
+    RETURN
+
+************************************************************
+CALCULATE.ACC.CCY.AMT:
+*------------------
+
+    CCY.MKT = 1
+    BUY.CCY = R.NEW(SC.ENT.CURRENCY)
+* CI_10007199 S
+    BUY.AMT = R.NEW(SC.ENT.STAMP.SEC.CCY)
+* CI_10007199 E
+    SELL.CCY = R.NEW(SC.ENT.ACCOUNT.CURR)
+    SELL.AMT = ""
+    BASE.CCY = ""
+    EXCHANGE.RATE = R.NEW(SC.ENT.ACC.EXCH.RATE)
+    DIFFERENCE = ""
+    LCY.AMT = ""
+    RETURN.CODE = ""
+
+    CALL EXCHRATE(CCY.MKT,BUY.CCY,BUY.AMT,SELL.CCY, SELL.AMT,BASE.CCY,EXCHANGE.RATE, DIFFERENCE,LCCY.AMT,RETURN.CODE)
+
+    RETURN
+
+**********************************************************
+INITIALISE:
+*----------
+
+*read SC.STD.SEC.TRADE file
+    CALL EB.READ.PARAMETER('F.SC.STD.SEC.TRADE','N','',R.SC.STD.SEC.TRADE,'','',ER)
+    IF ER THEN
+        TEXT = "SC.STD.SEC.TRADE : ":ER
+        GOSUB FATAL.ERR
+    END
+
+*read SC.STD.NEW.ISSUE file
+    CALL EB.READ.PARAMETER('F.SC.STD.NEW.ISSUE','N','',R.SC.STD.NEW.ISSUE,'','',ER)
+
+*read SECURITY.MASTER file
+    SECNO = R.NEW(SC.ENT.SECURITY.NO)
+    F.SECURITY.MASTER = ""
+    FN.SECURITY.MASTER = "F.SECURITY.MASTER"
+    CALL OPF(FN.SECURITY.MASTER,F.SECURITY.MASTER)
+    CALL F.READ(FN.SECURITY.MASTER,SECNO,R.SECURITY.MASTER,F.SECURITY.MASTER,ER)
+    IF ER THEN
+        TEXT = "SECURITY.MASTER : ":ER
+        GOSUB FATAL.ERR
+    END
+
+* Read DIARY.TYPE
+    EVENT = R.DIARY<SC.DIA.EVENT.TYPE>
+    CALL CACHE.READ('F.DIARY.TYPE',EVENT,R.DIARY.TYPE,ER)
+    IF ER THEN
+        TEXT = "DIARY.TYPE : ":ER
+        GOSUB FATAL.ERR
+    END
+
+    DIM VALU(55)
+
+    RETURN
+*-------------------------------
+FATAL.ERR:
+*---------
+
+    CALL FATAL.ERROR("SC.STAMP.CALC.CORPORATE.ACTIONS")
+
+    RETURN
+
+*-----------------------------------------------------------------------------
+*** <region name= READ.SC.PARAMETER>
+READ.SC.PARAMETER:
+*** <desc>Read sc.parameter </desc>
+
+* Read sc.parameter
+    CALL EB.READ.PARAMETER('F.SC.PARAMETER','N','',R.SC.PARAMETER,'','',PARAM.ERR)
+* get tax routine name
+    TAX.ROUTINE = R.SC.PARAMETER<SC.PARAM.TAX.SUBROUTINE>
+    
+    RETURN
+*** </region>
+
+*-----------------------------------------------------------------------------
+*** <region name= DO.STAMP.TAX.CALC>
+DO.STAMP.TAX.CALC:
+*** <desc>Do the stamp tax calculation </desc>
+*outgoing
+
+    SWISS.STAMP.TAX = ""
+    EBV.FEES = ""
+    ST.TAX.CAT = ""
+    ST.TAX.DB.CODE = ""
+    ST.TAX.CR.CODE = ""
+    EBV.FEES.CAT = ""
+    EBV.FEES.DB.CODE = ""
+    EBV.FEES.CR.CODE = ""
+* assign valu array
+    MAT VALU = ''   ;* CI_10035223
+    VALU(1) = NOMINAL.NO
+    VALU(2) = VALUE.DATE
+    VALU(3) = TRADE.DATE
+    VALU(4) = MATURITY.DATE
+    VALU(5) = GROSS.AMT.SEC.CCY
+    VALU(6) = GROSS.AMT.TRADE.CCY
+    VALU(7) = SECURITY.NO
+    VALU(8) = CCY.OF.SECURITY
+    VALU(9) = DEAL.CURRENCY
+    VALU(10) = CUSTOMER.FLAG
+    VALU(11) = NEW.ISSUE.IND
+    VALU(12) = INTEREST.AMT
+    VALU(13) = NET.AMT.TRADE.CCY
+    VALU(14) = TRADE.PRICE
+    VALU(15) = NET.TRADE
+    VALU(16) = TRANSACTION.TYPE
+    VALU(17) = EXCHANGE.RATE
+    VALU(18) = PRICE.CODE
+    VALU(19) = STK.EXC.COUNTRY
+    VALU(20) = CUSTOMER.NO
+    VALU(21) = MISC.FEES.CAT
+    VALU(22) = MISC.FEES.DB.CODE
+    VALU(23) = MISC.FEES.CR.CODE
+    VALU(33) = STOCK.EXCH
+    VALU(34) = PORTFOLIO
+* call tax routine
+    CALL @TAX.ROUTINE(MAT VALU)
+* assign tax values from valu returned values
+    SWISS.STAMP.TAX = VALU(51)
+    EBV.FEES = VALU(52)
+    MISC.FEES.CAT = VALU(21)
+    MISC.FEES.DB.CODE = VALU(22)
+    MISC.FEES.CR.CODE = VALU(23)
+    ST.TAX.CAT = VALU(25)
+    ST.TAX.DB.CODE = VALU(26)
+    ST.TAX.CR.CODE = VALU(27)
+    EBV.FEES.CAT = VALU(30)
+    EBV.FEES.DB.CODE = VALU(31)
+    EBV.FEES.CR.CODE = VALU(32)
+    TAX.CODE = VALU(55)       ;* CI_10022714 S/E
+
+    RETURN
+*** </region>
+
+END

@@ -1,0 +1,813 @@
+*-----------------------------------------------------------------------------
+* <Rating>-48</Rating>
+*-----------------------------------------------------------------------------
+
+*
+*************************************************************************
+*
+    SUBROUTINE FRA.HEDGE.REVAL(HEDGE.POS.ID)
+*
+**********************************************************************
+*
+* 10/08/06 - EN_10003037/3047
+*            Revaluation of Hedge type transactions in FRA.
+*
+* 27/09/06 - BG_100012102
+*            For Reversed deals, reverse P/L and drop Hedge Position.
+*
+* 09/10/06 - BG_100012131
+*            Introducing new field DEALER.DESK
+*
+* 10/10/06 - BG_100012201
+*            Reversal of FRA on next day after fixing the contract.
+*
+* 12/10/06 - BG_100012222
+*            Processing of Unfixed FRA Hedge Reval Contracts on crossing the
+*            Rate.Fixing.Date.
+*
+* 25/10/06 - BG_100012310
+*            After fixing of UNFIXED.DUE contracts, the reval entry reversal is done for the
+*            Realised categories instead of  Unrealised categories.
+*
+* 03/04/08 - BG_100017971
+*            FRA accounting changes to raise balanced entries and making FRA multibook
+*            compliance
+*
+* 13/05/10 - DEFECT 15454 / TASK 32057
+*		     Deal wise revaluation of FRA DEAL is perfomed when TR.DEAL.WISE.REVAL in 
+*	    	 FRA.PARAMETER is set to 'YES'. 
+*		     Discounting is based on long rate and long period when SETTL.FORMULA in FRA.PARAMETER is set to 3.
+* 
+**********************************************************************
+*
+    $INSERT I_F.ACCOUNT
+    $INSERT I_COMMON
+    $INSERT I_HEDGE.REVAL.COMMON
+    $INSERT I_F.DEALER.DESK
+    $INSERT I_F.DATES
+    $INSERT I_EQUATE
+    $INSERT I_F.FRA.DEAL
+    $INSERT I_F.FRA.PARAMETER
+    $INSERT I_F.STMT.ENTRY
+    $INSERT I_F.USER
+    $INSERT I_F.FRA.HEDGE.POSITION
+    $INSERT I_FRA.IO.EQUATE
+
+
+*
+**************************************************************************
+*
+
+    GOSUB INITIALISE
+    GOSUB GET.PARAMETERS
+    IF FRA.EVENT NE "UNFIXED.DUE" THEN
+        GOSUB REVALUE.HEDGE
+        GOSUB UPDATE.HEDGE.POSITION
+    END
+
+*
+    RETURN
+*
+***********
+INITIALISE:
+***********
+
+    TRUE = 1 ; FALSE = ''
+    PROG.ID = 'FRA.HEDGE.REVAL'
+    SYSTEM.ID = 'FR'
+    MKT.RATE = ''
+    R.FRA.PARAMETER = ''
+    CALL EB.READ.PARAMETER('F.FRA.PARAMETER','N','',R.FRA.PARAMETER,'','',ER)
+    IF ER THEN
+        TEXT = 'UNABLE TO READ & FROM F.FRA.PARAMETER':@FM:ID.COMPANY
+        CALL FATAL.ERROR(PROG.ID)
+    END
+    I.TODAY = ''
+    CALL DIETER.DATE(TODAY,I.TODAY,'')
+    DAY.OF.WEEK = MOD(I.TODAY,7) + 1
+
+
+    REVAL.TODAY = FALSE
+    BEGIN CASE
+    CASE R.FRA.PARAMETER<FRP.REVAL.FREQUENCY> = 'W':DAY.OF.WEEK
+        REVAL.TODAY = TRUE
+    CASE R.FRA.PARAMETER<FRP.REVAL.FREQUENCY>[1,1] = 'M'
+        DAY = R.FRA.PARAMETER<FRP.REVAL.FREQUENCY>[2]
+        MONTH = TODAY[5,2]
+        IF DAY = 31 & MONTH # R.DATES(EB.DAT.NEXT.WORKING.DAY)[5,2] THEN
+            REVAL.TODAY = TRUE
+        END
+        IF DAY = TODAY[2] THEN
+            REVAL.TODAY = TRUE
+        END
+    CASE R.FRA.PARAMETER<FRP.REVAL.FREQUENCY> = 'B'
+        REVAL.TODAY = TRUE
+    END CASE
+
+    K.FRA.HEDGE.POSITION = HEDGE.POS.ID
+
+    DISCOUNTING.LONG.RATE = ''
+    DISCOUNTING.LONG.PERIOD = ''
+*
+
+*
+    RETURN
+*
+*
+*************************************************************************
+*
+**********************
+GET.PARAMETERS:
+**********************
+
+    READ R.FRA.DEAL FROM F.FRA.DEAL ,K.FRA.HEDGE.POSITION ELSE
+        R.FRA.DEAL = ''
+    END
+    CALL FRA.UPDATE.HEDGE.POSITION(IO.READ,K.FRA.HEDGE.POSITION,R.FRA.HEDGE.POSITION,'')
+    ACTG.ENTRYS = ''
+    CCY.MKT = R.FRA.DEAL<FRD.CCY.MARKET>
+    CCY.CODE =  R.FRA.DEAL<FRD.FRA.CURRENCY>
+    START.DATE = R.FRA.HEDGE.POSITION<FRH.VALUE.DATE>
+    IF CCY.CODE EQ '' THEN
+        CCY.CODE = R.FRA.HEDGE.POSITION<FRH.CURRENCY>
+    END
+    REALISE.PL = (R.FRA.DEAL<FRD.AMORT.HEDGE> EQ "NO")
+    DECIMALS = 'NO.OF.DECIMALS' ; CALL UPD.CCY(CCY.CODE,DECIMALS)
+    RATE.FIXING.DATE = R.FRA.DEAL<FRD.RATE.FIXING.DATE>
+    DEALER.DESK = R.FRA.HEDGE.POSITION<FRH.DEALER.DESK>
+    IF RATE.FIXING.DATE EQ '' THEN
+        RATE.FIXING.DATE = 99999999
+    END
+    RATE.NOT.INPUTTED = NOT(R.FRA.DEAL<FRD.SETTLEMENT.RATE>)
+    DEAL.REVERSED = 0
+    IF R.FRA.DEAL = '' THEN
+* Deal Reversed
+        DEAL.REVERSED = 1
+        IF CCY.MKT = '' THEN
+            CCY.MKT = 1       ;* New field might be introduced for reversals
+        END
+    END
+    FRA.EVENT = R.FRA.HEDGE.POSITION<FRH.HEDGE.REVAL>
+    DEAL.FIX.OR.REV.TODAY = 0
+    IF (R.FRA.HEDGE.POSITION<FRH.HEDGE.REVAL> = "FIXED") OR (R.FRA.HEDGE.POSITION<FRH.HEDGE.REVAL> = "FIXED.REV") THEN
+        DEAL.FIX.OR.REV.TODAY = 1
+    END
+    FRA.REV.EVENT = 0
+
+    RETURN
+*
+*************************************************************************
+*
+*
+*****************
+REVALUE.HEDGE:
+*****************
+
+    IF REVAL.TODAY THEN
+        IF DEAL.REVERSED THEN
+            GOSUB DECIDE.REVERSAL.PROCESS
+        END ELSE
+            GOSUB REVALUE.POSITION
+        END
+    END
+
+    IF ACTG.ENTRYS THEN
+        ACT.TYPE = 'SAO'
+        ID.NEW = K.FRA.HEDGE.POSITION
+        CALL EB.ACCOUNTING(SYSTEM.ID,ACT.TYPE,ACTG.ENTRYS,'')
+        ACTG.ENTRYS = ''
+    END
+
+    RETURN
+*
+*************************************************************************
+*
+*************************
+UPDATE.HEDGE.POSITION:
+*************************
+
+    IF ((TODAY GE START.DATE) AND NOT(RATE.NOT.INPUTTED)) THEN
+        UPD.FLAG = IO.DELETE
+    END ELSE
+        UPD.FLAG = IO.WRITE
+    END
+    IF DEAL.REVERSED THEN
+        UPD.FLAG = IO.DELETE
+    END
+    CALL FRA.UPDATE.HEDGE.POSITION(UPD.FLAG,K.FRA.HEDGE.POSITION,R.FRA.HEDGE.POSITION,'')
+
+    RETURN
+*
+*************************************************************************
+*
+**************************
+DECIDE.REVERSAL.PROCESS:
+**************************
+
+    RAISE.REVAL.ENTRY=0
+    REVERSE.PREV.ENTRY=0
+
+    BEGIN CASE
+    CASE FRA.EVENT =  "UNFIXED.DUE.REV"
+        REVERSE.PREV.ENTRY=1
+        FRA.REV.EVENT = 4     ;* UNFIXED.DUE
+    CASE FRA.EVENT = "UNFIXED.REV"
+        REVERSE.PREV.ENTRY=1
+        FRA.REV.EVENT = 1     ;* UNFIXED
+    CASE FRA.EVENT = "FIXED.REV"
+        REVERSE.PREV.ENTRY=1
+        FRA.REV.EVENT = 2     ;* FIXED
+    CASE FRA.EVENT = "FIXED.REAL.REV"
+        REVERSE.PREV.ENTRY=1
+        FRA.REV.EVENT = 3     ;* FIXED and after one day i.e. Realised
+    CASE FRA.EVENT = "UNFIXED"
+* No Requirement yet
+    END CASE
+
+
+    IF REVERSE.PREV.ENTRY THEN
+        GOSUB REVERSE.PANDL
+    END
+
+    RETURN
+*
+*************************************************************************
+*
+*****************
+REVALUE.POSITION:
+*****************
+
+    BEFORE.RATE.FIX.DATE = RATE.FIXING.DATE GT TODAY
+    ON.RATE.FIX.DATE = RATE.FIXING.DATE EQ TODAY
+    ON.START.DATE = START.DATE EQ TODAY
+    RAISE.REVAL.ENTRY=0
+    REVERSE.PREV.ENTRY=0
+    UPDATE.HEDGE = 0
+
+
+    BEGIN CASE
+    CASE BEFORE.RATE.FIX.DATE
+        REVERSE.PREV.ENTRY=1
+        RAISE.REVAL.ENTRY = 1
+    CASE REALISE.PL AND FRA.EVENT[1,5] EQ "FIXED"
+* For FIXED and FIXED.REAL - till Start.Date
+        REVERSE.PREV.ENTRY=1
+        IF TODAY LT START.DATE THEN
+            RAISE.REVAL.ENTRY = 1
+        END
+    CASE NOT(REALISE.PL) AND FRA.EVENT EQ "FIXED"
+        REVERSE.PREV.ENTRY=1
+    CASE ON.RATE.FIX.DATE
+* On rate fix date
+*
+        REVERSE.PREV.ENTRY=1
+        IF RATE.NOT.INPUTTED THEN
+            RAISE.REVAL.ENTRY = 1
+        END
+    END CASE
+
+    IF REVERSE.PREV.ENTRY THEN
+        GOSUB REVERSE.PANDL
+        UPDATE.HEDGE = 1
+    END
+
+    IF RAISE.REVAL.ENTRY THEN
+        GOSUB RAISE.PANDL
+
+    END ELSE
+
+        IF UPDATE.HEDGE THEN
+            LOCAL.AMOUNT = ''
+            GOSUB  UPDATE.REVAL.PRFT.LOSS
+        END
+    END
+    GOSUB  CHECK.UNFIXED.DUE
+
+    RETURN
+*
+*************************************************************************
+*
+*********************
+CHECK.UNFIXED.DUE:
+*********************
+* Check for deals that crosses fixed date without any rate.fixing.
+* So that we dont revalue from the next day onwards.
+* Such deals has to be settled before getting realised.
+* So After Rate,Fix.Date no event occurs till it is fixed online.
+
+    IF ON.RATE.FIX.DATE AND RATE.NOT.INPUTTED THEN
+        IF FRA.EVENT = "UNFIXED" THEN
+            R.FRA.HEDGE.POSITION<FRH.HEDGE.REVAL> = "UNFIXED.DUE"
+        END
+    END
+
+    RETURN
+*
+*************************************************************************
+*
+*****************
+REVERSE.PANDL:
+*****************
+
+    FOREIGN.AMOUNT = ''
+    LOCAL.AMOUNT = ''
+    REVAL$F = TRUE
+    IF R.FRA.HEDGE.POSITION<FRH.REVAL.PROFIT.LOSS> THEN
+        FOREIGN.AMOUNT = R.FRA.HEDGE.POSITION<FRH.REVAL.PROFIT.LOSS>
+        LOCAL.AMOUNT = R.FRA.HEDGE.POSITION<FRH.PROFIT.LOSS.EQUIV>
+        GOSUB PROFIT.OR.LOSS
+        C$TRANS.CODE = 328    ;* Reversal of previous Reval
+        D$TRANS.CODE = 328    ;* Reversal of previous Reval
+        IF R.FRA.HEDGE.POSITION<FRH.HEDGE.REVAL.METHOD> <> 'CALC' THEN
+            GOSUB GET.ACCOUNT
+            IF DR.ACT & CR.ACT THEN     ;* Defined in GET.ACCOUNT
+                GOSUB CATEG.OR.STMT
+            END
+        END
+    END
+    R.FRA.HEDGE.POSITION<FRH.REVAL.PROFIT.LOSS> = ''        ;* Reset Total reval
+    R.FRA.HEDGE.POSITION<FRH.PROFIT.LOSS.EQUIV> = ''        ;* Reset Total reval equiv.
+
+    RETURN
+*
+*************************************************************************
+*
+*****************
+RAISE.PANDL:
+*****************
+
+    FOREIGN.AMOUNT = R.FRA.HEDGE.POSITION<FRH.PRINCIPAL>
+    IF FOREIGN.AMOUNT THEN
+        NET.OPEN.AMT = FOREIGN.AMOUNT
+        MKT.RATE = ''
+        LOCAL.AMOUNT= ''
+        GOSUB UPDATE.REVAL.PRFT.LOSS
+
+        GOSUB PROFIT.OR.LOSS
+        C$TRANS.CODE = 326    ;* Book FRA Reval
+        D$TRANS.CODE = 326    ;* Book FRA Reval
+        IF R.FRA.HEDGE.POSITION<FRH.HEDGE.REVAL.METHOD> <> 'CALC' THEN
+            GOSUB GET.ACCOUNT
+            IF DR.ACT & CR.ACT THEN
+                GOSUB CATEG.OR.STMT
+            END
+        END
+    END
+
+    RETURN
+*
+*************************************************************************
+*
+***************************
+UPDATE.REVAL.PRFT.LOSS:
+***************************
+
+    IF R.FRA.DEAL<FRD.SETTLEMENT.RATE> THEN
+        FOREIGN.AMOUNT = R.FRA.DEAL<FRD.SETTLEMENT.AMT>
+        EX.RATE = ''
+        LOCAL.AMOUNT = ''
+        IF CCY.CODE = LCCY THEN
+            LOCAL.AMOUNT = FOREIGN.AMOUNT
+        END ELSE
+            CALL MIDDLE.RATE.CONV.CHECK(FOREIGN.AMOUNT,CCY.CODE,EX.RATE,CCY.MKT,LOCAL.AMOUNT,'','')
+        END
+        R.FRA.HEDGE.POSITION<FRH.MARKET.RATE> = R.FRA.DEAL<FRD.SETTLEMENT.RATE>
+        IF R.FRA.HEDGE.POSITION<FRH.HEDGE.REVAL> = "FIXED" THEN
+            R.FRA.HEDGE.POSITION<FRH.HEDGE.REVAL> = "FIXED.REAL"
+        END
+        R.FRA.HEDGE.POSITION<FRH.DISC.RATE> = ''
+        R.FRA.HEDGE.POSITION<FRH.DISC.PERIOD> = ''
+
+    END ELSE
+        GOSUB CALL.VALUATION
+    END
+    IF CCY.CODE = LCCY THEN
+        R.FRA.HEDGE.POSITION<FRH.REVAL.PROFIT.LOSS> = LOCAL.AMOUNT
+        R.FRA.HEDGE.POSITION<FRH.PROFIT.LOSS.EQUIV> = ''
+    END ELSE
+        R.FRA.HEDGE.POSITION<FRH.REVAL.PROFIT.LOSS> = FOREIGN.AMOUNT
+        R.FRA.HEDGE.POSITION<FRH.PROFIT.LOSS.EQUIV> = LOCAL.AMOUNT
+    END
+
+
+    RETURN
+*
+*************************************************************************
+*
+*
+***************
+CALL.VALUATION:
+***************
+
+*
+    VALUE = 0       ;* Returned from Subroutine.
+    IF MKT.RATE = '' THEN
+        GOSUB GET.MKT.RATE
+    END
+    TOTAL.DAYS = '' ; CALL BD.CALC.DAYS(START.DATE,MAT.DATE,INT.BASIS,TOTAL.DAYS)
+    POSITION.RATE = R.FRA.HEDGE.POSITION<FRH.DEAL.RATE>
+    IF INT.BASIS[1,1] MATCHES 'A':@VM:'B' THEN
+        INT.DAYS = 360
+    END ELSE
+        INT.DAYS = 365
+    END
+
+    LOCATE CCY.CODE IN R.FRA.PARAMETER<FRP.SETTL.CCY.CODE,1> SETTING POS THEN
+        FORMULA = R.FRA.PARAMETER<FRP.CCY.SET.FORMULA,POS>
+    END ELSE
+        FORMULA = R.FRA.PARAMETER<FRP.SETTL.FORMULA>
+    END
+    DECIMALS = 'NO.OF.DECIMALS' ; CALL UPD.CCY(CCY.CODE,DECIMALS)
+    
+* 	When SETTL.FORMULA OR CCY.SET.FORMULA in FRA.PARAMETER is 3 , discounting should be based on long rate and long period 
+*	Fields DISC.RATE And DISC.PERIOD in FRA.HEDGE.POSITION is updated with the LONG.RATE and LONG.PERIOD 
+*	when SETTL.FORMULA /CCY.SET.FORMULA is 3 . 
+*	In other cases it is updated with the MKT.RATE And Total days from START to MATURITY
+   
+    BEGIN CASE
+  	CASE FORMULA EQ 3  ; * Discounting using long rate and long period
+    	  DISCOUNTING.LONG.RATE = RET.RATES<3>
+    	  DISCOUNTING.LONG.PERIOD = RET.RATES<6>
+       	  R.FRA.HEDGE.POSITION<FRH.DISC.RATE> = DISCOUNTING.LONG.RATE
+  	      R.FRA.HEDGE.POSITION<FRH.DISC.PERIOD> = DISCOUNTING.LONG.PERIOD
+  	CASE FORMULA EQ 1  ; * discounting using market rate and period from start to maturity
+     	  DISCOUNTING.LONG.RATE = MKT.RATE
+       	  DISCOUNTING.LONG.PERIOD = TOTAL.DAYS
+     	  R.FRA.HEDGE.POSITION<FRH.DISC.RATE> = MKT.RATE
+  	      R.FRA.HEDGE.POSITION<FRH.DISC.PERIOD> = TOTAL.DAYS
+  	CASE FORMULA EQ 2  ; * no discounting
+      	  DISCOUNTING.LONG.RATE = " NA "
+      	  DISCOUNTING.LONG.PERIOD = " NA "
+      	  R.FRA.HEDGE.POSITION<FRH.DISC.RATE> = " NA "
+ 	      R.FRA.HEDGE.POSITION<FRH.DISC.PERIOD> = " NA "
+ 	END CASE
+
+    CALL FRA.VALUATION(VALUE,TOTAL.DAYS,MKT.RATE,POSITION.RATE,FOREIGN.AMOUNT,INT.DAYS,FORMULA,DECIMALS,DISCOUNTING.LONG.RATE,DISCOUNTING.LONG.PERIOD)
+    R.FRA.HEDGE.POSITION<FRH.MARKET.RATE> = MKT.RATE
+    EX.RATE = ''
+    FOREIGN.AMOUNT = VALUE
+    IF CCY.CODE = LCCY THEN
+        LOCAL.AMOUNT = FOREIGN.AMOUNT
+        FOREIGN.AMOUNT = ''
+        POSIT.TYPE = ''
+    END ELSE
+        EX.RATE = ''
+        CALL MIDDLE.RATE.CONV.CHECK(FOREIGN.AMOUNT,CCY.CODE,EX.RATE,CCY.MKT,LOCAL.AMOUNT,'','')
+    END
+    LOCAL.AMOUNT = OCONV(ICONV(LOCAL.AMOUNT,'MD':LDECIMALS:'Z'),'MD':LDECIMALS:'Z')
+    FOREIGN.AMOUNT = OCONV(ICONV(FOREIGN.AMOUNT,'MD':DECIMALS:'Z'),'MD':DECIMALS:'Z')
+
+*
+    RETURN
+*
+*************************************************************************
+*
+*************
+GET.MKT.RATE:
+*************
+    IF FOREIGN.AMOUNT < 0 THEN
+        BID.OFFER.IND = R.FRA.PARAMETER<FRP.SH.POSN.SH.PER>[1,1]
+    END ELSE
+        BID.OFFER.IND = R.FRA.PARAMETER<FRP.LG.POSN.SH.PER>[1,1]
+    END
+*
+    REFERENCE.RATE = R.FRA.DEAL<FRD.REFERENCE.RATE>
+    INT.BASIS = R.FRA.DEAL<FRD.INTEREST.BASIS>
+    CCY.CODE =  R.FRA.DEAL<FRD.FRA.CURRENCY>
+    START.DATE = R.FRA.HEDGE.POSITION<FRH.VALUE.DATE>
+    MAT.DATE = R.FRA.HEDGE.POSITION<FRH.MATURITY.DATE>
+    RET.RATES = ''
+*
+    IF MKT.RATE = '' THEN
+* Get Market rate for same delivery period.
+* If MKT.RATE is not null, it is the deal settlement rate.
+        CALL FRA.RATE(MKT.RATE,REFERENCE.RATE,INT.BASIS,CCY.CODE,R.FRA.PARAMETER,FOREIGN.AMOUNT,START.DATE,MAT.DATE,RET.RATES)
+    END
+*
+    RETURN
+*
+*************************************************************************
+*
+*
+***************
+GET.ACCOUNT:
+***************
+*
+* 328 - Reversal
+*
+* The CASE statements are based on DATE of the FRA, which is not correct, as there are
+* events that may occur on dates other than the mentioned date.
+* These statements can be changed in future to become conditional on Events(FIXED, UNFIXED...) rather
+* than dates.
+
+    DR.ACT = '' ; CR.ACT = ''
+    IF REVAL$F THEN
+        BEGIN CASE
+        CASE (TODAY LT RATE.FIXING.DATE AND FRA.REV.EVENT LT 2) OR FRA.REV.EVENT = 4
+* Even when the contract is reversed R.FIX.DATE will be greated than TODAY always, bcoz
+* we set RFD to a value higher in INIT.
+* Will also work for any reversal till the RFD(inclusive)
+
+            BEGIN CASE
+            CASE PROFIT$F
+                GOSUB UR.PROFIT
+            CASE NOT(PROFIT$F)
+                GOSUB UR.LOSS
+            END CASE
+        CASE TODAY EQ RATE.FIXING.DATE AND RATE.NOT.INPUTTED AND C$TRANS.CODE NE 328 AND NOT(DEAL.REVERSED)
+* Only book Reval entry here, do not book reversal reval entry here. Dont handle Contract reversals here
+            BEGIN CASE
+            CASE PROFIT$F
+                GOSUB UR.PROFIT
+            CASE NOT(PROFIT$F)
+                GOSUB UR.LOSS
+            END CASE
+
+        CASE TODAY EQ RATE.FIXING.DATE
+* Dont handle contract reversal here. This is only when the rate has been fixed on rate.fix.date.
+* Contract reversal also handled here.
+
+            BEGIN CASE
+            CASE C$TRANS.CODE = 328 & NOT(PROFIT$F)
+                GOSUB UR.LOSS
+            CASE C$TRANS.CODE = 328 & PROFIT$F
+                GOSUB UR.PROFIT
+            CASE C$TRANS.CODE = 326 & PROFIT$F
+                GOSUB REAL.PROFIT
+            CASE C$TRANS.CODE = 326 & NOT(PROFIT$F)
+                GOSUB REAL.LOSS
+            END CASE
+
+        CASE  DEAL.FIX.OR.REV.TODAY  AND C$TRANS.CODE = 328
+* Deals fixed after the rate.fixing.date to handle the reversal of unrealised reval entries
+* Fixed Deals Reversed - raise unreal reversal entries
+            BEGIN CASE
+            CASE PROFIT$F
+                GOSUB UR.PROFIT
+            CASE NOT(PROFIT$F)
+                GOSUB UR.LOSS
+            END CASE
+
+        CASE TODAY GE START.DATE & C$TRANS.CODE = 328
+* Only do real.pl reversal on start date.
+            BEGIN CASE
+            CASE PROFIT$F
+                GOSUB REAL.PROFIT
+            CASE NOT(PROFIT$F)
+                GOSUB REAL.LOSS
+            END CASE
+
+        CASE TODAY GT RATE.FIXING.DATE OR  FRA.REV.EVENT = 3          ;* Reverse Real PL
+            BEGIN CASE
+            CASE PROFIT$F
+                GOSUB REAL.PROFIT
+            CASE NOT(PROFIT$F)
+                GOSUB REAL.LOSS
+            END CASE
+        END CASE
+    END
+
+    RETURN
+*
+*************************************************************************
+*
+*
+***************
+PROFIT.OR.LOSS:
+***************
+
+    PROFIT$F = FALSE
+
+* Since all the values of FOREIGN.AMOUNT are signed there is no necessity
+* to check POSITION.RATE against MKT.RATE.
+
+    IF FOREIGN.AMOUNT THEN
+        IF FOREIGN.AMOUNT LT 0 THEN
+            PROFIT$F = FALSE
+        END ELSE
+            PROFIT$F = TRUE
+        END
+    END ELSE
+        IF LOCAL.AMOUNT LT 0 THEN
+            PROFIT$F = FALSE
+        END ELSE
+            PROFIT$F = TRUE
+        END
+    END
+
+    RETURN
+*
+*************************************************************************
+*
+******************
+CATEG.OR.STMT:
+******************
+
+    IF NUM(DR.ACT) THEN
+        ACCOUNT$F = 'CATEG'
+    END ELSE
+        ACCOUNT$F = 'STMT'
+    END
+    IF FOREIGN.AMOUNT OR LOCAL.AMOUNT THEN
+        GOSUB DEBIT.ACCOUNT
+    END
+    IF NUM(CR.ACT) THEN
+        ACCOUNT$F = 'CATEG'
+    END ELSE
+        ACCOUNT$F = 'STMT'
+    END
+    IF FOREIGN.AMOUNT OR LOCAL.AMOUNT THEN
+        GOSUB CREDIT.ACCOUNT
+    END
+    RETURN
+
+*
+*************************************************************************
+*
+*
+******************
+DEBIT.ACCOUNT:
+******************
+*
+    IF REVAL$F THEN
+        FOREIGN.AMOUNT = -(ABS(FOREIGN.AMOUNT))
+        LOCAL.AMOUNT = -(ABS(LOCAL.AMOUNT))
+        IF D$TRANS.CODE MATCHES '328':@VM:'332' THEN
+            FOREIGN.AMOUNT = -FOREIGN.AMOUNT
+            LOCAL.AMOUNT = -LOCAL.AMOUNT
+        END
+    END
+    STMT.ENTRY = ''
+
+    IF ACCOUNT$F = 'STMT' THEN
+        READ R.ACCOUNT.FILE FROM F.HACCOUNT,DR.ACT ELSE
+            R.ACCOUNT.FILE = ''
+        END
+        IF R.ACCOUNT.FILE<AC.CURRENCY> EQ 'LUF' & CCY.CODE EQ 'BEF' THEN
+* Allow the posting of LUF to a BEF account.
+            CCY.CODE = 'LUF'
+        END ELSE
+            STMT.ENTRY<1,AC.STE.SUPPRESS.POSITION> = 'Y'
+        END
+        PROD.CATEG = R.ACCOUNT.FILE<AC.CATEGORY>
+        ACT.OFFICER = R.ACCOUNT.FILE<AC.ACCOUNT.OFFICER>
+        STMT.ENTRY<1,AC.STE.ACCOUNT.NUMBER> = DR.ACT
+    END ELSE        ;* 'CATEG'
+        PROD.CATEG = R.FRA.PARAMETER<FRP.PROD.HEDGE>
+        READV ACT.OFFICER FROM F.HDEALER.DESK,DEALER.DESK,FX.DD.DEPT ELSE
+            ACT.OFFICER = ''
+        END
+        STMT.ENTRY<1,AC.STE.PL.CATEGORY> = DR.ACT
+        STMT.ENTRY<1,AC.STE.SUPPRESS.POSITION> = 'C'        ;* Force Position
+    END
+
+    IF CCY.CODE # LCCY THEN
+        IF D$TRANS.CODE MATCHES '328':@VM:'332' THEN
+* Calculate EX.RATE only.
+        END ELSE
+            LOCAL.AMOUNT = ''
+        END
+        EX.RATE = ''
+        CALL MIDDLE.RATE.CONV.CHECK(FOREIGN.AMOUNT,CCY.CODE,EX.RATE,CCY.MKT,LOCAL.AMOUNT,'','')
+    END ELSE
+        EX.RATE = ''
+    END
+
+    ITEM.ID = K.FRA.HEDGE.POSITION
+
+    STMT.ENTRY<1,AC.STE.COMPANY.CODE> = ID.COMPANY
+    STMT.ENTRY<1,AC.STE.DEPARTMENT.CODE> = R.USER<EB.USE.DEPARTMENT.CODE>
+    IF CCY.CODE = LCCY THEN
+        IF FOREIGN.AMOUNT THEN
+            STMT.ENTRY<1,AC.STE.AMOUNT.LCY> = FOREIGN.AMOUNT
+        END ELSE
+            STMT.ENTRY<1,AC.STE.AMOUNT.LCY> = LOCAL.AMOUNT
+        END
+    END ELSE
+        STMT.ENTRY<1,AC.STE.AMOUNT.LCY> = LOCAL.AMOUNT
+        STMT.ENTRY<1,AC.STE.AMOUNT.FCY> = FOREIGN.AMOUNT
+    END
+    STMT.ENTRY<1,AC.STE.TRANSACTION.CODE> = D$TRANS.CODE
+    STMT.ENTRY<1,AC.STE.ACCOUNT.OFFICER> = ACT.OFFICER
+    STMT.ENTRY<1,AC.STE.PRODUCT.CATEGORY> = PROD.CATEG
+    STMT.ENTRY<1,AC.STE.VALUE.DATE> = TODAY
+    STMT.ENTRY<1,AC.STE.CURRENCY> = CCY.CODE
+    STMT.ENTRY<1,AC.STE.EXCHANGE.RATE> = EX.RATE
+    STMT.ENTRY<1,AC.STE.OUR.REFERENCE> = ITEM.ID
+    STMT.ENTRY<1,AC.STE.CURRENCY.MARKET> = CCY.MKT
+    STMT.ENTRY<1,AC.STE.TRANS.REFERENCE> = PROG.ID
+    STMT.ENTRY<1,AC.STE.SYSTEM.ID> = SYSTEM.ID
+    STMT.ENTRY<1,AC.STE.BOOKING.DATE> = TODAY
+    STMT.ENTRY<1,AC.STE.POSITION.TYPE> = R.FRA.DEAL<FRD.POSITION.TYPE>
+
+    ACTG.ENTRYS<-1> = STMT.ENTRY
+
+    RETURN
+*
+*************************************************************************
+*
+*
+******************
+CREDIT.ACCOUNT:
+******************
+
+    IF REVAL$F THEN
+        FOREIGN.AMOUNT = ABS(FOREIGN.AMOUNT)
+        LOCAL.AMOUNT = ABS(LOCAL.AMOUNT)
+        IF C$TRANS.CODE MATCHES '328':@VM:'332' THEN
+            FOREIGN.AMOUNT = -FOREIGN.AMOUNT
+            LOCAL.AMOUNT = -LOCAL.AMOUNT
+        END
+    END
+    LOCAL.AMOUNT = OCONV(ICONV(LOCAL.AMOUNT,'MD':LDECIMALS:'Z'),'MD':LDECIMALS:'Z')
+    FOREIGN.AMOUNT = OCONV(ICONV(FOREIGN.AMOUNT,'MD':DECIMALS:'Z'),'MD':DECIMALS:'Z')
+    STMT.ENTRY = ''
+
+    IF ACCOUNT$F = 'STMT' THEN
+        READ R.ACCOUNT.FILE FROM F.HACCOUNT,CR.ACT ELSE
+            R.ACCOUNT.FILE = ''
+        END
+        IF R.ACCOUNT.FILE<AC.CURRENCY> EQ 'LUF' & CCY.CODE EQ 'BEF' THEN
+* Allow the posting of LUF to a BEF account.
+            CCY.CODE = 'LUF'
+        END ELSE
+            STMT.ENTRY<1,AC.STE.SUPPRESS.POSITION> = 'Y'
+        END
+        PROD.CATEG = R.ACCOUNT.FILE<AC.CATEGORY>
+        ACT.OFFICER = R.ACCOUNT.FILE<AC.ACCOUNT.OFFICER>
+        STMT.ENTRY<1,AC.STE.ACCOUNT.NUMBER> = CR.ACT
+    END ELSE        ;* 'CATEG'
+        PROD.CATEG = R.FRA.PARAMETER<FRP.PROD.HEDGE>
+        READV ACT.OFFICER FROM F.HDEALER.DESK,DEALER.DESK,FX.DD.DEPT ELSE
+            ACT.OFFICER = ''
+        END
+        STMT.ENTRY<1,AC.STE.PL.CATEGORY> = CR.ACT
+        STMT.ENTRY<1,AC.STE.SUPPRESS.POSITION> = 'C'        ;* Force Position
+    END
+*
+    IF CCY.CODE # LCCY THEN
+        IF C$TRANS.CODE MATCHES '328':@VM:'332' THEN
+* Calculate EX.RATE only.
+        END ELSE
+            LOCAL.AMOUNT = ''
+        END
+        EX.RATE = ''
+        CALL MIDDLE.RATE.CONV.CHECK(FOREIGN.AMOUNT,CCY.CODE,EX.RATE,CCY.MKT,LOCAL.AMOUNT,'','')
+    END ELSE
+        EX.RATE = ''
+    END
+*
+    STMT.ENTRY<1,AC.STE.COMPANY.CODE> = ID.COMPANY
+    STMT.ENTRY<1,AC.STE.DEPARTMENT.CODE> = R.USER<EB.USE.DEPARTMENT.CODE>
+    ITEM.ID = K.FRA.HEDGE.POSITION
+    IF CCY.CODE = LCCY THEN
+        IF FOREIGN.AMOUNT THEN
+            STMT.ENTRY<1,AC.STE.AMOUNT.LCY> = FOREIGN.AMOUNT
+        END ELSE
+            STMT.ENTRY<1,AC.STE.AMOUNT.LCY> = LOCAL.AMOUNT
+        END
+    END ELSE
+        STMT.ENTRY<1,AC.STE.AMOUNT.LCY> = LOCAL.AMOUNT
+        STMT.ENTRY<1,AC.STE.AMOUNT.FCY> = FOREIGN.AMOUNT
+    END
+    STMT.ENTRY<1,AC.STE.TRANSACTION.CODE> = C$TRANS.CODE
+    STMT.ENTRY<1,AC.STE.PRODUCT.CATEGORY> = PROD.CATEG
+    STMT.ENTRY<1,AC.STE.ACCOUNT.OFFICER> = ACT.OFFICER
+    STMT.ENTRY<1,AC.STE.VALUE.DATE> = TODAY
+    STMT.ENTRY<1,AC.STE.CURRENCY> = CCY.CODE
+    STMT.ENTRY<1,AC.STE.EXCHANGE.RATE> = EX.RATE
+    STMT.ENTRY<1,AC.STE.OUR.REFERENCE> = ITEM.ID
+    STMT.ENTRY<1,AC.STE.CURRENCY.MARKET> = CCY.MKT
+    STMT.ENTRY<1,AC.STE.TRANS.REFERENCE> = PROG.ID
+    STMT.ENTRY<1,AC.STE.SYSTEM.ID> = SYSTEM.ID
+    STMT.ENTRY<1,AC.STE.BOOKING.DATE> = TODAY
+    STMT.ENTRY<1,AC.STE.POSITION.TYPE> = R.FRA.DEAL<FRD.POSITION.TYPE>
+
+
+    ACTG.ENTRYS<-1> = STMT.ENTRY
+
+    RETURN
+*
+*************************************************************************
+*
+UR.PROFIT:
+    DR.ACT = CCY.CODE:R.FRA.PARAMETER<FRP.PROD.UR.PFT.HEDGE>:'0001'
+    CR.ACT = R.FRA.PARAMETER<FRP.PANDL.UR.PFT.HEDGE>
+    RETURN
+
+UR.LOSS:
+    DR.ACT = R.FRA.PARAMETER<FRP.PANDL.UR.LOSS.HEDGE>
+    CR.ACT = CCY.CODE:R.FRA.PARAMETER<FRP.PROD.UR.LOSS.HEDGE>:'0001'
+    RETURN
+
+REAL.PROFIT:
+    DR.ACT = CCY.CODE:R.FRA.PARAMETER<FRP.PROD.RL.PFT.HEDGE>:'0001'
+    CR.ACT = R.FRA.PARAMETER<FRP.PANDL.RL.PFT.HEDGE>
+    RETURN
+
+REAL.LOSS:
+    DR.ACT = R.FRA.PARAMETER<FRP.PANDL.RL.LOSS.HEDGE>
+    CR.ACT = CCY.CODE:R.FRA.PARAMETER<FRP.PROD.RL.LOSS.HEDGE>:'0001'
+    RETURN
+
+END

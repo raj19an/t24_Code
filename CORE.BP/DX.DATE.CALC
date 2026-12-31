@@ -1,0 +1,545 @@
+*-----------------------------------------------------------------------------
+* <Rating>14</Rating>
+*-----------------------------------------------------------------------------
+      SUBROUTINE DX.DATE.CALC(REGION.ID,MAT.DATE,DFORMULA,TRADE.DATE,ER)
+
+* Incoming: REGION.ID = Key for determining Holidays
+*           MAT.DATE = YYYYMM  or YYYYMMDD to start calculating the date
+*           (Default = Current year/month)
+*           DFORMULA = Formula to calculate the date (multiple date keywords
+*                     are comma delimited. E.g. LCD,-1M,+3WE)
+*           (Default = Last Business Day)
+*
+* Outgoing: CALC.DATE = calculated YYYYMMDD date
+*           ER = Error message
+*
+************************************************************************
+* 04/08/00 - GB0001757
+*            First phase devlopment of new Derivatives system
+*
+* 21/01/02 - BG_100000378
+*            jBase cannot handle OCONV 'DYMD' conversion
+*
+* 12/08/02 - BG_100001812
+*            Fix start of FOR counter at 1 (not zero) for Month offset calc
+* 12/01/05 - BG_100007891
+*            In jBase 4.1 there is a bug where DYMD iconv no-longer works
+*            This is a temp fix to allow the system to use "D" instead
+*            its not parameterised in DX.PARAMETER DCLC.MSK
+*
+* 14/03/05 - CI_10028187
+*            Typo in DX.DATE.CALC affects date conversion
+*
+* 14/03/06 - BG_100010587
+*            Use EB.READ.PARAMETER to read the DX.PARAMETER file. For Muilti Book consistency.
+*
+* 23/02/07 - BG_100013129
+*            Missing holiday table error message now includes which table is missing
+*
+* 09/02/09 - BG_100022020
+*            FATALERROR while launching "AM.VAL.PORTAL" in an area where DX is not installed.
+*
+************************************************************************
+*
+$INSERT I_COMMON
+$INSERT I_EQUATE
+$INSERT I_F.HOLIDAY
+$INSERT I_F.DX.PARAMETER
+*
+*----------------------------------------------------------------------
+MAIN.PROCESS:
+*----------------------------------------------------------------------
+      GOSUB INITIALISE
+      IF ER THEN
+         GOTO MAIN.END
+      END
+
+      GOSUB PROCESS.DATE.FORMULA
+*
+MAIN.END:
+      RETURN
+*
+*----------------------------------------------------------------------
+INITIALISE:
+*----------------------------------------------------------------------
+      ETEXT = '' ; ER = ''
+      BUS.DAY.MODIFIER = 'MB'            ; * Default to go back business days
+      DYMD.DATE.MASK = " "               ;* BG_100022020 -S/E
+
+*
+* Open files....
+*
+****** MIGHT NEED TO CHECK ALL FIELDS FIRST FOR MF,MB OR CAL
+*     If no date formula has been specified then default to Last Business Day
+      IF DFORMULA = '' THEN
+         DFORMULA = "LBD"
+      END
+*
+      IF MAT.DATE = '' THEN
+         ER = "MATURITY MONTH AND YEAR MISSING"
+      END ELSE
+         WORK.YR = MAT.DATE[1,4] + 0
+         WORK.MM = MAT.DATE[5,2] + 0
+         WORK.DD = MAT.DATE[7,2] + 0
+         IF WORK.DD = 0 THEN
+            TRADE.DATE = MAT.DATE : "01"           ; * Initialise to first day in maturity month
+         END ELSE
+            TRADE.DATE = MAT.DATE
+         END
+      END
+
+      GOSUB CHECK.IF.DX.INSTALLED                                                                     ;* BG_100022020 -S
+
+      IF DX.EXISTS THEN
+         FN.DX.PARAMETER = 'F.DX.PARAMETER'                                                           ;* BG_100010587 -S
+         F.DX.PARAMETER  = ''
+         YERR = ''
+         CALL EB.READ.PARAMETER(FN.DX.PARAMETER,'N','',R.DX.PARAMETER,'SYSTEM',F.DX.PARAMETER,YERR)
+         IF YERR THEN
+            E = YERR
+         END                                                                                          ;* BG_100010587 -E
+         DYMD.DATE.MASK = R.DX.PARAMETER<DX.PAR.DCLC.MSK>
+      END                                                                                             ;* BG_100022020 -E
+
+      IF DYMD.DATE.MASK = "" THEN
+         DYMD.DATE.MASK = "DYMD" ;* CI_10028187 S/E
+      END
+
+      RETURN
+
+* BG_100022020 - S
+*----------------------------------------------------------------------
+CHECK.IF.DX.INSTALLED:
+*----------------------------------------------------------------------
+
+* Check if "DX" is installed.
+
+      DX.EXISTS = @FALSE
+
+      PRODUCT.CODE      = 'DX'
+      VALID.PRODUCT     = ''
+      PRODUCT.INSTALLED = ''
+      ERROR.TEXT        = ''
+
+      CALL EB.VAL.PRODUCT(PRODUCT.CODE, VALID.PRODUCT, PRODUCT.INSTALLED, COMPANY.HAS.PRODUCT, ERROR.TEXT)
+
+      IF PRODUCT.INSTALLED THEN
+         DX.EXISTS = @TRUE
+      END
+
+      RETURN
+
+* BG_100022020 - E
+
+*----------------------------------------------------------------------
+PROCESS.DATE.FORMULA:
+*----------------------------------------------------------------------
+      NO.OF.DFMT.FIELDS = DCOUNT(DFORMULA, ",")
+      IF NO.OF.DFMT.FIELDS = 0 THEN
+         NO.OF.DFMT.FIELDS = 1
+      END
+
+      FOR DFMT.COUNT = 1 TO NO.OF.DFMT.FIELDS
+         DFMT.FIELD = FIELD(DFORMULA, ",", DFMT.COUNT)
+         IF DFMT.FIELD = '' THEN
+            CONTINUE
+         END
+         GOSUB GET.DFMT.COMPONENTS
+         GOSUB CALCULATE.DATE
+         IF ER THEN
+            EXIT
+         END
+
+      NEXT DFMT.COUNT
+
+      IF ER = '' THEN
+         GOSUB CHECK.BUS.MODIFIER
+      END
+
+      RETURN
+*
+*----------------------------------------------------------------------
+GET.DFMT.COMPONENTS:
+*----------------------------------------------------------------------
+**   Date format fields have already been pre-validated (see IN2DFMT)
+*    to contain: - Operator, Offset and Date Keyword.
+*    Operator and Offset are optional depending on keyword type
+
+      DFMT.LENGTH = LEN(DFMT.FIELD)
+      DFMT.OPERATOR = ''
+      DFMT.OFFSET = 1
+      DFMT.KEYWORD = ''
+      START.POS = 1
+* Offset
+      IF DFMT.FIELD[1,1] = "+" OR DFMT.FIELD[1,1] = "-" THEN
+         DFMT.OPERATOR = DFMT.FIELD[1,1]
+         START.POS = 2
+      END
+* Operator
+      IF NUM(DFMT.FIELD[START.POS,1]) THEN
+         CHAR.POS = START.POS
+         LOOP
+         WHILE NUM(DFMT.FIELD[CHAR.POS,1]) AND (CHAR.POS < DFMT.LENGTH)
+            CHAR.POS += 1
+         REPEAT
+         DFMT.OFFSET = DFMT.FIELD[START.POS, (CHAR.POS - START.POS)] + 0
+         START.POS = CHAR.POS
+      END
+* Date keyword
+      DFMT.KEYWORD = DFMT.FIELD[START.POS, DFMT.LENGTH]
+
+      RETURN
+*
+*----------------------------------------------------------------------
+CALCULATE.DATE:
+*----------------------------------------------------------------------
+      DFMT.DAY.NUM = ''
+
+      BEGIN CASE
+         CASE DFMT.KEYWORD = "MO"
+            DFMT.DAY.NUM = 1
+            GOSUB CONVERT.DAY.OF.WEEK
+         CASE DFMT.KEYWORD = "TU"
+            DFMT.DAY.NUM = 2
+            GOSUB CONVERT.DAY.OF.WEEK
+         CASE DFMT.KEYWORD = "WE"
+            DFMT.DAY.NUM = 3
+            GOSUB CONVERT.DAY.OF.WEEK
+         CASE DFMT.KEYWORD = "TH"
+            DFMT.DAY.NUM = 4
+            GOSUB CONVERT.DAY.OF.WEEK
+         CASE DFMT.KEYWORD = "FR"
+            DFMT.DAY.NUM = 5
+            GOSUB CONVERT.DAY.OF.WEEK
+         CASE DFMT.KEYWORD = "SA"
+            DFMT.DAY.NUM = 6
+            GOSUB CONVERT.DAY.OF.WEEK
+         CASE DFMT.KEYWORD = "SU"
+            DFMT.DAY.NUM = 7
+            GOSUB CONVERT.DAY.OF.WEEK
+         CASE DFMT.KEYWORD = "M"         ; * month
+            GOSUB CALC.MONTH.OFFSET
+         CASE DFMT.KEYWORD = "W"         ; * week
+            GOSUB CALC.WEEK.OFFSET
+         CASE DFMT.KEYWORD = "BD"        ; * business days
+            GOSUB CALC.BUS.DAY.OFFSET
+         CASE DFMT.KEYWORD = "CD"        ; * calendar days
+            GOSUB CALC.CAL.DAY.OFFSET
+         CASE DFMT.KEYWORD = "LBD"       ; * last business day of month
+            GOSUB CALC.LAST.BUS.DAY
+         CASE DFMT.KEYWORD = "LCD"       ; * last calendar day of month
+            GOSUB CALC.LAST.CAL.DAY
+         CASE DFMT.KEYWORD = "FBD"       ; * first business day of month
+            GOSUB CALC.FIRST.BUS.DAY
+         CASE DFMT.KEYWORD = "FCD"       ; * first calendar day of month
+            GOSUB CALC.FIRST.CAL.DAY
+         CASE DFMT.KEYWORD = "MB"        ; * move back business days
+            BUS.DAY.MODIFIER = "MB"
+         CASE DFMT.KEYWORD = "MF"        ; * move forward business days
+            BUS.DAY.MODIFIER = "MF"
+         CASE DFMT.KEYWORD = "CAL"       ; * always use calendar date
+            BUS.DAY.MODIFIER = "CAL"
+      END CASE
+
+      RETURN
+*
+*----------------------------------------------------------------------
+CONVERT.DAY.OF.WEEK:
+*----------------------------------------------------------------------
+*     Find out what day of the week the trade day is and work out how many days
+*     forward (or backwards) to process relative to the day specified in formula
+*
+      IF LEN(TRADE.DATE) = 8 THEN
+         INTERN.DATE = ICONV(TRADE.DATE, DYMD.DATE.MASK)
+      END ELSE
+         INTERN.DATE = ICONV(TRADE.DATE, "DYM")
+      END
+*
+      TRADE.DAY.NUM = OCONV(INTERN.DATE, "DW") + 0
+*
+      IF DFMT.OPERATOR = "-" THEN
+*     Subtracting days
+         IF TRADE.DAY.NUM < DFMT.DAY.NUM THEN
+            DAY.COUNT = (7 - DFMT.DAY.NUM) + TRADE.DAY.NUM
+         END ELSE
+            DAY.COUNT = TRADE.DAY.NUM - DFMT.DAY.NUM
+         END
+      END ELSE
+*     Adding days
+         IF DFMT.DAY.NUM < TRADE.DAY.NUM THEN
+            DAY.COUNT = (7 - TRADE.DAY.NUM) + DFMT.DAY.NUM
+         END ELSE
+            DAY.COUNT = DFMT.DAY.NUM - TRADE.DAY.NUM
+         END
+      END
+*
+      IF DFMT.OPERATOR <> '' THEN
+         GOSUB ADJUST.DAYS.FOR.OFFSET
+      END
+*
+      INTERN.DATE += DAY.COUNT
+
+*BG_100000378
+      IF RUNNING.IN.JBASE THEN
+         TMP.YEAR = OCONV(INTERN.DATE, "DY")
+         TMP.MONTH = OCONV(INTERN.DATE, "DM")
+         TMP.MONTH = FMT(TMP.MONTH, "2'0'R")
+         TMP.DAY = OCONV(INTERN.DATE, "DD")
+         TMP.DAY = FMT(TMP.DAY, "2'0'R")
+         TRADE.DATE = TMP.YEAR : TMP.MONTH : TMP.DAY
+      END ELSE
+         TRADE.DATE = OCONV(INTERN.DATE, "DYMD")
+      END
+*BG_100000378
+
+      CONVERT " " TO '' IN TRADE.DATE
+*
+      RETURN
+*
+*----------------------------------------------------------------------
+ADJUST.DAYS.FOR.OFFSET:
+*----------------------------------------------------------------------
+*     If the offset is one then there is no need to change the day count.
+*     Offsets of more than one need to multiplied by no. of outstanding weeks (7 days)
+*     Change the sign on the day count to match the operator
+*
+      IF DFMT.OFFSET > 1 THEN
+         DAY.COUNT += (7 * (DFMT.OFFSET - 1))
+      END
+      IF DFMT.OPERATOR = "-" THEN
+         DAY.COUNT = 0 - DAY.COUNT
+      END
+
+      RETURN
+*
+*----------------------------------------------------------------------
+CALC.MONTH.OFFSET:
+*----------------------------------------------------------------------
+      WORK.YR = TRADE.DATE[1,4] + 0
+      WORK.MM = TRADE.DATE[5,2] + 0
+*
+      IF DFMT.OPERATOR = "+" THEN
+         FOR OFFSET.COUNT = 1 TO DFMT.OFFSET
+            WORK.MM += 1
+            IF WORK.MM > 12 THEN
+               WORK.MM = 1
+               WORK.YR += 1
+            END
+         NEXT OFFSET.COUNT
+      END ELSE
+         FOR OFFSET.COUNT = 1 TO DFMT.OFFSET
+            WORK.MM -= 1
+            IF WORK.MM = 0 THEN
+               WORK.MM = 12
+               WORK.YR -= 1
+            END
+         NEXT OFFSET.COUNT
+      END
+*    Set the trade date to first calendar day of the new month
+      TRADE.DATE = FMT(WORK.YR, "4'0'R") : FMT(WORK.MM, "2'0'R") : "01"
+
+      RETURN
+*
+*----------------------------------------------------------------------
+CALC.WEEK.OFFSET:
+*----------------------------------------------------------------------
+      INTERN.DATE = ICONV(TRADE.DATE, DYMD.DATE.MASK)
+      DAY.COUNT = 7 * DFMT.OFFSET
+*
+      IF DFMT.OPERATOR = "-" THEN
+         DAY.COUNT = 0 - DAY.COUNT
+      END
+      INTERN.DATE += DAY.COUNT
+*BG_100000378
+      IF RUNNING.IN.JBASE THEN
+         TMP.YEAR = OCONV(INTERN.DATE, "DY")
+         TMP.MONTH = OCONV(INTERN.DATE, "DM")
+         TMP.MONTH = FMT(TMP.MONTH, "2'0'R")
+         TMP.DAY = OCONV(INTERN.DATE, "DD")
+         TMP.DAY = FMT(TMP.DAY, "2'0'R")
+         TRADE.DATE = TMP.YEAR : TMP.MONTH : TMP.DAY
+      END ELSE
+         TRADE.DATE = OCONV(INTERN.DATE, "DYMD")
+      END
+*BG_100000378
+      CONVERT " " TO '' IN TRADE.DATE
+*
+      RETURN
+*
+*----------------------------------------------------------------------
+CALC.BUS.DAY.OFFSET:
+*----------------------------------------------------------------------
+      DAY.COUNT = DFMT.OPERATOR : DFMT.OFFSET
+
+      DAY.COUNT := "W"
+      GOSUB CALL.TO.CALC.DATE
+*
+      RETURN
+*
+*----------------------------------------------------------------------
+CALC.CAL.DAY.OFFSET:
+*----------------------------------------------------------------------
+      INTERN.DATE = ICONV(TRADE.DATE, DYMD.DATE.MASK)
+
+      DAY.COUNT = DFMT.OFFSET
+      IF DFMT.OPERATOR = "-" THEN
+         DAY.COUNT = 0 - DAY.COUNT
+      END
+      INTERN.DATE += DAY.COUNT
+*BG_100000378
+      IF RUNNING.IN.JBASE THEN
+         TMP.YEAR = OCONV(INTERN.DATE, "DY")
+         TMP.MONTH = OCONV(INTERN.DATE, "DM")
+         TMP.MONTH = FMT(TMP.MONTH, "2'0'R")
+         TMP.DAY = OCONV(INTERN.DATE, "DD")
+         TMP.DAY = FMT(TMP.DAY, "2'0'R")
+         TRADE.DATE = TMP.YEAR : TMP.MONTH : TMP.DAY
+      END ELSE
+         TRADE.DATE = OCONV(INTERN.DATE, "DYMD")
+      END
+*BG_100000378
+      CONVERT " " TO '' IN TRADE.DATE
+
+      RETURN
+*
+*----------------------------------------------------------------------
+CALC.FIRST.BUS.DAY:
+*----------------------------------------------------------------------
+*     Get the first calendar day in current month, check if its a working day
+*
+      GOSUB CALC.FIRST.CAL.DAY
+      GOSUB CHECK.IF.WORKING.DAY
+      IF ER = '' AND DAY.TYPE = "H" THEN
+         DAY.COUNT = "+1W"
+         GOSUB CALL.TO.CALC.DATE
+      END
+
+
+      RETURN
+*
+*----------------------------------------------------------------------
+CALC.FIRST.CAL.DAY:
+*----------------------------------------------------------------------
+      WORK.YR.MM = TRADE.DATE[1,6]
+      TRADE.DATE = FMT(WORK.YR.MM, "6'0'R") : "01"
+
+      RETURN
+*
+*----------------------------------------------------------------------
+CALC.LAST.CAL.DAY:
+*----------------------------------------------------------------------
+*     Get the first calendar day in next month, go back 1 cal. day to
+*     get last day of this month
+*
+      GOSUB GET.FCD.NEXT.MONTH
+*
+      INTERN.DATE = ICONV(TRADE.DATE, DYMD.DATE.MASK)
+      INTERN.DATE -= 1
+*BG_100000378
+      IF RUNNING.IN.JBASE THEN
+         TMP.YEAR = OCONV(INTERN.DATE, "DY")
+         TMP.MONTH = OCONV(INTERN.DATE, "DM")
+         TMP.MONTH = FMT(TMP.MONTH, "2'0'R")
+         TMP.DAY = OCONV(INTERN.DATE, "DD")
+         TMP.DAY = FMT(TMP.DAY, "2'0'R")
+         TRADE.DATE = TMP.YEAR : TMP.MONTH : TMP.DAY
+      END ELSE
+         TRADE.DATE = OCONV(INTERN.DATE, "DYMD")
+      END
+*BG_100000378
+      CONVERT " " TO '' IN TRADE.DATE
+
+      RETURN
+*
+*----------------------------------------------------------------------
+CALC.LAST.BUS.DAY:
+*----------------------------------------------------------------------
+*     Get the first calendar day in next month and go back 1 bus. day
+*
+      GOSUB GET.FCD.NEXT.MONTH
+
+      DAY.COUNT = "-1W"
+      GOSUB CALL.TO.CALC.DATE
+
+      RETURN
+*
+*----------------------------------------------------------------------
+CALL.TO.CALC.DATE:
+*----------------------------------------------------------------------
+*    Calls "CDT" routine to work out business days
+
+      ETEXT = ''
+      REG = REGION.ID
+      CALL CDT(REG, TRADE.DATE, DAY.COUNT)
+      IF ETEXT THEN
+         ER = ETEXT
+         IF ER[18] = "HOLIDAY.TABLE.MISS" THEN ; * BG_10013129 S
+            ER = "HOLIDAY TABLE MISSING"
+         END ; * BG_100013129 E
+         IF ER = "HOLIDAY TABLE MISSING" THEN
+            ER := " FOR " : REGION.ID : TRADE.DATE[1,4]
+         END
+      END
+
+      RETURN
+*
+*----------------------------------------------------------------------
+GET.FCD.NEXT.MONTH:
+*----------------------------------------------------------------------
+*     Get the first calendar day in next month
+*
+      WORK.YR = TRADE.DATE[1,4] + 0
+      WORK.MM = TRADE.DATE[5,2] + 0
+
+      IF WORK.MM = 12 THEN
+         WORK.MM = 1
+         WORK.YR += 1
+      END ELSE
+         WORK.MM += 1
+      END
+
+      TRADE.DATE = FMT(WORK.YR, "4'0'R") : FMT(WORK.MM, "2'0'R") : "01"
+
+      RETURN
+*
+*----------------------------------------------------------------------
+CHECK.BUS.MODIFIER:
+*----------------------------------------------------------------------
+      BEGIN CASE
+         CASE BUS.DAY.MODIFIER = "MF"
+*           Check that current day is a business day, go forwards until it is
+            GOSUB CHECK.IF.WORKING.DAY
+            IF ER = '' AND DAY.TYPE = "H" THEN
+               DAY.COUNT = "+1W"
+               GOSUB CALL.TO.CALC.DATE
+            END
+         CASE BUS.DAY.MODIFIER = "MB"
+*           Check that current day is a business day, go backwards until it is
+            GOSUB CHECK.IF.WORKING.DAY
+            IF ER = '' AND DAY.TYPE = "H" THEN
+               DAY.COUNT = "-1W"
+               GOSUB CALL.TO.CALC.DATE
+            END
+         CASE BUS.DAY.MODIFIER = "CAL"
+*           Use the current trade date, whether it is a business day or not
+      END CASE
+*
+      RETURN
+*
+*----------------------------------------------------------------------
+CHECK.IF.WORKING.DAY:
+*----------------------------------------------------------------------
+      REG = REGION.ID
+      CHECK.DATE = TRADE.DATE
+      DAY.TYPE = ''
+      CALL AWD(REG,CHECK.DATE,DAY.TYPE)
+      IF DAY.TYPE = "N" THEN
+         ER = "HOLIDAY TABLE MISSING FOR '" : REGION.ID
+         ER := " " : TRADE.DATE[1,4] : "'"
+      END
+
+      RETURN
+*
+*----------------------------------------------------------------------
+*
+   END
